@@ -44,17 +44,36 @@ impl ListDriver {
             return false;
         }
         self.pending_measure = false;
-        let idle = self.placed && tree.scroll_phase(viewport).ok() == Some(ScrollPhase::Idle);
-        let updated = self
-            .pending_anchor
-            .take()
-            .filter(|(from, _)| idle && (*from - offset).abs() <= HEIGHT_EPS);
+        let phase = tree.scroll_phase(viewport).ok();
+        let idle = self.placed && phase == Some(ScrollPhase::Idle);
+        let active_scroll = matches!(phase, Some(ScrollPhase::Dragging | ScrollPhase::Coasting));
+        let overscrolling = matches!(phase, Some(ScrollPhase::Dragging | ScrollPhase::Settling));
+        let mut active_anchor_shift = false;
+        let updated = if let Some((from, to)) = self.pending_anchor.take() {
+            if idle && (from - offset).abs() <= HEIGHT_EPS {
+                Some((from, to))
+            } else if active_scroll {
+                let delta = to - from;
+                if delta.abs() > HEIGHT_EPS {
+                    let (dx, dy) = axis.dimensions(delta, 0.0);
+                    if tree.shift_scroll_anchor(viewport, dx, dy) {
+                        offset += delta;
+                        active_anchor_shift = true;
+                    }
+                }
+                None
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let logical_up = self.logical_offset(offset, main) + HEIGHT_EPS
             < self.logical_offset(self.previous_offset, main);
         let anchor = (idle || self.placed && logical_up)
             .then(|| self.anchor(updated.map_or(offset, |(_, to)| to)))
             .flatten();
-        let mut changed = resized || updated.is_some();
+        let mut changed = resized || updated.is_some() || active_anchor_shift;
         if axis_changed || cross != self.placed_w || scale != self.scale {
             self.scale = scale;
             self.sizes.clear();
@@ -87,7 +106,9 @@ impl ListDriver {
 
         let cols = self.cols();
         let has_row_prefix = self.has_row_prefix();
-        let uses_plan = self.plan.uses_masonry() || self.plan.uses_span_grid();
+        let uses_masonry = self.plan.uses_masonry();
+        let uses_span_grid = self.plan.uses_span_grid();
+        let mut masonry_dirty = false;
         for slot in &self.slots {
             if let Some((index, node)) = slot.bound() {
                 let item_cross = self.item_cross(index as usize, cross);
@@ -101,7 +122,9 @@ impl ListDriver {
                     let prev = self.prefix.height_at(index);
                     if (extent - prev).abs() > f32::EPSILON {
                         self.prefix.add(index, extent - prev);
-                        if uses_plan {
+                        if uses_masonry {
+                            masonry_dirty = true;
+                        } else if uses_span_grid {
                             self.plan.on_item_measured(index, &self.prefix);
                         } else if has_row_prefix {
                             let row = index / cols;
@@ -114,6 +137,10 @@ impl ListDriver {
                     tree.set_cell_spare(node, false);
                 }
             }
+        }
+        if masonry_dirty {
+            self.plan
+                .rebuild(cols, self.layout.main_gap, self.layout.mode, &self.prefix);
         }
         if let Some((idx, node)) = self.pin.bound()
             && measured(tree, node, axis, self.item_cross(idx as usize, cross)).is_some()
@@ -136,14 +163,21 @@ impl ListDriver {
                 .previous_end
                 .is_none_or(|old| (old - offset).abs() <= HEIGHT_EPS);
         self.previous_end = Some(end);
+        let (cur_x, cur_y) = tree.scroll_offset(viewport).unwrap_or((0.0, 0.0));
+        let cross_offset = match axis {
+            ListAxis::Vertical => cur_x,
+            ListAxis::Horizontal => cur_y,
+        };
         let mut target = if follow {
             end
         } else if let Some((index, inside)) = anchor {
             self.anchored_offset(index, inside).clamp(0.0, limit)
+        } else if let Some((_, next)) = updated {
+            next.clamp(0.0, limit)
+        } else if overscrolling {
+            offset
         } else {
-            updated
-                .map_or(offset, |(_, target)| target)
-                .clamp(0.0, limit)
+            offset.clamp(0.0, limit)
         };
         if self.layout.inverted && !self.inverted_anchored && self.len > 0 {
             self.inverted_anchored = true;
@@ -156,19 +190,26 @@ impl ListDriver {
         {
             if pending.animated {
                 if changed {
-                    let (x, y) = axis.dimensions(next, 0.0);
+                    let (x, y) = axis.dimensions(next, cross_offset);
                     let _ = tree.scroll_to(viewport, x, y, None, None);
                 }
             } else {
                 target = next;
             }
-            pending.passes_left -= 1;
-            if pending.passes_left > 0 && !self.sizes.contains_key(&pending.index) {
+            let in_range = (self.range.start..self.range.end).contains(&(pending.index as usize));
+            let close = (next - target).abs() <= HEIGHT_EPS;
+            if in_range || close {
+                pending.passes_left = pending.passes_left.saturating_sub(1);
+            }
+            if pending.passes_left > 0
+                && !self.sizes.contains_key(&pending.index)
+                && pending.index < self.len
+            {
                 self.pending_scroll_to = Some(pending);
             }
         }
         if (target - offset).abs() > HEIGHT_EPS {
-            let (x, y) = axis.dimensions(target, 0.0);
+            let (x, y) = axis.dimensions(target, cross_offset);
             if tree.set_scroll_offset(viewport, x, y).is_ok() {
                 offset = target;
                 changed = true;

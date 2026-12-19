@@ -70,7 +70,7 @@ export function Stepper(props: StepperProps) {
   effect(() => {
     const node = rootNode();
     if (!node) return;
-    return press.bindTransform(node);
+    cleanup(press.bindTransform(node));
   });
 
   const minVal = () => own.min ?? -Infinity;

@@ -10,6 +10,7 @@ pub mod os;
 mod os_channel;
 mod os_events;
 mod os_plugin;
+mod path_registry;
 
 pub mod runtime;
 mod texture;
@@ -27,6 +28,7 @@ pub use impasto_macros::{
     ImpastoError, ImpastoEvents, ImpastoType, export, method, module, object,
 };
 pub use javascript::host::CancelToken;
+pub use path_registry::{CanonicalPathRegistry, canonicalize_target};
 pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
 #[cfg(target_os = "android")]
 pub use texture::{AndroidHardwareBuffer, HardwareBufferRelease};

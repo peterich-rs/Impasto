@@ -1,5 +1,6 @@
 import {
   bindMotion,
+  cleanup,
   effect,
   signal,
   split,
@@ -130,13 +131,14 @@ export function Button(props: ButtonProps) {
   effect(() => {
     const node = rootNode();
     if (!node) return;
-    return press.bindTransform(node);
+    cleanup(press.bindTransform(node));
   });
 
   effect(() => {
     const node = spinNode();
     if (!node) return;
-    return bindMotion(node, { opacity: spinSpring.value });
+    const unbind = bindMotion(node, { opacity: spinSpring.value });
+    cleanup(unbind);
   });
 
   effect(() => {

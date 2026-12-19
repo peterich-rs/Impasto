@@ -105,6 +105,42 @@ fn tracks_dynamic_host_spreads_and_keeps_static_objects() {
 }
 
 #[test]
+fn unwraps_parenthesized_if_function_child_and_treats_in_operator_as_dynamic() {
+    let output = compile_module(
+        Path::new("view.tsx"),
+        r#"
+        import { View, Text } from "impasto";
+        export const render = (user: any, store: any) => (
+          <View active={"ready" in store}>
+            <If when={user}>{((u) => <Text value={u().name} />)}</If>
+          </View>
+        );
+        "#,
+    )
+    .expect("compile parenthesized If child and in operator");
+    assert!(
+        output
+            .code
+            .contains(r#"_$bindProp(__impasto_hv0, "active", () => "ready" in store)"#),
+        "expected `in` expression to be wrapped reactively: {}",
+        output.code
+    );
+    assert!(
+        output.code.contains("((u) =>") || output.code.contains("((__impasto_h"),
+        "expected parenthesized function child in <If>: {}",
+        output.code
+    );
+    assert!(
+        output
+            .code
+            .contains("(() => {\n\t\t\tconst __impasto_hx = __impasto_hw();")
+            || output.code.contains("__impasto_hl"),
+        "expected <If> function-child lowering with accessor: {}",
+        output.code
+    );
+}
+
+#[test]
 fn validates_default_classes_only_on_host_primitives() {
     let output = compile_module(
         Path::new("view.tsx"),

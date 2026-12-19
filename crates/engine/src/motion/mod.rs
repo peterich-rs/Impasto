@@ -188,7 +188,29 @@ pub(crate) fn spring_is_at_rest(
     target: f32,
     threshold: RestThreshold,
 ) -> bool {
-    (x - target).abs() < threshold.displacement && v_per_ms.abs() < threshold.velocity
+    x.is_finite()
+        && v_per_ms.is_finite()
+        && target.is_finite()
+        && (x - target).abs() < threshold.displacement
+        && v_per_ms.abs() < threshold.velocity
+}
+
+/// Validates spring physics parameters and endpoints.
+pub fn is_valid_spring_params(
+    x0: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    mass: f32,
+    threshold: RestThreshold,
+) -> bool {
+    [x0, target, stiffness, damping, mass]
+        .into_iter()
+        .all(f32::is_finite)
+        && stiffness > 0.0
+        && damping > 0.0
+        && mass > 0.0
+        && threshold.is_valid()
 }
 
 /// Damped spring toward `target`. `stiffness` is per second squared and
@@ -215,18 +237,40 @@ impl Spring {
         mass: f32,
         threshold: RestThreshold,
     ) -> Self {
+        let safe_x0 = if x0.is_finite() { x0 } else { 0.0 };
+        let safe_target = if target.is_finite() { target } else { safe_x0 };
+        let safe_v0 = if velocity_per_sec.is_finite() {
+            velocity_per_sec / 1000.0
+        } else {
+            0.0
+        };
         let m = if mass.is_finite() && mass > 0.0 {
             mass
         } else {
             1.0
         };
+        let k = if stiffness.is_finite() && stiffness > 0.0 {
+            stiffness / m
+        } else {
+            0.0
+        };
+        let c = if damping.is_finite() && damping > 0.0 {
+            damping / m
+        } else {
+            0.0
+        };
+        let safe_threshold = if threshold.is_valid() {
+            threshold
+        } else {
+            RestThreshold::UNIT
+        };
         Self {
-            x0,
-            v0: velocity_per_sec / 1000.0,
-            target,
-            stiffness: stiffness / m,
-            damping: damping / m,
-            threshold,
+            x0: safe_x0,
+            v0: safe_v0,
+            target: safe_target,
+            stiffness: k,
+            damping: c,
+            threshold: safe_threshold,
         }
     }
 }
@@ -432,40 +476,81 @@ fn spring_sample(spring: &Spring, t_ms: f32) -> (f32, f32) {
 }
 
 fn spring_sample_seconds(spring: &Spring, t: f32, v0: f32) -> (f32, f32) {
+    if !spring.x0.is_finite()
+        || !spring.target.is_finite()
+        || !spring.stiffness.is_finite()
+        || spring.stiffness <= 0.0
+        || !spring.damping.is_finite()
+        || spring.damping < 0.0
+        || !t.is_finite()
+        || t < 0.0
+        || !v0.is_finite()
+    {
+        return (
+            if spring.target.is_finite() {
+                spring.target
+            } else {
+                0.0
+            },
+            0.0,
+        );
+    }
     let omega = spring.stiffness.sqrt();
     let zeta = spring.damping / (2.0 * omega);
     let offset = spring.x0 - spring.target;
-    if !zeta.is_finite() {
-        return (spring.x0, v0);
+    if !omega.is_finite() || omega <= 0.0 || !zeta.is_finite() || !offset.is_finite() {
+        return (spring.target, 0.0);
     }
-    if (zeta - 1.0).abs() < 1.0e-3 {
+    let (x, v) = if (zeta - 1.0).abs() < 1.0e-3 {
         let decay = (-omega * t).exp();
         let x = spring.target + (offset + (v0 + omega * offset) * t) * decay;
         let v =
             (v0 + omega * offset) * decay + (offset + (v0 + omega * offset) * t) * (-omega) * decay;
         (x, v)
     } else if zeta < 1.0 {
-        let omega_d = omega * (1.0 - zeta * zeta).sqrt();
-        let decay = (-zeta * omega * t).exp();
-        let a = offset;
-        let b = (v0 + zeta * omega * a) / omega_d;
-        let cos = (omega_d * t).cos();
-        let sin = (omega_d * t).sin();
-        let x = spring.target + decay * (a * cos + b * sin);
-        let v = -zeta * omega * decay * (a * cos + b * sin)
-            + decay * (-a * omega_d * sin + b * omega_d * cos);
-        (x, v)
+        let omega_d = omega * (1.0 - zeta * zeta).max(0.0).sqrt();
+        if !omega_d.is_finite() || omega_d <= 1.0e-6 {
+            let decay = (-omega * t).exp();
+            let x = spring.target + (offset + (v0 + omega * offset) * t) * decay;
+            let v = (v0 + omega * offset) * decay
+                + (offset + (v0 + omega * offset) * t) * (-omega) * decay;
+            (x, v)
+        } else {
+            let decay = (-zeta * omega * t).exp();
+            let a = offset;
+            let b = (v0 + zeta * omega * a) / omega_d;
+            let cos = (omega_d * t).cos();
+            let sin = (omega_d * t).sin();
+            let x = spring.target + decay * (a * cos + b * sin);
+            let v = -zeta * omega * decay * (a * cos + b * sin)
+                + decay * (-a * omega_d * sin + b * omega_d * cos);
+            (x, v)
+        }
     } else {
-        let disc = (zeta * zeta - 1.0).sqrt();
+        let disc = (zeta * zeta - 1.0).max(0.0).sqrt();
         let r1 = -omega * (zeta - disc);
         let r2 = -omega * (zeta + disc);
-        let b = (v0 - r1 * offset) / (r2 - r1);
-        let a = offset - b;
-        let e1 = (r1 * t).exp();
-        let e2 = (r2 * t).exp();
-        let x = spring.target + a * e1 + b * e2;
-        let v = a * r1 * e1 + b * r2 * e2;
+        let denom = r2 - r1;
+        if !denom.is_finite() || denom.abs() < 1.0e-6 {
+            let decay = (-omega * t).exp();
+            let x = spring.target + (offset + (v0 + omega * offset) * t) * decay;
+            let v = (v0 + omega * offset) * decay
+                + (offset + (v0 + omega * offset) * t) * (-omega) * decay;
+            (x, v)
+        } else {
+            let b = (v0 - r1 * offset) / denom;
+            let a = offset - b;
+            let e1 = (r1 * t).exp();
+            let e2 = (r2 * t).exp();
+            let x = spring.target + a * e1 + b * e2;
+            let v = a * r1 * e1 + b * r2 * e2;
+            (x, v)
+        }
+    };
+    if x.is_finite() && v.is_finite() {
         (x, v)
+    } else {
+        (spring.target, 0.0)
     }
 }
 

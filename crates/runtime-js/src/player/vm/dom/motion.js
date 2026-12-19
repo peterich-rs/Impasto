@@ -18,8 +18,68 @@
     throw new TypeError(`Invalid motion value for ${prop ?? "target"}: ${String(v)}`);
   };
 
-  const makeValueHandle = (id, mutable) => {
+  const assertClampBounds = (min, max, name) => {
+    const lo = Number(min);
+    const hi = Number(max);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo > hi) {
+      throw new RangeError(`${name} requires finite bounds with min <= max`);
+    }
+    return [lo, hi];
+  };
+
+  const derivedInputs = new Map();
+  const derivedConsumers = new Map();
+  const derivedDisposers = new Map();
+
+  const incConsumer = (id) => {
+    derivedConsumers.set(id, (derivedConsumers.get(id) ?? 0) + 1);
+  };
+
+  const decConsumer = (id, cascade) => {
+    const next = (derivedConsumers.get(id) ?? 0) - 1;
+    if (next <= 0) {
+      derivedConsumers.delete(id);
+      if (cascade) {
+        const dispose = derivedDisposers.get(id);
+        if (dispose) dispose();
+      }
+    } else {
+      derivedConsumers.set(id, next);
+    }
+  };
+
+  const makeValueHandle = (id, mutable, inputHandles = []) => {
     let alive = true;
+    const ownedInputs = [];
+    if (!mutable) {
+      for (let i = 0; i < inputHandles.length; i++) {
+        const dep = inputHandles[i];
+        if (isValue(dep) && !dep.__mutable) {
+          ownedInputs.push(dep.__id);
+          incConsumer(dep.__id);
+        }
+      }
+      if (ownedInputs.length > 0) {
+        derivedInputs.set(id, ownedInputs);
+      }
+    }
+    const dispose = () => {
+      if (!alive) return;
+      alive = false;
+      derivedDisposers.delete(id);
+      derivedConsumers.delete(id);
+      const inputs = derivedInputs.get(id);
+      if (inputs) {
+        derivedInputs.delete(id);
+        for (let i = 0; i < inputs.length; i++) {
+          decConsumer(inputs[i], true);
+        }
+      }
+      native.releaseValue(id);
+    };
+    if (!mutable) {
+      derivedDisposers.set(id, dispose);
+    }
     const handle = {
       [VALUE_TAG]: true,
       __id: id,
@@ -43,18 +103,15 @@
         if (!mutable) throw new TypeError("Cannot extractOffset on a derived motion value");
         if (alive) native.extractOffset(id);
       },
-      dispose() {
-        if (!alive) return;
-        alive = false;
-        native.releaseValue(id);
-      },
+      dispose,
       add(other) { return add(handle, other); },
       sub(other) { return subtract(handle, other); },
       mul(other) { return multiply(handle, other); },
       div(other) { return divide(handle, other); },
       mod(divisor) { return modulo(handle, divisor); },
       clamp(min, max) {
-        return makeValueHandle(native.createDerived("clamp", [id, Number(min), Number(max)]), false);
+        const [lo, hi] = assertClampBounds(min, max, "clamp");
+        return makeValueHandle(native.createDerived("clamp", [id, lo, hi]), false, [handle]);
       },
       interpolate(config) { return interpolate(handle, config); },
       diffClamp(min, max) { return diffClamp(handle, min, max); },
@@ -70,16 +127,16 @@
 
   const binaryOp = (name, constRight, constLeft, a, b) => {
     if (isValue(a) && isValue(b)) {
-      return makeValueHandle(native.createDerived(name, [a.__id, b.__id]), false);
+      return makeValueHandle(native.createDerived(name, [a.__id, b.__id]), false, [a, b]);
     }
     if (isValue(a) && typeof b === "number") {
-      return makeValueHandle(native.createDerived(constRight, [a.__id, b]), false);
+      return makeValueHandle(native.createDerived(constRight, [a.__id, b]), false, [a]);
     }
     if (typeof a === "number" && isValue(b)) {
       if (constLeft) {
-        return makeValueHandle(native.createDerived(constLeft, [a, b.__id]), false);
+        return makeValueHandle(native.createDerived(constLeft, [a, b.__id]), false, [b]);
       }
-      return makeValueHandle(native.createDerived(constRight, [b.__id, a]), false);
+      return makeValueHandle(native.createDerived(constRight, [b.__id, a]), false, [b]);
     }
     throw new TypeError(`${name} requires at least one MotionValue/DerivedValue and a number or value`);
   };
@@ -92,7 +149,7 @@
     if (!isValue(a) || typeof divisor !== "number") {
       throw new TypeError("modulo requires (MotionValue, number)");
     }
-    return makeValueHandle(native.createDerived("mod", [a.__id, divisor]), false);
+    return makeValueHandle(native.createDerived("mod", [a.__id, divisor]), false, [a]);
   };
 
   const interpolate = (input, config) => {
@@ -110,12 +167,13 @@
       extLeft,
       extRight,
     ]);
-    return makeValueHandle(id, false);
+    return makeValueHandle(id, false, [input]);
   };
 
   const diffClamp = (input, min, max) => {
     if (!isValue(input)) throw new TypeError("diffClamp requires a MotionValue/DerivedValue");
-    return makeValueHandle(native.createDerived("diffClamp", [input.__id, Number(min), Number(max)]), false);
+    const [lo, hi] = assertClampBounds(min, max, "diffClamp");
+    return makeValueHandle(native.createDerived("diffClamp", [input.__id, lo, hi]), false, [input]);
   };
 
   const bindMotion = (node, bindings) => {
@@ -123,22 +181,45 @@
       throw new TypeError("bindMotion requires a bindings object");
     }
     const ids = [];
-    for (const key of Object.keys(bindings)) {
-      const val = bindings[key];
-      if (val === undefined) continue;
-      if (!isValue(val)) {
-        throw new TypeError(`bindMotion binding "${key}" must be a MotionValue or DerivedValue`);
+    const boundDerived = [];
+    try {
+      for (const key of Object.keys(bindings)) {
+        const val = bindings[key];
+        if (val === undefined) continue;
+        if (!isValue(val)) {
+          throw new TypeError(`bindMotion binding "${key}" must be a MotionValue or DerivedValue`);
+        }
+        const bindingId = native.bindNode(val.__id, node, key);
+        ids.push(bindingId);
+        if (!val.__mutable) {
+          incConsumer(val.__id);
+          boundDerived.push(val.__id);
+        }
       }
-      ids.push(native.bindNode(val.__id, node, key));
+    } catch (error) {
+      for (let i = 0; i < boundDerived.length; i++) {
+        decConsumer(boundDerived[i], false);
+      }
+      for (let i = 0; i < ids.length; i++) {
+        native.unbind(ids[i]);
+      }
+      throw error;
     }
     let active = true;
-    return () => {
+    const unbind = () => {
       if (!active) return;
       active = false;
+      for (let i = 0; i < boundDerived.length; i++) {
+        decConsumer(boundDerived[i], false);
+      }
       for (let i = 0; i < ids.length; i++) {
         native.unbind(ids[i]);
       }
     };
+    if (native.onCleanup) {
+      native.onCleanup(unbind);
+    }
+    return unbind;
   };
 
   const bindScroll = (scrollNode, target, options) => {
@@ -148,11 +229,15 @@
     const axis = options && options.axis ? String(options.axis) : "y";
     const id = native.bindScroll(scrollNode, axis, target.__id);
     let active = true;
-    return () => {
+    const unbind = () => {
       if (!active) return;
       active = false;
       native.unbind(id);
     };
+    if (native.onCleanup) {
+      native.onCleanup(unbind);
+    }
+    return unbind;
   };
 
   const freezeSpec = (spec) => Object.freeze({ [SPEC_TAG]: true, ...spec });

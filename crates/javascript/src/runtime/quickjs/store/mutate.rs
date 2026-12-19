@@ -88,7 +88,11 @@ pub(super) fn set_prop_value(
             }
         }
 
-        let rc = qjs::JS_SetProperty(cx, raw, atom, unwrapped);
+        let rc = if !is_array && (existed == 0 || atom == sc.proto_atom) {
+            qjs::JS_DefinePropertyValue(cx, raw, atom, unwrapped, qjs::JS_PROP_C_W_E as c_int)
+        } else {
+            qjs::JS_SetProperty(cx, raw, atom, unwrapped)
+        };
         if rc < 0 {
             qjs::JS_FreeValue(cx, raw);
             return Err(qjs::JS_EXCEPTION);
@@ -342,7 +346,8 @@ pub(super) fn apply_leaf(
                         key: *key,
                         merge: *merge,
                     };
-                    let res = reconcile_node(cx, node, target_dup, &opts);
+                    let mut state = ReconcileCtx::default();
+                    let res = reconcile_node(cx, node, target_dup, &opts, &mut state);
                     qjs::JS_FreeValue(cx, target_dup);
                     res
                 }

@@ -60,13 +60,15 @@ export function Slider(props: SliderProps) {
   effect(() => {
     const node = thumbNode();
     if (!node || reduceMotion()) return;
-    return bindMotion(node, { scaleX, scaleY });
+    const unbind = bindMotion(node, { scaleX, scaleY });
+    cleanup(unbind);
   });
 
   effect(() => {
     const node = faceNode();
     if (!node || reduceMotion()) return;
-    return bindMotion(node, { opacity: faceOpacity });
+    const unbind = bindMotion(node, { opacity: faceOpacity });
+    cleanup(unbind);
   });
 
   cleanup(() => {

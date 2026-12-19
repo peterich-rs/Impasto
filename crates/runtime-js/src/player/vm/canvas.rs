@@ -919,7 +919,7 @@ pub(in crate::player) fn paint(host: &Host) -> CanvasStats {
         session.stats = CanvasStats::default();
         session.blocked = false;
     }
-    host.enter_script();
+    let guard = host.enter_turn();
     host.with(|ctx| {
         let _ = reactive::take_paint_blocked(&ctx);
         sync_revisions(host, &ctx);
@@ -928,7 +928,7 @@ pub(in crate::player) fn paint(host: &Host) -> CanvasStats {
             host.report("canvas");
         }
     });
-    let _ = host.leave_script();
+    let _ = guard.finish();
     finish_turn(host)
 }
 

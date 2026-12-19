@@ -1083,6 +1083,9 @@ impl Style {
                     *[&mut m.top, &mut m.right, &mut m.bottom, &mut m.left][side] = length;
                     self.pending.env.margin[side] = var;
                 }
+                if matches!(key, K::Margin | K::MarginHorizontal) {
+                    self.logical.margin = [None; 2];
+                }
             }
             (
                 K::Padding
@@ -1104,6 +1107,9 @@ impl Style {
                     *[&mut p.top, &mut p.right, &mut p.bottom, &mut p.left][side] = length;
                     self.pending.env.padding[side] = var;
                 }
+                if matches!(key, K::Padding | K::PaddingHorizontal) {
+                    self.logical.padding = [None; 2];
+                }
             }
             (K::Gap, V::Lp(v)) => {
                 l.gap = taffy::Size {
@@ -1113,7 +1119,11 @@ impl Style {
             }
             (K::RowGap, V::Lp(v)) => l.gap.height = *v,
             (K::ColumnGap, V::Lp(v)) => l.gap.width = *v,
-            (K::BorderWidth, V::Points(w)) => self.set_border_width(&[0, 1, 2, 3], *w),
+            (K::BorderWidth, V::Points(w)) => {
+                self.logical.border_width = [None; 2];
+                self.pending.border_logical = [None; 2];
+                self.set_border_width(&[0, 1, 2, 3], *w);
+            }
             (K::BorderTopWidth, V::Points(w)) => self.set_border_width(&[0], *w),
             (K::BorderRightWidth, V::Points(w)) => self.set_border_width(&[1], *w),
             (K::BorderBottomWidth, V::Points(w)) => self.set_border_width(&[2], *w),
@@ -1140,7 +1150,11 @@ impl Style {
             (K::BackgroundColor, V::Color(c)) => {
                 self.view.background_color = c.unwrap_or(Color::TRANSPARENT)
             }
-            (K::BorderRadius, V::Points(r)) => self.view.border_radius = *r,
+            (K::BorderRadius, V::Points(r)) => {
+                self.view.corner_radius = Default::default();
+                self.logical.radius = [None; 4];
+                self.view.border_radius = *r;
+            }
             (K::BorderTopLeftRadius, V::OptPoints(r)) => self.view.corner_radius.top_left = *r,
             (K::BorderTopRightRadius, V::OptPoints(r)) => self.view.corner_radius.top_right = *r,
             (K::BorderBottomRightRadius, V::OptPoints(r)) => {
@@ -1149,7 +1163,10 @@ impl Style {
             (K::BorderBottomLeftRadius, V::OptPoints(r)) => {
                 self.view.corner_radius.bottom_left = *r
             }
-            (K::BorderColor, V::Color(c)) => self.set_border_color(&[0, 1, 2, 3], *c),
+            (K::BorderColor, V::Color(c)) => {
+                self.logical.border_color = [None; 2];
+                self.set_border_color(&[0, 1, 2, 3], *c);
+            }
             (K::BorderTopColor, V::Color(c)) => self.set_border_color(&[0], *c),
             (K::BorderRightColor, V::Color(c)) => self.set_border_color(&[1], *c),
             (K::BorderBottomColor, V::Color(c)) => self.set_border_color(&[2], *c),

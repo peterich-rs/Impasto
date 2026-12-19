@@ -36,8 +36,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine::scene::{
-    Command, CompositorSnapshot, Layer, LayerId, LayerTree, PictureId, SceneChanges, SceneDelta,
-    apply_compositor_programs, compositor_layer_samples,
+    Command, CompositorProgramRunner, CompositorSnapshot, Layer, LayerId, LayerTree, PictureId,
+    SceneChanges, SceneDelta, apply_compositor_programs, compositor_layer_samples,
     image::{GPU_VIEW_TEXTURE_PREFIX, OFFSCREEN_TEXTURE_PREFIX, is_inline_source},
 };
 use rustc_hash::FxHashMap;
@@ -457,6 +457,7 @@ struct Frame {
     full_redraw_reason: FullRedrawReason,
     compositor_overrides: HashMap<LayerId, Layer>,
     shader_uniform_overrides: HashMap<LayerId, Vec<(u8, f32)>>,
+    program_runners: Vec<CompositorProgramRunner>,
 }
 
 pub struct Rasterizer {
@@ -788,6 +789,8 @@ impl Rasterizer {
     pub fn trim(&mut self) {
         self.fonts.sweep();
         self.text_cache.clear_blobs();
+        self.path_cache.clear();
+        self.effects.trim();
         if let Some(device) = self.device.as_ref() {
             device.picture_cache.borrow_mut().trim(120);
             device.shadow_cache.borrow_mut().clear();
@@ -1013,6 +1016,11 @@ impl Rasterizer {
         };
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         let slices = playback::compute_platform_view_slices(&tree);
+        let program_runners = tree
+            .programs
+            .iter()
+            .map(CompositorProgramRunner::new)
+            .collect();
         self.frame = Some(Frame {
             tree,
             picture_index,
@@ -1030,6 +1038,7 @@ impl Rasterizer {
             full_redraw_reason,
             compositor_overrides: empty_overrides,
             shader_uniform_overrides: HashMap::default(),
+            program_runners,
         });
         self.stats = stats;
         Ok(SubmitInfo {
@@ -1113,6 +1122,11 @@ impl Rasterizer {
         frame.has_animated_shaders = has_animated_shaders;
         frame.compositor_overrides.clear();
         frame.shader_uniform_overrides.clear();
+        frame.program_runners = tree
+            .programs
+            .iter()
+            .map(CompositorProgramRunner::new)
+            .collect();
         frame.logical_damage = logical_damage;
         frame.damage = damage_rect;
         frame.full_redraw_reason = full_redraw_reason;
@@ -1167,9 +1181,9 @@ impl Rasterizer {
         for track in frame.tree.tracks.iter() {
             samples.push(track.sample(target_ms)?);
         }
-        let mut program_samples = Vec::with_capacity(frame.tree.programs.len());
-        for program in frame.tree.programs.iter() {
-            program_samples.push(program.sample(target_ms)?);
+        let mut program_samples = Vec::with_capacity(frame.program_runners.len());
+        for runner in &mut frame.program_runners {
+            program_samples.push(runner.sample(target_ms)?);
         }
         if !samples.is_empty() || !program_samples.is_empty() {
             let next_rev = self.next_revision();

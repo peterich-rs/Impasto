@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "ios"))]
 use std::sync::mpsc::TrySendError;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 
 use tracing::field::{Field, Visit};
@@ -370,32 +370,6 @@ fn c_bytes(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// Copies records into the devtools log ring. Absent when devtools are off.
-pub struct DevtoolSink {
-    devtools: Arc<DiagnosticsHub>,
-}
-
-impl DevtoolSink {
-    pub fn new(devtools: Arc<DiagnosticsHub>) -> Self {
-        Self { devtools }
-    }
-}
-
-impl LogSink for DevtoolSink {
-    fn write(&self, record: &LogRecord, _line: &str) {
-        self.devtools.push_log(LogEntry {
-            seq: 0,
-            at_ms: crate::timing::mono_ms(),
-            level: record.level,
-            source: LogSource::from_target(record.target),
-            target: record.target,
-            message: record.message.clone(),
-            fields: record.fields.clone(),
-            frame: record.frame,
-        });
-    }
-}
-
 /// File sink. The render thread only enqueues. `mars-xlog` runs on a worker.
 #[cfg(not(target_os = "ios"))]
 pub struct XlogSink {
@@ -450,14 +424,65 @@ impl LogSink for XlogSink {
 }
 
 static INSTALLED: OnceLock<()> = OnceLock::new();
+static LOG_HUBS: LazyLock<RwLock<Vec<Weak<DiagnosticsHub>>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
 
-/// Installs the process subscriber. A second call is ignored.
+fn register_hub(hub: Arc<DiagnosticsHub>) {
+    let mut hubs = LOG_HUBS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    hubs.retain(|entry| entry.strong_count() > 0);
+    let weak = Arc::downgrade(&hub);
+    if !hubs.iter().any(|entry| entry.ptr_eq(&weak)) {
+        hubs.push(weak);
+    }
+}
+
+fn dispatch_log_to_hubs(record: &LogRecord) {
+    let hubs: Vec<Arc<DiagnosticsHub>> = {
+        let guard = LOG_HUBS
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    if hubs.is_empty() {
+        return;
+    }
+    let at_ms = crate::timing::mono_ms();
+    let source = LogSource::from_target(record.target);
+    for hub in hubs {
+        hub.push_log(LogEntry {
+            seq: 0,
+            at_ms,
+            level: record.level,
+            source,
+            target: record.target,
+            message: record.message.clone(),
+            fields: record.fields.clone(),
+            frame: record.frame,
+        });
+    }
+}
+
+struct RegisteredHubsSink;
+
+impl LogSink for RegisteredHubsSink {
+    fn write(&self, record: &LogRecord, _line: &str) {
+        dispatch_log_to_hubs(record);
+    }
+}
+
+/// Installs the process subscriber once and registers `devtools` for log fan-out.
 /// The optional file sink is available on desktop and Android.
 pub fn install(log_dir: Option<&std::path::Path>, devtools: Option<Arc<DiagnosticsHub>>) {
+    if let Some(devtools) = devtools {
+        register_hub(devtools);
+    }
     if INSTALLED.set(()).is_err() {
         return;
     }
-    let mut sinks: Vec<Arc<dyn LogSink>> = vec![Arc::new(ConsoleSink)];
+    let mut sinks: Vec<Arc<dyn LogSink>> =
+        vec![Arc::new(ConsoleSink), Arc::new(RegisteredHubsSink)];
     #[cfg(target_os = "ios")]
     let _ = log_dir;
     #[cfg(not(target_os = "ios"))]
@@ -470,9 +495,6 @@ pub fn install(log_dir: Option<&std::path::Path>, devtools: Option<Arc<Diagnosti
     #[cfg(debug_assertions)]
     if let Some(development) = crate::dev_channel::current() {
         sinks.push(Arc::new(DevChannelLogSink(Arc::clone(development))));
-    }
-    if let Some(devtools) = devtools {
-        sinks.push(Arc::new(DevtoolSink::new(devtools)));
     }
     let subscriber = tracing_subscriber::Registry::default()
         .with(LogLayer::new(sinks).with_filter(LogFilter))
@@ -590,5 +612,34 @@ mod tests {
         fn drop(&mut self) {
             set_log_targets(self.0.clone());
         }
+    }
+
+    #[test]
+    fn second_window_hub_receives_logs_after_first_window_drops() {
+        let hub1 = Arc::new(DiagnosticsHub::new());
+        let weak1 = Arc::downgrade(&hub1);
+        register_hub(Arc::clone(&hub1));
+        assert!(weak1.upgrade().is_some());
+        drop(hub1);
+        assert!(weak1.upgrade().is_none());
+
+        let hub2 = Arc::new(DiagnosticsHub::new());
+        install(None, Some(Arc::clone(&hub2)));
+
+        let record = LogRecord {
+            level: Level::INFO,
+            target: "impasto::shell",
+            message: "window-two-log".to_owned(),
+            fields: Vec::new(),
+            frame: None,
+        };
+        dispatch_log_to_hubs(&record);
+
+        let (_, logs) = hub2.logs_since(0);
+        assert!(logs.iter().any(|entry| entry.message == "window-two-log"));
+        let registry = LOG_HUBS
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!registry.iter().any(|entry| entry.ptr_eq(&weak1)));
     }
 }

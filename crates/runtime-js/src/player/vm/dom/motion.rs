@@ -659,6 +659,14 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
         })?,
     )?;
 
+    native.set(
+        "onCleanup",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, callback: Function<'js>| {
+            reactive::on_cleanup(&ctx, &callback)?;
+            Ok::<_, js::Error>(())
+        })?,
+    )?;
+
     let factory: Function = ctx.eval(include_str!("motion.js"))?;
     let api: Object = factory.call((native,))?;
     *host.dom.motion_api.borrow_mut() = Some(GcRoot::new(ctx, api.clone().into_value())?);

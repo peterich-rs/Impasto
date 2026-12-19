@@ -41,45 +41,84 @@ type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 
 /// Records Metal command buffers created by Skia during a GPU-timed frame.
 ///
-/// When timing is inactive, every queue creation does one relaxed atomic load
-/// and skips locking or retaining buffers.
+/// While inactive, retains at most [`MAX_PREALLOCATED_BUFFERS`] uncommitted
+/// buffers so a timed frame captures any command buffer Skia Ganesh eagerly
+/// pre-allocated before `begin_frame` (for example `GrMtlGpu`'s initial
+/// `fCurrentCmdBuffer` on cold-start Frame 1).
+const MAX_PREALLOCATED_BUFFERS: usize = 4;
+
+#[derive(Default)]
+struct CommandBufferTrackerState {
+    captured: Vec<SendCommandBuffer>,
+    preallocated: Vec<SendCommandBuffer>,
+}
+
+impl CommandBufferTrackerState {
+    fn push_preallocated(&mut self, buffer: SendCommandBuffer) {
+        self.preallocated.retain(SendCommandBuffer::is_uncommitted);
+        if !buffer.is_uncommitted() {
+            return;
+        }
+        if self.preallocated.len() >= MAX_PREALLOCATED_BUFFERS {
+            self.preallocated.remove(0);
+        }
+        self.preallocated.push(buffer);
+    }
+}
+
 #[derive(Default)]
 struct CommandBufferTracker {
     recording: AtomicBool,
-    captured: Mutex<Vec<SendCommandBuffer>>,
+    state: Mutex<CommandBufferTrackerState>,
 }
 
 impl CommandBufferTracker {
     fn begin_frame(&self) {
-        self.captured
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.captured.clear();
+        let preallocated = std::mem::take(&mut state.preallocated);
+        for buffer in preallocated {
+            if buffer.is_uncommitted() {
+                state.captured.push(buffer);
+            }
+        }
         self.recording.store(true, Ordering::Release);
     }
 
     fn record_if_active(&self, buffer: &Retained<CommandBuffer>) {
-        if !self.recording.load(Ordering::Acquire) {
-            return;
-        }
-        let mut guard = self.captured.lock().unwrap_or_else(PoisonError::into_inner);
+        let cb = SendCommandBuffer(Retained::clone(buffer));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if self.recording.load(Ordering::Relaxed) {
-            guard.push(SendCommandBuffer(Retained::clone(buffer)));
+            state.captured.push(cb);
+        } else {
+            state.push_preallocated(cb);
         }
     }
 
     fn finish_frame(&self) -> Vec<SendCommandBuffer> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.recording.store(false, Ordering::Release);
-        let mut guard = self.captured.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *guard)
+        let captured = std::mem::take(&mut state.captured);
+        let mut committed = Vec::with_capacity(captured.len());
+        for cb in captured {
+            if cb.is_committed() {
+                committed.push(cb);
+            } else if cb.is_uncommitted() {
+                state.push_preallocated(cb);
+            }
+        }
+        committed
     }
 
     fn cancel_frame(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.recording.store(false, Ordering::Release);
-        self.captured
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let captured = std::mem::take(&mut state.captured);
+        for cb in captured {
+            if cb.is_uncommitted() {
+                state.push_preallocated(cb);
+            }
+        }
     }
 }
 
@@ -238,6 +277,13 @@ struct SendCommandBuffer(Retained<CommandBuffer>);
 unsafe impl Send for SendCommandBuffer {}
 
 impl SendCommandBuffer {
+    fn is_uncommitted(&self) -> bool {
+        matches!(
+            self.0.status(),
+            MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued
+        )
+    }
+
     fn is_committed(&self) -> bool {
         matches!(
             self.0.status(),
@@ -867,7 +913,10 @@ impl Rasterizer {
             if metal.is_lost() {
                 return Err(Status::DeviceLost);
             }
-            let crate::surface::SurfaceBackend::Metal(metal_surface) = &mut surface.backend;
+            let Some(crate::surface::SurfaceBackend::Metal(metal_surface)) = &mut surface.backend
+            else {
+                return Err(Status::SurfaceLost);
+            };
             metal_surface.configure(metal, pixels)?;
             let acquire_start = Instant::now();
             let drawable = metal_surface
@@ -899,7 +948,10 @@ impl Rasterizer {
                 Some(crate::GpuBackend::Metal(metal)) => metal,
                 None => return Err(Status::NotReady),
             };
-            let crate::surface::SurfaceBackend::Metal(metal_surface) = &mut surface.backend;
+            let Some(crate::surface::SurfaceBackend::Metal(metal_surface)) = &mut surface.backend
+            else {
+                return Err(Status::SurfaceLost);
+            };
 
             if let Some(frame) = self.frame.as_ref() {
                 let (backing, recreated) =
@@ -972,12 +1024,13 @@ impl Rasterizer {
                         let mut pic_cache = device.picture_cache.borrow_mut();
                         pic_cache.begin_frame();
                         let mut out = if let Some(sk_clip) = resolved_damage.to_physical_sk_rect() {
-                            let canvas = skia_surface.canvas();
-                            let saved = canvas.save();
-                            canvas.clip_rect(sk_clip, ClipOp::Intersect, false);
-                            canvas.clear(Color::TRANSPARENT);
+                            let saved = skia_surface.canvas().save();
+                            skia_surface
+                                .canvas()
+                                .clip_rect(sk_clip, ClipOp::Intersect, false);
+                            skia_surface.canvas().clear(Color::TRANSPARENT);
                             let res = playback::render_tree_slice(
-                                canvas,
+                                &mut skia_surface,
                                 &frame.tree,
                                 Some(&frame.picture_index),
                                 &self.fonts,
@@ -996,12 +1049,12 @@ impl Rasterizer {
                                 pixels,
                                 elapsed_secs,
                             );
-                            canvas.restore_to_count(saved);
+                            skia_surface.canvas().restore_to_count(saved);
                             res
                         } else {
                             skia_surface.canvas().clear(Color::TRANSPARENT);
                             playback::render_tree_slice(
-                                skia_surface.canvas(),
+                                &mut skia_surface,
                                 &frame.tree,
                                 Some(&frame.picture_index),
                                 &self.fonts,
@@ -1052,7 +1105,7 @@ impl Rasterizer {
                         pic_cache.begin_frame();
                         skia_surface.canvas().clear(Color::TRANSPARENT);
                         let mut out = playback::render_tree_slice(
-                            skia_surface.canvas(),
+                            &mut skia_surface,
                             &frame.tree,
                             Some(&frame.picture_index),
                             &self.fonts,
@@ -1273,12 +1326,13 @@ impl Rasterizer {
                     let mut pic_cache = device.picture_cache.borrow_mut();
                     pic_cache.begin_frame();
                     let mut out = if let Some(sk_clip) = resolved_damage.to_physical_sk_rect() {
-                        let canvas = skia_surface.canvas();
-                        let saved = canvas.save();
-                        canvas.clip_rect(sk_clip, ClipOp::Intersect, false);
-                        canvas.clear(Color::TRANSPARENT);
+                        let saved = skia_surface.canvas().save();
+                        skia_surface
+                            .canvas()
+                            .clip_rect(sk_clip, ClipOp::Intersect, false);
+                        skia_surface.canvas().clear(Color::TRANSPARENT);
                         let res = playback::render_tree_slice(
-                            canvas,
+                            &mut skia_surface,
                             &frame.tree,
                             Some(&frame.picture_index),
                             &self.fonts,
@@ -1297,12 +1351,12 @@ impl Rasterizer {
                             pixels,
                             elapsed_secs,
                         );
-                        canvas.restore_to_count(saved);
+                        skia_surface.canvas().restore_to_count(saved);
                         res
                     } else {
                         skia_surface.canvas().clear(Color::TRANSPARENT);
                         playback::render_tree_slice(
-                            skia_surface.canvas(),
+                            &mut skia_surface,
                             &frame.tree,
                             Some(&frame.picture_index),
                             &self.fonts,
@@ -1350,7 +1404,7 @@ impl Rasterizer {
                     pic_cache.begin_frame();
                     skia_surface.canvas().clear(Color::TRANSPARENT);
                     let mut out = playback::render_tree_slice(
-                        skia_surface.canvas(),
+                        &mut skia_surface,
                         &frame.tree,
                         Some(&frame.picture_index),
                         &self.fonts,
@@ -1556,7 +1610,7 @@ impl Rasterizer {
         let mut skia_surface = metal.wrap_render_target(&texture, pixels, color_type)?;
         skia_surface.canvas().clear(Color::TRANSPARENT);
         let out = playback::render_tree_slice(
-            skia_surface.canvas(),
+            &mut skia_surface,
             &frame.tree,
             Some(&frame.picture_index),
             &self.fonts,
@@ -1678,6 +1732,15 @@ impl Rasterizer {
         size: [u32; 2],
         release: impl FnOnce() + Send + Sync + 'static,
     ) -> Option<GpuImage> {
+        struct ReleaseOnDrop(Option<Box<dyn FnOnce() + Send + Sync>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(release) = self.0.take() {
+                    release();
+                }
+            }
+        }
+        let mut release_guard = ReleaseOnDrop(Some(Box::new(release)));
         let device = self.device.as_ref()?;
         let mut gpu_ref = device.gpu.borrow_mut();
         let Some(crate::GpuBackend::Metal(metal)) = gpu_ref.as_mut() else {
@@ -1722,7 +1785,7 @@ impl Rasterizer {
         let bytes = u64::from(pixels.width) * u64::from(pixels.height) * 4;
         let lease: Arc<dyn Any + Send + Sync> = Arc::new(MetalTextureLease {
             _textures: vec![retained],
-            release: Some(Box::new(release)),
+            release: release_guard.0.take(),
         });
         Some(GpuImage::from_external(
             device.generation,
@@ -2362,7 +2425,7 @@ mod tests {
             pic_cache.begin_frame();
             surf.canvas().clear(Color::TRANSPARENT);
             let _ = playback::render_tree_slice(
-                surf.canvas(),
+                &mut surf,
                 &tree_a,
                 Some(&idx_a),
                 &fonts,
@@ -2395,7 +2458,7 @@ mod tests {
             };
             surf.canvas().clear(Color::TRANSPARENT);
             let _ = playback::render_tree_slice(
-                surf.canvas(),
+                &mut surf,
                 &tree_a,
                 Some(&idx_a),
                 &fonts,
@@ -2429,7 +2492,7 @@ mod tests {
             pic_cache.begin_frame();
             surf.canvas().clear(Color::TRANSPARENT);
             let _ = playback::render_tree_slice(
-                surf.canvas(),
+                &mut surf,
                 &tree_a,
                 Some(&idx_a),
                 &fonts,
@@ -2471,12 +2534,11 @@ mod tests {
                 panic!("wrap failed");
             };
             pic_cache.begin_frame();
-            let canvas = surf.canvas();
-            let saved = canvas.save();
-            canvas.clip_rect(header_sk, ClipOp::Intersect, false);
-            canvas.clear(Color::TRANSPARENT);
+            let saved = surf.canvas().save();
+            surf.canvas().clip_rect(header_sk, ClipOp::Intersect, false);
+            surf.canvas().clear(Color::TRANSPARENT);
             let out = playback::render_tree_slice(
-                canvas,
+                &mut surf,
                 &tree,
                 Some(&idx),
                 &fonts,
@@ -2495,7 +2557,7 @@ mod tests {
                 pixels,
                 0.0,
             );
-            canvas.restore_to_count(saved);
+            surf.canvas().restore_to_count(saved);
             last_partial_stats = out.stats;
             assert!(metal.direct_context.flush_and_submit().is_ok());
             drop(surf);

@@ -938,3 +938,116 @@ fn settle_pass_cap_preserves_pending_interaction_gestures() {
         )
         .expect("pending hover leave preserved across settle cap");
 }
+
+#[test]
+fn motion_derived_chain_disposal_and_bind_motion_auto_cleanup() {
+    let source = tsx(r#"
+        import {
+            View, bindMotion, createFrameClock, motionValue, mount, signal,
+        } from "impasto";
+
+        const show = signal(true);
+        let targetNode;
+        const autoX = motionValue(0);
+        mount(() => (
+            <View style={{ width: 100, height: 100 }}>
+                <If when={show()}>
+                    {() => {
+                        let inner;
+                        return (
+                            <View
+                                ref={(n) => {
+                                    inner = n;
+                                    targetNode = n;
+                                    if (n) bindMotion(n, { translateX: autoX });
+                                }}
+                            />
+                        );
+                    }}
+                </If>
+            </View>
+        ));
+
+        globalThis.testMotionLeaks = () => {
+            const x = motionValue(2);
+            const derived = x.add(10).mul(2).clamp(0, 100);
+            if (derived.get() !== 24) throw Error("bad derived: " + derived.get());
+            derived.dispose();
+            // Source remains alive; intermediate add(10) and mul(2) were cascaded cleanly.
+            if (x.get() !== 2) throw Error("source disposed prematurely");
+            x.dispose();
+            return true;
+        };
+
+        globalThis.testPartialBindRollback = () => {
+            const a = motionValue(10);
+            let threw = false;
+            try {
+                bindMotion(targetNode, { translateX: a, opacity: "invalid" });
+            } catch {
+                threw = true;
+            }
+            if (!threw) throw Error("expected TypeError");
+            // Updating `a` must not throw or leak.
+            a.set(99);
+            a.dispose();
+            return true;
+        };
+
+        globalThis.testBindMotionAutoCleanup = () => {
+            autoX.set(50);
+            show.set(false);
+            autoX.set(100);
+            autoX.dispose();
+            return true;
+        };
+
+        globalThis.testFrameClockMonotonicity = () => {
+            const clock = createFrameClock({ maxDtMs: 50 });
+            const seen = [];
+            const off = clock.subscribe((dt, now) => {
+                seen.push([dt, now]);
+            });
+            clock.step(16);
+            clock.step(20);
+            clock.pause();
+            clock.resume();
+            clock.step(10);
+            off();
+            clock.dispose();
+            if (seen.length !== 3) throw Error("expected 3 ticks, got " + seen.length);
+            if (seen[0][0] !== 16 || seen[1][0] !== 20 || seen[2][0] !== 10) {
+                throw Error("bad dts: " + JSON.stringify(seen));
+            }
+            return true;
+        };
+    "#);
+    let mut session = crate::JsSession::open(
+        &source,
+        "motion-leaks.js",
+        engine::text::MonoShaper::default(),
+        Box::new(|_, _| {}),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    session.frame(session::FrameTime::at(0.0));
+
+    session
+        .test_eval("if (!testMotionLeaks()) throw Error('leaks');")
+        .expect("derived chain cascade disposal");
+    session
+        .test_eval("if (!testPartialBindRollback()) throw Error('rollback');")
+        .expect("partial bind rollback");
+    session
+        .test_eval("if (!testBindMotionAutoCleanup()) throw Error('autocleanup');")
+        .expect("bindMotion auto-cleanup");
+    session
+        .test_eval("if (!testFrameClockMonotonicity()) throw Error('clock');")
+        .expect("frame clock monotonicity");
+
+    // Verify native MotionGraph is completely empty after all disposals!
+    let (live_values, active_timelines, pending_resolvers) = session.test_motion_counts();
+    assert_eq!(live_values, 0, "native MotionValue slots leaked");
+    assert_eq!(active_timelines, 0, "active timelines leaked");
+    assert_eq!(pending_resolvers, 0, "Promise GC roots leaked");
+}

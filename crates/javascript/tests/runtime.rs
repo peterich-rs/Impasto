@@ -768,6 +768,35 @@ fn checkpoint_reports_out_of_memory_when_a_job_catches_the_allocator_error() {
 }
 
 #[test]
+fn microtasks_queued_by_timer_run_before_next_timer() -> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = RuntimeBuilder::new().build()?;
+    runtime.eval_script(
+        r#"
+        globalThis.order = [];
+        setTimeout(() => {
+            globalThis.order.push("t1");
+            Promise.resolve().then(() => globalThis.order.push("m1"));
+        }, 0);
+        setTimeout(() => {
+            globalThis.order.push("t2");
+            Promise.resolve().then(() => globalThis.order.push("m2"));
+        }, 0);
+        "#,
+        "timer-microtask.js",
+    )?;
+    runtime.drive(0)?;
+    runtime.eval_script(
+        r#"
+        if (globalThis.order.join(',') !== 't1,m1,t2,m2') {
+            throw Error('unexpected order: ' + globalThis.order.join(','));
+        }
+        "#,
+        "assert.js",
+    )?;
+    Ok(())
+}
+
+#[test]
 fn single_callback_collects_cycles_under_tight_heap_limit() -> Result<(), Box<dyn std::error::Error>>
 {
     use impasto_javascript::runtime::{Runtime, RuntimeLimits};

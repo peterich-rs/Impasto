@@ -640,10 +640,23 @@ impl Runtime {
         &self,
         mut on_error: impl FnMut(&Ctx<'_>, rquickjs::Error) -> bool,
     ) -> Result<u32, JsError> {
+        let mut remaining_jobs = self.state.limits.job_batch;
+        let (ran, _) =
+            self.run_due_timers_with_jobs(&mut remaining_jobs, &mut on_error, &mut None)?;
+        Ok(ran)
+    }
+
+    fn run_due_timers_with_jobs(
+        &self,
+        remaining_jobs: &mut u32,
+        on_error: &mut dyn FnMut(&Ctx<'_>, rquickjs::Error) -> bool,
+        job_failure: &mut Option<JsError>,
+    ) -> Result<(u32, u32), JsError> {
         let state = &self.state;
         state.ensure_open()?;
         let _budget = state.vm.budget("timer");
-        let mut ran = 0;
+        let mut ran = 0u32;
+        let mut jobs_ran = 0u32;
         loop {
             if ran == state.limits.timer_batch {
                 break;
@@ -677,14 +690,48 @@ impl Runtime {
                 .retain(|timer| timer.active);
             result?;
             state.check_heap()?;
+            if self.jobs_pending() {
+                let jobs = self.checkpoint_with_limit(*remaining_jobs, &mut |ctx| {
+                    if !on_error(ctx, rquickjs::Error::Exception) {
+                        job_failure.get_or_insert_with(|| {
+                            state.script_error(ctx, rquickjs::Error::Exception)
+                        });
+                    }
+                });
+                match jobs {
+                    Ok(report) => {
+                        jobs_ran = jobs_ran.saturating_add(report.ran);
+                        *remaining_jobs = remaining_jobs.saturating_sub(report.ran);
+                        if report.pending {
+                            break;
+                        }
+                    }
+                    Err(JobStop::Limit) => {
+                        return Err(JsError::new(ErrorKind::JobLimit, "quickjs job round limit"));
+                    }
+                    Err(JobStop::Failed) => {
+                        if let Some(error) = job_failure.take() {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             if state.vm.past_deadline() {
                 break;
             }
         }
-        Ok(ran)
+        Ok((ran, jobs_ran))
     }
 
     pub fn checkpoint(&self, mut failed: impl FnMut(&Ctx<'_>)) -> Result<JobReport, JobStop> {
+        self.checkpoint_with_limit(self.state.limits.job_batch, &mut failed)
+    }
+
+    fn checkpoint_with_limit(
+        &self,
+        limit: u32,
+        failed: &mut dyn FnMut(&Ctx<'_>),
+    ) -> Result<JobReport, JobStop> {
         if self.state.vm.is_active() {
             return Err(JobStop::Failed);
         }
@@ -692,12 +739,7 @@ impl Runtime {
         let Some(runtime) = self.state.vm.runtime() else {
             return Err(JobStop::Failed);
         };
-        let report = run_job_batch(
-            &runtime,
-            self.state.limits.job_batch,
-            || self.state.vm.exhausted(),
-            &mut failed,
-        );
+        let report = run_job_batch(&runtime, limit, || self.state.vm.exhausted(), &mut *failed);
         if self.state.vm.exhausted() {
             self.state
                 .vm
@@ -721,10 +763,38 @@ impl Runtime {
         Ok(report)
     }
 
+    fn drive_checkpoint(
+        &self,
+        remaining_jobs: &mut u32,
+        jobs_ran: &mut u32,
+    ) -> Result<bool, JsError> {
+        let state = &self.state;
+        let mut failure = None;
+        let jobs = self.checkpoint_with_limit(*remaining_jobs, &mut |ctx| {
+            failure = Some(state.script_error(ctx, rquickjs::Error::Exception));
+        });
+        match jobs {
+            Ok(report) => {
+                *jobs_ran = jobs_ran.saturating_add(report.ran);
+                *remaining_jobs = remaining_jobs.saturating_sub(report.ran);
+                Ok(report.pending)
+            }
+            Err(JobStop::Limit) => {
+                Err(JsError::new(ErrorKind::JobLimit, "quickjs job round limit"))
+            }
+            Err(JobStop::Failed) => {
+                Err(failure.unwrap_or_else(|| JsError::new(ErrorKind::Script, "job failed")))
+            }
+        }
+    }
+
     pub fn drive(&mut self, now_ms: i64) -> Result<DriveReport, JsError> {
         let state = &self.state;
         state.ensure_open()?;
         let mut events_delivered = 0;
+        let mut jobs_ran = 0;
+        let mut remaining_jobs = state.limits.job_batch;
+        let mut jobs_backlogged = false;
         for _ in 0..state.limits.event_batch {
             let event = state.inbox.pop().map(|event| (event, false)).or_else(|| {
                 state
@@ -736,13 +806,27 @@ impl Runtime {
             let Some((event, local)) = event else { break };
             self.deliver_routed_inner(event, local)?;
             events_delivered += 1;
+            if self.jobs_pending() && self.drive_checkpoint(&mut remaining_jobs, &mut jobs_ran)? {
+                jobs_backlogged = true;
+                break;
+            }
         }
         self.begin_timer_turn();
         self.set_clock(now_ms);
         let mut expiry_error = None;
         for expired in state.expire() {
             match self.deliver_routed_inner(expired, true) {
-                Ok(()) => events_delivered += 1,
+                Ok(()) => {
+                    events_delivered += 1;
+                    if !jobs_backlogged && self.jobs_pending() {
+                        match self.drive_checkpoint(&mut remaining_jobs, &mut jobs_ran) {
+                            Ok(pending) => jobs_backlogged = pending,
+                            Err(error) => {
+                                expiry_error.get_or_insert(error);
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     expiry_error.get_or_insert(error);
                 }
@@ -751,26 +835,26 @@ impl Runtime {
         if let Some(error) = expiry_error {
             return Err(error);
         }
-        let timers_ran = self.run_due_timers(|_, _| false)?;
-        let mut failure = None;
-        let jobs = self.checkpoint(|ctx| {
-            failure = Some(state.script_error(ctx, rquickjs::Error::Exception));
-        });
+        let mut timers_ran = 0;
+        if !jobs_backlogged {
+            let mut job_failure = None;
+            let (ran, timer_jobs) = self.run_due_timers_with_jobs(
+                &mut remaining_jobs,
+                &mut |_, _| false,
+                &mut job_failure,
+            )?;
+            timers_ran = ran;
+            jobs_ran = jobs_ran.saturating_add(timer_jobs);
+            if !self.jobs_pending() || remaining_jobs > 0 {
+                let _ = self.drive_checkpoint(&mut remaining_jobs, &mut jobs_ran)?;
+            } else if state.drive_policy == DrivePolicy::LegacyStrict {
+                return Err(JsError::new(ErrorKind::JobLimit, "quickjs job round limit"));
+            }
+        }
         let tickets: Vec<_> = state.tickets.borrow().keys().copied().collect();
         for id in tickets {
             state.refresh_ticket(id);
         }
-        let jobs_ran = match jobs {
-            Ok(report) => report.ran,
-            Err(JobStop::Limit) => {
-                return Err(JsError::new(ErrorKind::JobLimit, "quickjs job round limit"));
-            }
-            Err(JobStop::Failed) => {
-                return Err(
-                    failure.unwrap_or_else(|| JsError::new(ErrorKind::Script, "job failed"))
-                );
-            }
-        };
         state.report_rejections();
         Ok(DriveReport {
             timers_ran,

@@ -281,6 +281,10 @@ impl Tree {
         program::cancel_scroll_motion(self, id)
     }
 
+    pub(in crate::tree) fn shift_scroll_anchor(&mut self, id: NodeId, dx: f32, dy: f32) -> bool {
+        program::shift_scroll_anchor(self, id, dx, dy)
+    }
+
     /// Adds wheel speed into a coast already running on `id`.
     pub(super) fn merge_wheel(&mut self, id: NodeId, dx: f32, dy: f32) {
         tick::merge_wheel(self, id, dx, dy)

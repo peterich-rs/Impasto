@@ -61,7 +61,12 @@ pub(super) fn reconcile_range(
     tree.revive(parent)?;
     for &child in &attached {
         tree.revive(child)?;
-        tree.pin_stack_child(parent, child)?;
+        if !tree.store.nodes.topo[tree.store.nodes.idx(child)?.slot()]
+            .layout_flags
+            .contains(LayoutFlags::LIST_CELL)
+        {
+            tree.pin_stack_child(parent, child)?;
+        }
     }
     let parent_idx = tree.store.nodes.idx(parent)?;
     let parent_topo = tree.store.nodes.topo[parent_idx.slot()];
@@ -91,6 +96,7 @@ pub(super) fn reconcile_range(
         .then_some(cur)
     });
     let layout_changed = inline || previous_layout.ne(desired_flow.iter().copied());
+    let logical_changed = layout_changed || !attached.is_empty() || !removed.is_empty();
     let attached_idxs: Vec<_> = attached
         .iter()
         .filter_map(|&id| tree.store.nodes.opt_idx(id))
@@ -177,14 +183,14 @@ pub(super) fn reconcile_range(
         tree.note_text_tree(child);
     }
     tree.invalidate_subtree_layers(parent);
-    if layout_changed {
+    if logical_changed {
         tree.mark_layout_from(parent);
     }
     tree.promote(parent);
     if previous_root != tree.store.root {
         tree.layout.laid_out = false;
     }
-    super::mutate::mark_structure_at(tree, layout_changed.then_some(parent));
+    super::mutate::mark_structure_at(tree, logical_changed.then_some(parent));
     tree.mark_semantics_chain(parent);
     let retained: HashSet<_> = next.iter().copied().collect();
     tree.store

@@ -64,6 +64,7 @@ internal class PlatformViewLayer(
             val dy = (scrollY - top).toFloat()
             canvas.translate(dx, dy)
             slot.clips.forEach { canvas.clipPath(it.path) }
+            slot.occluders.forEach { canvas.clipOutRect(it) }
             canvas.translate(-dx, -dy)
             super.dispatchDraw(canvas)
             canvas.restoreToCount(saved)

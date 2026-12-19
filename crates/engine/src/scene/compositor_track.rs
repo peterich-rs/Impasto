@@ -117,6 +117,32 @@ impl CompositorTransform {
             self.translate[1] + py - (scaled_x * sin + scaled_y * cos),
         ]
     }
+
+    pub(crate) fn from_placed(
+        pivot: Option<[f32; 2]>,
+        placed: [f32; 2],
+        rotate_rad: f32,
+        scale: [f32; 2],
+    ) -> Self {
+        let translate = match pivot {
+            Some([px, py]) => {
+                let (sin, cos) = rotate_rad.sin_cos();
+                let scaled_x = px * scale[0];
+                let scaled_y = py * scale[1];
+                [
+                    placed[0] - px + (scaled_x * cos - scaled_y * sin),
+                    placed[1] - py + (scaled_x * sin + scaled_y * cos),
+                ]
+            }
+            None => placed,
+        };
+        Self {
+            translate,
+            rotate_rad,
+            scale,
+            pivot,
+        }
+    }
 }
 
 /// Pure data required to evaluate one layer property at an absolute vsync target.

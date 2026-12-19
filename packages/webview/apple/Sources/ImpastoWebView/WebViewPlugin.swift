@@ -5,6 +5,45 @@ import WebKit
 
 private let namespace = "@impasto/webview"
 
+private func sanitizeJSONValue(_ value: Any?) -> Any {
+  guard let value else { return NSNull() }
+  if value is NSNull { return value }
+  if let number = value as? NSNumber {
+    if CFGetTypeID(number) == CFBooleanGetTypeID() { return number }
+    return number.doubleValue.isFinite ? number : NSNull()
+  }
+  if let string = value as? String { return string }
+  if let date = value as? Date { return ISO8601DateFormatter().string(from: date) }
+  if let array = value as? [Any] { return array.map(sanitizeJSONValue) }
+  if let dict = value as? [String: Any] {
+    var out: [String: Any] = [:]
+    out.reserveCapacity(dict.count)
+    for (k, v) in dict { out[k] = sanitizeJSONValue(v) }
+    return out
+  }
+  if let dict = value as? [AnyHashable: Any] {
+    var out: [String: Any] = [:]
+    out.reserveCapacity(dict.count)
+    for (k, v) in dict { out[String(describing: k)] = sanitizeJSONValue(v) }
+    return out
+  }
+  return NSNull()
+}
+
+private func safeEvaluateJSON(_ value: Any?) -> String {
+  let sanitized = sanitizeJSONValue(value)
+  if let container = sanitized as? [Any], JSONSerialization.isValidJSONObject(container) {
+    return (try? json(container)) ?? "null"
+  }
+  if let container = sanitized as? [String: Any], JSONSerialization.isValidJSONObject(container) {
+    return (try? json(container)) ?? "null"
+  }
+  if sanitized is NSNull || sanitized is NSNumber || sanitized is String {
+    return (try? json(sanitized)) ?? "null"
+  }
+  return "null"
+}
+
 @MainActor
 public final class ImpastoWebViewPlugin: ImpastoPlugin {
   public let identifier = namespace
@@ -96,7 +135,7 @@ public final class ImpastoWebViewPlugin: ImpastoPlugin {
         case "setNavigationDecisions":
           session.setNavigationDecisions(args["enabled"] as? Bool == true)
         case "decideNavigation":
-          if let id = args["decisionId"] as? UInt64 {
+          if let id = (args["decisionId"] as? NSNumber)?.uint64Value {
             session.decide(id, args["allow"] as? Bool == true)
           }
         case "evaluateJs":
@@ -104,7 +143,7 @@ public final class ImpastoWebViewPlugin: ImpastoPlugin {
             if let error {
               request.fail(error.localizedDescription)
             } else {
-              request.resolveJSON((try? json(value ?? NSNull())) ?? "null")
+              request.resolveJSON(safeEvaluateJSON(value))
             }
           }
           return true

@@ -51,7 +51,9 @@ pub struct SkiaShaper {
     font_mgr: FontMgr,
     font_collection: FontCollection,
     metrics_cache: FxHashMap<u64, CachedParagraph>,
+    metrics_prev: FxHashMap<u64, CachedParagraph>,
     canvas_cache: FxHashMap<u64, CachedCanvas>,
+    canvas_prev: FxHashMap<u64, CachedCanvas>,
     stats: ShapeStats,
     #[cfg(test)]
     sync_count: u32,
@@ -66,7 +68,9 @@ impl SkiaShaper {
             font_mgr: FontMgr::new(),
             font_collection: FontCollection::new(),
             metrics_cache: FxHashMap::default(),
+            metrics_prev: FxHashMap::default(),
             canvas_cache: FxHashMap::default(),
+            canvas_prev: FxHashMap::default(),
             stats: ShapeStats::default(),
             #[cfg(test)]
             sync_count: 0,
@@ -81,11 +85,23 @@ impl SkiaShaper {
         std::mem::take(&mut self.stats)
     }
 
-    pub fn trim(&mut self) {
-        let evicted =
-            u32::try_from(self.metrics_cache.len() + self.canvas_cache.len()).unwrap_or(u32::MAX);
+    fn clear_caches(&mut self) -> u32 {
+        let count = u32::try_from(
+            self.metrics_cache.len()
+                + self.metrics_prev.len()
+                + self.canvas_cache.len()
+                + self.canvas_prev.len(),
+        )
+        .unwrap_or(u32::MAX);
         self.metrics_cache.clear();
+        self.metrics_prev.clear();
         self.canvas_cache.clear();
+        self.canvas_prev.clear();
+        count
+    }
+
+    pub fn trim(&mut self) {
+        let evicted = self.clear_caches();
         self.stats.evicted = self.stats.evicted.saturating_add(evicted);
     }
 
@@ -102,11 +118,7 @@ impl SkiaShaper {
         if !self.library.register_typeface(family, bytes, typeface) {
             return false;
         }
-        let invalidated = u32::try_from(self.metrics_cache.len() + self.canvas_cache.len())
-            .unwrap_or(u32::MAX)
-            .max(1);
-        self.metrics_cache.clear();
-        self.canvas_cache.clear();
+        let invalidated = self.clear_caches().max(1);
         self.stats.registration_invalidated = self
             .stats
             .registration_invalidated
@@ -132,11 +144,7 @@ impl SkiaShaper {
         if !self.library.register_system_typeface(alias, typeface) {
             return false;
         }
-        let invalidated = u32::try_from(self.metrics_cache.len() + self.canvas_cache.len())
-            .unwrap_or(u32::MAX)
-            .max(1);
-        self.metrics_cache.clear();
-        self.canvas_cache.clear();
+        let invalidated = self.clear_caches().max(1);
         self.stats.registration_invalidated = self
             .stats
             .registration_invalidated
@@ -918,11 +926,7 @@ impl Shaper for SkiaShaper {
     #[cfg(debug_assertions)]
     fn unregister_dev_font(&mut self, family: &str) {
         self.library.unregister(family);
-        let invalidated = u32::try_from(self.metrics_cache.len() + self.canvas_cache.len())
-            .unwrap_or(u32::MAX)
-            .max(1);
-        self.metrics_cache.clear();
-        self.canvas_cache.clear();
+        let invalidated = self.clear_caches().max(1);
         self.stats.registration_invalidated = self
             .stats
             .registration_invalidated
@@ -947,6 +951,21 @@ impl Shaper for SkiaShaper {
                 self.stats.note_freeze(true);
                 return Arc::clone(&entry.metrics);
             }
+            if let Some(entry) = self.metrics_prev.remove(&hash)
+                && entry.revision == revision
+                && entry.key == *key
+            {
+                let metrics = Arc::clone(&entry.metrics);
+                if self.metrics_cache.len() >= MAX_CACHE_ENTRIES / 2 {
+                    let evicted = u32::try_from(self.metrics_prev.len()).unwrap_or(u32::MAX);
+                    self.metrics_prev = std::mem::take(&mut self.metrics_cache);
+                    self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+                }
+                self.metrics_cache.insert(hash, entry);
+                self.stats.note_shape(true);
+                self.stats.note_freeze(true);
+                return metrics;
+            }
         }
 
         self.stats.note_shape(false);
@@ -954,12 +973,10 @@ impl Shaper for SkiaShaper {
         let metrics = self.measure_uncached(key);
 
         if cacheable {
-            if self.metrics_cache.len() >= MAX_CACHE_ENTRIES {
-                self.metrics_cache.clear();
-                self.stats.evicted = self
-                    .stats
-                    .evicted
-                    .saturating_add(u32::try_from(MAX_CACHE_ENTRIES).unwrap_or(u32::MAX));
+            if self.metrics_cache.len() >= MAX_CACHE_ENTRIES / 2 {
+                let evicted = u32::try_from(self.metrics_prev.len()).unwrap_or(u32::MAX);
+                self.metrics_prev = std::mem::take(&mut self.metrics_cache);
+                self.stats.evicted = self.stats.evicted.saturating_add(evicted);
             }
             let hash = metrics_hash(revision, key);
             self.metrics_cache.insert(
@@ -1184,6 +1201,19 @@ impl Shaper for SkiaShaper {
             {
                 return Some(entry.layout.clone());
             }
+            if let Some(entry) = self.canvas_prev.remove(&hash)
+                && entry.revision == revision
+                && entry.font_size_bits == size_bits
+                && entry.text.as_ref() == text
+                && entry.style == *style
+            {
+                let layout = entry.layout.clone();
+                if self.canvas_cache.len() >= MAX_CACHE_ENTRIES / 2 {
+                    self.canvas_prev = std::mem::take(&mut self.canvas_cache);
+                }
+                self.canvas_cache.insert(hash, entry);
+                return Some(layout);
+            }
         }
 
         let probe_style = Arc::new(TextStyle {
@@ -1228,8 +1258,8 @@ impl Shaper for SkiaShaper {
         };
 
         if cacheable {
-            if self.canvas_cache.len() >= MAX_CACHE_ENTRIES {
-                self.canvas_cache.clear();
+            if self.canvas_cache.len() >= MAX_CACHE_ENTRIES / 2 {
+                self.canvas_prev = std::mem::take(&mut self.canvas_cache);
             }
             let hash = canvas_hash(revision, text, style, size_bits);
             self.canvas_cache.insert(

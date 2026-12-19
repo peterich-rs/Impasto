@@ -6,7 +6,7 @@ use engine::tree::list::{ListDiff, ListTypePatch};
 use engine::tree::ops::Op;
 use rustc_hash::FxHashMap;
 
-use super::super::js::{self, Array, Ctx, Function, IntoJs, Object, Rest, Value};
+use super::super::js::{self, Args, Array, Ctx, Function, IntoJs, Object, Rest, This, Value};
 use super::super::kernel::{self, ClassBuilder, ClassToken, EdgeSlot, InstanceHandle};
 use super::super::*;
 use super::node;
@@ -192,16 +192,12 @@ pub(in crate::player::vm) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
                         return Ok(false);
                     }
                     let item: Value = arr.get(from as usize)?;
+                    let copy_within: Function = Object::get(&arr, "copyWithin")?;
                     if from < to {
-                        for i in from..to {
-                            let next: Value = arr.get((i + 1) as usize)?;
-                            arr.set(i as usize, next)?;
-                        }
+                        let _: Value =
+                            copy_within.call((This(arr.clone()), from, from + 1, to + 1))?;
                     } else {
-                        for i in (to + 1..=from).rev() {
-                            let prev: Value = arr.get((i - 1) as usize)?;
-                            arr.set(i as usize, prev)?;
-                        }
+                        let _: Value = copy_within.call((This(arr.clone()), to + 1, to, from))?;
                     }
                     arr.set(to as usize, item)?;
                     store.pending.borrow_mut().push(StoreOp::Move { from, to });
@@ -402,35 +398,15 @@ fn splice_store<'js>(
         if next_len > MAX_VALUES {
             return Err(type_error(ctx, "<List> exceeds the item limit"));
         }
-        if added > actual_removed {
-            let delta = added - actual_removed;
-            for i in (at_usize + actual_removed..old_len).rev() {
-                let v: Value = arr.get(i)?;
-                arr.set(i + delta, v)?;
-            }
-        } else if added < actual_removed {
-            let delta = actual_removed - added;
-            let trim = Array::new(ctx.clone())?;
-            for i in 0..at_usize {
-                trim.set(i, arr.get::<Value>(i)?)?;
-            }
-            for (offset, val) in inserted.iter().enumerate() {
-                trim.set(at_usize + offset, val.clone())?;
-            }
-            for i in at_usize + actual_removed..old_len {
-                trim.set(i - delta, arr.get::<Value>(i)?)?;
-            }
-            edges.set(ctx, items_slot, trim.as_value())?;
-            store.pending.borrow_mut().push(StoreOp::Splice {
-                at,
-                removed: engine::cast::u32_from_usize(actual_removed),
-                added: engine::cast::u32_from_usize(added),
-            });
-            return Ok(true);
+        let splice: Function = Object::get(&arr, "splice")?;
+        let mut splice_args = Args::new(ctx.clone(), 2 + added);
+        splice_args.this(arr.clone())?;
+        splice_args.push_arg(at)?;
+        splice_args.push_arg(actual_removed)?;
+        for val in inserted {
+            splice_args.push_arg(val.clone())?;
         }
-        for (offset, val) in inserted.iter().enumerate() {
-            arr.set(at_usize + offset, val.clone())?;
-        }
+        let _: Value = splice.call_arg(splice_args)?;
         store.pending.borrow_mut().push(StoreOp::Splice {
             at,
             removed: engine::cast::u32_from_usize(actual_removed),

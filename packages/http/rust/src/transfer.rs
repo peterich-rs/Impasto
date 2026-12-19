@@ -1,14 +1,18 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(any(target_os = "ios", test))]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use impasto::{Bytes, CancelToken, DiagnosticsSink, ImpastoType, PluginContext, TypedSink};
+use impasto::{
+    Bytes, CancelToken, CanonicalPathRegistry, DiagnosticsSink, ImpastoType, PluginContext,
+    TypedSink, canonicalize_target,
+};
 use impasto_file_system::{Scope, resolve_path};
 
 #[cfg(target_os = "ios")]
@@ -272,19 +276,23 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-struct Destination(PathBuf);
-static DOWNLOADS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+struct Destination {
+    key: PathBuf,
+    path: PathBuf,
+}
+static DOWNLOADS: OnceLock<CanonicalPathRegistry<()>> = OnceLock::new();
 
 impl Destination {
     fn reserve(path: PathBuf) -> Result<Self, HttpError> {
+        let key = canonicalize_target(&path).map_err(io_error)?;
         let mut live = DOWNLOADS
-            .get_or_init(Mutex::default)
+            .get_or_init(CanonicalPathRegistry::new)
             .lock()
             .map_err(|_| error("io", "Download destination is unavailable"))?;
-        if !live.insert(path.clone()) {
+        if live.insert(key.clone(), ()).is_some() {
             return Err(error("io", "A download already owns this destination"));
         }
-        Ok(Self(path))
+        Ok(Self { key, path })
     }
 }
 impl Drop for Destination {
@@ -292,7 +300,7 @@ impl Drop for Destination {
         if let Some(live) = DOWNLOADS.get()
             && let Ok(mut live) = live.lock()
         {
-            live.remove(&self.0);
+            live.remove(&self.key);
         }
     }
 }
@@ -470,8 +478,9 @@ pub(crate) async fn stream_async(
 
 #[cfg(not(target_os = "ios"))]
 struct PreparedDownload {
-    destination: Destination,
+    // Field drop order matters: remove/flush partial before releasing the destination lock.
     partial: Partial,
+    destination: Destination,
     root: PathBuf,
     offset: u64,
     overwrite: bool,
@@ -490,7 +499,7 @@ fn prepare_download(
     check_cancel(cancel)?;
     let scope = options.scope.unwrap_or(Scope::Cache);
     let destination = Destination::reserve(scoped(ctx, scope, &options.destination_path)?)?;
-    let path = &destination.0;
+    let path = &destination.path;
     let overwrite = options.overwrite.unwrap_or(true);
     if !overwrite && path.exists() {
         return Err(error("io", "Download destination already exists"));
@@ -749,16 +758,18 @@ pub(crate) async fn download_async(
     let loaded = progress.loaded;
     ctx.runtime()
         .spawn_blocking_linked(cancel, move |cancel| {
-            let _destination = destination;
-            commit_partial(
+            let result = commit_partial(
                 &mut partial,
-                &_destination.0,
+                &destination.path,
                 expected,
                 loaded,
                 overwrite,
                 keep,
                 &cancel,
-            )
+            );
+            drop(partial);
+            drop(destination);
+            result
         })
         .await
         .map_err(map_task_error)??;
@@ -785,7 +796,7 @@ pub(crate) fn download(
 ) -> Result<(), HttpError> {
     let scope = options.scope.unwrap_or(Scope::Cache);
     let destination = Destination::reserve(scoped(ctx, scope, &options.destination_path)?)?;
-    let path = &destination.0;
+    let path = &destination.path;
     let overwrite = options.overwrite.unwrap_or(true);
     if !overwrite && path.exists() {
         return Err(error("io", "Download destination already exists"));
@@ -1073,7 +1084,8 @@ mod tests {
                 let _dest = dest;
                 at_commit_t.wait();
                 release_t.wait();
-                let res = commit_partial(&mut partial, &_dest.0, Some(7), 7, true, false, &cancel);
+                let res =
+                    commit_partial(&mut partial, &_dest.path, Some(7), 7, true, false, &cancel);
                 *outcome_t.lock().unwrap() = Some(res.map_err(|e| e.code));
                 drop(partial);
                 drop(_dest);
@@ -1128,5 +1140,20 @@ mod tests {
             Destination::reserve(path_b).is_ok(),
             "destination must be reservable after the first transfer completes"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_alias_cannot_bypass_download_destination_exclusivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let first = Destination::reserve(real.join("asset.bin")).unwrap();
+        assert!(Destination::reserve(link.join("asset.bin")).is_err());
+        drop(first);
+        assert!(Destination::reserve(link.join("asset.bin")).is_ok());
     }
 }

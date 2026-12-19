@@ -38,6 +38,8 @@ enum CachedEffect {
     Failed(String),
 }
 
+const MAX_CACHED_EFFECTS: usize = 64;
+
 #[derive(Default)]
 pub(crate) struct RuntimeEffectCache {
     entries: FxHashMap<ShaderProgramId, CachedEffect>,
@@ -57,6 +59,14 @@ impl RuntimeEffectCache {
         match entry {
             CachedEffect::Compiled(compiled) => Ok(compiled),
             CachedEffect::Failed(reason) => Err(reason.as_str()),
+        }
+    }
+
+    pub(crate) fn trim(&mut self) {
+        self.entries
+            .retain(|_, entry| matches!(entry, CachedEffect::Compiled(_)));
+        if self.entries.len() > MAX_CACHED_EFFECTS {
+            self.entries.clear();
         }
     }
 }

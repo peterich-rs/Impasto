@@ -1,4 +1,5 @@
 import {
+  cleanup,
   effect,
   signal,
   split,
@@ -130,7 +131,7 @@ function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
   effect(() => {
     const node = groupNode();
     if (!node) return;
-    return press.bindTransform(node);
+    cleanup(press.bindTransform(node));
   });
 
   const single = () => props.items.length === 1;

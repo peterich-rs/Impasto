@@ -160,14 +160,20 @@ pub(super) fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
             break;
         }
         if h.should_abort() {
-            let graph = g(h);
-            for e in effects {
-                if let Some(n) = graph.nodes.get(e as usize)
-                    && n.kind != Kind::Free
-                    && !n.disposed
-                {
-                    graph.pending_effects.push((e, n.generation));
+            let notify = {
+                let graph = g(h);
+                for e in effects {
+                    if let Some(n) = graph.nodes.get(e as usize)
+                        && n.kind != Kind::Free
+                        && !n.disposed
+                    {
+                        graph.pending_effects.push((e, n.generation));
+                    }
                 }
+                graph.take_flush_trigger()
+            };
+            if notify {
+                h.schedule_flush();
             }
             break;
         }
@@ -180,16 +186,22 @@ pub(super) fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
         run_effects(h, &effects);
         if h.should_abort() {
             run_queued_updates(h);
-            let graph = g(h);
-            if let Some(pending) = graph.effects.take() {
-                for e in pending {
-                    if let Some(n) = graph.nodes.get(e as usize)
-                        && n.kind != Kind::Free
-                        && !n.disposed
-                    {
-                        graph.pending_effects.push((e, n.generation));
+            let notify = {
+                let graph = g(h);
+                if let Some(pending) = graph.effects.take() {
+                    for e in pending {
+                        if let Some(n) = graph.nodes.get(e as usize)
+                            && n.kind != Kind::Free
+                            && !n.disposed
+                        {
+                            graph.pending_effects.push((e, n.generation));
+                        }
                     }
                 }
+                graph.take_flush_trigger()
+            };
+            if notify {
+                h.schedule_flush();
             }
             break;
         }
@@ -212,19 +224,25 @@ pub(super) fn run_queued_updates<H: Host>(h: H) {
         }
         run_top(h, next);
     }
-    let graph = g(h);
-    if let Some(q) = graph.updates.take()
-        && aborted
-        && i < q.len()
-    {
-        for &id in &q[i..] {
-            if let Some(n) = graph.nodes.get(id as usize)
-                && n.kind != Kind::Free
-                && !n.disposed
-            {
-                graph.pending_updates.push((id, n.generation));
+    let notify = {
+        let graph = g(h);
+        if let Some(q) = graph.updates.take()
+            && aborted
+            && i < q.len()
+        {
+            for &id in &q[i..] {
+                if let Some(n) = graph.nodes.get(id as usize)
+                    && n.kind != Kind::Free
+                    && !n.disposed
+                {
+                    graph.pending_updates.push((id, n.generation));
+                }
             }
         }
+        aborted && graph.take_flush_trigger()
+    };
+    if notify {
+        h.schedule_flush();
     }
 }
 
@@ -639,6 +657,13 @@ pub(super) fn run_computation<H: Host>(h: H, id: u32, time: u64) {
                     n.updated_at = Some(time);
                     if changed_state {
                         notify_all_observers(h, id);
+                    }
+                } else {
+                    let changed_state = n.async_state != AsyncState::PendingRefresh;
+                    n.async_state = AsyncState::PendingRefresh;
+                    n.updated_at = Some(time);
+                    if changed_state {
+                        notify_pending_observers(h, id);
                     }
                 }
             } else {

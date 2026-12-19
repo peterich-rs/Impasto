@@ -95,6 +95,30 @@ impl MotionGraphEngine {
         }
     }
 
+    pub(super) fn has_live_binding(&self, targets: &[ValueId]) -> bool {
+        let driven = self.graph.dependent_values(targets);
+        self.bindings.iter().any(|b| driven.contains(&b.value))
+    }
+
+    pub(super) fn active_binding_nodes(&self) -> Vec<NodeId> {
+        if self.timelines.is_empty() || self.bindings.is_empty() {
+            return Vec::new();
+        }
+        let mut nodes = Vec::new();
+        for entry in &self.timelines {
+            let driven = self.graph.dependent_values(&entry.timeline.targets);
+            for binding in &self.bindings {
+                if driven.contains(&binding.value) {
+                    let MotionBindingTarget::View { node, .. } = binding.target;
+                    if !nodes.contains(&node) {
+                        nodes.push(node);
+                    }
+                }
+            }
+        }
+        nodes
+    }
+
     pub(super) fn retire_node(&mut self, node: NodeId) {
         let mut removed_values: Vec<ValueId> = Vec::new();
         let before_bindings = self.bindings.len();
@@ -117,17 +141,25 @@ impl MotionGraphEngine {
             self.programs_stale = true;
         }
 
-        // Terminate timelines whose owned bindings targeted only the retired node.
+        // Terminate timelines whose direct or transitively derived bindings targeted the retired
+        // node when zero live bindings remain on any of their transitive dependents.
         if !removed_values.is_empty() {
             let mut idx = 0;
             while idx < self.timelines.len() {
-                let entry = &self.timelines[idx];
-                let orphaned = !entry.owned_values.is_empty()
-                    && entry
+                let driven = self
+                    .graph
+                    .dependent_values(&self.timelines[idx].timeline.targets);
+                let touched_removed = driven.iter().any(|val| removed_values.contains(val));
+                let has_remaining_binding = self
+                    .bindings
+                    .iter()
+                    .any(|binding| driven.contains(&binding.value));
+                let owned_removed = !self.timelines[idx].owned_values.is_empty()
+                    && self.timelines[idx]
                         .owned_values
                         .iter()
                         .all(|val| removed_values.contains(val));
-                if orphaned {
+                if (touched_removed && !has_remaining_binding) || owned_removed {
                     let removed = self.timelines.remove(idx);
                     self.release_entry_resources(&removed);
                     self.timeline_ends.push(TimelineEndEvent {
@@ -268,6 +300,8 @@ impl Tree {
             target: MotionBindingTarget::View { node, prop },
         });
         self.motion.graph_engine.programs_stale = true;
+        self.scene.bump_layer_epoch();
+        self.mark_paint();
         if let Some(current) = self.motion.graph_engine.graph.get(value) {
             self.apply_graph_binding(node, prop, current);
         }
@@ -358,6 +392,8 @@ impl Tree {
                 owned_bindings,
             });
         self.motion.graph_engine.programs_stale = true;
+        self.scene.bump_layer_epoch();
+        self.mark_paint();
         id
     }
 
@@ -464,12 +500,13 @@ impl Tree {
     }
 
     pub(super) fn sync_scroll_value_bindings(&mut self) {
-        if self.motion.graph_engine.scroll_values.is_empty() {
+        let len = self.motion.graph_engine.scroll_values.len();
+        if len == 0 {
             return;
         }
-        let bindings = self.motion.graph_engine.scroll_values.clone();
         let mut changed = false;
-        for binding in bindings {
+        for i in 0..len {
+            let binding = self.motion.graph_engine.scroll_values[i];
             let Ok((x, y)) = self.scroll_offset(binding.scroll_node) else {
                 continue;
             };
@@ -596,6 +633,9 @@ impl Tree {
     }
 
     /// Compiles eligible active [`ActiveTimeline`]s into Raster-autonomous [`CompositorProgram`]s.
+    ///
+    /// Pure-script timelines with zero live node bindings are skipped so they never poison
+    /// unrelated off-thread tracks or scrolls.
     pub(super) fn build_compositor_programs(&mut self) -> Vec<CompositorProgram> {
         self.motion.graph_engine.programs_stale = false;
         if self.motion.graph_engine.timelines.is_empty() || self.platform_view_conflict().is_some()
@@ -604,16 +644,16 @@ impl Tree {
         }
         let mut programs = Vec::with_capacity(self.motion.graph_engine.timelines.len());
         for entry in &self.motion.graph_engine.timelines {
-            let Some(program) = self.compile_compositor_program(entry) else {
-                // Any non-compositable active timeline keeps UI sampling ownership for safety.
-                return Vec::new();
-            };
-            programs.push(program);
+            match self.compile_compositor_program(entry) {
+                ProgramCompile::Compiled(program) => programs.push(*program),
+                ProgramCompile::Unbound => continue,
+                ProgramCompile::Blocked => return Vec::new(),
+            }
         }
         programs
     }
 
-    fn compile_compositor_program(&self, entry: &ActiveTimelineEntry) -> Option<CompositorProgram> {
+    fn compile_compositor_program(&self, entry: &ActiveTimelineEntry) -> ProgramCompile {
         let driven = self
             .motion
             .graph_engine
@@ -625,7 +665,11 @@ impl Tree {
                 continue;
             }
             let MotionBindingTarget::View { node, prop } = binding.target;
-            let (layer, comp_prop, transform) = self.resolve_program_binding_target(node, prop)?;
+            let Some((layer, comp_prop, transform)) =
+                self.resolve_program_binding_target(node, prop)
+            else {
+                return ProgramCompile::Blocked;
+            };
             resolved.push(ProgramBinding {
                 value: binding.value,
                 layer,
@@ -634,16 +678,20 @@ impl Tree {
             });
         }
         if resolved.is_empty() {
-            return None;
+            return ProgramCompile::Unbound;
         }
-        Some(CompositorProgram {
+        ProgramCompile::Compiled(Box::new(CompositorProgram {
             id: entry.timeline.id,
             timeline: entry.timeline.clone(),
-            graph: self.motion.graph_engine.graph.clone(),
+            graph: self
+                .motion
+                .graph_engine
+                .graph
+                .extract_subgraph(&entry.timeline.targets),
             bindings: Arc::from(resolved),
             started_ms: entry.timeline.started_ms,
             expected_end_ms: entry.timeline.deadline_ms(),
-        })
+        }))
     }
 
     fn resolve_program_binding_target(
@@ -709,8 +757,8 @@ impl Tree {
         }
     }
 
-    /// Commits Raster's latest sampled [`CompositorProgramSample`]s back into the UI `MotionGraph`
-    /// and node styles on handoff.
+    /// Commits Raster's latest sampled [`CompositorProgramSample`]s back into the UI `MotionGraph`,
+    /// active timelines, and node styles on handoff so UI continuation never rewinds.
     pub(super) fn commit_compositor_programs(
         &mut self,
         target_ms: f64,
@@ -721,13 +769,46 @@ impl Tree {
         }
         self.set_motion_clock(target_ms);
         for sample in samples {
+            if let Some(entry) = self
+                .motion
+                .graph_engine
+                .timelines
+                .iter_mut()
+                .find(|entry| entry.timeline.id == sample.id)
+            {
+                entry.timeline = sample.timeline_state.clone();
+            }
             for &(value_id, value, vel_per_sec) in &sample.source_values {
                 self.motion
                     .graph_engine
                     .graph
                     .set_with_velocity(value_id, value, vel_per_sec);
             }
+            self.motion
+                .graph_engine
+                .graph
+                .restore_diff_clamp_states(&sample.diff_clamp_states);
         }
         self.flush_motion_graph_bindings();
     }
+
+    pub(in crate::tree) fn graph_bound_props(&self, node: NodeId) -> Vec<AnimProp> {
+        let mut props = Vec::new();
+        for binding in &self.motion.graph_engine.bindings {
+            let MotionBindingTarget::View {
+                node: b_node,
+                prop: b_prop,
+            } = binding.target;
+            if b_node == node && !props.contains(&b_prop) {
+                props.push(b_prop);
+            }
+        }
+        props
+    }
+}
+
+enum ProgramCompile {
+    Compiled(Box<CompositorProgram>),
+    Unbound,
+    Blocked,
 }

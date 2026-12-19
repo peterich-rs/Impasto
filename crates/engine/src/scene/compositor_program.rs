@@ -29,6 +29,79 @@ pub struct CompositorProgramSample {
     pub source_values: Vec<(ValueId, f32, f32)>,
     /// Evaluated values matching `program.bindings` in order.
     pub binding_values: Vec<f32>,
+    /// Updated timeline state persisted across frames and restored on UI handoff.
+    pub timeline_state: ActiveTimeline,
+    /// Updated `(ValueId, state, last_input)` snapshots for any `DiffClamp` nodes in the program.
+    pub diff_clamp_states: Vec<(ValueId, f32, Option<f32>)>,
+}
+
+/// Stateful off-thread runner for a [`CompositorProgram`].
+///
+/// Mutates its internal [`ActiveTimeline`] and [`MotionGraph`] in place across vsync frames so
+/// `StartPolicy::FirstDisplayFrame`, `Spring`/`Decay` completion timestamps, and `DiffClamp`
+/// path history never rewind or freeze.
+#[derive(Clone, Debug)]
+pub struct CompositorProgramRunner {
+    id: TimelineId,
+    timeline: ActiveTimeline,
+    graph: MotionGraph,
+    bindings: Arc<[ProgramBinding]>,
+}
+
+impl CompositorProgramRunner {
+    pub fn new(program: &CompositorProgram) -> Self {
+        Self {
+            id: program.id,
+            timeline: program.timeline.clone(),
+            graph: program.graph.clone(),
+            bindings: Arc::clone(&program.bindings),
+        }
+    }
+
+    pub fn id(&self) -> TimelineId {
+        self.id
+    }
+
+    /// Advances the runner to `target_ms`.
+    ///
+    /// Returns `Some(sample)` while the program remains running (including across multi-stage
+    /// `Sequence` / `Stagger` / `Loop` transitions). Returns `None` when a finite program
+    /// completes or encounters non-finite values, handing control back to the UI thread for
+    /// final completion settlement and Promise resolution.
+    pub fn sample(&mut self, target_ms: f64) -> Option<CompositorProgramSample> {
+        if !target_ms.is_finite() {
+            return None;
+        }
+        let tick = self.timeline.tick(target_ms, &mut self.graph);
+        self.graph.evaluate_dirty();
+        if tick == TimelineTick::Completed {
+            return None;
+        }
+        let mut binding_values = Vec::with_capacity(self.bindings.len());
+        for binding in self.bindings.iter() {
+            let value = self.graph.get(binding.value)?;
+            if !value.is_finite() {
+                return None;
+            }
+            binding_values.push(value);
+        }
+        let mut source_values = Vec::with_capacity(self.timeline.targets.len());
+        for &target in &self.timeline.targets {
+            if let Some(val) = self.graph.get(target)
+                && val.is_finite()
+            {
+                source_values.push((target, val, self.graph.velocity(target)));
+            }
+        }
+        let diff_clamp_states = self.graph.diff_clamp_states();
+        Some(CompositorProgramSample {
+            id: self.id,
+            source_values,
+            binding_values,
+            timeline_state: self.timeline.clone(),
+            diff_clamp_states,
+        })
+    }
 }
 
 /// Self-contained off-thread animation program snapshot shipped on [`super::LayerTree`].
@@ -43,44 +116,10 @@ pub struct CompositorProgram {
 }
 
 impl CompositorProgram {
-    /// Evaluates the program at `target_ms`.
-    ///
-    /// Returns `Some(sample)` while the program remains running (including across multi-stage
-    /// `Sequence` / `Stagger` / `Loop` transitions!). Returns `None` when a finite program
-    /// completes or encounters non-finite values, handing control back to the UI thread for
-    /// final completion settlement and Promise resolution.
+    /// Stateless single-shot evaluation helper; Raster uses [`CompositorProgramRunner`] so state
+    /// advances cleanly across frames.
     pub fn sample(&self, target_ms: f64) -> Option<CompositorProgramSample> {
-        if !target_ms.is_finite() {
-            return None;
-        }
-        let mut timeline = self.timeline.clone();
-        let mut graph = self.graph.clone();
-        let tick = timeline.tick(target_ms, &mut graph);
-        graph.evaluate_dirty();
-        if tick == TimelineTick::Completed {
-            return None;
-        }
-        let mut binding_values = Vec::with_capacity(self.bindings.len());
-        for binding in self.bindings.iter() {
-            let value = graph.get(binding.value)?;
-            if !value.is_finite() {
-                return None;
-            }
-            binding_values.push(value);
-        }
-        let mut source_values = Vec::with_capacity(timeline.targets.len());
-        for &target in &timeline.targets {
-            if let Some(val) = graph.get(target)
-                && val.is_finite()
-            {
-                source_values.push((target, val, graph.velocity(target)));
-            }
-        }
-        Some(CompositorProgramSample {
-            id: self.id,
-            source_values,
-            binding_values,
-        })
+        CompositorProgramRunner::new(self).sample(target_ms)
     }
 }
 
@@ -122,7 +161,26 @@ pub fn apply_compositor_programs(
                     let Some(base) = binding.transform else {
                         return false;
                     };
-                    let transform = transforms.entry(binding.layer).or_insert(base);
+                    let transform = transforms.entry(binding.layer).or_insert_with(|| {
+                        overrides
+                            .get(&binding.layer)
+                            .and_then(|layer| match layer.kind {
+                                LayerKind::Transform {
+                                    translate_x,
+                                    translate_y,
+                                    rotate_rad,
+                                    scale_x,
+                                    scale_y,
+                                } => Some(CompositorTransform::from_placed(
+                                    base.pivot,
+                                    [translate_x, translate_y],
+                                    rotate_rad,
+                                    [scale_x, scale_y],
+                                )),
+                                _ => None,
+                            })
+                            .unwrap_or(base)
+                    });
                     match binding.prop {
                         CompositorProp::TranslateX => transform.translate[0] = value,
                         CompositorProp::TranslateY => transform.translate[1] = value,

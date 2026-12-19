@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
     AlphaType, Canvas, ClipOp, Color, FilterMode, Image, Matrix, MipmapMode, Paint, PaintStyle,
-    Rect, SamplingOptions, TileMode, image_filters,
+    Rect, SamplingOptions, Surface, TileMode, image_filters,
 };
 
 use crate::color::premul_linear_to_color4f;
@@ -40,7 +40,8 @@ pub(crate) use self::text::{TextPlaybackCache, draw_shaped_paragraph_with_paint}
 const LAYER_FLAG_MASK: u32 = 0;
 
 struct Playback<'a> {
-    canvas: &'a Canvas,
+    surface: &'a mut Surface,
+    layer_depth: usize,
     tree: &'a LayerTree,
     picture_index: Option<&'a FxHashMap<PictureId, usize>>,
     fonts: &'a FontLibrary,
@@ -63,7 +64,10 @@ struct Playback<'a> {
 }
 
 enum PushEntry {
-    Restored(usize),
+    Restored {
+        saved: usize,
+        offscreen: bool,
+    },
     Mask {
         saved: usize,
         rect: Rect,
@@ -153,7 +157,7 @@ pub(crate) fn compute_platform_view_slices(tree: &LayerTree) -> Vec<FxHashSet<La
     reason = "internal playback entry carries pre-resolved font, texture, effect cache, and timing state"
 )]
 pub(crate) fn render_tree(
-    canvas: &Canvas,
+    surface: &mut Surface,
     tree: &LayerTree,
     picture_index: Option<&FxHashMap<PictureId, usize>>,
     fonts: &FontLibrary,
@@ -172,7 +176,7 @@ pub(crate) fn render_tree(
     elapsed_secs: f32,
 ) -> PlaybackOutput {
     render_tree_slice(
-        canvas,
+        surface,
         tree,
         picture_index,
         fonts,
@@ -193,13 +197,13 @@ pub(crate) fn render_tree(
     )
 }
 
-/// Renders an optional `subset` of `tree` into `canvas` at logical pixel dimensions `pixels`.
+/// Renders an optional `subset` of `tree` into `surface` at logical pixel dimensions `pixels`.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal playback entry carries pre-resolved font, texture, effect cache, and timing state"
 )]
 pub(crate) fn render_tree_slice(
-    canvas: &Canvas,
+    surface: &mut Surface,
     tree: &LayerTree,
     picture_index: Option<&FxHashMap<PictureId, usize>>,
     fonts: &FontLibrary,
@@ -218,11 +222,12 @@ pub(crate) fn render_tree_slice(
     pixels: PixelSize,
     elapsed_secs: f32,
 ) -> PlaybackOutput {
-    let root_save = canvas.save();
-    canvas.scale((point_scale, point_scale));
+    let root_save = surface.canvas().save();
+    surface.canvas().scale((point_scale, point_scale));
 
     let mut ctx = Playback {
-        canvas,
+        surface,
+        layer_depth: 0,
         tree,
         picture_index,
         fonts,
@@ -262,7 +267,7 @@ pub(crate) fn render_tree_slice(
         }
     }
 
-    canvas.restore_to_count(root_save);
+    ctx.surface.canvas().restore_to_count(root_save);
     ctx.stats.shadow_cache_bytes = ctx.shadows.bytes() as u64;
     if let Some(cache) = ctx.picture_cache.as_ref() {
         ctx.stats.picture_cache_bytes = cache.bytes() as u64;
@@ -362,16 +367,16 @@ impl<'a> Playback<'a> {
                     paint.set_anti_alias(true);
                     paint.set_style(PaintStyle::Fill);
                     let shape = RectShape::from_corner_shape(rect, *radius, *corners);
-                    shape.draw(self.canvas, &paint);
+                    shape.draw(self.surface.canvas(), &paint);
                     self.stats.draws = self.stats.draws.saturating_add(1);
                 }
                 self.render_children(layer);
             }
             LayerKind::Offset { x, y } => {
-                let saved = self.canvas.save();
-                self.canvas.translate((*x, *y));
+                let saved = self.surface.canvas().save();
+                self.surface.canvas().translate((*x, *y));
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Transform {
                 translate_x,
@@ -380,16 +385,18 @@ impl<'a> Playback<'a> {
                 scale_x,
                 scale_y,
             } => {
-                let saved = self.canvas.save();
-                self.canvas.translate((*translate_x, *translate_y));
+                let saved = self.surface.canvas().save();
+                self.surface
+                    .canvas()
+                    .translate((*translate_x, *translate_y));
                 if *rotate_rad != 0.0 {
-                    self.canvas.rotate(rotate_rad.to_degrees(), None);
+                    self.surface.canvas().rotate(rotate_rad.to_degrees(), None);
                 }
                 if *scale_x != 1.0 || *scale_y != 1.0 {
-                    self.canvas.scale((*scale_x, *scale_y));
+                    self.surface.canvas().scale((*scale_x, *scale_y));
                 }
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Clip {
                 x,
@@ -402,22 +409,22 @@ impl<'a> Playback<'a> {
                     self.stats.occluded_siblings = self.stats.occluded_siblings.saturating_add(1);
                     return;
                 };
-                let saved = self.canvas.save();
+                let saved = self.surface.canvas().save();
                 let shape = RectShape::from_corner_shape(rect, *corner_radius, None);
-                shape.clip(self.canvas, ClipOp::Intersect, true);
+                shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::CornerClip { bounds, corners } => {
                 let Some(rect) = rect_from_array(*bounds) else {
                     self.stats.occluded_siblings = self.stats.occluded_siblings.saturating_add(1);
                     return;
                 };
-                let saved = self.canvas.save();
+                let saved = self.surface.canvas().save();
                 let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
-                shape.clip(self.canvas, ClipOp::Intersect, true);
+                shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Opacity { x, y, w, h, alpha } => {
                 if *alpha == 0 {
@@ -428,11 +435,16 @@ impl<'a> Playback<'a> {
                     return;
                 }
                 let bounds = rect_from_array([*x, *y, *w, *h]);
-                let saved = self.canvas.save_layer_alpha(bounds, u32::from(*alpha));
+                let saved = self
+                    .surface
+                    .canvas()
+                    .save_layer_alpha(bounds, u32::from(*alpha));
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
+                self.layer_depth += 1;
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.layer_depth -= 1;
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Blur { x, y, w, h, sigma } => {
                 if !sigma.is_finite() || *sigma <= 0.0 {
@@ -456,26 +468,30 @@ impl<'a> Playback<'a> {
                     Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(&paint),
                     None => SaveLayerRec::default().paint(&paint),
                 };
-                let saved = self.canvas.save_layer(&rec);
+                let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
                 // Disable culling inside an active Blur so neighbor geometry within 3*sigma
                 // of the damage clip still contributes to the Gaussian kernel.
                 let prev_damage = self.damage_logical.take();
+                self.layer_depth += 1;
                 self.render_children(layer);
+                self.layer_depth -= 1;
                 self.damage_logical = prev_damage;
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::ColorFilter { matrix } => {
                 let mut paint = Paint::default();
                 let cf = linear_color_matrix_filter(matrix);
                 paint.set_color_filter(cf);
                 let rec = SaveLayerRec::default().paint(&paint);
-                let saved = self.canvas.save_layer(&rec);
+                let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
+                self.layer_depth += 1;
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.layer_depth -= 1;
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::DropShadow {
                 x: _,
@@ -493,30 +509,34 @@ impl<'a> Playback<'a> {
                     paint.set_image_filter(filter);
                 }
                 let rec = SaveLayerRec::default().paint(&paint);
-                let saved = self.canvas.save_layer(&rec);
+                let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
                 // Disable culling inside DropShadow so offset/blurred child shadows remain complete.
                 let prev_damage = self.damage_logical.take();
+                self.layer_depth += 1;
                 self.render_children(layer);
+                self.layer_depth -= 1;
                 self.damage_logical = prev_damage;
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::BackdropBlur { x, y, w, h, sigma } => {
                 let Some(rect) = rect_from_array([*x, *y, *w, *h]) else {
                     return;
                 };
-                let saved = self.canvas.save();
-                self.canvas.clip_rect(rect, ClipOp::Intersect, true);
+                let saved = self.surface.canvas().save();
+                self.surface
+                    .canvas()
+                    .clip_rect(rect, ClipOp::Intersect, true);
                 if sigma.is_finite() && *sigma > 0.0 {
-                    apply_backdrop_blur(self.canvas, rect, None, *sigma);
+                    apply_backdrop_blur(self.surface.canvas(), rect, None, *sigma);
                     self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
                 }
                 let prev_damage = self.damage_logical.take();
                 self.render_children(layer);
                 self.damage_logical = prev_damage;
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::BackdropMaterial {
                 bounds,
@@ -526,18 +546,18 @@ impl<'a> Playback<'a> {
                 let Some(rect) = rect_from_array(*bounds) else {
                     return;
                 };
-                let saved = self.canvas.save();
+                let saved = self.surface.canvas().save();
                 let shape = RectShape::from_corner_shape(rect, 0.0, *corners);
-                shape.clip(self.canvas, ClipOp::Intersect, true);
+                shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
                 if material.is_valid() {
-                    apply_backdrop_material(self.canvas, rect, material);
+                    apply_backdrop_material(self.surface.canvas(), rect, material);
                     self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
                 }
                 let prev_damage = self.damage_logical.take();
                 self.render_children(layer);
                 self.damage_logical = prev_damage;
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Blend { x, y, w, h, mode } => {
                 if *mode == BlendMode::SrcOver {
@@ -551,46 +571,52 @@ impl<'a> Playback<'a> {
                     Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(&paint),
                     None => SaveLayerRec::default().paint(&paint),
                 };
-                let saved = self.canvas.save_layer(&rec);
+                let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
                 // Disable culling inside an active Blur so neighbor geometry within 3*sigma
                 // of the damage clip still contributes to the Gaussian kernel.
                 let prev_damage = self.damage_logical.take();
+                self.layer_depth += 1;
                 self.render_children(layer);
+                self.layer_depth -= 1;
                 self.damage_logical = prev_damage;
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::TransformMatrix {
                 matrix,
                 backface_hidden,
             } => {
-                let saved = self.canvas.save();
-                self.canvas.concat_44(&skia_safe::M44::col_major(matrix));
-                if !(*backface_hidden && is_backface_culled(self.canvas)) {
+                let saved = self.surface.canvas().save();
+                self.surface
+                    .canvas()
+                    .concat_44(&skia_safe::M44::col_major(matrix));
+                if !(*backface_hidden && is_backface_culled(self.surface.canvas())) {
                     self.render_children(layer);
                 }
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::ClipPath { bounds, corners } => {
                 let Some(rect) = rect_from_array(*bounds) else {
                     self.stats.occluded_siblings = self.stats.occluded_siblings.saturating_add(1);
                     return;
                 };
-                let saved = self.canvas.save();
+                let saved = self.surface.canvas().save();
                 let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
-                shape.clip(self.canvas, ClipOp::Intersect, true);
+                shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::PathClip { origin, path } => {
-                let saved = self.canvas.save();
+                let saved = self.surface.canvas().save();
                 let sk_path = self.path_cache.get_or_build(path);
-                self.canvas.translate((origin[0], origin[1]));
-                self.canvas.clip_path(&sk_path, ClipOp::Intersect, true);
-                self.canvas.translate((-origin[0], -origin[1]));
+                self.surface.canvas().translate((origin[0], origin[1]));
+                self.surface
+                    .canvas()
+                    .clip_path(&sk_path, ClipOp::Intersect, true);
+                self.surface.canvas().translate((-origin[0], -origin[1]));
                 self.render_children(layer);
-                self.canvas.restore_to_count(saved);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Mask { bounds, gradients } => {
                 if gradients.is_empty() {
@@ -601,12 +627,14 @@ impl<'a> Playback<'a> {
                     return;
                 };
                 let rec = SaveLayerRec::default().bounds(&rect);
-                let saved = self.canvas.save_layer(&rec);
+                let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
+                self.layer_depth += 1;
                 self.render_children(layer);
-                apply_gradient_masks(self.canvas, rect, gradients, &mut self.stats);
-                self.canvas.restore_to_count(saved);
+                self.layer_depth -= 1;
+                apply_gradient_masks(self.surface.canvas(), rect, gradients, &mut self.stats);
+                self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Picture { picture } => {
                 if let Some(pic) = self.picture(*picture) {
@@ -624,7 +652,7 @@ impl<'a> Playback<'a> {
                 {
                     let paint = Paint::default();
                     let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
-                    self.canvas.draw_image_rect_with_sampling_options(
+                    self.surface.canvas().draw_image_rect_with_sampling_options(
                         img.image(),
                         None,
                         dst,
@@ -639,13 +667,13 @@ impl<'a> Playback<'a> {
     }
 
     fn render_picture_layer(&mut self, id: LayerId, pic: &'a Picture) {
-        let saved = self.canvas.save();
-        self.canvas.translate(pic.origin);
+        let saved = self.surface.canvas().save();
+        self.surface.canvas().translate(pic.origin);
         let layer_uniforms = self.shader_uniform_overrides.get(&id).map(Vec::as_slice);
         let meta = pic.cache_meta();
 
         if self.picture_cache.is_some() && layer_uniforms.is_none() && meta.is_phase1_cacheable() {
-            let ctm = self.canvas.local_to_device_as_3x3();
+            let ctm = self.surface.canvas().local_to_device_as_3x3();
             if let Some((eff_scale, is_int_tx)) =
                 extract_exact_cache_transform(&ctm, meta.flags.contains(PictureFlags::HAS_TEXT))
                 && let Some(key) = PictureCacheKey::new(pic.id, pic.generation, eff_scale)
@@ -653,11 +681,11 @@ impl<'a> Playback<'a> {
                 if let Some(cache) = self.picture_cache.as_deref_mut()
                     && let Some(cached) = cache.get(key)
                 {
-                    draw_cached_picture(self.canvas, cached, &ctm, is_int_tx);
+                    draw_cached_picture(self.surface.canvas(), cached, &ctm, is_int_tx);
                     self.stats.picture_cache_hits = self.stats.picture_cache_hits.saturating_add(1);
                     self.stats.resident_draws = self.stats.resident_draws.saturating_add(1);
                     self.stats.draws = self.stats.draws.saturating_add(1);
-                    self.canvas.restore_to_count(saved);
+                    self.surface.canvas().restore_to_count(saved);
                     return;
                 }
 
@@ -674,11 +702,11 @@ impl<'a> Playback<'a> {
                             self.stats.picture_cache_promotions =
                                 self.stats.picture_cache_promotions.saturating_add(1);
                             if let Some(cached) = cache.get(spec.key) {
-                                draw_cached_picture(self.canvas, cached, &ctm, is_int_tx);
+                                draw_cached_picture(self.surface.canvas(), cached, &ctm, is_int_tx);
                                 self.stats.resident_draws =
                                     self.stats.resident_draws.saturating_add(1);
                                 self.stats.draws = self.stats.draws.saturating_add(1);
-                                self.canvas.restore_to_count(saved);
+                                self.surface.canvas().restore_to_count(saved);
                                 return;
                             }
                         }
@@ -695,7 +723,7 @@ impl<'a> Playback<'a> {
             .commands_replayed
             .saturating_add(u32::try_from(pic.commands().len()).unwrap_or(u32::MAX));
         self.replay_commands(pic.commands(), layer_uniforms);
-        self.canvas.restore_to_count(saved);
+        self.surface.canvas().restore_to_count(saved);
     }
 
     fn rasterize_picture_offscreen(
@@ -704,18 +732,20 @@ impl<'a> Playback<'a> {
         spec: &PromotionSpec,
     ) -> Option<Image> {
         let info = self
-            .canvas
+            .surface
+            .canvas()
             .image_info()
             .with_dimensions((spec.size_px[0], spec.size_px[1]))
             .with_alpha_type(AlphaType::Premul);
-        let mut surface = self.canvas.new_surface(&info, None)?;
+        let mut surface = self.surface.canvas().new_surface(&info, None)?;
         {
             let off_canvas = surface.canvas();
             off_canvas.clear(Color::TRANSPARENT);
             off_canvas.translate((-spec.origin_px[0] as f32, -spec.origin_px[1] as f32));
             off_canvas.scale((spec.scale, spec.scale));
             let mut sub = Playback {
-                canvas: off_canvas,
+                surface: &mut surface,
+                layer_depth: 0,
                 tree: self.tree,
                 picture_index: self.picture_index,
                 fonts: self.fonts,

@@ -21,7 +21,24 @@ pub(crate) fn uses_file_transport() -> bool {
         || std::env::var_os("ANDROID_ADB_SERVER_ADDRESS").is_some()
 }
 
+fn validate_package(package: &str) -> Result<()> {
+    let mut parts = package.split('.');
+    let first = parts.next().unwrap_or_default();
+    let rest: Vec<_> = parts.collect();
+    let valid_segment = |seg: &str| {
+        let mut chars = seg.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    ensure!(
+        valid_segment(first) && !rest.is_empty() && rest.iter().all(|seg| valid_segment(seg)),
+        "Invalid Android package name: {package:?}"
+    );
+    Ok(())
+}
+
 pub(crate) fn open(serial: &str, package: &str) -> Result<Stream> {
+    validate_package(package)?;
     let port = std::env::var("ANDROID_ADB_SERVER_PORT")
         .ok()
         .map(|port| port.parse::<u16>())
@@ -55,6 +72,7 @@ pub(crate) fn configure_session(
     token: Option<&str>,
     verbose: bool,
 ) -> Result<()> {
+    validate_package(package)?;
     let mut command = adb(serial);
     command.args(["shell", "-T", "run-as", package, "sh", "-c",
         "'umask 077; rm -rf files/impasto-debug; mkdir -p files/impasto-debug && cat > files/impasto-debug/session'"]);
@@ -106,6 +124,7 @@ impl Files {
 
 impl FileDelivery for Files {
     fn exchange(&mut self, frame: &Frame, reply: Kind) -> Result<Receipt> {
+        validate_package(&self.package)?;
         let name = format!("files/impasto-debug/request-{}", frame.seq);
         let response = format!("files/impasto-debug/reply-{}", frame.seq);
         let mut command = adb(&self.serial);
@@ -114,5 +133,29 @@ impl FileDelivery for Files {
         ));
         let bytes = send_input(command, &dev::file_request(&self.token, frame)?)?;
         dev::file_receipt(&bytes, frame.seq, reply, &mut self.last_log)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_package;
+
+    #[test]
+    fn validate_package_accepts_valid_android_ids_and_rejects_injection() {
+        assert!(validate_package("dev.impasto.app").is_ok());
+        assert!(validate_package("com.example_1.myApp2").is_ok());
+        for bad in [
+            "",
+            "single",
+            "123.app",
+            "com.example;id",
+            "com.example$(id)",
+            "com..example",
+            "com.example.",
+            ".com.example",
+            "com.example/app",
+        ] {
+            assert!(validate_package(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

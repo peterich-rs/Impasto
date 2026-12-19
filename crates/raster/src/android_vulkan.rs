@@ -1175,7 +1175,7 @@ impl Rasterizer {
             }
             vk_ctx.check_size(pixels)?;
             let vk_surface = match &mut surface.backend {
-                crate::surface::SurfaceBackend::Vulkan(s) => s,
+                Some(crate::surface::SurfaceBackend::Vulkan(s)) => s,
                 _ => return Err(Status::SurfaceLost),
             };
 
@@ -1348,7 +1348,7 @@ impl Rasterizer {
                 let mut pic_cache = device.picture_cache.borrow_mut();
                 pic_cache.begin_frame();
                 playback::render_tree_slice(
-                    skia_surface.canvas(),
+                    &mut skia_surface,
                     &frame.tree,
                     Some(&frame.picture_index),
                     &self.fonts,
@@ -1456,7 +1456,7 @@ impl Rasterizer {
                 _ => return Err(Status::NotReady),
             };
             let vk_surface = match &mut surface.backend {
-                crate::surface::SurfaceBackend::Vulkan(s) => s,
+                Some(crate::surface::SurfaceBackend::Vulkan(s)) => s,
                 _ => return Err(Status::SurfaceLost),
             };
             if let Some(layout) = vk_surface.layouts.get_mut(img_idx as usize) {
@@ -1567,6 +1567,15 @@ impl Rasterizer {
         size: PixelSize,
         release: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Option<GpuImage>, Status> {
+        struct ReleaseOnDrop(Option<Box<dyn FnOnce() + Send + Sync>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(release) = self.0.take() {
+                    release();
+                }
+            }
+        }
+        let mut release_guard = ReleaseOnDrop(Some(release));
         let Some(device) = self.device.as_ref() else {
             return Ok(None);
         };
@@ -1772,7 +1781,7 @@ impl Rasterizer {
             core: Arc::clone(core),
             image: vk_image,
             memory,
-            release: Some(release),
+            release: release_guard.0.take(),
         });
         Ok(Some(GpuImage::from_external(
             device.generation,

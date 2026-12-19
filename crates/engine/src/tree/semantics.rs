@@ -161,11 +161,13 @@ impl SemanticsGeometry {
         let node = tree.get(id).filter(|node| !node.hidden_from_semantics())?;
         self.origin.0 += node.x();
         self.origin.1 += node.y();
+        let x = self.origin.0 - self.scroll.0;
+        let y = self.origin.1 - self.scroll.1;
         if let Some(geom) = tree
             .effective_transform(id)
             .filter(|geom| !geom.is_identity())
         {
-            let geom = geom.placed(self.origin.0, self.origin.1, node.w(), node.h());
+            let geom = geom.placed(x, y, node.w(), node.h());
             let matrix = Affine::paint(
                 geom.translate_x,
                 geom.translate_y,
@@ -175,8 +177,6 @@ impl SemanticsGeometry {
             );
             self.transform = Some(self.transform.map_or(matrix, |outer| outer.around(matrix)));
         }
-        let x = self.origin.0 - self.scroll.0;
-        let y = self.origin.1 - self.scroll.1;
         let raw = if let Some(matrix) = self.transform {
             let (mut left, mut top) = matrix.apply(x, y);
             let (mut right, mut bottom) = (left, top);
@@ -220,8 +220,13 @@ impl SemanticsGeometry {
         }
         if node.is_scroll() {
             let scroll = node.scroll_paint();
-            self.scroll.0 += scroll.0;
-            self.scroll.1 += scroll.1;
+            if let Some(outer) = self.transform {
+                let shift = Affine::paint(-scroll.0, -scroll.1, 0.0, 1.0, 1.0);
+                self.transform = Some(outer.around(shift));
+            } else {
+                self.scroll.0 += scroll.0;
+                self.scroll.1 += scroll.1;
+            }
         }
         Some((visible, self))
     }
@@ -918,23 +923,17 @@ impl Tree {
                 let Some(node) = self.lookup(id) else {
                     return Vec::new();
                 };
-                let Ok(rect) = self.rect(node) else {
+                if !self.inside_scope(node)
+                    || self.get(node).is_none_or(|n| {
+                        n.hidden_from_semantics() || n.state().contains(super::NodeState::DISABLED)
+                    })
+                {
                     return Vec::new();
-                };
-                let x = rect.x + rect.w * 0.5;
-                let y = rect.y + rect.h * 0.5;
-                let mut gestures = self.pointer(crate::input::PointerEvent::new(
-                    crate::input::Phase::Down,
-                    x,
-                    y,
-                    0.0,
-                ));
-                gestures.extend(self.pointer(crate::input::PointerEvent::new(
-                    crate::input::Phase::Up,
-                    x,
-                    y,
-                    0.0,
-                )));
+                }
+                let mut gestures = self.move_focus(Some(node));
+                gestures.push(super::Gesture::Press(node));
+                gestures.push(super::Gesture::Release(node));
+                gestures.push(super::Gesture::Click(node));
                 gestures
             }
             crate::semantics::SemanticsAction::Scroll { id, dx, dy } => {
@@ -1124,6 +1123,41 @@ mod tests {
         assert!(patch.ops.iter().any(
             |op| matches!(op, SemanticsOp::Remove(id) if *id == SemanticsId::from_node(text))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn activate_after_scroll_clicks_target_not_scrolled_neighbor() -> Result<(), crate::Error> {
+        let mut tree = Tree::new(crate::text::MonoShaper::new());
+        tree.set_semantics_enabled(true);
+        let root = tree.sized(200.0, 80.0)?;
+        let scroll = tree.scroll_with(crate::motion::ScrollAxis::Vertical)?;
+        let col = tree.column(0.0)?;
+        let button_a = tree.sized(200.0, 40.0)?;
+        let button_b = tree.sized(200.0, 40.0)?;
+        let button_c = tree.sized(200.0, 40.0)?;
+        tree.set_focusable(button_a, true)?;
+        tree.set_focusable(button_b, true)?;
+        tree.set_focusable(button_c, true)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, col)?;
+        tree.add_child(col, button_a)?;
+        tree.add_child(col, button_b)?;
+        tree.add_child(col, button_c)?;
+        tree.layout()?;
+        tree.set_scroll_offset(scroll, 0.0, 40.0)?;
+
+        let gestures = tree.semantics_action(crate::semantics::SemanticsAction::Activate(
+            SemanticsId::from_node(button_a),
+        ));
+        assert!(
+            gestures.contains(&super::super::Gesture::Click(button_a)),
+            "expected Click(button_a), got {gestures:?}"
+        );
+        assert!(
+            !gestures.contains(&super::super::Gesture::Click(button_b)),
+            "must not click neighbor button_b, got {gestures:?}"
+        );
         Ok(())
     }
 }

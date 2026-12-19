@@ -184,6 +184,14 @@ impl ListDriver {
     }
 
     pub fn set_animation(&mut self, tree: &mut Tree, config: ListAnimationConfig) -> bool {
+        if config.enabled
+            && (!config.stiffness.is_finite()
+                || config.stiffness <= 0.0
+                || !config.damping.is_finite()
+                || config.damping <= 0.0)
+        {
+            return false;
+        }
         if self.animation == config {
             return false;
         }

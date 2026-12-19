@@ -14,6 +14,10 @@ use crate::tree::ops::CreateKind;
 use crate::tree::{Alignment, NodeId, TrackSize, Tree};
 
 pub(super) fn row(tree: &mut Tree, gap: f32) -> Result<NodeId, Error> {
+    finite_number(gap)?;
+    if gap < 0.0 {
+        return Err(Error::BadNumber);
+    }
     tree.container(Kind::View, flex_style(FlexDirection::Row, gap))
 }
 
@@ -79,6 +83,10 @@ pub(super) fn grid_tracks(
 /// to the inner width. A row here laid siblings out sideways and left the
 /// single child at its content width.
 pub(super) fn padding(tree: &mut Tree, edges: f32) -> Result<NodeId, Error> {
+    finite_number(edges)?;
+    if edges < 0.0 {
+        return Err(Error::BadNumber);
+    }
     let edge = length(edges);
     tree.container(
         Kind::View,
@@ -138,6 +146,11 @@ pub(super) fn create_list_cell(
 }
 
 pub(super) fn sized(tree: &mut Tree, width: f32, height: f32) -> Result<NodeId, Error> {
+    finite_number(width)?;
+    finite_number(height)?;
+    if width < 0.0 || height < 0.0 {
+        return Err(Error::BadNumber);
+    }
     let id = tree.container(
         Kind::View,
         Style {
@@ -164,6 +177,10 @@ pub(super) fn stack(tree: &mut Tree) -> Result<NodeId, Error> {
 ///
 /// Hit testing uses the rounded outline. A point in the corner does not reach a child.
 pub(super) fn clip(tree: &mut Tree, corner_radius: f32) -> Result<NodeId, Error> {
+    finite_number(corner_radius)?;
+    if corner_radius < 0.0 {
+        return Err(Error::BadNumber);
+    }
     let id = tree.container(Kind::Stack, stack_style())?;
     let mut node = tree.node_mut(id)?;
     node.paint_flags_mut().insert(PaintFlags::CLIP);
@@ -237,6 +254,10 @@ pub(super) fn create_text_node(
     font_size: f32,
     color: [u8; 4],
 ) -> Result<NodeId, Error> {
+    finite_number(font_size)?;
+    if font_size < 0.0 {
+        return Err(Error::BadNumber);
+    }
     let id = allocate_node(
         tree,
         Kind::Text,

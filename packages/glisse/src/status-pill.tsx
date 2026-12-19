@@ -155,7 +155,8 @@ export function GlassBadge(props: GlassBadgeProps) {
     if (!node) return;
     const bindings: MotionBindings = { opacity: visSpring.value };
     if (!reduceMotion()) bindings.scale = scaleMV;
-    return bindMotion(node, bindings);
+    const unbind = bindMotion(node, bindings);
+    cleanup(unbind);
   });
 
   effect(() => {

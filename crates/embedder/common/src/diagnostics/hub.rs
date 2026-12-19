@@ -467,6 +467,8 @@ pub struct TelemetryHub {
     resource_readers: AtomicU64,
     profile: AtomicU8,
     raw_headers: AtomicBool,
+    network_capture: AtomicBool,
+    network_readers: AtomicU64,
     capture_phase: AtomicU8,
     capture_gpu: AtomicBool,
     capture: Mutex<Option<CaptureSlot>>,
@@ -523,6 +525,8 @@ impl TelemetryHub {
             resource_readers: AtomicU64::new(0),
             profile: AtomicU8::new(TelemetryProfile::Counters as u8),
             raw_headers: AtomicBool::new(false),
+            network_capture: AtomicBool::new(false),
+            network_readers: AtomicU64::new(0),
             capture_phase: AtomicU8::new(CAPTURE_IDLE),
             capture_gpu: AtomicBool::new(false),
             capture: Mutex::new(None),
@@ -861,12 +865,24 @@ impl TelemetryHub {
             .cloned()
     }
 
+    pub fn set_network_capture(&self, enabled: bool) {
+        self.network_capture.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_network_capture_active(&self) -> bool {
+        self.network_capture.load(Ordering::Relaxed)
+            || self.network_readers.load(Ordering::Relaxed) != 0
+            || self.raw_headers.load(Ordering::Relaxed)
+            || self.capture_phase.load(Ordering::Acquire) != CAPTURE_IDLE
+    }
+
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn runtime_reader(&self, channel: devtools_protocol::Channel, active: bool) {
         use devtools_protocol::Channel;
         let readers = match channel {
             Channel::Runtime => &self.runtime_readers,
             Channel::Resources => &self.resource_readers,
+            Channel::Network => &self.network_readers,
             _ => return,
         };
         if active {
@@ -1121,6 +1137,10 @@ pub type DiagnosticsHub = TelemetryHub;
 impl impasto::DiagnosticsSink for TelemetryHub {
     fn capture_raw_headers(&self) -> bool {
         self.raw_headers.load(Ordering::Relaxed)
+    }
+
+    fn is_network_capture_active(&self) -> bool {
+        TelemetryHub::is_network_capture_active(self)
     }
 
     fn record(&self, source: &str, event: &str, payload: impasto::abi::PluginValue) {

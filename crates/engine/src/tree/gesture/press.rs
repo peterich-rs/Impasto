@@ -12,6 +12,11 @@ impl Tree {
         route: &mut PointerRoute,
         event: PointerEvent,
     ) -> Vec<Gesture> {
+        let mut prior = if route.is_empty() {
+            Vec::new()
+        } else {
+            self.pointer_cancel(route, event.pointer)
+        };
         route.drag = None;
         route.pressed = None;
         route.long_press = None;
@@ -131,7 +136,12 @@ impl Tree {
             })
         });
         early.extend(pressed.into_iter().map(Gesture::Press));
-        early
+        if prior.is_empty() {
+            early
+        } else {
+            prior.extend(early);
+            prior
+        }
     }
 
     fn check_second_tap(
@@ -574,7 +584,10 @@ impl Tree {
         let unit = self.caret_at(id, x, y).ok()?.unit;
         links
             .iter()
-            .find(|link| unit >= link.start && unit < link.end)
+            .find(|link| {
+                let (start, end) = self.display_utf16_range(id, link.start, link.end);
+                unit >= start && unit < end
+            })
             .map(|link| link.id)
     }
 

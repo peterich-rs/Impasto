@@ -94,33 +94,57 @@ impl HardwareFrame {
         reason = "the Kotlin frame holds a signaled, uncropped hardware buffer lease"
     )]
     pub fn image(self: &Arc<Self>, raster: &Rasterizer) -> Option<GpuImage> {
-        self.vm.attach_current_thread_for_scope(|env| -> jni::errors::Result<_> {
-            let buffer = env.call_method(self.object.as_obj(), jni::jni_str!("buffer"),
-                jni::jni_sig!("()Landroid/hardware/HardwareBuffer;"), &[])?.l()?;
-            if let Some(buffer) = from_java(env, &buffer, self.size) {
-                let hold = Arc::clone(self);
-                // SAFETY: Kotlin awaited the producer fence and the global
-                // Image lease preserves the native frame for the texture's lifetime.
-                match unsafe { raster.import_android_texture(buffer, self.size, move || drop(hold)) } {
-                    Ok(Some(image)) => return Ok(Some(image)),
-                    Err(Status::DeviceLost | Status::OutOfMemory) => return Ok(None),
-                    Err(error) => {
-                        tracing::debug!(target: "impasto::gpu", %error, "Android frame import failed");
+        self.vm
+            .attach_current_thread(|env| -> jni::errors::Result<_> {
+                let buffer = env
+                    .call_method(
+                        self.object.as_obj(),
+                        jni::jni_str!("buffer"),
+                        jni::jni_sig!("()Landroid/hardware/HardwareBuffer;"),
+                        &[],
+                    )?
+                    .l()?;
+                if let Some(buffer) = from_java(env, &buffer, self.size) {
+                    let hold = Arc::clone(self);
+                    // SAFETY: Kotlin awaited the producer fence and the global
+                    // Image lease preserves the native frame for the texture's lifetime.
+                    match unsafe {
+                        raster.import_android_texture(buffer, self.size, move || drop(hold))
+                    } {
+                        Ok(Some(image)) => return Ok(Some(image)),
+                        Err(Status::DeviceLost | Status::OutOfMemory) => return Ok(None),
+                        Err(error) => {
+                            tracing::debug!(target: "impasto::gpu", %error, "Android frame import failed");
+                        }
+                        Ok(None) => {}
                     }
-                    Ok(None) => {}
                 }
-            }
-            if u64::from(self.size.width) * u64::from(self.size.height) > 2_073_600 {
-                tracing::warn!(target:"impasto::gpu", "hardware import failed above CPU readback limit");
-                return Ok(None);
-            }
-            let Some(factory) = raster.texture_factory() else { return Ok(None) };
-            let rgba = env.call_method(self.object.as_obj(), jni::jni_str!("rgba"),
-                jni::jni_sig!("()[B"), &[])?.l()?;
-            let rgba = env.cast_local::<JByteArray>(rgba)?;
-            let rgba = env.convert_byte_array(&rgba)?;
-            Ok(factory.upload_rgba(self.size.width, self.size.height, &rgba).map(|mut image| {image.upload.external_cpu_readback = 1; image}))
-        }).ok().flatten()
+                if u64::from(self.size.width) * u64::from(self.size.height) > 2_073_600 {
+                    tracing::warn!(target:"impasto::gpu", "hardware import failed above CPU readback limit");
+                    return Ok(None);
+                }
+                let Some(factory) = raster.texture_factory() else {
+                    return Ok(None);
+                };
+                let rgba = env
+                    .call_method(
+                        self.object.as_obj(),
+                        jni::jni_str!("rgba"),
+                        jni::jni_sig!("()[B"),
+                        &[],
+                    )?
+                    .l()?;
+                let rgba = env.cast_local::<JByteArray>(rgba)?;
+                let rgba = env.convert_byte_array(&rgba)?;
+                Ok(factory
+                    .upload_rgba(self.size.width, self.size.height, &rgba)
+                    .map(|mut image| {
+                        image.upload.external_cpu_readback = 1;
+                        image
+                    }))
+            })
+            .ok()
+            .flatten()
     }
 }
 
@@ -128,7 +152,7 @@ impl Drop for HardwareFrame {
     fn drop(&mut self) {
         let _ = self
             .vm
-            .attach_current_thread_for_scope(|env| -> jni::errors::Result<()> {
+            .attach_current_thread(|env| -> jni::errors::Result<()> {
                 env.call_method(
                     self.object.as_obj(),
                     jni::jni_str!("release"),

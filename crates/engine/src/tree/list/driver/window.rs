@@ -329,8 +329,9 @@ impl ListDriver {
             let gap = self.layout.main_gap;
             let rows = count.div_ceil(cols);
             let prefix = &self.prefix;
-            if prefix.is_uniform() && gap == 0.0 {
-                self.row_prefix.reset_estimate(rows, estimate);
+            if prefix.is_uniform() {
+                self.row_prefix
+                    .reset_estimate_with_gap(rows, estimate + gap, gap);
             } else {
                 self.row_prefix
                     .rebuild_from((0..rows).map(|row| row_extent_at(prefix, cols, gap, row)));

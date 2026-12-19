@@ -72,7 +72,7 @@ pub(in crate::tree) struct TextPayload {
     pub(in crate::tree) paragraph: bool,
     pub(in crate::tree) input_value_set: bool,
     placeholder: Arc<str>,
-    secure: bool,
+    pub(in crate::tree) secure: bool,
     masked: Arc<str>,
     pub(in crate::tree) font_size: f32,
     pub(in crate::tree) color: [u8; 4],
@@ -116,7 +116,7 @@ impl TextPayload {
 
     pub(in crate::tree) fn update_mask(&mut self) {
         if self.secure {
-            let len = self.utf8.encode_utf16().count();
+            let len = crate::text::grapheme_count(&self.utf8) as usize;
             self.masked = Arc::from("•".repeat(len));
         }
     }

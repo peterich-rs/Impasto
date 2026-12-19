@@ -7,7 +7,7 @@ use std::thread;
 
 use rusqlite::Connection;
 
-use crate::SqlError;
+use crate::{PathLease, SqlError};
 
 type Work = Box<dyn FnOnce(&mut Connection) + Send>;
 struct ConnectionWorker {
@@ -25,18 +25,16 @@ struct State {
 pub(crate) struct Worker {
     state: Mutex<State>,
     cursor: AtomicUsize,
+    // Dropped only after `Drop::drop` finishes joining all worker threads.
+    _lease: Option<PathLease>,
 }
 
-fn start(
-    connection: Connection,
-    path_lease: Option<Arc<()>>,
-) -> Result<ConnectionWorker, SqlError> {
+fn start(connection: Connection) -> Result<ConnectionWorker, SqlError> {
     let (sender, receiver) = mpsc::channel::<Work>();
     let thread = thread::Builder::new()
         .name("impasto-sqlite".into())
         .spawn(move || {
             impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Utility);
-            let _path_lease = path_lease;
             let mut connection = connection;
             while let Ok(work) = receiver.recv() {
                 work(&mut connection);
@@ -54,13 +52,10 @@ impl Worker {
     pub(crate) fn new(
         writer: Connection,
         readers: Vec<Connection>,
-        path_lease: Option<Arc<()>>,
+        lease: Option<PathLease>,
     ) -> Result<Arc<Self>, SqlError> {
-        let readers = readers
-            .into_iter()
-            .map(|connection| start(connection, path_lease.clone()))
-            .collect::<Result<_, _>>()?;
-        let writer = start(writer, path_lease)?;
+        let readers = readers.into_iter().map(start).collect::<Result<_, _>>()?;
+        let writer = start(writer)?;
         Ok(Arc::new(Self {
             state: Mutex::new(State {
                 writer: Some(writer),
@@ -69,6 +64,7 @@ impl Worker {
                 next: 0,
             }),
             cursor: AtomicUsize::new(0),
+            _lease: lease,
         }))
     }
     pub(crate) fn read<R: Send + 'static>(
@@ -168,6 +164,7 @@ impl Worker {
             state.lease = None;
         }
     }
+    #[cfg(test)]
     pub(crate) fn close(&self) -> Result<(), SqlError> {
         let mut state = self.state.lock().map_err(|_| SqlError::closed())?;
         let writer = state.writer.take();
@@ -180,6 +177,22 @@ impl Worker {
             worker.thread.join().map_err(|_| SqlError::closed())?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let writer = state.writer.take();
+        let readers = std::mem::take(&mut state.readers);
+        state.lease = None;
+        for worker in writer.into_iter().chain(readers) {
+            drop(worker.sender);
+            let _ = worker.thread.join();
+        }
     }
 }
 

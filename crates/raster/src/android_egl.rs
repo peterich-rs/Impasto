@@ -824,7 +824,7 @@ impl Rasterizer {
                 return Err(Status::DeviceLost);
             }
             let egl_surface = match &surface.backend {
-                crate::surface::SurfaceBackend::Gles(s) => s,
+                Some(crate::surface::SurfaceBackend::Gles(s)) => s,
                 _ => return Err(Status::SurfaceLost),
             };
             if let Err(err) = egl.make_current(egl_surface.surface) {
@@ -857,7 +857,7 @@ impl Rasterizer {
                 let mut pic_cache = device.picture_cache.borrow_mut();
                 pic_cache.begin_frame();
                 playback::render_tree_slice(
-                    skia_surface.canvas(),
+                    &mut skia_surface,
                     &frame.tree,
                     Some(&frame.picture_index),
                     &self.fonts,

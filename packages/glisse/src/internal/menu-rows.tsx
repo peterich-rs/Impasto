@@ -86,17 +86,19 @@ export function MenuCard(props: MenuCardProps) {
     }
     if (props.opacityMotion) bindings.opacity = props.opacityMotion;
     if (Object.keys(bindings).length === 0) return;
-    return bindMotion(node, bindings);
+    const unbind = bindMotion(node, bindings);
+    cleanup(unbind);
   });
 
   effect(() => {
     const node = plateNode();
     if (!node) return;
-    return bindMotion(node, {
+    const unbind = bindMotion(node, {
       translateY: topSpring.value,
       scaleY: heightScale,
       opacity: opacitySpring.value,
     });
+    cleanup(unbind);
   });
 
   let dragging = false;

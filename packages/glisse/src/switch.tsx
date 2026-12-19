@@ -68,19 +68,23 @@ export function Switch(props: SwitchProps) {
     const node = thumbNode();
     if (!node) return;
     if (reduceMotion()) {
-      return bindMotion(node, { translateX: xSpring.value });
+      const unbind = bindMotion(node, { translateX: xSpring.value });
+      cleanup(unbind);
+      return;
     }
-    return bindMotion(node, {
+    const unbind = bindMotion(node, {
       translateX: xSpring.value,
       scaleX,
       scaleY,
     });
+    cleanup(unbind);
   });
 
   effect(() => {
     const node = faceNode();
     if (!node || reduceMotion()) return;
-    return bindMotion(node, { opacity: faceOpacity });
+    const unbind = bindMotion(node, { opacity: faceOpacity });
+    cleanup(unbind);
   });
 
   effect(() => {

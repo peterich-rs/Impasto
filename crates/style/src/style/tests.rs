@@ -796,15 +796,54 @@ fn transitions_take_a_spring_and_curves_that_overshoot() {
 
 #[test]
 fn corner_radii_override_the_shorthand_in_any_order() {
+    use StyleValue::{Null, Number};
+    in_any_order(
+        &[
+            ("borderTopLeftRadius", Number(4.0)),
+            ("borderRadius", Number(10.0)),
+        ],
+        |s| {
+            let r = s.view.radii();
+            assert_eq!(r.to_array(), [px(4.0), px(10.0), px(10.0), px(10.0)]);
+            assert_eq!(r.shared(), None);
+        },
+    );
+    in_any_order(
+        &[
+            ("borderTopLeftRadius", Null),
+            ("borderRadius", Number(10.0)),
+        ],
+        |s| assert_eq!(s.view.radii().shared(), Some(px(10.0))),
+    );
+}
+
+#[test]
+fn later_shorthand_overrides_earlier_longhands_in_cascade_order() {
     let mut s = Style::default();
-    s.set("borderTopLeftRadius", StyleValue::Number(4.0))
+    s.set("borderTopLeftRadius", StyleValue::Number(8.0))
         .unwrap();
-    s.set("borderRadius", StyleValue::Number(10.0)).unwrap();
-    let r = s.view.radii();
-    assert_eq!(r.to_array(), [px(4.0), px(10.0), px(10.0), px(10.0)]);
-    assert_eq!(r.shared(), None);
-    s.set("borderTopLeftRadius", StyleValue::Null).unwrap();
-    assert_eq!(s.view.radii().shared(), Some(px(10.0)));
+    s.set("borderTopStartRadius", StyleValue::Number(6.0))
+        .unwrap();
+    s.set("borderRadius", StyleValue::Number(0.0)).unwrap();
+    assert_eq!(s.view.radii().to_array(), [px(0.0); 4]);
+    assert_eq!(s.logical.radius, [None; 4]);
+
+    s.set("borderStartWidth", StyleValue::Number(4.0)).unwrap();
+    s.set("borderWidth", StyleValue::Number(1.0)).unwrap();
+    assert_eq!(s.logical.border_width, [None; 2]);
+    assert_eq!(s.view.borders.widths.to_array(), [px(1.0); 4]);
+
+    s.set("borderStartColor", StyleValue::Str("red")).unwrap();
+    s.set("borderColor", StyleValue::Str("blue")).unwrap();
+    assert_eq!(s.logical.border_color, [None; 2]);
+
+    s.set("marginStart", StyleValue::Number(12.0)).unwrap();
+    s.set("margin", StyleValue::Number(2.0)).unwrap();
+    assert_eq!(s.logical.margin, [None; 2]);
+
+    s.set("paddingStart", StyleValue::Number(16.0)).unwrap();
+    s.set("padding", StyleValue::Number(4.0)).unwrap();
+    assert_eq!(s.logical.padding, [None; 2]);
 }
 
 #[test]

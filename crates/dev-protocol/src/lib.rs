@@ -5,6 +5,8 @@ use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum frame payload for pre-authentication handshake messages.
+pub const MAX_HANDSHAKE_PAYLOAD: usize = 4096;
 /// Maximum frame payload, including message-specific headers.
 pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 /// Version advertised by the handshake and every frame header.
@@ -60,6 +62,10 @@ pub struct Frame {
 
 impl Frame {
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
+        Self::read_with_limit(reader, MAX_PAYLOAD)
+    }
+
+    pub fn read_with_limit(reader: &mut impl Read, max_payload: usize) -> io::Result<Self> {
         let mut header = [0; HEADER_LEN];
         reader.read_exact(&mut header)?;
         if &header[..4] != b"IDEV" || u16::from_be_bytes([header[4], header[5]]) != VERSION {
@@ -68,7 +74,7 @@ impl Frame {
         let kind = Kind::try_from(header[6])?;
         let seq = u64::from_be_bytes(header[7..15].try_into().map_err(io::Error::other)?);
         let len = u32::from_be_bytes(header[15..].try_into().map_err(io::Error::other)?) as usize;
-        if len > MAX_PAYLOAD {
+        if len > max_payload {
             return Err(invalid("development message exceeds the payload limit"));
         }
         let mut payload = vec![0; len];
@@ -301,5 +307,20 @@ mod tests {
         bytes[HEADER_LEN - 4..HEADER_LEN]
             .copy_from_slice(&u32::try_from(MAX_PAYLOAD + 1).unwrap().to_be_bytes());
         assert!(Frame::read(&mut bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn handshake_read_with_limit_rejects_oversized_payload() {
+        let payload = vec![b'a'; super::MAX_HANDSHAKE_PAYLOAD + 1];
+        let frame = Frame {
+            kind: Kind::Hello,
+            seq: 0,
+            payload,
+        };
+        let mut bytes = Vec::new();
+        frame.write(&mut bytes).unwrap();
+        assert!(
+            Frame::read_with_limit(&mut bytes.as_slice(), super::MAX_HANDSHAKE_PAYLOAD).is_err()
+        );
     }
 }

@@ -1663,3 +1663,173 @@ fn store_produce_unshift_unwraps_draft_elements_and_tears_down_cleanly() {
     );
     runtime.run_gc().expect("gc after produce unshift");
 }
+
+#[test]
+fn store_reconcile_keyed_prepend_preserves_distinct_items_and_proxy_identity() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            const [s, setS] = N.store([{ id: 1, v: "A" }]);
+            const firstProxy = s[0];
+            N.flush(() => {
+                setS(N.reconcile([{ id: 2, v: "B" }, { id: 1, v: "A" }], { key: "id" }));
+            });
+            globalThis.check = {
+                len: s.length,
+                id0: s[0].id,
+                v0: s[0].v,
+                id1: s[1].id,
+                v1: s[1].v,
+                distinct: s[0] !== s[1],
+                keptProxy: s[1] === firstProxy,
+            };
+            "#,
+            "store-reconcile-prepend.js",
+        )
+        .expect("keyed prepend reconcile");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(check)"),
+        r#"{"len":2,"id0":2,"v0":"B","id1":1,"v1":"A","distinct":true,"keptProxy":true}"#
+    );
+}
+
+#[test]
+fn store_reconcile_breaks_cycles_without_stack_overflow() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            const [s, setS] = N.store({ name: "root", child: { name: "nested" } });
+            const nextObj = { name: "next" };
+            nextObj.child = nextObj;
+            N.flush(() => {
+                setS(N.reconcile(nextObj));
+            });
+            const [arr, setArr] = N.store([[]]);
+            const cyclicArr = [];
+            cyclicArr.push(cyclicArr);
+            N.flush(() => {
+                setArr(N.reconcile(cyclicArr, { key: null }));
+            });
+            globalThis.cycleResult = `${s.name}:${s.child.name}:${arr.length}`;
+            "#,
+            "store-reconcile-cycle.js",
+        )
+        .expect("cyclic reconcile must terminate cleanly");
+    assert_eq!(eval::<String>(&runtime, "cycleResult"), "next:next:1");
+}
+
+#[test]
+fn store_blocks_proto_pollution() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            const [s, setS] = N.store({ ok: true });
+            const payload = JSON.parse('{"__proto__":{"isAdmin":true},"ok":false}');
+            const origProto = Object.getPrototypeOf(N.unwrap(s));
+            N.flush(() => {
+                setS(payload);
+            });
+            globalThis.protoCheck = {
+                sameProto: Object.getPrototypeOf(N.unwrap(s)) === origProto,
+                isAdminOnStore: s.isAdmin === true,
+                isAdminOnObjectProto: ({}).isAdmin === true,
+                ok: s.ok,
+            };
+            "#,
+            "store-proto-pollution.js",
+        )
+        .expect("proto pollution guard");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(protoCheck)"),
+        r#"{"sameProto":true,"isAdminOnStore":false,"isAdminOnObjectProto":false,"ok":false}"#
+    );
+}
+
+#[test]
+fn store_handles_revoked_user_proxy_without_poisoning_context() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            const { proxy, revoke } = Proxy.revocable({ a: 1 }, {});
+            revoke();
+            const unwrapped = N.unwrap(proxy);
+            const [s, setS] = N.store({ item: null });
+            N.flush(() => {
+                setS("item", proxy);
+            });
+            globalThis.revokedCheck = unwrapped === proxy && s.item === proxy;
+            "#,
+            "store-revoked-proxy.js",
+        )
+        .expect("revoked user proxy must not leak pending exception");
+    assert!(eval::<bool>(&runtime, "revokedCheck"));
+}
+
+#[test]
+fn store_draft_traps_enforce_revocation_notify_define_property_and_respect_freeze() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            const frozen = Object.freeze({ x: 42 });
+            const rootObj = { a: 1 };
+            Object.defineProperty(rootObj, "frozen", {
+                value: frozen,
+                writable: false,
+                configurable: false,
+                enumerable: true,
+            });
+            const [s, setS] = N.store(rootObj);
+            let leakedDraft = null;
+            let reads = 0;
+            let keysReads = 0;
+            let d1 = null;
+            let d2 = null;
+            const dispose = N.root((d) => {
+                N.effect(() => { void s.defProp; reads++; });
+                N.effect(() => { void Object.keys(s); keysReads++; });
+                return d;
+            });
+
+            let frozenIsSame = false;
+            N.flush(() => {
+                setS(N.produce((draft) => {
+                    leakedDraft = draft;
+                    frozenIsSame = draft.frozen === frozen;
+                    Object.defineProperty(draft, "defProp", {
+                        value: 7,
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
+                    });
+                }));
+            });
+
+            const throwsTypeError = (fn) => {
+                try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+            };
+            globalThis.draftCheck = {
+                defProp: s.defProp,
+                reads,
+                keysReads,
+                frozenIsSame,
+                revokedHas: throwsTypeError(() => "a" in leakedDraft),
+                revokedOwnKeys: throwsTypeError(() => Object.keys(leakedDraft)),
+                revokedDesc: throwsTypeError(() => Object.getOwnPropertyDescriptor(leakedDraft, "a")),
+                revokedDefine: throwsTypeError(() => Object.defineProperty(leakedDraft, "b", { value: 2 })),
+            };
+            dispose();
+            "#,
+            "store-draft-invariants.js",
+        )
+        .expect("draft traps & frozen invariants");
+    assert_eq!(
+        eval::<String>(&runtime, "JSON.stringify(draftCheck)"),
+        r#"{"defProp":7,"reads":2,"keysReads":2,"frozenIsSame":true,"revokedHas":true,"revokedOwnKeys":true,"revokedDesc":true,"revokedDefine":true}"#
+    );
+    runtime.run_gc().expect("gc after draft tests");
+}

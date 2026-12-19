@@ -4,6 +4,14 @@ use super::*;
 
 // --- Native reconcile -------------------------------------------------------
 
+const MAX_RECONCILE_DEPTH: usize = 64;
+
+#[derive(Default)]
+pub(super) struct ReconcileCtx {
+    seen: FxHashSet<(usize, usize)>,
+    depth: usize,
+}
+
 #[expect(
     unsafe_code,
     reason = "dispatches structural reconcile on object or array StoreNode"
@@ -13,11 +21,31 @@ pub(super) fn reconcile_node(
     node: &Rc<RefCell<StoreNode>>,
     next_val: JsValue,
     opts: &ReconcileOpts,
+    state: &mut ReconcileCtx,
 ) -> Result<(), JsValue> {
+    if state.depth >= MAX_RECONCILE_DEPTH {
+        return Ok(());
+    }
     let next_raw = unwrap_raw_owned(cx, next_val);
-    let is_array = node.borrow().is_array;
+    // SAFETY: reads pointer addresses from live object values on `cx`.
+    let (is_array, pair) = unsafe {
+        let borrowed = node.borrow();
+        let node_ptr = qjs::JS_VALUE_GET_PTR(borrowed.raw).addr();
+        let next_ptr = if qjs::JS_IsObject(next_raw) {
+            qjs::JS_VALUE_GET_PTR(next_raw).addr()
+        } else {
+            0
+        };
+        (borrowed.is_array, (node_ptr, next_ptr))
+    };
+    if pair.1 != 0 && !state.seen.insert(pair) {
+        // SAFETY: frees owned `next_raw` on cycle exit.
+        unsafe { qjs::JS_FreeValue(cx, next_raw) };
+        return Ok(());
+    }
+    state.depth += 1;
     // SAFETY: checks JS type of owned `next_raw` and frees it before returning.
-    unsafe {
+    let res = unsafe {
         let res = if is_array {
             if !qjs::JS_IsArray(next_raw) {
                 Err(qjs::JS_ThrowTypeError(
@@ -25,12 +53,12 @@ pub(super) fn reconcile_node(
                     c"reconcile expected an array".as_ptr(),
                 ))
             } else if let Some(key_atom) = opts.key {
-                reconcile_array_keyed(cx, node, next_raw, key_atom, opts)
+                reconcile_array_keyed(cx, node, next_raw, key_atom, opts, state)
             } else {
-                reconcile_array_positional(cx, node, next_raw, opts)
+                reconcile_array_positional(cx, node, next_raw, opts, state)
             }
         } else if qjs::JS_IsObject(next_raw) && !qjs::JS_IsArray(next_raw) {
-            reconcile_object(cx, node, next_raw, opts)
+            reconcile_object(cx, node, next_raw, opts, state)
         } else {
             Err(qjs::JS_ThrowTypeError(
                 cx,
@@ -39,7 +67,12 @@ pub(super) fn reconcile_node(
         };
         qjs::JS_FreeValue(cx, next_raw);
         res
+    };
+    state.depth -= 1;
+    if pair.1 != 0 {
+        state.seen.remove(&pair);
     }
+    res
 }
 
 #[expect(
@@ -52,6 +85,7 @@ pub(super) fn reconcile_prop(
     atom: qjs::JSAtom,
     next_val: JsValue,
     opts: &ReconcileOpts,
+    state: &mut ReconcileCtx,
 ) -> Result<(), JsValue> {
     let next_raw = unwrap_raw_owned(cx, next_val);
     // SAFETY: compares and recursively diffs live QuickJS values on `cx`.
@@ -89,7 +123,7 @@ pub(super) fn reconcile_prop(
                     return Err(child_proxy);
                 }
                 if let Some(child_node) = node_of_proxy(cx, child_proxy) {
-                    let res = reconcile_node(cx, &child_node, next_raw, opts);
+                    let res = reconcile_node(cx, &child_node, next_raw, opts, state);
                     qjs::JS_FreeValue(cx, child_proxy);
                     qjs::JS_FreeValue(cx, next_raw);
                     return res;
@@ -111,6 +145,7 @@ pub(super) fn reconcile_object(
     node: &Rc<RefCell<StoreNode>>,
     next_raw: JsValue,
     opts: &ReconcileOpts,
+    state: &mut ReconcileCtx,
 ) -> Result<(), JsValue> {
     let flags =
         (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int;
@@ -129,7 +164,7 @@ pub(super) fn reconcile_object(
                 qjs::JS_FreePropertyEnum(cx, next_tab, next_len);
                 return Err(val);
             }
-            let res = reconcile_prop(cx, node, atom, val, opts);
+            let res = reconcile_prop(cx, node, atom, val, opts, state);
             qjs::JS_FreeValue(cx, val);
             if let Err(exc) = res {
                 qjs::JS_FreePropertyEnum(cx, next_tab, next_len);
@@ -215,6 +250,7 @@ pub(super) fn reconcile_array_keyed(
     next_arr: JsValue,
     key_atom: qjs::JSAtom,
     opts: &ReconcileOpts,
+    state: &mut ReconcileCtx,
 ) -> Result<(), JsValue> {
     struct OldItem {
         old_idx: u32,
@@ -238,6 +274,7 @@ pub(super) fn reconcile_array_keyed(
         let mut old_by_key: FxHashMap<SelectorKey, VecDeque<OldItem>> = FxHashMap::default();
         let mut owned_atoms: Vec<qjs::JSAtom> = Vec::new();
         let mut old_raw_at: Vec<JsValue> = Vec::with_capacity(old_len as usize);
+        let mut old_is_keyed: Vec<bool> = Vec::with_capacity(old_len as usize);
         let mut result: Result<(), JsValue> = Ok(());
 
         for i in 0..old_len {
@@ -249,6 +286,7 @@ pub(super) fn reconcile_array_keyed(
             old_raw_at.push(qjs::JS_DupValue(cx, item));
             match extract_item_key(cx, item, key_atom) {
                 Ok(Some((skey, opt_atom))) => {
+                    old_is_keyed.push(true);
                     if let Some(a) = opt_atom {
                         owned_atoms.push(a);
                     }
@@ -265,8 +303,12 @@ pub(super) fn reconcile_array_keyed(
                         cached_proxy,
                     });
                 }
-                Ok(None) => qjs::JS_FreeValue(cx, item),
+                Ok(None) => {
+                    old_is_keyed.push(false);
+                    qjs::JS_FreeValue(cx, item);
+                }
                 Err(exc) => {
+                    old_is_keyed.push(false);
                     qjs::JS_FreeValue(cx, item);
                     result = Err(exc);
                     break;
@@ -340,7 +382,7 @@ pub(super) fn reconcile_array_keyed(
                         if qjs::JS_IsException(child_proxy) {
                             result = Err(child_proxy);
                         } else if let Some(child_node) = node_of_proxy(cx, child_proxy) {
-                            result = reconcile_node(cx, &child_node, next_item, opts);
+                            result = reconcile_node(cx, &child_node, next_item, opts, state);
                             qjs::JS_FreeValue(cx, child_proxy);
                         } else {
                             qjs::JS_FreeValue(cx, child_proxy);
@@ -358,7 +400,14 @@ pub(super) fn reconcile_array_keyed(
                     if !prev_same {
                         structure_changed = true;
                     }
-                    result = reconcile_prop(cx, node, idx_atom, next_item, opts);
+                    let slot_was_keyed = old_is_keyed.get(i as usize).copied().unwrap_or(false);
+                    result = if slot_was_keyed {
+                        // Never mutate an old keyed item in place when a new/unmatched item
+                        // lands on its former slot (for example during prepend or insert).
+                        set_prop_value(cx, node, idx_atom, next_item)
+                    } else {
+                        reconcile_prop(cx, node, idx_atom, next_item, opts, state)
+                    };
                     qjs::JS_FreeValue(cx, next_item);
                     qjs::JS_FreeAtom(cx, idx_atom);
                     if result.is_err() {
@@ -407,6 +456,7 @@ pub(super) fn reconcile_array_positional(
     node: &Rc<RefCell<StoreNode>>,
     next_arr: JsValue,
     opts: &ReconcileOpts,
+    state: &mut ReconcileCtx,
 ) -> Result<(), JsValue> {
     // SAFETY: operates on live QuickJS arrays belonging to `cx`.
     unsafe {
@@ -427,7 +477,7 @@ pub(super) fn reconcile_array_positional(
                 return Err(next_item);
             }
             let idx_atom = qjs::JS_NewAtomUInt32(cx, i);
-            let res = reconcile_prop(cx, node, idx_atom, next_item, opts);
+            let res = reconcile_prop(cx, node, idx_atom, next_item, opts, state);
             qjs::JS_FreeAtom(cx, idx_atom);
             qjs::JS_FreeValue(cx, next_item);
             if let Err(exc) = res {

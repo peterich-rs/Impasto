@@ -7,7 +7,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -502,42 +502,72 @@ pub(crate) struct Running {
 
 pub(crate) struct Child {
     pid: u32,
-    alive: Arc<Mutex<bool>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Child {
-    pub(crate) fn wait(
-        mut child: std::process::Child,
-        events: mpsc::Sender<Event>,
-    ) -> Result<Self> {
+    pub(crate) fn wait(child: std::process::Child, events: mpsc::Sender<Event>) -> Result<Self> {
         let pid = child.id();
-        let alive = Arc::new(Mutex::new(true));
-        let running = Arc::clone(&alive);
+        let shared = Arc::new(Mutex::new(Some(child)));
+        let running = Arc::clone(&shared);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
         thread::Builder::new()
             .name("impasto-app-wait".into())
-            .spawn(move || match child.wait() {
-                Ok(status) => {
-                    *lock(&running) = false;
-                    let _ = events.send(Event::ChildExited(pid, status));
-                }
-                Err(error) => {
-                    *lock(&running) = false;
-                    let _ =
-                        events.send(Event::Warning(format!("Wait for the app to exit: {error}")));
+            .spawn(move || {
+                loop {
+                    {
+                        let mut slot = lock(&running);
+                        let Some(child) = slot.as_mut() else {
+                            return;
+                        };
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                *slot = None;
+                                let _ = events.send(Event::ChildExited(pid, status));
+                                return;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                *slot = None;
+                                let _ = events.send(Event::Warning(format!(
+                                    "Wait for the app to exit: {error}"
+                                )));
+                                return;
+                            }
+                        }
+                        if stop_flag.load(Ordering::Acquire) {
+                            if let Some(mut child) = slot.take() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            return;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(25));
                 }
             })?;
-        Ok(Self { pid, alive })
+        Ok(Self {
+            pid,
+            child: shared,
+            stop,
+        })
+    }
+
+    pub(crate) fn terminate(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let mut slot = lock(&self.child);
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if *lock(&self.alive) {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &self.pid.to_string()])
-                .status();
-        }
+        self.terminate();
     }
 }
 
@@ -642,6 +672,9 @@ pub(crate) fn run(
         let result = if tier.is_some_and(|tier| tier >= Tier::NativeRust) {
             let launch = (|| {
                 let updated = App::current_flavor(app.flavor.as_deref())?;
+                if let Some(mut previous) = live.child.take() {
+                    previous.terminate();
+                }
                 let next = crate::project::toolchain::with_build_diagnostics(|| {
                     target.launch(&updated, options, &events, false)
                 })?;

@@ -844,7 +844,7 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
     if let Some(compositor) = &compositor {
         compositor.attach(link.poster());
     }
-    crate::native::attach_window(link.poster());
+    native.attach_window(link.poster());
     native.window_ready(Retained::as_ptr(&view).cast_mut().cast());
 
     let accessibility = view.accessibility();

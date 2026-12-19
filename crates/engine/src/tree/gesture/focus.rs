@@ -364,7 +364,7 @@ impl Tree {
         current: NodeId,
         direction: FocusDirection,
     ) -> Option<NodeId> {
-        let origin = self.rect(current).ok()?;
+        let origin = self.scene_rect(current).ok()?;
         let band_h = (origin.h * 0.5).max(1.0);
         let origin_mid_y = origin.y + origin.h * 0.5;
         let band_of = |rect: crate::tree::Rect| -> i32 {
@@ -384,7 +384,7 @@ impl Tree {
             .iter()
             .copied()
             .filter(|id| *id != current)
-            .filter_map(|id| Some((id, self.rect(id).ok()?)))
+            .filter_map(|id| Some((id, self.scene_rect(id).ok()?)))
             .collect();
         match direction {
             FocusDirection::Left | FocusDirection::Right => {

@@ -1040,6 +1040,139 @@ fn t13_compositor_program_executes_multistage_sequence_and_loop_autonomously_on_
 }
 
 #[test]
+fn compositor_program_runner_persists_first_frame_spring_sequence_and_diff_clamp() {
+    use engine::motion::{AnimProp, DerivedOp, Easing, RestThreshold, StartPolicy, TimelineSpec};
+    use engine::text::MonoShaper;
+    use engine::tree::Tree;
+
+    let mut tree = Tree::new(MonoShaper::default());
+    assert!(tree.set_viewport(0.0, 0.0, 200.0, 200.0).is_ok());
+    let root = tree.stack().expect("root");
+    assert!(tree.set_size(root, 200.0, 200.0).is_ok());
+    let box_node = tree.decorated([20, 180, 90, 255], 0.0).expect("box");
+    assert!(tree.set_size(box_node, 40.0, 40.0).is_ok());
+    assert!(tree.add_child(root, box_node).is_ok());
+    assert!(tree.layout().is_ok());
+
+    let x = tree.create_motion_value(0.0);
+    let clamped = tree
+        .create_derived_value(DerivedOp::DiffClamp {
+            input: x,
+            min: 0.0,
+            max: 100.0,
+            state: 0.0,
+            last_input: Some(0.0),
+        })
+        .expect("diff clamp");
+    assert!(
+        tree.bind_motion(clamped, box_node, AnimProp::TranslateX)
+            .is_ok()
+    );
+
+    // StartPolicy::FirstDisplayFrame with a > 48ms initial stall followed by Spring -> Sequence!
+    let spec = TimelineSpec::Sequence(vec![
+        TimelineSpec::Spring {
+            target: x,
+            from: Some(0.0),
+            to: 100.0,
+            stiffness: 600.0,
+            damping: 50.0,
+            mass: 1.0,
+            velocity: Some(0.0),
+            threshold: RestThreshold::for_prop(AnimProp::TranslateX),
+        },
+        TimelineSpec::Timing {
+            target: x,
+            from: Some(100.0),
+            to: 0.0,
+            duration_ms: 100.0,
+            easing: Easing::Linear,
+        },
+    ]);
+    tree.set_motion_clock(0.0);
+    tree.play_timeline(
+        spec,
+        StartPolicy::FirstDisplayFrame,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    assert!(tree.record_layers().is_ok());
+    tree.clear_paint();
+    let scene = Arc::new(tree.layer_tree());
+    assert_eq!(scene.programs.len(), 1);
+
+    let size = PixelSize::new(200, 200);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&scene), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    // Frame 1 arrives 120ms late: FirstDisplayFrame shifts start to 104ms (16ms progress).
+    let snap1 = raster
+        .sample_compositor_tracks(scene.epoch, 120.0)
+        .expect("frame 1");
+    let v1 = snap1.program_samples[0].binding_values[0];
+    assert!(
+        v1 > 0.0,
+        "expected progress after first frame stall, got {v1}"
+    );
+
+    // Frame 2 arrives at 200ms: MUST advance well past 16ms (not freeze at 16ms!).
+    let snap2 = raster
+        .sample_compositor_tracks(scene.epoch, 200.0)
+        .expect("frame 2");
+    let v2 = snap2.program_samples[0].binding_values[0];
+    assert!(v2 > v1 + 10.0, "FirstDisplayFrame froze: v1={v1}, v2={v2}");
+
+    // Advance until spring completes and sequence stage 2 runs partway back toward 0.
+    let mut last_snap = snap2;
+    let mut saw_return = false;
+    let mut prev = v2;
+    for step in 1..=80 {
+        let t = 200.0 + (step as f64) * 16.0;
+        let Some(snap) = raster.sample_compositor_tracks(scene.epoch, t) else {
+            break;
+        };
+        let v = snap.program_samples[0].binding_values[0];
+        if v < prev - 5.0 {
+            saw_return = true;
+            last_snap = snap;
+            break;
+        }
+        prev = v;
+        last_snap = snap;
+    }
+    assert!(
+        saw_return,
+        "Spring -> Sequence stage 2 must advance off-thread"
+    );
+
+    // Handoff preserves timeline state and DiffClamp history without rewinding.
+    let handoff_val = last_snap.program_samples[0].binding_values[0];
+    tree.commit_compositor_state(&last_snap);
+    assert!((tree.motion_value_get(clamped).unwrap() - handoff_val).abs() < 1e-2);
+    // Re-running a fresh runner from the committed tree state must NOT rewind back to frame 1!
+    assert!(tree.record_layers().is_ok());
+    tree.clear_paint();
+    let resumed_scene = tree.layer_tree();
+    assert_eq!(resumed_scene.programs.len(), 1);
+    let next_snap = resumed_scene.programs[0]
+        .sample(last_snap.target_ms + 16.0)
+        .expect("continued sample");
+    assert!(
+        next_snap.binding_values[0] <= handoff_val + 1.0,
+        "handoff rewound timeline: handoff={handoff_val}, next={}",
+        next_snap.binding_values[0]
+    );
+}
+
+#[test]
 fn reinstall_identical_uploaded_texture_preserves_partial_redraw() {
     let mut builder = SceneBuilder::new(1);
     let changed = builder.picture(

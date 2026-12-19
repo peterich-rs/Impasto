@@ -227,13 +227,15 @@ impl TextEditor {
         if self.value.text == next {
             return false;
         }
-        let limit = utf16_len(&next);
+        let bounds = grapheme_bounds(&next);
+        let limit = bounds.last().copied().unwrap_or(0);
         self.value.text = next;
-        self.value.selection.base = self.value.selection.base.min(limit);
-        self.value.selection.extent = self.value.selection.extent.min(limit);
+        self.value.selection.base = snap_bound_up(&bounds, self.value.selection.base.min(limit));
+        self.value.selection.extent =
+            snap_bound_up(&bounds, self.value.selection.extent.min(limit));
         if let Some(range) = self.value.composing.as_mut() {
-            let start = range.start.min(limit);
-            let end = range.end.min(limit);
+            let start = snap_bound(&bounds, range.start.min(limit));
+            let end = snap_bound_up(&bounds, range.end.min(limit)).max(start);
             *range = start..end;
         }
         self.revision = self.revision.saturating_add(1);
@@ -402,12 +404,18 @@ impl TextEditor {
                 self.column_x = None;
             }
             Edit::SetValue(mut value) => {
-                let limit = utf16_len(&value.text);
-                value.selection.base = value.selection.base.min(limit);
-                value.selection.extent = value.selection.extent.min(limit);
+                let bounds = grapheme_bounds(&value.text);
+                let limit = bounds.last().copied().unwrap_or(0);
+                value.selection.base = snap_bound(&bounds, value.selection.base.min(limit));
+                value.selection.extent = snap_bound(&bounds, value.selection.extent.min(limit));
                 value.composing = value
                     .composing
-                    .filter(|range| range.start <= range.end && range.end <= limit);
+                    .filter(|range| range.start <= range.end && range.end <= limit)
+                    .map(|range| {
+                        let start = snap_bound(&bounds, range.start);
+                        let end = snap_bound_up(&bounds, range.end).max(start);
+                        start..end
+                    });
                 self.value = value;
                 self.column_x = None;
             }
@@ -415,13 +423,16 @@ impl TextEditor {
                 if record_undo {
                     self.checkpoint();
                 }
-                let limit = utf16_len(&text);
+                let bounds = grapheme_bounds(&text);
+                let limit = bounds.last().copied().unwrap_or(0);
                 self.value.text = text;
-                self.value.selection.base = self.value.selection.base.min(limit);
-                self.value.selection.extent = self.value.selection.extent.min(limit);
+                self.value.selection.base =
+                    snap_bound(&bounds, self.value.selection.base.min(limit));
+                self.value.selection.extent =
+                    snap_bound(&bounds, self.value.selection.extent.min(limit));
                 if let Some(range) = self.value.composing.as_mut() {
-                    let start = range.start.min(limit);
-                    let end = range.end.min(limit);
+                    let start = snap_bound(&bounds, range.start.min(limit));
+                    let end = snap_bound_up(&bounds, range.end.min(limit)).max(start);
                     *range = start..end;
                 }
                 self.column_x = None;
@@ -444,9 +455,11 @@ impl TextEditor {
             }
             Edit::DeleteRange { start, end } => {
                 self.checkpoint();
+                let bounds = grapheme_bounds(&self.value.text);
+                let limit = bounds.last().copied().unwrap_or(0);
                 self.value.selection = TextSelection {
-                    base: start,
-                    extent: end,
+                    base: snap_bound(&bounds, start.min(limit)),
+                    extent: snap_bound(&bounds, end.min(limit)),
                     affinity: Affinity::Downstream,
                 };
                 self.delete_selection();
@@ -537,8 +550,9 @@ impl TextEditor {
 
     fn place(&mut self, unit: u32, affinity: Affinity, extend: bool) {
         self.commit_composing();
-        let end = utf16_len(&self.value.text);
-        let unit = unit.min(end);
+        let bounds = grapheme_bounds(&self.value.text);
+        let end = bounds.last().copied().unwrap_or(0);
+        let unit = snap_bound(&bounds, unit.min(end));
         if extend {
             self.value.selection.extent = unit;
             self.value.selection.affinity = affinity;
@@ -578,24 +592,7 @@ impl TextEditor {
 
     fn move_word<Q: EditQuery>(&mut self, query: &mut Q, delta: i32, extend: bool) {
         self.commit_composing();
-        let unit = self.value.selection.extent;
-        let end = utf16_len(&self.value.text);
-        let (start, stop) = query.word_at(&self.value.text, unit.min(end));
-        let next = if delta < 0 {
-            if unit > start {
-                start
-            } else if unit == 0 {
-                0
-            } else {
-                query.word_at(&self.value.text, unit - 1).0
-            }
-        } else if unit < stop {
-            stop
-        } else if unit >= end {
-            end
-        } else {
-            query.word_at(&self.value.text, unit + 1).1
-        };
+        let next = word_edge(&self.value.text, self.value.selection.extent, delta, query);
         self.place(next, Affinity::Downstream, extend);
     }
 
@@ -682,23 +679,14 @@ impl TextEditor {
             self.delete_selection();
             return;
         }
-        let unit = self.value.selection.extent;
-        let end = utf16_len(&self.value.text);
-        let (start, stop) = query.word_at(&self.value.text, unit.min(end));
+        let bounds = grapheme_bounds(&self.value.text);
+        let end = bounds.last().copied().unwrap_or(0);
+        let unit = snap_bound(&bounds, self.value.selection.extent.min(end));
+        let edge = word_edge(&self.value.text, unit, delta, query);
         let (from, to) = if delta < 0 {
-            if unit > start {
-                (start, unit)
-            } else if unit == 0 {
-                return;
-            } else {
-                (query.word_at(&self.value.text, unit - 1).0, unit)
-            }
-        } else if unit < stop {
-            (unit, stop)
-        } else if unit >= end {
-            return;
+            (edge, unit)
         } else {
-            (unit, query.word_at(&self.value.text, unit + 1).1)
+            (unit, edge)
         };
         if from == to {
             return;
@@ -743,8 +731,9 @@ impl TextEditor {
     fn insert(&mut self, extra: &str) {
         self.delete_selection();
         let at = self.value.selection.extent;
-        self.value.text = insert_utf16(&self.value.text, at, extra);
-        let end = at.saturating_add(utf16_len(extra));
+        let (next_text, actual_at) = insert_utf16_snapped(&self.value.text, at, extra);
+        self.value.text = next_text;
+        let end = actual_at.saturating_add(utf16_len(extra));
         self.value.selection = TextSelection::collapsed(end);
         self.value.composing = None;
         self.column_x = None;
@@ -791,9 +780,10 @@ impl TextEditor {
             return;
         };
         let at = self.value.selection.extent;
-        self.value.text = insert_utf16(&self.value.text, at, &extra);
-        let end = at.saturating_add(utf16_len(&extra));
-        self.value.composing = Some(at..end);
+        let (next_text, actual_at) = insert_utf16_snapped(&self.value.text, at, &extra);
+        self.value.text = next_text;
+        let end = actual_at.saturating_add(utf16_len(&extra));
+        self.value.composing = Some(actual_at..end);
         self.value.selection = TextSelection::collapsed(end);
         self.column_x = None;
     }
@@ -932,13 +922,77 @@ fn delete_utf16(text: &str, start: u32, end: u32) -> String {
     out
 }
 
-fn insert_utf16(text: &str, at: u32, extra: &str) -> String {
+fn snap_bound(bounds: &[u32], unit: u32) -> u32 {
+    if bounds.is_empty() {
+        return 0;
+    }
+    let idx = bounds.partition_point(|bound| *bound <= unit);
+    bounds[idx.saturating_sub(1)]
+}
+
+fn snap_bound_up(bounds: &[u32], unit: u32) -> u32 {
+    if bounds.is_empty() {
+        return 0;
+    }
+    let idx = bounds.partition_point(|bound| *bound < unit);
+    bounds[idx.min(bounds.len() - 1)]
+}
+
+fn word_edge<Q: EditQuery>(text: &str, unit: u32, delta: i32, query: &mut Q) -> u32 {
+    let bounds = grapheme_bounds(text);
+    let end = bounds.last().copied().unwrap_or(0);
+    let unit = snap_bound(&bounds, unit.min(end));
+    let (start, stop) = query.word_at(text, unit);
+    if delta < 0 {
+        if unit > start {
+            return snap_bound(&bounds, start.min(end));
+        }
+        let mut probe = unit;
+        while probe > 0 {
+            let prev = step_bound(&bounds, probe, -1);
+            if prev == probe {
+                break;
+            }
+            if !slice_utf16(text, prev, probe)
+                .chars()
+                .all(char::is_whitespace)
+            {
+                return snap_bound(&bounds, query.word_at(text, prev).0.min(end));
+            }
+            probe = prev;
+        }
+        0
+    } else {
+        if unit < stop {
+            return snap_bound(&bounds, stop.min(end));
+        }
+        let mut probe = unit;
+        while probe < end {
+            let next = step_bound(&bounds, probe, 1);
+            if next == probe {
+                break;
+            }
+            if !slice_utf16(text, probe, next)
+                .chars()
+                .all(char::is_whitespace)
+            {
+                return snap_bound(&bounds, query.word_at(text, probe).1.min(end));
+            }
+            probe = next;
+        }
+        end
+    }
+}
+
+fn insert_utf16_snapped(text: &str, at: u32, extra: &str) -> (String, u32) {
     let byte = byte_index(text, at);
+    let actual_at =
+        crate::cast::u32_from_usize(text.get(..byte).unwrap_or("").encode_utf16().count());
     let mut out = String::with_capacity(text.len() + extra.len());
     out.push_str(text.get(..byte).unwrap_or(""));
     out.push_str(extra);
     out.push_str(text.get(byte..).unwrap_or(""));
-    out
+    (out, actual_at)
 }
 
 #[cfg(test)]
@@ -1444,5 +1498,49 @@ mod tests {
         assert_eq!(editor.value().text, "z");
         editor.apply(Edit::Undo);
         assert_eq!(editor.value().text, "z");
+    }
+
+    #[test]
+    fn word_left_and_delete_word_backward_step_by_grapheme() {
+        let mut moving = TextEditor::new("😀 b");
+        moving.apply(Edit::SetCaret(2));
+        moving.apply(Edit::WordLeft);
+        assert_eq!(moving.value().selection.extent, 0);
+
+        let mut deleting = TextEditor::new("😀 b");
+        deleting.apply(Edit::SetCaret(2));
+        deleting.apply(Edit::DeleteWordBackward);
+        assert_eq!(deleting.value().text, " b");
+        assert_eq!(deleting.value().selection.extent, 0);
+    }
+
+    #[test]
+    fn replace_keeping_composition_emoji_keeps_typing_order() {
+        let mut editor = TextEditor::new("a");
+        assert!(editor.replace_keeping_composition("😀".to_owned()));
+        assert_eq!(editor.value().selection.extent, 2);
+        editor.apply(Edit::Insert("x".to_owned()));
+        editor.apply(Edit::Insert("y".to_owned()));
+        editor.apply(Edit::Insert("z".to_owned()));
+        assert_eq!(editor.value().text, "😀xyz");
+
+        // Even if a mid-surrogate caret slips in via raw state, insert derives `end` from the snapped position.
+        let mut mid = TextEditor::new("😀");
+        mid.value.selection = TextSelection::collapsed(1);
+        mid.apply(Edit::Insert("x".to_owned()));
+        mid.apply(Edit::Insert("y".to_owned()));
+        mid.apply(Edit::Insert("z".to_owned()));
+        assert_eq!(mid.value().text, "😀xyz");
+    }
+
+    #[test]
+    fn set_caret_and_delete_range_snap_mid_surrogate_offsets() {
+        let mut editor = TextEditor::new("😀a");
+        editor.apply(Edit::SetCaret(1));
+        assert_eq!(editor.value().selection.extent, 0);
+        editor.apply(Edit::ExtendCaret(1));
+        assert_eq!(editor.value().selection.extent, 0);
+        editor.apply(Edit::DeleteRange { start: 1, end: 3 });
+        assert_eq!(editor.value().text, "");
     }
 }

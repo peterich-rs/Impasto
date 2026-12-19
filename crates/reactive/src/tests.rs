@@ -28,6 +28,7 @@ thread_local! {
 struct TestData {
     runaway: bool,
     abort: bool,
+    suspend: bool,
     scheduled: u32,
 }
 
@@ -60,7 +61,12 @@ unsafe impl Host for Test {
     }
     fn free_equals(self, _: Self::Equals) {}
     fn call(self, f: &Func, prev: i64, _token: AsyncToken) -> CallOutcome<i64> {
-        match f(prev) {
+        let out = f(prev);
+        // SAFETY: a short borrow.
+        if std::mem::take(&mut unsafe { self.graph() }.data.suspend) {
+            return CallOutcome::Suspended;
+        }
+        match out {
             Some(v) => CallOutcome::Value(v),
             None => CallOutcome::Failed,
         }
@@ -1625,4 +1631,79 @@ fn sibling_effect_survives_effect_panic() {
     set(source, 2);
     flush(Test);
     assert_eq!(observed.get(), 2);
+}
+
+#[test]
+fn settled_memo_resuspending_notifies_probe_pending_observer() {
+    let branch = signal(0);
+    let pending_seen = Rc::new(RefCell::new(Vec::new()));
+    let (root, _) = with_root(Test, || {
+        let m = memo(
+            Test,
+            func(move |_| {
+                let b = get(branch);
+                if b == 1 {
+                    graph().data.suspend = true;
+                }
+                b * 10
+            }),
+            0,
+            Equals::Default,
+            false,
+        );
+        let seen = Rc::clone(&pending_seen);
+        user_effect(move || {
+            let (val, is_pending) = probe_pending(Test, || get(m));
+            seen.borrow_mut().push((val, is_pending));
+        });
+    });
+    assert_eq!(*pending_seen.borrow(), [(0, false)]);
+
+    set(branch, 1);
+    flush(Test);
+    assert_eq!(*pending_seen.borrow(), [(0, false), (0, true)]);
+
+    set(branch, 2);
+    flush(Test);
+    assert_eq!(*pending_seen.borrow(), [(0, false), (0, true), (20, false)]);
+    dispose_owner(Test, root);
+}
+
+#[test]
+fn abort_in_update_round_reschedules_flush() {
+    let trigger = signal(0);
+    let observed = Rc::new(Cell::new(0));
+    let (root, _) = with_root(Test, || {
+        let m1 = memo(
+            Test,
+            func(move |_| {
+                let v = get(trigger);
+                if v == 1 {
+                    graph().data.abort = true;
+                }
+                v
+            }),
+            0,
+            Equals::Default,
+            false,
+        );
+        let observed = Rc::clone(&observed);
+        user_effect(move || {
+            observed.set(get(m1));
+        });
+    });
+    assert_eq!(observed.get(), 0);
+
+    let scheduled_before = graph().data.scheduled;
+    set(trigger, 1);
+    assert_eq!(graph().data.scheduled, scheduled_before + 1);
+    flush(Test);
+    assert!(graph().has_deferred());
+    assert_eq!(graph().data.scheduled, scheduled_before + 2);
+
+    graph().data.abort = false;
+    flush(Test);
+    assert!(!graph().has_deferred());
+    assert_eq!(observed.get(), 1);
+    dispose_owner(Test, root);
 }

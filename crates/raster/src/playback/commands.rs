@@ -54,16 +54,20 @@ impl<'a> Playback<'a> {
 
         while let Some(entry) = stack.pop() {
             match entry {
-                PushEntry::Restored(saved) => {
-                    self.canvas.restore_to_count(saved);
+                PushEntry::Restored { saved, offscreen } => {
+                    if offscreen {
+                        self.layer_depth = self.layer_depth.saturating_sub(1);
+                    }
+                    self.surface.canvas().restore_to_count(saved);
                 }
                 PushEntry::Mask {
                     saved,
                     rect,
                     gradients,
                 } => {
-                    apply_gradient_masks(self.canvas, rect, &gradients, &mut self.stats);
-                    self.canvas.restore_to_count(saved);
+                    self.layer_depth = self.layer_depth.saturating_sub(1);
+                    apply_gradient_masks(self.surface.canvas(), rect, &gradients, &mut self.stats);
+                    self.surface.canvas().restore_to_count(saved);
                 }
                 PushEntry::Skipped => {}
             }
@@ -89,11 +93,11 @@ impl<'a> Playback<'a> {
         paint.set_color(srgb_u8_to_color(color));
         if !(sigma.is_finite() && sigma > 0.0) {
             let shape = RectShape::from_corner_shape(rect, radius, corners);
-            shape.draw(self.canvas, &paint);
+            shape.draw(self.surface.canvas(), &paint);
             return;
         }
         let margin = sigma * 3.0;
-        let m = self.canvas.local_to_device_as_3x3();
+        let m = self.surface.canvas().local_to_device_as_3x3();
         let axis_aligned = m.skew_x() == 0.0
             && m.skew_y() == 0.0
             && m.persp_x() == 0.0
@@ -138,39 +142,43 @@ impl<'a> Playback<'a> {
                         Some(image)
                     } else {
                         let info = self
-                            .canvas
+                            .surface
+                            .canvas()
                             .image_info()
                             .with_dimensions((pw, ph))
                             .with_alpha_type(AlphaType::Premul);
-                        self.canvas.new_surface(&info, None).map(|mut surface| {
-                            let sc = surface.canvas();
-                            sc.clear(Color::TRANSPARENT);
-                            sc.scale((scale_x, scale_y));
-                            let local_rect =
-                                Rect::from_xywh(margin, margin, rect.width(), rect.height());
-                            let local_bounds = Rect::from_xywh(0.0, 0.0, logical_w, logical_h);
-                            let mut layer_paint = Paint::default();
-                            if let Some(filter) =
-                                image_filters::blur((sigma, sigma), TileMode::Decal, None, None)
-                            {
-                                layer_paint.set_image_filter(filter);
-                            }
-                            let rec = SaveLayerRec::default()
-                                .bounds(&local_bounds)
-                                .paint(&layer_paint);
-                            let saved = sc.save_layer(&rec);
-                            let local_shape =
-                                RectShape::from_corner_shape(local_rect, radius, corners);
-                            local_shape.draw(sc, &paint);
-                            sc.restore_to_count(saved);
-                            self.stats.offscreen_passes =
-                                self.stats.offscreen_passes.saturating_add(1);
-                            self.stats.passes = self.stats.passes.saturating_add(1);
-                            let image = surface.image_snapshot();
-                            let bytes = pixels.saturating_mul(4);
-                            self.shadows.insert(key, image.clone(), bytes);
-                            image
-                        })
+                        self.surface
+                            .canvas()
+                            .new_surface(&info, None)
+                            .map(|mut surface| {
+                                let sc = surface.canvas();
+                                sc.clear(Color::TRANSPARENT);
+                                sc.scale((scale_x, scale_y));
+                                let local_rect =
+                                    Rect::from_xywh(margin, margin, rect.width(), rect.height());
+                                let local_bounds = Rect::from_xywh(0.0, 0.0, logical_w, logical_h);
+                                let mut layer_paint = Paint::default();
+                                if let Some(filter) =
+                                    image_filters::blur((sigma, sigma), TileMode::Decal, None, None)
+                                {
+                                    layer_paint.set_image_filter(filter);
+                                }
+                                let rec = SaveLayerRec::default()
+                                    .bounds(&local_bounds)
+                                    .paint(&layer_paint);
+                                let saved = sc.save_layer(&rec);
+                                let local_shape =
+                                    RectShape::from_corner_shape(local_rect, radius, corners);
+                                local_shape.draw(sc, &paint);
+                                sc.restore_to_count(saved);
+                                self.stats.offscreen_passes =
+                                    self.stats.offscreen_passes.saturating_add(1);
+                                self.stats.passes = self.stats.passes.saturating_add(1);
+                                let image = surface.image_snapshot();
+                                let bytes = pixels.saturating_mul(4);
+                                self.shadows.insert(key, image.clone(), bytes);
+                                image
+                            })
                     };
                     if let Some(image) = cached {
                         let dst = Rect::from_xywh(
@@ -180,7 +188,7 @@ impl<'a> Playback<'a> {
                             ph as f32 / scale_y,
                         );
                         let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
-                        self.canvas.draw_image_rect_with_sampling_options(
+                        self.surface.canvas().draw_image_rect_with_sampling_options(
                             &image,
                             None,
                             dst,
@@ -207,11 +215,11 @@ impl<'a> Playback<'a> {
         let rec = SaveLayerRec::default()
             .bounds(&layer_bounds)
             .paint(&layer_paint);
-        let saved = self.canvas.save_layer(&rec);
+        let saved = self.surface.canvas().save_layer(&rec);
         self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
         self.stats.passes = self.stats.passes.saturating_add(1);
-        shape.draw(self.canvas, &paint);
-        self.canvas.restore_to_count(saved);
+        shape.draw(self.surface.canvas(), &paint);
+        self.surface.canvas().restore_to_count(saved);
     }
 
     fn skip_command(
@@ -244,9 +252,12 @@ impl<'a> Playback<'a> {
                         PushEntry::Skipped => {
                             *skip_depth -= 1;
                         }
-                        PushEntry::Restored(saved) => {
+                        PushEntry::Restored { saved, offscreen } => {
                             *skip_depth = 0;
-                            self.canvas.restore_to_count(saved);
+                            if offscreen {
+                                self.layer_depth = self.layer_depth.saturating_sub(1);
+                            }
+                            self.surface.canvas().restore_to_count(saved);
                         }
                         PushEntry::Mask {
                             saved,
@@ -254,8 +265,14 @@ impl<'a> Playback<'a> {
                             gradients,
                         } => {
                             *skip_depth = 0;
-                            apply_gradient_masks(self.canvas, rect, &gradients, &mut self.stats);
-                            self.canvas.restore_to_count(saved);
+                            self.layer_depth = self.layer_depth.saturating_sub(1);
+                            apply_gradient_masks(
+                                self.surface.canvas(),
+                                rect,
+                                &gradients,
+                                &mut self.stats,
+                            );
+                            self.surface.canvas().restore_to_count(saved);
                         }
                     }
                 }
@@ -274,10 +291,14 @@ impl<'a> Playback<'a> {
             Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(paint),
             None => SaveLayerRec::default().paint(paint),
         };
-        let saved = self.canvas.save_layer(&rec);
+        let saved = self.surface.canvas().save_layer(&rec);
         self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
         self.stats.passes = self.stats.passes.saturating_add(1);
-        stack.push(PushEntry::Restored(saved));
+        self.layer_depth += 1;
+        stack.push(PushEntry::Restored {
+            saved,
+            offscreen: true,
+        });
     }
 
     fn replay_command(
@@ -299,7 +320,7 @@ impl<'a> Playback<'a> {
                 {
                     let mut paint = Paint::default();
                     paint.set_color(srgb_u8_to_color(*color));
-                    self.canvas.draw_rect(rect, &paint);
+                    self.surface.canvas().draw_rect(rect, &paint);
                     self.stats.draws = self.stats.draws.saturating_add(1);
                 }
             }
@@ -366,7 +387,7 @@ impl<'a> Playback<'a> {
             } => {
                 if let Some(shaped) = shaped.as_deref() {
                     draw_shaped_paragraph(
-                        self.canvas,
+                        self.surface.canvas(),
                         *x,
                         *y,
                         shaped,
@@ -401,10 +422,13 @@ impl<'a> Playback<'a> {
                 corner_radius,
             } => {
                 if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
-                    let saved = self.canvas.save();
+                    let saved = self.surface.canvas().save();
                     let shape = RectShape::from_corner_shape(rect, *corner_radius, None);
-                    shape.clip(self.canvas, ClipOp::Intersect, true);
-                    stack.push(PushEntry::Restored(saved));
+                    shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                 } else {
                     *skip_depth = 1;
                     stack.push(PushEntry::Skipped);
@@ -413,46 +437,63 @@ impl<'a> Playback<'a> {
             Command::PushCornerClip { bounds, corners }
             | Command::PushClipPath { bounds, corners } => {
                 if let Some(rect) = rect_from_array(*bounds) {
-                    let saved = self.canvas.save();
+                    let saved = self.surface.canvas().save();
                     let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
-                    shape.clip(self.canvas, ClipOp::Intersect, true);
-                    stack.push(PushEntry::Restored(saved));
+                    shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                 } else {
                     *skip_depth = 1;
                     stack.push(PushEntry::Skipped);
                 }
             }
             Command::PushPathClip { origin, path } => {
-                let saved = self.canvas.save();
+                let saved = self.surface.canvas().save();
                 let sk_path = self.path_cache.get_or_build(path);
-                self.canvas.translate((origin[0], origin[1]));
-                self.canvas.clip_path(&sk_path, ClipOp::Intersect, true);
-                self.canvas.translate((-origin[0], -origin[1]));
-                stack.push(PushEntry::Restored(saved));
+                self.surface.canvas().translate((origin[0], origin[1]));
+                self.surface
+                    .canvas()
+                    .clip_path(&sk_path, ClipOp::Intersect, true);
+                self.surface.canvas().translate((-origin[0], -origin[1]));
+                stack.push(PushEntry::Restored {
+                    saved,
+                    offscreen: false,
+                });
             }
             Command::PushTransformMatrix {
                 matrix,
                 backface_hidden,
             } => {
-                let saved = self.canvas.save();
-                self.canvas.concat_44(&skia_safe::M44::col_major(matrix));
-                if *backface_hidden && is_backface_culled(self.canvas) {
-                    self.canvas.restore_to_count(saved);
+                let saved = self.surface.canvas().save();
+                self.surface
+                    .canvas()
+                    .concat_44(&skia_safe::M44::col_major(matrix));
+                if *backface_hidden && is_backface_culled(self.surface.canvas()) {
+                    self.surface.canvas().restore_to_count(saved);
                     *skip_depth = 1;
                     stack.push(PushEntry::Skipped);
                 } else {
-                    stack.push(PushEntry::Restored(saved));
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                 }
             }
             Command::PushMask { bounds, gradients } => {
                 if gradients.is_empty() {
-                    let saved = self.canvas.save();
-                    stack.push(PushEntry::Restored(saved));
+                    let saved = self.surface.canvas().save();
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                 } else if let Some(rect) = rect_from_array(*bounds) {
                     let rec = SaveLayerRec::default().bounds(&rect);
-                    let saved = self.canvas.save_layer(&rec);
+                    let saved = self.surface.canvas().save_layer(&rec);
                     self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
+                    self.layer_depth += 1;
                     stack.push(PushEntry::Mask {
                         saved,
                         rect,
@@ -468,14 +509,24 @@ impl<'a> Playback<'a> {
                     *skip_depth = 1;
                     stack.push(PushEntry::Skipped);
                 } else if *alpha == 255 {
-                    let saved = self.canvas.save();
-                    stack.push(PushEntry::Restored(saved));
+                    let saved = self.surface.canvas().save();
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                 } else {
                     let bounds = rect_from_array([*x, *y, *w, *h]);
-                    let saved = self.canvas.save_layer_alpha(bounds, u32::from(*alpha));
+                    let saved = self
+                        .surface
+                        .canvas()
+                        .save_layer_alpha(bounds, u32::from(*alpha));
                     self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
-                    stack.push(PushEntry::Restored(saved));
+                    self.layer_depth += 1;
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: true,
+                    });
                 }
             }
             Command::PushTransform {
@@ -485,15 +536,20 @@ impl<'a> Playback<'a> {
                 scale_x,
                 scale_y,
             } => {
-                let saved = self.canvas.save();
-                self.canvas.translate((*translate_x, *translate_y));
+                let saved = self.surface.canvas().save();
+                self.surface
+                    .canvas()
+                    .translate((*translate_x, *translate_y));
                 if *rotate_rad != 0.0 {
-                    self.canvas.rotate(rotate_rad.to_degrees(), None);
+                    self.surface.canvas().rotate(rotate_rad.to_degrees(), None);
                 }
                 if *scale_x != 1.0 || *scale_y != 1.0 {
-                    self.canvas.scale((*scale_x, *scale_y));
+                    self.surface.canvas().scale((*scale_x, *scale_y));
                 }
-                stack.push(PushEntry::Restored(saved));
+                stack.push(PushEntry::Restored {
+                    saved,
+                    offscreen: false,
+                });
             }
             Command::PushBlur { x, y, w, h, sigma } => {
                 if !sigma.is_finite() || *sigma <= 0.0 {
@@ -527,8 +583,11 @@ impl<'a> Playback<'a> {
                 shadows,
             } => {
                 if shadows.is_empty() {
-                    let saved = self.canvas.save();
-                    stack.push(PushEntry::Restored(saved));
+                    let saved = self.surface.canvas().save();
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                     return;
                 }
                 let mut paint = Paint::default();
@@ -539,14 +598,19 @@ impl<'a> Playback<'a> {
             }
             Command::PushBackdropBlur { x, y, w, h, sigma } => {
                 if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
-                    let saved = self.canvas.save();
-                    self.canvas.clip_rect(rect, ClipOp::Intersect, true);
+                    let saved = self.surface.canvas().save();
+                    self.surface
+                        .canvas()
+                        .clip_rect(rect, ClipOp::Intersect, true);
                     if sigma.is_finite() && *sigma > 0.0 {
-                        apply_backdrop_blur(self.canvas, rect, None, *sigma);
+                        apply_backdrop_blur(self.surface.canvas(), rect, None, *sigma);
                         self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                         self.stats.passes = self.stats.passes.saturating_add(1);
                     }
-                    stack.push(PushEntry::Restored(saved));
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                 } else {
                     *skip_depth = 1;
                     stack.push(PushEntry::Skipped);
@@ -558,15 +622,18 @@ impl<'a> Playback<'a> {
                 material,
             } => {
                 if let Some(rect) = rect_from_array(*bounds) {
-                    let saved = self.canvas.save();
+                    let saved = self.surface.canvas().save();
                     let shape = RectShape::from_corner_shape(rect, 0.0, *corners);
-                    shape.clip(self.canvas, ClipOp::Intersect, true);
+                    shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
                     if material.is_valid() {
-                        apply_backdrop_material(self.canvas, rect, material);
+                        apply_backdrop_material(self.surface.canvas(), rect, material);
                         self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                         self.stats.passes = self.stats.passes.saturating_add(1);
                     }
-                    stack.push(PushEntry::Restored(saved));
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
                 } else {
                     *skip_depth = 1;
                     stack.push(PushEntry::Skipped);
@@ -582,16 +649,20 @@ impl<'a> Playback<'a> {
                 self.push_offscreen_layer(stack, bounds, &paint);
             }
             Command::Pop => match stack.pop() {
-                Some(PushEntry::Restored(saved)) => {
-                    self.canvas.restore_to_count(saved);
+                Some(PushEntry::Restored { saved, offscreen }) => {
+                    if offscreen {
+                        self.layer_depth = self.layer_depth.saturating_sub(1);
+                    }
+                    self.surface.canvas().restore_to_count(saved);
                 }
                 Some(PushEntry::Mask {
                     saved,
                     rect,
                     gradients,
                 }) => {
-                    apply_gradient_masks(self.canvas, rect, &gradients, &mut self.stats);
-                    self.canvas.restore_to_count(saved);
+                    self.layer_depth = self.layer_depth.saturating_sub(1);
+                    apply_gradient_masks(self.surface.canvas(), rect, &gradients, &mut self.stats);
+                    self.surface.canvas().restore_to_count(saved);
                 }
                 Some(PushEntry::Skipped) | None => {}
             },
@@ -603,7 +674,7 @@ impl<'a> Playback<'a> {
                 list,
             } => {
                 crate::canvas2d::draw_canvas(
-                    self.canvas,
+                    self.surface.canvas(),
                     *x,
                     *y,
                     *width,

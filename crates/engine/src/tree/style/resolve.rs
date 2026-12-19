@@ -311,7 +311,12 @@ impl Tree {
         let transition = view.and_then(|v| v.transition.as_ref());
         let depends_on_size = view.is_some_and(projection::depends_on_size);
         let has_motion = self.motion.motions.iter().any(|motion| motion.node == id);
-        if !slot.motion().is_empty() || has_motion || transition.is_some() {
+        let graph_props = self.graph_bound_props(id);
+        if !slot.motion().is_empty()
+            || has_motion
+            || !graph_props.is_empty()
+            || transition.is_some()
+        {
             let live = Presentation::capture(node);
             let mut next = authored.clone();
             let motion = slot.motion().to_vec();
@@ -329,6 +334,7 @@ impl Tree {
                     (motion.node == id && motion.origin == MotionOrigin::Imperative)
                         .then_some(motion.prop)
                 }))
+                .chain(graph_props)
             {
                 next.preserve_channel(&live, prop);
             }
@@ -392,11 +398,17 @@ impl Tree {
                     .motions
                     .iter()
                     .any(|m| m.node == id && is_transform(m.prop))
+                && !self.graph_bound_props(id).into_iter().any(is_transform)
             {
                 next.transform = updated.transform;
             }
             if authored.paint.gradient != updated.paint.gradient {
                 next.paint.gradient.clone_from(&updated.paint.gradient);
+            }
+            if authored.paint.mask_images != updated.paint.mask_images {
+                next.paint
+                    .mask_images
+                    .clone_from(&updated.paint.mask_images);
             }
             self.apply_presentation(id, &next)?;
             let slot = self.style_slot(id)?;

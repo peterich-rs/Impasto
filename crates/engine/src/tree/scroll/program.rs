@@ -81,27 +81,40 @@ pub(super) fn scroll_to(
     let physics = super::physics::scroll_physics(tree, id).unwrap_or_default();
     let stiffness = stiffness.unwrap_or(physics.snap_stiffness);
     let damping = damping.unwrap_or(physics.snap_damping);
+    let (vx, vy) = {
+        let mut vx = 0.0f32;
+        let mut vy = 0.0f32;
+        for motion in tree.motion.motions.iter() {
+            if motion.node != id {
+                continue;
+            }
+            let elapsed = (tree.motion.clock_ms - motion.started_ms).max(0.0);
+            match motion.prop {
+                crate::motion::AnimProp::ScrollX => vx = motion.simulation.dx(elapsed),
+                crate::motion::AnimProp::ScrollY => vy = motion.simulation.dx(elapsed),
+                _ => {}
+            }
+        }
+        (vx, vy)
+    };
     if (ox - x).abs() < f32::EPSILON && (oy - y).abs() < f32::EPSILON {
+        cancel_scroll_motion(tree, id);
+        tree.sync_scroll_phase(id);
         return Ok(());
     }
-    if !(stiffness.is_finite() && stiffness > 0.0) {
+    if !(stiffness.is_finite() && stiffness > 0.0 && damping.is_finite() && damping > 0.0) {
+        cancel_scroll_motion(tree, id);
         tree.set_scroll_offset(id, x, y)?;
+        tree.sync_scroll_phase(id);
         return Ok(());
     }
-    spring_axis(
-        tree,
-        id,
-        crate::motion::AnimProp::ScrollX,
-        resting_spring(ox, x, stiffness, damping),
-        false,
-    );
-    spring_axis(
-        tree,
-        id,
-        crate::motion::AnimProp::ScrollY,
-        resting_spring(oy, y, stiffness, damping),
-        false,
-    );
+    cancel_scroll_motion(tree, id);
+    let mut sx = resting_spring(ox, x, stiffness, damping);
+    sx.v0 = vx;
+    let mut sy = resting_spring(oy, y, stiffness, damping);
+    sy.v0 = vy;
+    spring_axis(tree, id, crate::motion::AnimProp::ScrollX, sx, false);
+    spring_axis(tree, id, crate::motion::AnimProp::ScrollY, sy, false);
     tree.note_scroll_phase(id, crate::motion::ScrollPhase::Settling, 0.0, 0.0);
     Ok(())
 }
@@ -251,6 +264,52 @@ pub(super) fn cancel_scroll_motion(tree: &mut Tree, id: NodeId) {
     tree.motion
         .motions
         .retain(|motion| motion.node != id || !is_scroll_motion(motion.prop));
+}
+
+/// Shifts a scroll offset, any active friction coast base `x0`, and any locked
+/// drag target together so a diff anchor preserves active drag/coast momentum.
+pub(super) fn shift_scroll_anchor(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) -> bool {
+    if dx.abs() <= f32::EPSILON && dy.abs() <= f32::EPSILON {
+        return false;
+    }
+    let Ok((ox, oy)) = tree.scroll_offset(id) else {
+        return false;
+    };
+    if tree.set_scroll_offset(id, ox + dx, oy + dy).is_err() {
+        return false;
+    }
+    for motion in tree.motion.motions.iter_mut() {
+        if motion.node != id {
+            continue;
+        }
+        let delta = match motion.prop {
+            crate::motion::AnimProp::ScrollX => dx,
+            crate::motion::AnimProp::ScrollY => dy,
+            _ => continue,
+        };
+        if delta.abs() <= f32::EPSILON {
+            continue;
+        }
+        if let Some(crate::motion::MotionCurve::Friction { x0, v0, tau_ms }) =
+            motion.simulation.compositor_curve()
+        {
+            motion.simulation = Box::new(crate::motion::Friction {
+                x0: x0 + delta,
+                v0,
+                tau_ms,
+            });
+        }
+    }
+    for route in tree.interaction.pointers.routes.values_mut() {
+        if let Some(drag) = route.drag.as_mut()
+            && drag.locked
+            && drag.scroll == Some(id)
+        {
+            drag.desired_x += dx;
+            drag.desired_y += dy;
+        }
+    }
+    true
 }
 
 pub(super) fn arm_scroll_axis(

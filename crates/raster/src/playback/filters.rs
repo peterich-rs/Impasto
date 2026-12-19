@@ -167,13 +167,10 @@ pub(super) fn apply_backdrop_blur(canvas: &Canvas, rect: Rect, taper: Option<f32
             None,
         ) {
             mask_paint.set_shader(shader);
-            let outer_rec = SaveLayerRec::default().bounds(&rect);
-            let outer = canvas.save_layer(&outer_rec);
             let bd_rec = SaveLayerRec::default().bounds(&rect).backdrop(&blur);
             let bd = canvas.save_layer(&bd_rec);
-            canvas.restore_to_count(bd);
             canvas.draw_rect(rect, &mask_paint);
-            canvas.restore_to_count(outer);
+            canvas.restore_to_count(bd);
             return;
         }
     }
@@ -258,13 +255,10 @@ pub(super) fn apply_backdrop_material(canvas: &Canvas, rect: Rect, material: &Ba
                 None,
             ) {
                 mask_paint.set_shader(shader);
-                let outer_rec = SaveLayerRec::default().bounds(&rect);
-                let outer = canvas.save_layer(&outer_rec);
                 let bd_rec = SaveLayerRec::default().bounds(&rect).backdrop(&filter);
                 let bd = canvas.save_layer(&bd_rec);
-                canvas.restore_to_count(bd);
                 canvas.draw_rect(rect, &mask_paint);
-                canvas.restore_to_count(outer);
+                canvas.restore_to_count(bd);
             }
         }
     } else if let Some(filter) = backdrop_filter {

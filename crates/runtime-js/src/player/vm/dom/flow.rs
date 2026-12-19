@@ -424,8 +424,15 @@ fn update<'js>(
     if !current()? && reactive::is_owner_live(ctx, owner) {
         return Ok(Value::new_undefined(ctx.clone()));
     }
+    // Always publish `output` even when disposing removed row owners threw so
+    // removed nodes are not left orphaned as live zombies in `engine::Tree`.
     if let Some(exception) = pending {
-        return Err(ctx.throw(exception));
+        let _ = host_from_ctx(ctx).map(|host| {
+            let err = ctx.throw(exception);
+            host.stash_fault(ctx, "reactive", err)
+        });
+    } else if let Some(failure) = error {
+        let _ = host_from_ctx(ctx).map(|host| host.stash_fault(ctx, "reactive", failure));
     }
-    error.map_or_else(|| Ok(output.into_value()), Err)
+    Ok(output.into_value())
 }
