@@ -245,6 +245,7 @@ fn build_cargo_command(
         )
         .env(linker_env, &linker)
         .env("PATH", combined_path);
+    toolchain::apply_offline_flag(&mut command);
     Ok(command)
 }
 

@@ -21,8 +21,10 @@ mod platform;
 mod resolution;
 pub(crate) mod select;
 
-pub use generated::prepare;
-pub(crate) use resolution::{crate_name, discover, plugin_crate, valid_package_name};
+pub use generated::{prepare, prepare_with_active_target};
+pub(crate) use resolution::{
+    crate_name, discover, discover_with_policy, plugin_crate, valid_package_name,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

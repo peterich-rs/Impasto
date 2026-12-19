@@ -9,12 +9,33 @@ use anyhow::{Context, Result, bail};
 use super::{
     Dependency, Discovery, JavaScriptPackage, Local, Plugin, Resolved, cargo_package, under,
 };
-use crate::{project::app::App, project::toolchain};
+use crate::{
+    project::app::App,
+    project::sdk,
+    project::toolchain,
+    workflow::request::{LockfilePolicy, NetworkPolicy, ResolutionPolicy},
+};
 
 pub(crate) fn discover(root: &Path, refresh: Option<Option<&str>>) -> Result<Discovery> {
-    let framework = toolchain::framework()?;
+    discover_with_policy(
+        root,
+        refresh,
+        ResolutionPolicy {
+            lockfile: LockfilePolicy::Update,
+            network: NetworkPolicy::Online,
+        },
+    )
+}
+
+pub(crate) fn discover_with_policy(
+    root: &Path,
+    refresh: Option<Option<&str>>,
+    policy: ResolutionPolicy,
+) -> Result<Discovery> {
+    let framework = sdk::resolve_with_policy(policy.network)?.framework;
     let root = root.canonicalize()?;
-    let mut resolver = crate::plugins::dependencies::Resolver::new(&root, &framework, refresh)?;
+    let mut resolver =
+        crate::plugins::dependencies::Resolver::new(&root, &framework, refresh, policy)?;
     let mut found = BTreeMap::<String, Dependency>::new();
     let mut edges = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     let mut pending = vec![root.clone()];

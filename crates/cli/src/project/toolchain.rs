@@ -81,6 +81,7 @@ pub(crate) fn run_capture(
     action: &str,
     stream_stderr: bool,
 ) -> Result<CommandOutput> {
+    apply_offline_flag(&mut command);
     log_command(&command, stream_stderr);
     let mut child = command
         .stdout(Stdio::piped())
@@ -149,6 +150,7 @@ pub fn target_dir(default: &Path) -> Result<PathBuf> {
 
 thread_local! {
     static BUILD_DIAGNOSTICS: Cell<bool> = const { Cell::new(false) };
+    static OFFLINE_MODE: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn with_build_diagnostics<T>(build: impl FnOnce() -> T) -> T {
@@ -158,7 +160,66 @@ pub(crate) fn with_build_diagnostics<T>(build: impl FnOnce() -> T) -> T {
     result
 }
 
+pub(crate) fn with_network_policy<T>(
+    network: crate::workflow::request::NetworkPolicy,
+    run_fn: impl FnOnce() -> T,
+) -> T {
+    let offline = network == crate::workflow::request::NetworkPolicy::Offline;
+    let previous = OFFLINE_MODE.replace(offline);
+    let result = run_fn();
+    OFFLINE_MODE.set(previous);
+    result
+}
+
+pub(crate) fn is_offline() -> bool {
+    if OFFLINE_MODE.get() {
+        return true;
+    }
+    env_flag("IMPASTO_OFFLINE") || env_flag("CARGO_NET_OFFLINE")
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+pub(crate) fn apply_offline_flag(command: &mut Command) {
+    if !is_offline() {
+        return;
+    }
+    let stem = Path::new(command.get_program())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let args = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--offline") {
+        return;
+    }
+    match stem.as_deref() {
+        Some("cargo") => {
+            if matches!(
+                args.first().map(String::as_str),
+                Some("build" | "run" | "check" | "rustc" | "metadata" | "test" | "install")
+            ) {
+                command.arg("--offline");
+            }
+        }
+        Some("gradlew" | "gradle") => {
+            command.arg("--offline");
+        }
+        _ => {}
+    }
+}
+
 pub fn run(mut command: Command, action: &str) -> Result<()> {
+    apply_offline_flag(&mut command);
     if BUILD_DIAGNOSTICS.get() {
         return run_with_diagnostics(command, action);
     }

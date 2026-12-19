@@ -7,10 +7,47 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+
+use super::compat::CompatibilityManifest;
+use crate::workflow::request::NetworkPolicy;
 
 /// Version of this CLI executable, matched against cached and released SDKs.
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Schema version for `impasto-tools/sdk-manifest.json`.
+pub const SDK_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkManifest {
+    pub schema_version: u32,
+    pub sdk_version: String,
+    pub plan_schema_version: u32,
+    pub template_version: u32,
+    pub compat_sha256: String,
+    pub gradle_included: bool,
+}
+
+impl SdkManifest {
+    /// Build a manifest from `compat.json` bytes and whether `crates/cli/gradle/` is staged.
+    pub fn from_compat_bytes(compat_bytes: &[u8], gradle_included: bool) -> Result<Self> {
+        let compat_text = std::str::from_utf8(compat_bytes)
+            .context("crates/cli/compat.json is not valid UTF-8")?;
+        let compat: CompatibilityManifest =
+            serde_json::from_str(compat_text).context("Parse crates/cli/compat.json")?;
+        let compat_sha256 = sha256_hex(compat_bytes);
+        Ok(Self {
+            schema_version: SDK_MANIFEST_SCHEMA_VERSION,
+            sdk_version: compat.cli_version,
+            plan_schema_version: compat.plan_schema_version,
+            template_version: compat.template_version,
+            compat_sha256,
+            gradle_included,
+        })
+    }
+}
 
 const DEFAULT_RELEASE_BASE: &str = "https://github.com/peterich-rs/Impasto/releases/download";
 
@@ -91,9 +128,30 @@ pub fn locate_existing() -> Option<ResolvedSdk> {
 /// Resolve the Framework SDK, downloading the matching release archive into the
 /// versioned cache if no local SDK or framework checkout is available.
 pub fn resolve_or_install() -> Result<ResolvedSdk> {
-    if let Some(raw) = env::var_os("IMPASTO_SDK").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(raw);
-        return inspect_candidate(&candidate, SdkOrigin::Env).with_context(|| {
+    resolve_with_policy(NetworkPolicy::Online)
+}
+
+/// Resolve the Framework SDK under the given [`NetworkPolicy`].
+///
+/// Under [`NetworkPolicy::Offline`], only already-present local SDKs are inspected
+/// and no network download is ever attempted.
+pub fn resolve_with_policy(network: NetworkPolicy) -> Result<ResolvedSdk> {
+    let env_sdk = env::var_os("IMPASTO_SDK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_with_policy_from(env_sdk.as_deref(), locate_existing(), network, || {
+        install_from_release(CLI_VERSION)
+    })
+}
+
+fn resolve_with_policy_from(
+    env_sdk: Option<&Path>,
+    existing: Option<ResolvedSdk>,
+    network: NetworkPolicy,
+    download: impl FnOnce() -> Result<ResolvedSdk>,
+) -> Result<ResolvedSdk> {
+    if let Some(candidate) = env_sdk {
+        return inspect_candidate(candidate, SdkOrigin::Env).with_context(|| {
             format!(
                 "IMPASTO_SDK ({}) does not contain a valid Impasto framework (missing Cargo.toml)",
                 candidate.display()
@@ -101,11 +159,19 @@ pub fn resolve_or_install() -> Result<ResolvedSdk> {
         });
     }
 
-    if let Some(resolved) = locate_existing() {
+    if let Some(resolved) = existing {
         return Ok(resolved);
     }
 
-    install_from_release(CLI_VERSION)
+    if network == NetworkPolicy::Offline {
+        bail!(
+            "No local Impasto Framework SDK found while running in --offline mode. \
+             Set IMPASTO_SDK=/path/to/Impasto or install the SDK archive while online with \
+             `impasto sdk install --archive <path>`"
+        );
+    }
+
+    download()
 }
 
 /// Inspect a candidate root directory under supported layouts:
@@ -328,13 +394,18 @@ fn parse_sha256(text: &str) -> Result<String> {
     Ok(token.to_ascii_lowercase())
 }
 
-fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<()> {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut actual = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
         let _ = write!(actual, "{byte:02x}");
     }
+    actual
+}
+
+fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<()> {
+    let actual = sha256_hex(data);
     if actual != expected_hex {
         bail!("SDK SHA-256 mismatch: expected {expected_hex}, got {actual}");
     }
@@ -438,5 +509,32 @@ mod tests {
         let reinstalled =
             install_tarball_bytes(&bytes, &target).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(reinstalled.framework, installed.framework);
+    }
+
+    #[test]
+    fn resolve_with_policy_offline_never_downloads() {
+        let mut downloaded = false;
+        let err = resolve_with_policy_from(None, None, NetworkPolicy::Offline, || {
+            downloaded = true;
+            bail!("unexpected download")
+        });
+        assert!(!downloaded);
+        let message = err.expect_err("offline missing sdk must fail").to_string();
+        assert!(message.contains("--offline"));
+        assert!(message.contains("IMPASTO_SDK"));
+
+        let local = ResolvedSdk {
+            framework: PathBuf::from("/tmp/fake-sdk"),
+            tools: None,
+            origin: SdkOrigin::Cache,
+        };
+        let resolved =
+            resolve_with_policy_from(None, Some(local.clone()), NetworkPolicy::Offline, || {
+                downloaded = true;
+                bail!("unexpected download")
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(!downloaded);
+        assert_eq!(resolved, local);
     }
 }

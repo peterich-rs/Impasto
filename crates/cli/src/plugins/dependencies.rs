@@ -11,6 +11,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::workflow::request::{LockfilePolicy, NetworkPolicy, ResolutionPolicy};
+
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 enum Source {
@@ -32,7 +34,7 @@ struct Git {
     tag: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct LockedGit {
     git: String,
     tag: String,
@@ -41,7 +43,7 @@ struct LockedGit {
     dependencies: BTreeSet<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Lock {
     version: u32,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -63,6 +65,9 @@ pub(crate) struct Resolver<'a> {
     root: &'a Path,
     framework: &'a Path,
     refresh: Option<Option<&'a str>>,
+    policy: ResolutionPolicy,
+    lock_exists: bool,
+    locked_lock: Option<Lock>,
     locked: BTreeMap<String, LockedGit>,
     next_lock: BTreeMap<String, LockedGit>,
     sources: BTreeMap<String, (Source, PathBuf, PathBuf)>,
@@ -74,19 +79,28 @@ impl<'a> Resolver<'a> {
         root: &'a Path,
         framework: &'a Path,
         refresh: Option<Option<&'a str>>,
+        policy: ResolutionPolicy,
     ) -> Result<Self> {
+        if policy.lockfile == LockfilePolicy::Frozen && refresh.is_some() {
+            bail!("Cannot refresh dependencies while running with --frozen");
+        }
         let lock_path = root.join("impasto.lock");
-        let locked = match fs::read_to_string(&lock_path) {
+        let (lock_exists, locked_lock, locked) = match fs::read_to_string(&lock_path) {
             Ok(text) => match toml::from_str::<LockFile>(&text)
                 .with_context(|| format!("Parse {}", lock_path.display()))?
             {
-                LockFile::Current(lock) if lock.version == 2 => lock.packages,
+                LockFile::Current(lock) if lock.version == 2 => {
+                    let packages = lock.packages.clone();
+                    (true, Some(lock), packages)
+                }
                 LockFile::Current(lock) => {
                     bail!("Unsupported impasto.lock version {}", lock.version)
                 }
-                LockFile::Legacy(locked) => locked,
+                LockFile::Legacy(locked) => (true, None, locked),
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (false, None, BTreeMap::new())
+            }
             Err(error) => return Err(error.into()),
         };
         if locked.values().any(|entry| {
@@ -99,6 +113,9 @@ impl<'a> Resolver<'a> {
             root,
             framework,
             refresh,
+            policy,
+            lock_exists,
+            locked_lock,
             locked,
             next_lock: BTreeMap::new(),
             sources: BTreeMap::new(),
@@ -155,8 +172,9 @@ impl<'a> Resolver<'a> {
                         .locked
                         .get(&name)
                         .filter(|entry| entry.git == git.git && entry.tag == git.tag);
-                    let (location, revision) = checkout(git, previous, refresh)
-                        .with_context(|| format!("Resolve dependency {name}"))?;
+                    let (location, revision) =
+                        checkout(git, previous, refresh, self.policy.network)
+                            .with_context(|| format!("Resolve dependency {name}"))?;
                     self.next_lock.insert(
                         name.clone(),
                         LockedGit {
@@ -228,35 +246,74 @@ impl<'a> Resolver<'a> {
             }
         }
         let lock_path = self.root.join("impasto.lock");
-        if !self.sources.is_empty() || lock_path.is_file() {
-            let roots = self
-                .edges
-                .get(self.root)
-                .into_iter()
-                .flat_map(BTreeMap::keys)
-                .cloned()
-                .collect();
-            let graph = self
-                .sources
-                .iter()
-                .map(|(name, (_, path, _))| {
-                    let edges = self
-                        .edges
-                        .get(path)
-                        .into_iter()
-                        .flat_map(BTreeMap::keys)
-                        .cloned()
-                        .collect();
-                    (name.clone(), edges)
-                })
-                .collect();
-            let lock = Lock {
-                version: 2,
-                roots,
-                graph,
-                packages: self.next_lock,
-            };
-            crate::plugins::write(&lock_path, &toml::to_string_pretty(&lock)?)?;
+        let roots: BTreeSet<String> = self
+            .edges
+            .get(self.root)
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .cloned()
+            .collect();
+        let graph: BTreeMap<String, BTreeSet<String>> = self
+            .sources
+            .iter()
+            .map(|(name, (_, path, _))| {
+                let edges = self
+                    .edges
+                    .get(path)
+                    .into_iter()
+                    .flat_map(BTreeMap::keys)
+                    .cloned()
+                    .collect();
+                (name.clone(), edges)
+            })
+            .collect();
+        let next_lock = Lock {
+            version: 2,
+            roots,
+            graph,
+            packages: self.next_lock,
+        };
+        let needs_lock = !self.sources.is_empty() || self.lock_exists;
+        if needs_lock {
+            match self.policy.lockfile {
+                LockfilePolicy::Update => {
+                    crate::plugins::write(&lock_path, &toml::to_string_pretty(&next_lock)?)?;
+                }
+                LockfilePolicy::Frozen => {
+                    let root_label = if self.root.join("app.toml").is_file() {
+                        "app.toml"
+                    } else if self.root.join("plugin.toml").is_file() {
+                        "plugin.toml"
+                    } else {
+                        "root"
+                    };
+                    if !self.lock_exists {
+                        let chain = next_lock.roots.iter().next().map_or_else(
+                            || root_label.to_owned(),
+                            |first| format!("{root_label} -> {first}"),
+                        );
+                        bail!(
+                            "impasto.lock is missing while running with --frozen ({chain}). \
+                             Run `impasto packages get` without --frozen to generate it."
+                        );
+                    }
+                    let Some(existing) = self.locked_lock.as_ref() else {
+                        bail!(
+                            "impasto.lock uses a legacy format that cannot satisfy --frozen for {root_label}. \
+                             Run `impasto packages get` without --frozen to upgrade it to version 2."
+                        );
+                    };
+                    if let Some(drift) = describe_lock_drift(
+                        self.root,
+                        root_label,
+                        existing,
+                        &next_lock,
+                        &self.edges,
+                    ) {
+                        bail!("impasto.lock is out of date while running with --frozen: {drift}");
+                    }
+                }
+            }
         }
         Ok(self
             .sources
@@ -264,6 +321,133 @@ impl<'a> Resolver<'a> {
             .map(|(name, (_, path, _))| (name, path))
             .collect())
     }
+}
+
+fn describe_lock_drift(
+    root: &Path,
+    root_label: &str,
+    expected: &Lock,
+    actual: &Lock,
+    edges: &BTreeMap<PathBuf, BTreeMap<String, PathBuf>>,
+) -> Option<String> {
+    if let Some(added) = actual.roots.difference(&expected.roots).next() {
+        return Some(format!(
+            "unlocked root dependency `{added}` ({root_label} -> {added})"
+        ));
+    }
+    if let Some(removed) = expected.roots.difference(&actual.roots).next() {
+        return Some(format!(
+            "locked root dependency `{removed}` is no longer declared ({root_label} -> {removed})"
+        ));
+    }
+
+    for (owner, actual_deps) in &actual.graph {
+        let Some(expected_deps) = expected.graph.get(owner) else {
+            let chain = resolved_chain(root, root_label, edges, owner);
+            return Some(format!(
+                "dependency `{owner}` is missing from impasto.lock ({chain})"
+            ));
+        };
+        if let Some(added) = actual_deps.difference(expected_deps).next() {
+            let chain = resolved_chain(root, root_label, edges, owner);
+            return Some(format!(
+                "unlocked transitive dependency `{added}` ({chain} -> {added})"
+            ));
+        }
+        if let Some(removed) = expected_deps.difference(actual_deps).next() {
+            let chain = resolved_chain(root, root_label, edges, owner);
+            return Some(format!(
+                "locked transitive dependency `{removed}` was removed ({chain} -> {removed})"
+            ));
+        }
+    }
+    for owner in expected.graph.keys() {
+        if !actual.graph.contains_key(owner) {
+            let chain = locked_chain(root_label, expected, owner);
+            return Some(format!(
+                "locked dependency `{owner}` is no longer in the graph ({chain})"
+            ));
+        }
+    }
+
+    for (name, actual_pkg) in &actual.packages {
+        let chain = resolved_chain(root, root_label, edges, name);
+        let Some(expected_pkg) = expected.packages.get(name) else {
+            return Some(format!("unlocked Git package `{name}` ({chain})"));
+        };
+        if expected_pkg != actual_pkg {
+            return Some(format!("Git package `{name}` changed ({chain})"));
+        }
+    }
+    for name in expected.packages.keys() {
+        if !actual.packages.contains_key(name) {
+            let chain = locked_chain(root_label, expected, name);
+            return Some(format!(
+                "locked Git package `{name}` is no longer present ({chain})"
+            ));
+        }
+    }
+    None
+}
+
+fn resolved_chain(
+    root: &Path,
+    root_label: &str,
+    edges: &BTreeMap<PathBuf, BTreeMap<String, PathBuf>>,
+    target: &str,
+) -> String {
+    use std::collections::VecDeque;
+
+    let mut queue = VecDeque::from([(root.to_path_buf(), vec![root_label.to_owned()])]);
+    let mut visited = BTreeSet::from([root.to_path_buf()]);
+    while let Some((node, chain)) = queue.pop_front() {
+        let Some(children) = edges.get(&node) else {
+            continue;
+        };
+        for (name, child_path) in children {
+            let mut next_chain = chain.clone();
+            next_chain.push(name.clone());
+            if name == target {
+                return next_chain.join(" -> ");
+            }
+            if visited.insert(child_path.clone()) {
+                queue.push_back((child_path.clone(), next_chain));
+            }
+        }
+    }
+    format!("{root_label} -> {target}")
+}
+
+fn locked_chain(root_label: &str, lock: &Lock, target: &str) -> String {
+    use std::collections::VecDeque;
+
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    for root_dep in &lock.roots {
+        let chain = vec![root_label.to_owned(), root_dep.clone()];
+        if root_dep == target {
+            return chain.join(" -> ");
+        }
+        if visited.insert(root_dep.clone()) {
+            queue.push_back((root_dep.clone(), chain));
+        }
+    }
+    while let Some((node, chain)) = queue.pop_front() {
+        let Some(children) = lock.graph.get(&node) else {
+            continue;
+        };
+        for child in children {
+            let mut next_chain = chain.clone();
+            next_chain.push(child.clone());
+            if child == target {
+                return next_chain.join(" -> ");
+            }
+            if visited.insert(child.clone()) {
+                queue.push_back((child.clone(), next_chain));
+            }
+        }
+    }
+    format!("{root_label} -> {target}")
 }
 
 pub(crate) fn builtin(framework: &Path, name: &str) -> Result<PathBuf> {
@@ -277,7 +461,12 @@ pub(crate) fn builtin(framework: &Path, name: &str) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn checkout(git: &Git, locked: Option<&LockedGit>, refresh: bool) -> Result<(PathBuf, String)> {
+fn checkout(
+    git: &Git,
+    locked: Option<&LockedGit>,
+    refresh: bool,
+    network: NetworkPolicy,
+) -> Result<(PathBuf, String)> {
     let url = url::Url::parse(&git.git).context("Git dependencies require an HTTPS URL")?;
     if url.scheme() != "https"
         || url.host_str().is_none()
@@ -297,7 +486,9 @@ fn checkout(git: &Git, locked: Option<&LockedGit>, refresh: bool) -> Result<(Pat
         })
         .context("Could not locate the Git package cache. Set IMPASTO_CACHE")?;
     let packages = home.join("packages");
-    fs::create_dir_all(&packages)?;
+    if network == NetworkPolicy::Online {
+        fs::create_dir_all(&packages)?;
+    }
     let key = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}\0{}", git.git, git.tag)));
     let legacy = packages.join(&key);
     let by_revision = |revision: &str| packages.join(format!("{key}-{revision}"));
@@ -309,6 +500,13 @@ fn checkout(git: &Git, locked: Option<&LockedGit>, refresh: bool) -> Result<(Pat
                 return Ok((directory.clone(), revision));
             }
         }
+    }
+    if network == NetworkPolicy::Offline {
+        bail!(
+            "Git dependency {}@{} is not available in the local cache while running with --offline",
+            git.git,
+            git.tag
+        );
     }
     let partial = tempfile::tempdir_in(&packages)?;
     let mut clone = Command::new("git");
@@ -358,4 +556,129 @@ fn git_revision(root: &Path, tag: &str) -> Result<(String, String)> {
         String::from_utf8(output.stdout)?.trim().to_owned(),
         String::from_utf8(tagged.stdout)?.trim().to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_local_pkg(dir: &Path, name: &str, dep_entries: &str) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string(&serde_json::json!({ "name": name }))?,
+        )?;
+        fs::write(
+            dir.join("plugin.toml"),
+            format!("[dependencies]\n{dep_entries}"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_policy_never_writes_lock_and_reports_exact_drift_chain() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let framework = dir.path().join("framework");
+        fs::create_dir_all(&framework)?;
+        let app = dir.path().join("app");
+        let pkg_a = dir.path().join("pkg-a");
+        let pkg_b = dir.path().join("pkg-b");
+        write_local_pkg(&pkg_a, "@foo/a", "")?;
+        write_local_pkg(&pkg_b, "@bar/b", "")?;
+        fs::create_dir_all(&app)?;
+        fs::write(
+            app.join("app.toml"),
+            format!(
+                "[dependencies]\n\"@foo/a\" = {{ path = {:?} }}\n",
+                pkg_a.display()
+            ),
+        )?;
+
+        let app_root = app.canonicalize()?;
+        // Missing lockfile fails under --frozen without creating impasto.lock.
+        let frozen = ResolutionPolicy {
+            lockfile: LockfilePolicy::Frozen,
+            network: NetworkPolicy::Offline,
+        };
+        let mut resolver = Resolver::new(&app_root, &framework, None, frozen)?;
+        resolver.dependencies(&app_root)?;
+        let err = resolver.finish().expect_err("missing lock must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("--frozen"), "unexpected message: {msg}");
+        assert!(
+            msg.contains("app.toml -> @foo/a"),
+            "unexpected message: {msg}"
+        );
+        assert!(!app_root.join("impasto.lock").exists());
+
+        // Generate lockfile with Update policy.
+        let update = ResolutionPolicy {
+            lockfile: LockfilePolicy::Update,
+            network: NetworkPolicy::Offline,
+        };
+        let mut resolver = Resolver::new(&app_root, &framework, None, update)?;
+        let deps = resolver.dependencies(&app_root)?;
+        for dep_path in deps.values() {
+            resolver.dependencies(dep_path)?;
+        }
+        resolver.finish()?;
+        let original_lock = fs::read_to_string(app_root.join("impasto.lock"))?;
+
+        // Clean graph passes under --frozen without modifying impasto.lock.
+        let mut resolver = Resolver::new(&app_root, &framework, None, frozen)?;
+        let deps = resolver.dependencies(&app_root)?;
+        for dep_path in deps.values() {
+            resolver.dependencies(dep_path)?;
+        }
+        resolver.finish()?;
+        assert_eq!(
+            fs::read_to_string(app_root.join("impasto.lock"))?,
+            original_lock
+        );
+
+        // Introduce transitive drift: @foo/a -> @bar/b.
+        write_local_pkg(
+            &pkg_a,
+            "@foo/a",
+            &format!("\"@bar/b\" = {{ path = {:?} }}\n", pkg_b.display()),
+        )?;
+        let mut resolver = Resolver::new(&app_root, &framework, None, frozen)?;
+        let deps = resolver.dependencies(&app_root)?;
+        for dep_path in deps.values() {
+            let sub = resolver.dependencies(dep_path)?;
+            for sub_path in sub.values() {
+                resolver.dependencies(sub_path)?;
+            }
+        }
+        let err = resolver
+            .finish()
+            .expect_err("drift must fail under --frozen");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("app.toml -> @foo/a -> @bar/b"),
+            "expected full drift chain, got: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(app_root.join("impasto.lock"))?,
+            original_lock,
+            "frozen policy must never overwrite impasto.lock"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offline_policy_rejects_uncached_git_dependency_without_network() {
+        let git = Git {
+            git: "https://example.invalid/org/uncached-plugin.git".to_owned(),
+            tag: "v1.2.3".to_owned(),
+        };
+        let err = checkout(&git, None, false, NetworkPolicy::Offline)
+            .expect_err("uncached git dep must fail offline");
+        let msg = err.to_string();
+        assert!(msg.contains("--offline"), "unexpected message: {msg}");
+        assert!(
+            msg.contains("uncached-plugin.git"),
+            "unexpected message: {msg}"
+        );
+    }
 }

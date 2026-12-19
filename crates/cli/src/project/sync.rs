@@ -33,18 +33,6 @@ pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bo
         || crate::project::branding::android_theme(app).starts_with("@style/")
 }
 
-pub fn run(platform: Option<&str>, flavor: Option<&str>) -> Result<()> {
-    run_with_policy(
-        platform,
-        flavor,
-        crate::workflow::plan::BuildMode::Debug,
-        crate::workflow::request::ResolutionPolicy {
-            lockfile: crate::workflow::request::LockfilePolicy::Update,
-            network: crate::workflow::request::NetworkPolicy::Online,
-        },
-    )
-}
-
 pub fn run_with_policy(
     platform: Option<&str>,
     flavor: Option<&str>,
@@ -55,9 +43,14 @@ pub fn run_with_policy(
     let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
         anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
-        return sync_with_options(&App::for_plugin(root)?, platform, mode, policy);
+        return sync_with_options(
+            &App::for_plugin_with_policy(root, policy)?,
+            platform,
+            mode,
+            policy,
+        );
     }
-    let app = App::current_flavor(flavor)?;
+    let app = App::current_flavor_with_policy(flavor, policy)?;
     crate::project::create::scaffold(&app)?;
     sync_with_options(&app, platform, mode, policy)
 }
@@ -78,7 +71,18 @@ pub(crate) fn sync_with_options(
     app: &App,
     target: Option<&str>,
     mode: crate::workflow::plan::BuildMode,
-    _policy: crate::workflow::request::ResolutionPolicy,
+    policy: crate::workflow::request::ResolutionPolicy,
+) -> Result<()> {
+    crate::project::toolchain::with_network_policy(policy.network, || {
+        sync_with_options_inner(app, target, mode, policy)
+    })
+}
+
+fn sync_with_options_inner(
+    app: &App,
+    target: Option<&str>,
+    mode: crate::workflow::plan::BuildMode,
+    policy: crate::workflow::request::ResolutionPolicy,
 ) -> Result<()> {
     let targets: Vec<String> = if let Some(target) = target {
         app.require(target)?;
@@ -86,18 +90,15 @@ pub(crate) fn sync_with_options(
     } else {
         app.targets.clone()
     };
-    let sdk = crate::project::sdk::locate_existing().unwrap_or_else(|| {
-        crate::project::sdk::ResolvedSdk {
-            framework: crate::project::toolchain::framework().unwrap_or_else(|_| app.root.clone()),
-            tools: None,
-            origin: crate::project::sdk::SdkOrigin::Checkout,
-        }
-    });
+    let active_target = target
+        .or_else(|| app.targets.first().map(String::as_str))
+        .context("Project declares no targets")?;
+    let sdk = crate::project::sdk::resolve_with_policy(policy.network)?;
     let fingerprint = crate::workflow::plan::sdk_fingerprint(&sdk);
     let is_app = app.root.join("app.toml").is_file();
 
     for target in &targets {
-        let native = plugins::prepare(app, target, false)?;
+        let native = plugins::prepare_with_active_target(app, target, active_target, false)?;
         if !is_app {
             continue;
         }
@@ -178,6 +179,8 @@ pub(crate) fn sync_with_options(
 pub(crate) fn typescript(
     app: &App,
     framework: &Path,
+    target: &str,
+    active_target: &str,
     entries: &BTreeMap<String, PathBuf>,
     types: &[PathBuf],
 ) -> Result<()> {
@@ -260,7 +263,9 @@ pub(crate) fn typescript(
             write_defines_dts(app, &type_root)?,
         ])
         .collect::<Vec<_>>();
-    let config = json!({
+    let target_dir = type_root.join(target);
+    fs::create_dir_all(&target_dir)?;
+    let target_config = json!({
         "compilerOptions": {
             "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
             "jsx": "preserve", "noEmit": true,
@@ -271,14 +276,21 @@ pub(crate) fn typescript(
         "files": files,
         "include": [app.root.join("src/**/*"), app.root.join("tests/**/*")],
     });
+    write(
+        &target_dir.join("tsconfig.target.json"),
+        &serde_json::to_string_pretty(&target_config)?,
+    )?;
     let file = if app.root.join("plugin.toml").is_file() && !app.root.join("app.toml").is_file() {
         "tsconfig.plugin.json"
     } else {
         "tsconfig.generated.json"
     };
+    let generated_config = json!({
+        "extends": format!("./types/{active_target}/tsconfig.target.json"),
+    });
     write(
         &generated.join(file),
-        &serde_json::to_string_pretty(&config)?,
+        &serde_json::to_string_pretty(&generated_config)?,
     )
 }
 
@@ -735,4 +747,111 @@ pub(crate) fn write_darwin_into(
         },
         dir,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typescript_isolates_per_target_configs_and_preserves_active_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("app");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/main.tsx"), "")?;
+        fs::write(
+            root.join("app.toml"),
+            r#"
+name = "ts-views"
+version = "0.1.0"
+targets = ["ios", "android"]
+"#,
+        )?;
+        let app = App::load(&root)?;
+        let framework = crate::project::toolchain::framework()?;
+
+        let ios_dts = app.generated_dir().join("types/ios/module-0.d.ts");
+        let android_dts = app.generated_dir().join("types/android/module-0.d.ts");
+        fs::create_dir_all(ios_dts.parent().context("ios parent")?)?;
+        fs::create_dir_all(android_dts.parent().context("android parent")?)?;
+        fs::write(&ios_dts, "declare module '@test/ios' {}\n")?;
+        fs::write(&android_dts, "declare module '@test/android' {}\n")?;
+
+        let ios_entries = BTreeMap::from([("@test/ios".to_owned(), ios_dts.clone())]);
+        let android_entries = BTreeMap::from([("@test/android".to_owned(), android_dts.clone())]);
+
+        // Syncing all platforms in order: active_target stays app.targets[0] ("ios").
+        typescript(
+            &app,
+            &framework,
+            "ios",
+            "ios",
+            &ios_entries,
+            std::slice::from_ref(&ios_dts),
+        )?;
+        typescript(
+            &app,
+            &framework,
+            "android",
+            "ios",
+            &android_entries,
+            std::slice::from_ref(&android_dts),
+        )?;
+
+        let ios_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("types/ios/tsconfig.target.json"),
+        )?)?;
+        let android_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir()
+                .join("types/android/tsconfig.target.json"),
+        )?)?;
+        let generated_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("tsconfig.generated.json"),
+        )?)?;
+
+        assert!(
+            ios_cfg["compilerOptions"]["paths"]
+                .get("@test/ios")
+                .is_some()
+        );
+        assert!(
+            ios_cfg["compilerOptions"]["paths"]
+                .get("@test/android")
+                .is_none()
+        );
+        assert!(
+            android_cfg["compilerOptions"]["paths"]
+                .get("@test/android")
+                .is_some()
+        );
+        assert!(
+            android_cfg["compilerOptions"]["paths"]
+                .get("@test/ios")
+                .is_none()
+        );
+        assert_eq!(generated_cfg["extends"], "./types/ios/tsconfig.target.json");
+
+        // Explicitly selecting --platform android switches tsconfig.generated.json
+        // without clobbering iOS's tsconfig.target.json.
+        typescript(
+            &app,
+            &framework,
+            "android",
+            "android",
+            &android_entries,
+            &[android_dts],
+        )?;
+        let generated_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("tsconfig.generated.json"),
+        )?)?;
+        assert_eq!(
+            generated_cfg["extends"],
+            "./types/android/tsconfig.target.json"
+        );
+        let ios_cfg_after: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("types/ios/tsconfig.target.json"),
+        )?)?;
+        assert_eq!(ios_cfg_after, ios_cfg);
+        Ok(())
+    }
 }

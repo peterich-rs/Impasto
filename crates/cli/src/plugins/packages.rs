@@ -7,8 +7,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
-pub fn get() -> Result<()> {
-    crate::project::sync::run(None, None)
+pub fn get_with_policy(policy: crate::workflow::request::ResolutionPolicy) -> Result<()> {
+    crate::project::sync::run_with_policy(
+        None,
+        None,
+        crate::workflow::plan::BuildMode::Debug,
+        policy,
+    )
 }
 
 pub(crate) fn remove(package: &str) -> Result<()> {

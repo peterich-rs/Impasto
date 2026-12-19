@@ -70,6 +70,7 @@ pub(crate) struct BuildTarget<'a> {
     pub installed_manifest: Option<&'a Path>,
     pub maven_repo: Option<&'a Path>,
     pub size_request: crate::quality::size::Request<'a>,
+    pub resolution: crate::workflow::request::ResolutionPolicy,
 }
 
 fn profile(options: &BuildOptions) -> &'static str {
@@ -77,6 +78,11 @@ fn profile(options: &BuildOptions) -> &'static str {
 }
 pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Result<()> {
     crate::workflow::assemble::ensure_not_in_assemble("build")?;
+    let network = target.resolution.network;
+    toolchain::with_network_policy(network, || build_inner(app, options, target))
+}
+
+fn build_inner(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Result<()> {
     let BuildTarget {
         name: target,
         platform,
@@ -85,7 +91,9 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
         installed_manifest,
         maven_repo,
         size_request,
+        resolution,
     } = target;
+    let _ = crate::project::sdk::resolve_with_policy(resolution.network)?;
     if size_request.enabled() && target != "bundle" {
         bail!("--analyze-size applies only to build bundle");
     }

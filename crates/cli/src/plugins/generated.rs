@@ -15,6 +15,15 @@ use super::{BuildIdentity, Descriptor, Manifest, NativeBuild, SCRIPT_ABI, path_l
 use crate::{project::app::App, project::toolchain};
 
 pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
+    prepare_with_active_target(app, target, target, verbose)
+}
+
+pub fn prepare_with_active_target(
+    app: &App,
+    target: &str,
+    active_target: &str,
+    verbose: bool,
+) -> Result<NativeBuild> {
     let mut resolved = resolve(app, target)?;
     let framework = toolchain::framework()?;
     let glue = app.generated_dir();
@@ -193,7 +202,10 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     }
     for path in fs::read_dir(&dir)? {
         let path = path?.path();
-        if path.is_file() && !types.contains(&path) {
+        if path.is_file()
+            && !types.contains(&path)
+            && path.file_name() != Some(std::ffi::OsStr::new("tsconfig.target.json"))
+        {
             fs::remove_file(path)?;
         }
     }
@@ -213,7 +225,14 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     };
     write_runtime_exports(&registry, &data.modules)?;
     write(&manifest, &serde_json::to_string(&data)?)?;
-    crate::project::sync::typescript(app, &framework, &data.entries, &data.types)?;
+    crate::project::sync::typescript(
+        app,
+        &framework,
+        target,
+        active_target,
+        &data.entries,
+        &data.types,
+    )?;
     Ok(NativeBuild {
         workspace,
         package,
