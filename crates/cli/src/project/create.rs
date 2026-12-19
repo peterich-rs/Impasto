@@ -447,7 +447,7 @@ import PackageDescription
 
 let host = ProcessInfo.processInfo.environment["IMPASTO_ROOT"].map {{
     "\($0)/crates/embedder/{target}/ImpastoHost"
-}} ?? "../../crates/embedder/{target}/ImpastoHost"
+}} ?? "../ImpastoHost"
 
 let package = Package(
     name: "{module}",

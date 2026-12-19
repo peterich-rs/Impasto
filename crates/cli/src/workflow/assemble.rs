@@ -16,7 +16,6 @@ use crate::plugins::graph::{ResolvedGraph, TargetPlatform};
 use crate::plugins::select::{NativeUsage, SelectionInput, SelectionResult, select};
 use crate::plugins::{BuildIdentity, SCRIPT_ABI};
 use crate::project::app::App;
-use crate::project::locks::CargoArtifactGuard;
 use crate::project::sdk::{self, ResolvedSdk, SdkOrigin};
 use crate::project::toolchain;
 use crate::workflow::assembly::{self, AssemblyPayload, AssemblyRef};
@@ -265,10 +264,7 @@ pub fn run_cli(args: AssembleArgs) -> Result<FrameworkOutputs> {
 
 /// Assemble script, assets, selection contract, and optional native outputs against
 /// an already-published immutable `ConfigurationPlan` without mutating it.
-#[allow(
-    dead_code,
-    reason = "called directly by Rust workflow orchestrators in PR 6/8"
-)]
+#[allow(dead_code, reason = "called directly by Rust workflow orchestrators")]
 pub fn assemble(
     invocation: &NativeInvocation,
     defines: &BTreeMap<String, String>,
@@ -277,6 +273,53 @@ pub fn assemble(
     let (outputs, _perf, _inputs, _output_files) =
         assemble_inner(invocation, defines, skip_native, None)?;
     Ok(outputs)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep Darwin direct assemble invocation auditable"
+)]
+pub(crate) fn assemble_darwin_direct(
+    plan_ref: &plan::PlanRef,
+    platform: crate::platforms::darwin::DarwinPlatform,
+    mode: BuildMode,
+    script_mode: ScriptMode,
+    target: &crate::platforms::darwin::DarwinTarget,
+    build_out: &Path,
+    defines: &BTreeMap<String, String>,
+    trace: bool,
+    verbose: bool,
+) -> Result<FrameworkOutputs> {
+    let configuration = darwin_configuration(mode).to_owned();
+    let native_target = match platform {
+        crate::platforms::darwin::DarwinPlatform::Ios => NativeTarget::Ios(IosInvocation {
+            configuration,
+            sdk_name: target.sdk.as_str().to_owned(),
+            archs: target.archs.clone(),
+            min_ios: target.min_os.clone(),
+        }),
+        crate::platforms::darwin::DarwinPlatform::Macos => NativeTarget::Macos(MacosInvocation {
+            configuration,
+            archs: target.archs.clone(),
+            min_macos: target.min_os.clone(),
+        }),
+    };
+    let invocation = NativeInvocation {
+        plan: plan_ref.to_contract(),
+        script_mode,
+        target: native_target,
+        output: OutputLayout {
+            assets_dir: build_out.join("resources"),
+            jni_libs_dir: None,
+            link_dir: Some(build_out.join("link")),
+            contract_path: build_out.join("framework-outputs.json"),
+            depfile_path: Some(build_out.join("impasto.d")),
+            symbols_dir: Some(build_out.join("symbols")),
+        },
+        trace,
+        verbose,
+    };
+    assemble(&invocation, defines, false)
 }
 
 fn assemble_inner(
@@ -718,87 +761,56 @@ fn build_native_hook(
         }
         NativeTarget::Macos(macos) => {
             let target_dir = toolchain::target_dir(&sdk.framework.join("target"))?;
-            let _guard = CargoArtifactGuard::acquire(&target_dir)?;
-            let triple = match macos.archs.first().map(String::as_str) {
-                Some("x86_64") => "x86_64-apple-darwin",
-                _ => "aarch64-apple-darwin",
-            };
-            let is_debug = invocation.script_mode != ScriptMode::Release;
-            let build_options = crate::workflow::build::BuildOptions {
-                debug: is_debug,
-                script_mode: invocation.script_mode,
-                hot: None,
-                verbose: invocation.verbose,
-                trace: invocation.trace,
-                defines: BTreeMap::new(),
-            };
-            let flags = crate::platforms::ios::build_rust_with_exports(
-                &lease.plan_dir().join("cargo"),
-                &target_dir,
-                triple,
-                &build_options,
-                "impasto-app-macos",
-                &macos.min_macos,
-                &asm_ref.native_exports_env,
-                Some(&asm_ref.exports_json_path),
-            )?;
-            let profile = if is_debug { "debug" } else { "release" };
-            let src_lib = target_dir.join(profile).join("libimpasto_app.a");
             let link_dir = invocation
                 .output
                 .link_dir
                 .as_deref()
                 .context("Missing link output directory for macOS assemble")?;
-            fs::create_dir_all(link_dir)?;
-            let dst_lib = link_dir.join("libimpasto_app.a");
-            fs::copy(&src_lib, &dst_lib)?;
-            let produced = produced_file(&dst_lib, "staticlib")?;
-            let linker_flags = flags.split_whitespace().map(str::to_owned).collect();
-            Ok((vec![produced], linker_flags))
+            let is_debug = invocation.script_mode != ScriptMode::Release;
+            let req = crate::platforms::darwin::cargo::DarwinRustRequest {
+                workspace: lease.plan_dir().join("cargo"),
+                target_dir,
+                target: crate::platforms::darwin::DarwinTarget {
+                    sdk: crate::platforms::darwin::DarwinSdk::MacOs,
+                    archs: macos.archs.clone(),
+                    min_os: macos.min_macos.clone(),
+                },
+                package: "impasto-app-macos".to_owned(),
+                debug: is_debug,
+                verbose: invocation.verbose,
+                native_exports: asm_ref.native_exports_env.clone(),
+                exports_json_path: Some(asm_ref.exports_json_path.clone()),
+            };
+            let output = crate::platforms::darwin::cargo::compile_static_lib(&req, link_dir)?;
+            let produced = produced_file(&output.static_lib, "staticlib")?;
+            Ok((vec![produced], output.linker_flags))
         }
         NativeTarget::Ios(ios) => {
             let target_dir = toolchain::target_dir(&sdk.framework.join("target"))?;
-            let _guard = CargoArtifactGuard::acquire(&target_dir)?;
-            let triple = match (ios.sdk_name.as_str(), ios.archs.first().map(String::as_str)) {
-                ("iphonesimulator", Some("x86_64")) => "x86_64-apple-ios",
-                ("iphonesimulator", _) => "aarch64-apple-ios-sim",
-                _ => "aarch64-apple-ios",
-            };
-            let is_debug = invocation.script_mode != ScriptMode::Release;
-            let build_options = crate::workflow::build::BuildOptions {
-                debug: is_debug,
-                script_mode: invocation.script_mode,
-                hot: None,
-                verbose: invocation.verbose,
-                trace: invocation.trace,
-                defines: BTreeMap::new(),
-            };
-            let flags = crate::platforms::ios::build_rust_with_exports(
-                &lease.plan_dir().join("cargo"),
-                &target_dir,
-                triple,
-                &build_options,
-                "impasto-app-ios",
-                &ios.min_ios,
-                &asm_ref.native_exports_env,
-                Some(&asm_ref.exports_json_path),
-            )?;
-            let profile = if is_debug { "debug" } else { "release" };
-            let src_lib = target_dir
-                .join(triple)
-                .join(profile)
-                .join("libimpasto_app.a");
             let link_dir = invocation
                 .output
                 .link_dir
                 .as_deref()
                 .context("Missing link output directory for iOS assemble")?;
-            fs::create_dir_all(link_dir)?;
-            let dst_lib = link_dir.join("libimpasto_app.a");
-            fs::copy(&src_lib, &dst_lib)?;
-            let produced = produced_file(&dst_lib, "staticlib")?;
-            let linker_flags = flags.split_whitespace().map(str::to_owned).collect();
-            Ok((vec![produced], linker_flags))
+            let is_debug = invocation.script_mode != ScriptMode::Release;
+            let darwin_sdk = crate::platforms::darwin::DarwinSdk::parse(&ios.sdk_name)?;
+            let req = crate::platforms::darwin::cargo::DarwinRustRequest {
+                workspace: lease.plan_dir().join("cargo"),
+                target_dir,
+                target: crate::platforms::darwin::DarwinTarget {
+                    sdk: darwin_sdk,
+                    archs: ios.archs.clone(),
+                    min_os: ios.min_ios.clone(),
+                },
+                package: "impasto-app-ios".to_owned(),
+                debug: is_debug,
+                verbose: invocation.verbose,
+                native_exports: asm_ref.native_exports_env.clone(),
+                exports_json_path: Some(asm_ref.exports_json_path.clone()),
+            };
+            let output = crate::platforms::darwin::cargo::compile_static_lib(&req, link_dir)?;
+            let produced = produced_file(&output.static_lib, "staticlib")?;
+            Ok((vec![produced], output.linker_flags))
         }
     }
 }

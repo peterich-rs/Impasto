@@ -48,6 +48,7 @@ pub(crate) fn verify_runner_privacy(
     Ok(())
 }
 
+#[allow(dead_code, reason = "removed in PR 9 ios info_plist unification")]
 pub(crate) fn verify_runner_entitlements(
     plist: &Path,
     keys: &std::collections::BTreeSet<String>,

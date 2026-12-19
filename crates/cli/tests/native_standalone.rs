@@ -436,29 +436,44 @@ print(json.dumps(sorted(data.keys())))
                 .join("Runner.xcodeproj/project.pbxproj");
             let pbx = fs::read_to_string(&pbx_path).expect("project.pbxproj");
             let phases = pbxproj_phase_order(&pbx);
-            let verify_idx = phases
+            let assemble_idx = phases
                 .iter()
                 .position(|(isa, name)| {
-                    isa == "PBXShellScriptBuildPhase" && name == "Verify Impasto build inputs"
+                    isa == "PBXShellScriptBuildPhase" && name == "Impasto Assemble"
                 })
-                .expect("Verify Impasto build inputs phase");
+                .expect("Impasto Assemble phase");
+            let sources_idx = phases
+                .iter()
+                .position(|(isa, _)| isa == "PBXSourcesBuildPhase")
+                .expect("PBXSourcesBuildPhase");
             let frameworks_idx = phases
                 .iter()
                 .position(|(isa, _)| isa == "PBXFrameworksBuildPhase")
                 .expect("PBXFrameworksBuildPhase");
+            let resources_idx = phases
+                .iter()
+                .position(|(isa, _)| isa == "PBXResourcesBuildPhase")
+                .expect("PBXResourcesBuildPhase");
+            let embed_idx = phases
+                .iter()
+                .position(|(isa, name)| {
+                    isa == "PBXShellScriptBuildPhase" && name == "Impasto Embed Resources"
+                })
+                .expect("Impasto Embed Resources phase");
             assert!(
-                verify_idx < frameworks_idx,
-                "{platform} Verify Impasto build inputs ({verify_idx}) must precede Frameworks ({frameworks_idx}): {phases:?}"
+                assemble_idx < sources_idx
+                    && sources_idx < frameworks_idx
+                    && frameworks_idx < resources_idx
+                    && resources_idx < embed_idx,
+                "{platform} build phase order invalid: {phases:?}"
             );
             assert!(
-                pbx.contains("error: Missing Impasto build inputs")
-                    && pbx.contains("IMPASTO_RESOURCES/app.js")
-                    && pbx.contains("IMPASTO_RESOURCES/app.bin"),
-                "{platform} pre-link diagnostic incomplete"
+                pbx.contains(&format!("xcode-backend assemble {platform}")),
+                "{platform} Impasto Assemble phase should invoke xcode-backend assemble"
             );
             assert!(
-                pbx.contains("error: IMPASTO_RESOURCES is unset or not a directory"),
-                "{platform} Copy Impasto resources should validate IMPASTO_RESOURCES"
+                pbx.contains(&format!("xcode-backend embed {platform}")),
+                "{platform} Impasto Embed Resources phase should invoke xcode-backend embed"
             );
             #[cfg(target_os = "macos")]
             {

@@ -22,8 +22,7 @@ use devices::{RunDevice, choose_device};
 #[cfg(target_os = "macos")]
 pub(crate) use devices::{physical_devices, simulators};
 pub(crate) use manifest::{
-    app_plist, bundle_id, plist_xml, verify_runner_entitlements, verify_runner_privacy,
-    write_privacy_manifest,
+    app_plist, bundle_id, plist_xml, verify_runner_privacy, write_privacy_manifest,
 };
 use manifest::{configured_url_types, plist_json, swift_sources, write_entitlements};
 

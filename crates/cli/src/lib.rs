@@ -144,6 +144,9 @@ enum Command {
     /// Internal command executed by Gradle and Xcode builds to assemble script, assets, and native outputs.
     #[command(hide = true)]
     Assemble(Box<assemble::AssembleArgs>),
+    /// Internal command executed by Xcode Run Script phases to assemble or embed Darwin build outputs.
+    #[command(hide = true)]
+    XcodeBackend { action: String, platform: String },
     /// Type-check the app.
     Analyze {
         /// Select the plugin platform for type checking.
@@ -444,6 +447,9 @@ pub fn main_entry() -> ExitCode {
             ))
         }
         Command::Assemble(args) => finish(assemble::run_cli(*args).map(|_| ())),
+        Command::XcodeBackend { action, platform } => {
+            finish(platforms::darwin::backend::run(&action, &platform))
+        }
         Command::Analyze {
             platform,
             tsc,

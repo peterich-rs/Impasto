@@ -146,7 +146,31 @@ pub(crate) fn sync_with_options(
             mode,
             &BTreeMap::new(),
         )?;
-        crate::workflow::plan::publish_plan(app, &sdk, &graph, &descriptors, &plan)?;
+        let plan_ref = crate::workflow::plan::publish_plan(app, &sdk, &graph, &descriptors, &plan)?;
+        if matches!(
+            target_platform,
+            plugins::graph::TargetPlatform::Ios | plugins::graph::TargetPlatform::Macos
+        ) {
+            let darwin_platform = crate::platforms::darwin::DarwinPlatform::parse(target)?;
+            let dir = app.generated_dir().join("darwin").join(target);
+            let entitlements = if darwin_platform == crate::platforms::darwin::DarwinPlatform::Ios {
+                crate::platforms::darwin::info_plist::write_ios_entitlements(&dir, &app.ios)?
+            } else {
+                None
+            };
+            let toolchain = crate::platforms::darwin::xcconfig::ToolchainPaths::detect()?;
+            crate::platforms::darwin::xcconfig::write_sync_xcconfigs(
+                &crate::platforms::darwin::xcconfig::SyncXcconfigOptions {
+                    app,
+                    platform: darwin_platform,
+                    sdk_root: &sdk.framework,
+                    plan_view_path: &plan_ref.view_path,
+                    toolchain: &toolchain,
+                    entitlements_path: entitlements.as_deref(),
+                },
+                &dir,
+            )?;
+        }
     }
     Ok(())
 }
@@ -672,246 +696,50 @@ pub(crate) fn write_darwin_into(
     inputs: &Platform,
     dir: &Path,
 ) -> Result<()> {
-    let package = dir.join("ImpastoGeneratedPlugins");
-    let sources = package.join("Sources/ImpastoGeneratedPlugins");
-    fs::create_dir_all(&sources)?;
-    let aliases = dir.join("packages");
-    fs::create_dir_all(&aliases)?;
-    let host = framework
-        .join("crates/embedder")
-        .join(target)
-        .join("ImpastoHost");
-    let host_path = swift_string(host.to_str().context("SwiftPM host paths must be UTF-8")?);
-    let mut packages = format!("        .package(path: {host_path}),\n");
-    let mut products = String::from(
-        "                .product(name: \"ImpastoHost\", package: \"ImpastoHost\"),\n",
+    let platform = crate::platforms::darwin::DarwinPlatform::parse(target)?;
+    let sdk_host_dir = framework.join("crates/embedder").join(target);
+    crate::platforms::darwin::swiftpm::generate_plugins_package(
+        platform,
+        &inputs.projects,
+        dir,
+        &crate::platforms::darwin::swiftpm::PluginsPackageOptions {
+            host_mode: crate::platforms::darwin::swiftpm::SwiftHostMode::SourceMirror {
+                sdk_host_dir,
+            },
+            linker_flags: Vec::new(),
+            copy_plugin_sources: false,
+            package_at_root: false,
+            framework_root: Some(framework.to_path_buf()),
+        },
+    )?;
+    let entitlements = if platform == crate::platforms::darwin::DarwinPlatform::Ios {
+        crate::platforms::darwin::info_plist::write_ios_entitlements(dir, &app.ios)?
+    } else {
+        None
+    };
+    let toolchain = crate::platforms::darwin::xcconfig::ToolchainPaths::detect()?;
+    let plan_view_path = crate::workflow::plan::view_pointer_path(
+        &app.shared_generated_dir(),
+        platform.target_platform(),
+        app.flavor.as_deref(),
+        crate::workflow::plan::BuildMode::Debug,
     );
-    let mut imports = String::from("@_exported import ImpastoHost\n");
-    let mut calls = String::new();
-    let mut startup = String::new();
-    for plugin in &inputs.projects {
-        let alias = aliases.join(&plugin.package);
-        symlink(&plugin.path, &alias)?;
-        let path = swift_string(
-            alias
-                .to_str()
-                .context("SwiftPM plugin paths must be UTF-8")?,
-        );
-        let identity = swift_string(&plugin.package);
-        let product = swift_string(&plugin.package);
-        writeln!(packages, "        .package(path: {path}),")?;
-        writeln!(
-            products,
-            "                .product(name: {product}, package: {identity}),"
-        )?;
-        writeln!(imports, "import {}", plugin.module)?;
-        let class = plugin
-            .plugin_class
-            .as_deref()
-            .context("Missing Swift plugin registrar class")?;
-        if let Some(prepare) = &plugin.prepare {
-            writeln!(startup, "        {}.{class}.{prepare}()", plugin.module)?;
-        }
-        if let Some(features) = &plugin.features {
-            let mut feature_products = BTreeSet::new();
-            let mut feature_modules = BTreeSet::new();
-            let mut registrars = Vec::new();
-            for feature in &plugin.swift_features {
-                if feature_products.insert(&feature.product) {
-                    let product = swift_string(&feature.product);
-                    writeln!(
-                        products,
-                        "                .product(name: {product}, package: {identity}),"
-                    )?;
-                }
-                if feature_modules.insert(&feature.module) {
-                    writeln!(imports, "import {}", feature.module)?;
-                }
-                registrars.push(format!("{}.{}.self", feature.module, feature.registrar));
-            }
-            let names = features
-                .iter()
-                .map(|name| swift_string(name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let registrars = registrars.join(", ");
-            writeln!(
-                calls,
-                "        {}.{class}.register(with: host, enabled: [{names}], registrars: [{registrars}])",
-                plugin.module
-            )?;
-        } else {
-            writeln!(
-                calls,
-                "        {}.{class}.register(with: host)",
-                plugin.module
-            )?;
-        }
-    }
-    for entry in fs::read_dir(&aliases)? {
-        let entry = entry?;
-        if entry.file_type()?.is_symlink()
-            && !inputs
-                .projects
-                .iter()
-                .any(|plugin| entry.file_name() == plugin.package.as_str())
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    let platform = if target == "ios" {
-        ".iOS(.v15)"
-    } else {
-        ".macOS(.v13)"
-    };
-    write(
-        &package.join("Package.swift"),
-        &format!(
-            r#"// swift-tools-version: 5.9
-import PackageDescription
-
-let package = Package(
-    name: "ImpastoGeneratedPlugins",
-    platforms: [{platform}],
-    products: [.library(name: "ImpastoGeneratedPlugins", targets: ["ImpastoGeneratedPlugins"])],
-    dependencies: [
-{packages}    ],
-    targets: [
-        .target(
-            name: "ImpastoGeneratedPlugins",
-            dependencies: [
-{products}            ]
-        ),
-    ]
-)
-"#
-        ),
-    )?;
-    let install = if target == "ios" {
-        "\n@_silgen_name(\"impasto_install_app_plugins\")\nprivate func installRustPlugins() -> Bool\n"
-    } else {
-        ""
-    };
-    let prepare = if target == "ios" {
-        format!(
-            "    public static func prepare() -> Bool {{\n{startup}        return installRustPlugins()\n    }}\n\n"
-        )
-    } else {
-        String::new()
-    };
-    write(
-        &sources.join("GeneratedPluginRegistrant.swift"),
-        &format!(
-            "{imports}{install}\n@MainActor\npublic enum GeneratedPluginRegistrant {{\n{prepare}    public static func register(with host: ImpastoHost) {{\n{calls}    }}\n}}\n"
-        ),
-    )?;
-    let (bundle_id, build_number, signing) = if target == "ios" {
-        (
-            crate::platforms::ios::bundle_id(app),
-            app.ios.build_number.unwrap_or(1),
-            "",
-        )
-    } else {
-        (app.macos_id(), 1, "CODE_SIGN_IDENTITY = -\n")
-    };
-    write(
-        &dir.join("Generated.xcconfig"),
-        &format!(
-            "PRODUCT_BUNDLE_IDENTIFIER = {bundle_id}\nMARKETING_VERSION = {}\nCURRENT_PROJECT_VERSION = {build_number}\n{signing}",
-            app.version,
-        ),
+    crate::platforms::darwin::xcconfig::write_sync_xcconfigs(
+        &crate::platforms::darwin::xcconfig::SyncXcconfigOptions {
+            app,
+            platform,
+            sdk_root: framework,
+            plan_view_path: &plan_view_path,
+            toolchain: &toolchain,
+            entitlements_path: entitlements.as_deref(),
+        },
+        dir,
     )
 }
 
 /// Mirror the editable shell for a flavored build so Xcode can resolve its
 /// local Swift package and configs without changing the checked-in project.
 pub(crate) fn darwin_build_project(app: &App, platform: &str, build: &Path) -> Result<PathBuf> {
-    let original = app.root.join(platform);
-    if app.flavor.is_none() {
-        return Ok(original);
-    }
-    let shell = build.join("shell");
-    fs::create_dir_all(&shell)?;
-    let glue = app.generated_dir().join("darwin").join(platform);
-    let relative_to_root: PathBuf = shell
-        .strip_prefix(&app.root)?
-        .components()
-        .map(|_| "..")
-        .collect();
-    let source_package = format!("../.impasto/darwin/{platform}/ImpastoGeneratedPlugins");
-    let package = relative_to_root
-        .join(glue.strip_prefix(&app.root)?)
-        .join("ImpastoGeneratedPlugins");
-    let package = serde_json::to_string(&package)?;
-    for entry in fs::read_dir(&original)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == "Runner.xcodeproj" {
-            let project = shell.join(&name);
-            crate::workflow::build::copy_tree(&entry.path(), &project, &["xcuserdata"])?;
-            let file = project.join("project.pbxproj");
-            let text = fs::read_to_string(&file)?
-                .replace(&format!("\"{source_package}\""), &package)
-                .replace(&source_package, &package);
-            write(&file, &text)?;
-        } else if name == "Config" {
-            let configs = shell.join(&name);
-            crate::workflow::build::copy_tree(&entry.path(), &configs, &[])?;
-            for entry in fs::read_dir(configs)? {
-                let path = entry?.path();
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == "xcconfig")
-                {
-                    let text = fs::read_to_string(&path)?.replace(
-                        &format!("../../.impasto/darwin/{platform}/"),
-                        &format!("{}/", glue.display()),
-                    );
-                    write(&path, &text)?;
-                }
-            }
-        } else if !shell.join(&name).exists() {
-            symlink(&entry.path(), &shell.join(&name))?;
-        }
-    }
-    Ok(shell)
-}
-
-fn swift_string(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    format!("\"{escaped}\"")
-}
-
-#[cfg(unix)]
-fn symlink(source: &Path, alias: &Path) -> Result<()> {
-    if fs::read_link(alias)
-        .as_deref()
-        .is_ok_and(|current| current == source)
-    {
-        return Ok(());
-    }
-    if fs::symlink_metadata(alias).is_ok() {
-        fs::remove_file(alias)?;
-    }
-    std::os::unix::fs::symlink(source, alias)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn symlink(source: &Path, alias: &Path) -> Result<()> {
-    if fs::read_link(alias)
-        .as_deref()
-        .is_ok_and(|current| current == source)
-    {
-        return Ok(());
-    }
-    if fs::symlink_metadata(alias).is_ok() {
-        fs::remove_dir(alias)?;
-    }
-    std::os::windows::fs::symlink_dir(source, alias)?;
-    Ok(())
+    let platform = crate::platforms::darwin::DarwinPlatform::parse(platform)?;
+    crate::platforms::darwin::xcode::darwin_build_project(app, platform, build)
 }
