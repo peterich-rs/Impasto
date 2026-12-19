@@ -394,6 +394,14 @@ print(json.dumps(sorted(data.keys())))
         assert!(root_gradle.contains("com.android.application") && root_gradle.contains("8.7.3"));
         assert!(root_gradle.contains("impastoGradleBuildDir"));
 
+        let settings_gradle = fs::read_to_string(project.root.join("android/settings.gradle.kts"))
+            .expect("android/settings.gradle.kts");
+        assert!(
+            settings_gradle.contains("dev.impasto.plugin-loader")
+                && settings_gradle.contains("crates/cli/gradle"),
+            "created settings.gradle.kts must wire SDK plugin-loader:\n{settings_gradle}"
+        );
+
         let app_gradle = fs::read_to_string(project.root.join("android/app/build.gradle.kts"))
             .expect("android/app/build.gradle.kts");
         for forbidden in [
@@ -404,24 +412,22 @@ print(json.dumps(sorted(data.keys())))
             "-Xfriend-paths",
             "androidTestImplementation",
             "generatedApp",
+            "CargoImpasto",
+            "VerifyImpastoAssets",
         ] {
             assert!(
                 !app_gradle.contains(forbidden),
                 "created app/build.gradle.kts must not contain {forbidden:?}"
             );
         }
-        for required in [
-            "VerifyImpastoAssets",
-            "verifyImpastoAssets",
-            "merge${capital}Assets",
-            "Missing Impasto script bundle",
-            "CargoImpasto",
-        ] {
-            assert!(
-                app_gradle.contains(required),
-                "created app/build.gradle.kts missing {required:?}"
-            );
-        }
+        assert!(
+            app_gradle.contains("id(\"dev.impasto.android\")"),
+            "created app/build.gradle.kts must apply dev.impasto.android:\n{app_gradle}"
+        );
+        assert!(
+            app_gradle.lines().count() <= 20,
+            "created app/build.gradle.kts should remain lean (<= 20 lines):\n{app_gradle}"
+        );
 
         for platform in ["ios", "macos"] {
             let pbx_path = project
@@ -525,35 +531,6 @@ print(json.dumps(sorted(data.keys())))
 
     #[test]
     #[ignore = "requires Android SDK/NDK, Gradle, and installed Android Rust targets"]
-    fn p0_android_direct_gradle_diagnoses_missing_assets() {
-        let project = ExternalProject::from_example("native-camera");
-        assert_success(
-            &project.run_cli(&["sync", "--platform", "android"]),
-            "sync android",
-        );
-        let output = project.run_gradle(&[
-            "--offline",
-            "-PimpastoAbis=arm64-v8a",
-            ":app:mergeDebugAssets",
-        ]);
-        assert!(
-            !output.status.success(),
-            "direct Gradle mergeDebugAssets should fail when assets are missing"
-        );
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            combined.contains("Missing Impasto script bundle")
-                && combined.contains("impasto build apk --debug"),
-            "unexpected diagnostic:\n{combined}"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires Android SDK/NDK, Gradle, and installed Android Rust targets"]
     fn android_direct_gradle_clean_project_produces_runnable_apk() {
         let project = ExternalProject::from_example("native-camera");
         assert_success(
@@ -651,10 +628,22 @@ print(json.dumps(sorted(data.keys())))
                 .manifest_permissions
                 .contains("android.permission.CAMERA")
         );
+        let view: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                project
+                    .root
+                    .join(".impasto/views/android/default/debug.json"),
+            )
+            .expect("debug view pointer"),
+        )
+        .expect("parse debug view pointer");
+        let plan_id = view["planId"].as_str().expect("planId in view pointer");
         let registrant = fs::read_to_string(
             project
                 .root
-                .join(".impasto/android/kotlin/GeneratedPluginRegistrant.kt"),
+                .join(".impasto/plans")
+                .join(plan_id)
+                .join("android/kotlin/GeneratedPluginRegistrant.kt"),
         )
         .expect("GeneratedPluginRegistrant.kt");
         assert!(

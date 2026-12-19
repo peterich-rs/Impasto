@@ -409,10 +409,13 @@ pub(crate) fn write_android_into_with_permissions(
         let gradle = app.root.join("android/app/build.gradle.kts");
         let manifest = app.root.join("android/app/src/main/AndroidManifest.xml");
         if gradle.is_file() && manifest.is_file() {
+            let gradle_text = fs::read_to_string(&gradle)?;
+            let provides_placeholder = gradle_text.contains("impastoLaunchTheme")
+                || gradle_text.contains("id(\"dev.impasto.android\")");
             anyhow::ensure!(
-                fs::read_to_string(&gradle)?.contains("impastoLaunchTheme")
+                provides_placeholder
                     && fs::read_to_string(&manifest)?.contains("${impastoLaunchTheme}"),
-                "Declare the impastoLaunchTheme placeholder in app/build.gradle.kts and reference it in the main activity's android:theme"
+                "Declare the impastoLaunchTheme placeholder in app/build.gradle.kts (or apply id(\"dev.impasto.android\")) and reference it in the main activity's android:theme"
             );
         }
     }

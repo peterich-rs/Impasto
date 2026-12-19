@@ -167,13 +167,28 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
             step.finish();
         }
         "apk" => {
-            android(app, &options, AndroidArtifact::Apk, false)?;
+            android(
+                app,
+                &options,
+                crate::workflow::request::AndroidArtifactKind::Apk,
+                false,
+            )?;
         }
         "aab" | "appbundle" => {
-            android(app, &options, AndroidArtifact::Bundle, false)?;
+            android(
+                app,
+                &options,
+                crate::workflow::request::AndroidArtifactKind::Appbundle,
+                false,
+            )?;
         }
         "aar" => {
-            android(app, &options, AndroidArtifact::Library, false)?;
+            android(
+                app,
+                &options,
+                crate::workflow::request::AndroidArtifactKind::Aar,
+                false,
+            )?;
         }
         "macos" => {
             macos(app, &options)?;
@@ -461,249 +476,22 @@ pub(crate) fn pack(
     Ok(())
 }
 
-enum AndroidArtifact {
-    Apk,
-    Bundle,
-    Library,
-}
-
 pub fn apk(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
-    android(app, options, AndroidArtifact::Apk, true)
+    android(
+        app,
+        options,
+        crate::workflow::request::AndroidArtifactKind::Apk,
+        true,
+    )
 }
 
 fn android(
     app: &App,
     options: &BuildOptions,
-    artifact: AndroidArtifact,
+    artifact: crate::workflow::request::AndroidArtifactKind,
     local_install: bool,
 ) -> Result<PlatformArtifact> {
-    app.require("android")?;
-    let framework = toolchain::framework()?;
-    crate::project::create::scaffold(app)?;
-    let step = toolchain::Step::start("Preparing Android plugins");
-    let mut native = plugins::prepare(app, "android", options.verbose)?;
-    step.finish();
-
-    let step = toolchain::Step::start(format!(
-        "Bundling Android application ({})",
-        profile(options)
-    ));
-    let bundle = bundle_for_host(
-        app,
-        options,
-        "android",
-        &app.build_dir()
-            .join("android/bundle")
-            .join(profile(options)),
-        &mut native,
-    )?;
-    step.finish();
-    let project = app.root.join("android");
-    let generated = app.generated_dir().join("android");
-    let gradle_output = app.build_dir().join("android/gradle");
-    let _lock = crate::platforms::ios::lock_directory(&gradle_output)?;
-    let resources = generated.join("assets").join(profile(options));
-    stage_assets(
-        app,
-        &framework,
-        &resources,
-        &bundle,
-        "android",
-        options.trace,
-    )?;
-    let mode = if options.debug { "Debug" } else { "Release" };
-    // The wrapper pins the default. Developers can explicitly use an installed
-    // Gradle to build offline after dependencies have been cached.
-    let gradle = if let Some(home) = std::env::var_os("GRADLE_HOME") {
-        let executable = PathBuf::from(home).join("bin/gradle");
-        if !executable.is_file() {
-            bail!("Missing {} in GRADLE_HOME", executable.display());
-        }
-        executable
-    } else {
-        project.join("gradlew")
-    };
-    let mut command = Command::new(gradle);
-    command.env("IMPASTO_NATIVE_EXPORTS", native.native_exports());
-    let task = match artifact {
-        AndroidArtifact::Apk => ":app:assemble",
-        AndroidArtifact::Bundle => ":app:bundle",
-        AndroidArtifact::Library => ":impasto-host:assemble",
-    };
-    command
-        .arg("-p")
-        .arg(&project)
-        .arg(format!("{task}{mode}"))
-        .arg(gradle_property("impastoGeneratedDir", &generated))
-        .arg(gradle_property("impastoGradleBuildDir", &gradle_output));
-    if app.flavor.is_some() {
-        command
-            .arg(gradle_property(
-                "impastoCargoTargetDir",
-                &app.build_dir().join("target"),
-            ))
-            .arg("--project-cache-dir")
-            .arg(app.build_dir().join("android/gradle-cache"));
-    }
-    if local_install {
-        command.arg("-PimpastoLocalSigning=true");
-    }
-    let companion_modules = native
-        .inputs()
-        .projects
-        .iter()
-        .map(|plugin| plugin.gradle_module.as_str())
-        .chain(
-            crate::project::sync::android_has_generated_manifest(app, native.inputs())
-                .then_some(crate::project::sync::ANDROID_PERMISSIONS_MODULE),
-        )
-        .collect::<Vec<_>>();
-    if matches!(artifact, AndroidArtifact::Library) {
-        command.arg(format!(":app:cargoImpasto{mode}"));
-        for module in &companion_modules {
-            command.arg(format!(":{module}:assemble{mode}"));
-        }
-    }
-    if options.verbose {
-        command.arg("--info");
-    }
-    let artifact_label = match artifact {
-        AndroidArtifact::Apk => "APK",
-        AndroidArtifact::Bundle => "App Bundle",
-        AndroidArtifact::Library => "AAR",
-    };
-    let step = toolchain::Step::start(format!(
-        "Building Android {artifact_label} with Gradle ({mode})"
-    ));
-    toolchain::run_verbose(command, "Build Android application", options.verbose)?;
-    step.finish();
-    let profile = mode.to_lowercase();
-    let output = gradle_output;
-    let artifacts = app.build_dir().join("android");
-    let artifact = match artifact {
-        AndroidArtifact::Apk => publish_android(
-            &gradle_apk(&output.join("app/outputs/apk").join(&profile))?,
-            &artifacts.join("apk").join(&profile),
-        )?,
-        AndroidArtifact::Bundle => publish_android(
-            &output.join(format!("app/outputs/bundle/{profile}/app-{profile}.aab")),
-            &artifacts.join("appbundle").join(&profile),
-        )?,
-        AndroidArtifact::Library => package_aar(
-            &artifacts.join("aar"),
-            &output,
-            &resources,
-            mode,
-            &companion_modules,
-        )?,
-    };
-    if !artifact.is_file() {
-        bail!("Gradle did not produce {}", artifact.display());
-    }
-    println!("{}", artifact.display());
-    Ok(PlatformArtifact {
-        path: artifact,
-        plugin_manifest: manifest_snapshot(Some(&native))?,
-        script_mode: options.script_mode,
-        packaged_script: Some(bundle),
-    })
-}
-
-fn gradle_property(name: &str, path: &Path) -> std::ffi::OsString {
-    let mut arg = std::ffi::OsString::from(format!("-P{name}="));
-    arg.push(path);
-    arg
-}
-
-fn publish_android(source: &Path, directory: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(directory)?;
-    let output = directory.join(
-        source
-            .file_name()
-            .context("The Gradle artifact has no file name")?,
-    );
-    let mut stage = tempfile::NamedTempFile::new_in(directory)?;
-    std::io::copy(&mut fs::File::open(source)?, stage.as_file_mut())?;
-    stage.persist(&output)?;
-    Ok(output)
-}
-
-fn package_aar(
-    directory: &Path,
-    gradle: &Path,
-    assets: &Path,
-    mode: &str,
-    modules: &[&str],
-) -> Result<PathBuf> {
-    let profile = mode.to_ascii_lowercase();
-    let stage = tempfile::tempdir_in(gradle)?;
-    let aar = stage.path().join("app.aar");
-    fs::copy(
-        gradle.join(format!(
-            "impasto-host/outputs/aar/impasto-host-{profile}.aar"
-        )),
-        &aar,
-    )?;
-    copy_tree(assets, &stage.path().join("assets"), &[])?;
-    copy_tree(
-        &gradle.join(format!("app/generated/jniLibs/cargoImpasto{mode}")),
-        &stage.path().join("jni"),
-        &[],
-    )?;
-    let mut zip = Command::new("zip");
-    zip.current_dir(stage.path())
-        .args(["-q", "-r", "app.aar", "assets", "jni"]);
-    toolchain::run(zip, "Package the Android host AAR")?;
-    fs::create_dir_all(directory)?;
-    let mut companions = std::collections::BTreeSet::new();
-    for module in modules {
-        let filename = format!("{module}-{profile}.aar");
-        let source = gradle.join(module).join("outputs/aar").join(&filename);
-        let companion = format!("plugin-{filename}");
-        fs::copy(&source, stage.path().join(&companion))
-            .with_context(|| format!("Read plugin AAR {}", source.display()))?;
-        companions.insert(companion);
-    }
-    for filename in &companions {
-        fs::rename(stage.path().join(filename), directory.join(filename))?;
-    }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with("plugin-")
-            && name.ends_with(&format!("-{profile}.aar"))
-            && !companions.contains(name)
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    let output = directory.join(format!("app-{profile}.aar"));
-    fs::rename(aar, &output)?;
-    Ok(output)
-}
-
-fn gradle_apk(directory: &Path) -> Result<PathBuf> {
-    #[derive(serde::Deserialize)]
-    struct Metadata {
-        elements: Vec<Output>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Output {
-        #[serde(rename = "outputFile")]
-        file: PathBuf,
-    }
-    let metadata = directory.join("output-metadata.json");
-    let outputs: Metadata = serde_json::from_slice(&fs::read(&metadata)?)?;
-    let [output] = outputs.elements.as_slice() else {
-        bail!("Gradle must produce one APK. See {}", metadata.display());
-    };
-    if output.file.file_name() != Some(output.file.as_os_str()) {
-        bail!("Invalid Gradle APK file name. See {}", metadata.display());
-    }
-    Ok(directory.join(&output.file))
+    crate::platforms::android::gradle::build_android(app, options, artifact, local_install)
 }
 
 pub(crate) fn escape_xml(value: &str) -> String {
