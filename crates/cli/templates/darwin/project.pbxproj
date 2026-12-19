@@ -29,7 +29,7 @@
         A00000000000000000000004 = {
             isa = PBXNativeTarget;
             buildConfigurationList = A0000000000000000000000E;
-            buildPhases = (A00000000000000000000009, A0000000000000000000000B, A00000000000000000000014, A0000000000000000000000C);
+            buildPhases = (A00000000000000000000009, A00000000000000000000019, A0000000000000000000000B, A00000000000000000000014, A0000000000000000000000C);
             buildRules = ();
             dependencies = ();
             name = Runner;
@@ -45,6 +45,16 @@
         A00000000000000000000009 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000A); runOnlyForDeploymentPostprocessing = 0; };
         A0000000000000000000000A = {isa = PBXBuildFile; fileRef = A00000000000000000000005; };
         A0000000000000000000000B = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000012); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000019 = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            name = "Verify Impasto build inputs";
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/sh;
+            shellScript = "set -eu\nif [ -z \"${IMPASTO_RESOURCES:-}\" ] || [ ! -d \"$IMPASTO_RESOURCES\" ] || { [ ! -f \"$IMPASTO_RESOURCES/app.js\" ] && [ ! -f \"$IMPASTO_RESOURCES/app.bin\" ]; }; then\n  echo \"error: Missing Impasto build inputs (IMPASTO_RESOURCES must point to a directory containing app.js or app.bin). Run impasto build @PLATFORM@ before invoking xcodebuild directly.\" >&2\n  exit 1\nfi\n";
+        };
         A0000000000000000000000C = {
             isa = PBXShellScriptBuildPhase;
             alwaysOutOfDate = 1;
@@ -53,7 +63,7 @@
             name = "Copy Impasto resources";
             runOnlyForDeploymentPostprocessing = 0;
             shellPath = /bin/sh;
-            shellScript = "set -eu\nproducts=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$products\"\nrm -f \"$products/app.js\" \"$products/app.bin\"\nrm -rf \"$products/assets\"\ncp -R \"$IMPASTO_RESOURCES/.\" \"$products/\"\n";
+            shellScript = "set -eu\nif [ -z \"${IMPASTO_RESOURCES:-}\" ] || [ ! -d \"$IMPASTO_RESOURCES\" ]; then\n  echo \"error: IMPASTO_RESOURCES is unset or not a directory (${IMPASTO_RESOURCES:-<unset>}). Run impasto build @PLATFORM@ first.\" >&2\n  exit 1\nfi\nproducts=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$products\"\nrm -f \"$products/app.js\" \"$products/app.bin\"\nrm -rf \"$products/assets\"\ncp -R \"$IMPASTO_RESOURCES/.\" \"$products/\"\n";
         };
         A0000000000000000000000D = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000015, A00000000000000000000016); defaultConfigurationName = Release; };
         A0000000000000000000000E = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000017, A00000000000000000000018); defaultConfigurationName = Release; };
