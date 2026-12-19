@@ -67,7 +67,6 @@ impl DarwinPlatform {
         }
     }
 
-    #[allow(dead_code, reason = "wired in PR 9 ios unification")]
     pub(crate) fn app_package_name(self) -> &'static str {
         match self {
             Self::Ios => "impasto-app-ios",
@@ -138,7 +137,6 @@ impl DarwinSdk {
         }
     }
 
-    #[allow(dead_code, reason = "wired in PR 9 ios unification")]
     pub(crate) fn from_ios_platform(platform: IosPlatform) -> Self {
         match platform {
             IosPlatform::Device => Self::IphoneOs,
@@ -156,7 +154,6 @@ pub(crate) struct DarwinTarget {
 }
 
 impl DarwinTarget {
-    #[allow(dead_code, reason = "wired in PR 9 ios unification")]
     pub(crate) fn from_ios_platform(platform: IosPlatform) -> Result<Self> {
         let (_triple, arch) = platform.target()?;
         let sdk = DarwinSdk::from_ios_platform(platform);
@@ -224,7 +221,6 @@ pub(crate) fn rust_triple_for(sdk: DarwinSdk, arch: &str) -> Result<&'static str
     }
 }
 
-#[allow(dead_code, reason = "wired in PR 9 ios unification")]
 pub(crate) fn lock_directory(path: &Path) -> Result<fs::File> {
     fs::create_dir_all(path)?;
     let lock = fs::OpenOptions::new()

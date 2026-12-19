@@ -504,22 +504,6 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     crate::platforms::macos::build(app, options)
 }
 
-pub(crate) fn darwin_settings(library: &Path, resources: &Path, flags: &str) -> Result<String> {
-    let xcconfig_path = |path: &Path| -> Result<String> {
-        // xcconfig parses consecutive slashes as a comment outside a variable expansion.
-        let path = path.to_str().context("Xcode build paths must be UTF-8")?;
-        if path.contains(['\n', '\r', '"']) {
-            bail!("Xcode build path contains unsupported characters: {path:?}");
-        }
-        Ok(path.to_owned())
-    };
-    let library = xcconfig_path(library)?;
-    let resources = xcconfig_path(resources)?;
-    Ok(format!(
-        "IMPASTO_RESOURCES = {resources}\nOTHER_LDFLAGS = $(inherited) \"{library}\" {flags}\n"
-    ))
-}
-
 pub(crate) fn stage_assets(
     app: &App,
     framework: &Path,

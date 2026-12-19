@@ -349,6 +349,7 @@ struct InstalledModule {
 
 pub struct NativeBuild {
     pub workspace: PathBuf,
+    #[allow(dead_code, reason = "retained for public NativeBuild metadata")]
     pub package: String,
     data: Manifest,
     crates: Vec<(PathBuf, String)>,

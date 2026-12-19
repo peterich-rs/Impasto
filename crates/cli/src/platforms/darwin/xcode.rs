@@ -9,14 +9,149 @@ use anyhow::{Context, Result};
 use sha2::{Digest as _, Sha256};
 
 use super::{DarwinPlatform, DarwinSdk, symlink};
-use crate::plugins::write;
+use crate::plugins::{NativeProject, write};
 use crate::project::app::App;
 use crate::project::toolchain;
-use crate::workflow::plan::{BuildMode, sha256_hex};
+use crate::workflow::build::BuildOptions;
+use crate::workflow::plan::{BuildMode, ConfigurationPlan, PlanRef, sha256_hex};
 use crate::workflow::request::{
     ArtifactReceipt, ArtifactSpec, CONTRACT_SCHEMA_VERSION, DarwinPlanView, ProducedFile,
     ScriptMode,
 };
+
+/// Build and publish an immutable `ConfigurationPlan` for a Darwin build,
+/// releasing `plugins.lock` and `publication.lock` BEFORE returning so `xcodebuild`
+/// never runs under a write lock.
+pub(crate) fn publish_darwin_plan(
+    app: &App,
+    platform: DarwinPlatform,
+    mode: BuildMode,
+    options: &BuildOptions,
+) -> Result<(PlanRef, ConfigurationPlan, PathBuf)> {
+    let sdk = crate::project::sdk::locate_existing().unwrap_or_else(|| {
+        crate::project::sdk::ResolvedSdk {
+            framework: toolchain::framework().unwrap_or_else(|_| app.root.clone()),
+            tools: None,
+            origin: crate::project::sdk::SdkOrigin::Checkout,
+        }
+    });
+    let fingerprint = crate::workflow::plan::sdk_fingerprint(&sdk);
+    let native = crate::plugins::prepare(app, platform.as_str(), options.verbose)?;
+    let graph =
+        crate::plugins::graph::resolve_graph(app, &fingerprint, platform.target_platform())?;
+    let descriptors = native.descriptor_snapshot(&graph, graph.graph_digest.clone())?;
+    let selection = match mode {
+        BuildMode::Debug => crate::plugins::select::select(
+            &graph,
+            &descriptors,
+            &app.android.permissions,
+            crate::plugins::select::SelectionInput::Debug,
+        )?,
+        BuildMode::Release => {
+            let entry = app.entry_for(Some(platform.as_str()));
+            let bundle_options = bundler::BundleOptions {
+                root: app.root.clone(),
+                assets_dir: Some(app.assets().to_path_buf()),
+                entry,
+                framework: sdk.framework.clone(),
+                release: true,
+                split: true,
+                hot: false,
+                plugins: Some(native.linker_manifest()),
+                defines: app.defines(&options.defines),
+                declared_packages: app.enforce_dependencies.then(|| app.dependencies.clone()),
+                ..Default::default()
+            };
+            let linked = bundler::bundle(bundle_options)?;
+            let usage = crate::plugins::select::NativeUsage::from_bundle(&linked);
+            crate::plugins::select::select(
+                &graph,
+                &descriptors,
+                &app.android.permissions,
+                crate::plugins::select::SelectionInput::Release(&usage),
+            )?
+        }
+    };
+    let plan = crate::workflow::plan::build_configuration_plan(
+        app,
+        &sdk,
+        &graph,
+        &descriptors,
+        selection,
+        app.flavor.as_deref(),
+        mode,
+        &options.defines,
+    )?;
+    let plan_ref = crate::workflow::plan::publish_plan(app, &sdk, &graph, &descriptors, &plan)?;
+    drop(native);
+    Ok((plan_ref, plan, sdk.framework))
+}
+
+/// Convert a `ConfigurationPlan`'s retained Darwin projects into `NativeProject` entries
+/// for `swiftpm::generate_plugins_package`, preserving `prepare`, `features`,
+/// `swift_features`, and `background_modes`.
+pub(crate) fn plan_darwin_projects(
+    plan: &ConfigurationPlan,
+    plan_dir: &Path,
+) -> Vec<NativeProject> {
+    let features_by_pkg = fs::read(plan_dir.join("graph.json"))
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<crate::plugins::graph::ResolvedGraph>(&bytes).ok()
+        })
+        .map(|graph| {
+            graph
+                .platform_projects
+                .into_iter()
+                .filter_map(|(pkg_id, project)| match project {
+                    crate::plugins::graph::PlatformProjectRef::Darwin(spec) => {
+                        let features = graph
+                            .packages
+                            .get(&pkg_id)
+                            .map(|pkg| pkg.features.clone())
+                            .filter(|set| !set.is_empty());
+                        Some((spec.package, features))
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+
+    plan.selection
+        .retained_darwin_projects
+        .iter()
+        .map(|spec| NativeProject {
+            path: spec.path.clone(),
+            package: spec.package.clone(),
+            gradle_module: String::new(),
+            module: spec.module.clone(),
+            plugin_class: Some(spec.plugin_class.clone()),
+            prepare: spec.prepare.clone(),
+            background_modes: spec.background_modes.clone(),
+            features: features_by_pkg.get(&spec.package).cloned().flatten(),
+            swift_features: spec.swift_features.clone(),
+        })
+        .collect()
+}
+
+/// Copy `link/libimpasto_app.a` and `link/linker.rsp` directly into `build_out`
+/// where sync-time xcconfig `OTHER_LDFLAGS` expects them.
+pub(crate) fn sync_build_out_link_files(build_out: &Path, flags: &[String]) -> Result<()> {
+    let link_lib = build_out.join("link/libimpasto_app.a");
+    let dst_lib = build_out.join("libimpasto_app.a");
+    if link_lib.is_file() && link_lib != dst_lib {
+        fs::copy(&link_lib, &dst_lib)?;
+    }
+    let link_rsp = build_out.join("link/linker.rsp");
+    let dst_rsp = build_out.join("linker.rsp");
+    if link_rsp.is_file() && link_rsp != dst_rsp {
+        fs::copy(&link_rsp, &dst_rsp)?;
+    } else if !dst_rsp.is_file() {
+        super::cargo::write_linker_response_file(&dst_rsp, flags)?;
+    }
+    Ok(())
+}
 
 /// Options for invoking `xcodebuild` for iOS or macOS Runner builds and archives.
 #[derive(Clone, Debug)]

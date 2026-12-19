@@ -18,7 +18,6 @@ pub(crate) enum SwiftHostMode {
     /// Mirror `crates/embedder/{ios,macos}/ImpastoHost` sources under `<packages>/ImpastoHost`.
     SourceMirror { sdk_host_dir: PathBuf },
     /// Wrap a prebuilt `ImpastoHost.xcframework` as a SwiftPM `.binaryTarget`.
-    #[allow(dead_code, reason = "wired in PR 9 ios/delivery::xcframework")]
     BinaryXcframework { xcframework_path: PathBuf },
 }
 
@@ -38,7 +37,6 @@ pub(crate) struct PluginsPackageOptions {
 
 /// Summary returned after generating the SwiftPM plugins package.
 #[derive(Clone, Debug)]
-#[allow(dead_code, reason = "read by PR 9 ios/delivery unification")]
 pub(crate) struct GeneratedPluginsSummary {
     pub(crate) package_dir: PathBuf,
     pub(crate) background_modes: BTreeSet<String>,

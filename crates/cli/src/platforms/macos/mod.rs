@@ -5,12 +5,13 @@ use anyhow::{Result, bail};
 use crate::platforms::darwin::info_plist::prepare_macos_info_plist;
 use crate::platforms::darwin::xcconfig::ToolchainPaths;
 use crate::platforms::darwin::xcode::{
-    XcodeBuildOptions, build_darwin_receipt, darwin_build_project, run_xcodebuild,
+    XcodeBuildOptions, build_darwin_receipt, darwin_build_project, publish_darwin_plan,
+    run_xcodebuild, sync_build_out_link_files,
 };
 use crate::platforms::darwin::{DarwinPlatform, DarwinTarget};
 use crate::project::app::App;
 use crate::workflow::build::{BuildOptions, PlatformArtifact};
-use crate::workflow::plan::{BuildMode, ConfigurationPlan, PlanRef};
+use crate::workflow::plan::BuildMode;
 use crate::workflow::request::{ArtifactReceipt, ArtifactSpec, MacosArtifactKind};
 
 pub(crate) fn build(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
@@ -34,7 +35,8 @@ pub(crate) fn build_with_receipt(
     } else {
         BuildMode::Release
     };
-    let (plan_ref, plan) = publish_macos_plan(app, mode, options)?;
+    let (plan_ref, plan, _sdk_root) =
+        publish_darwin_plan(app, DarwinPlatform::Macos, mode, options)?;
     let target = DarwinTarget::for_host_macos()?;
     let configuration = if options.debug { "Debug" } else { "Release" };
     let flavor_slug = app.flavor.as_deref().unwrap_or("default");
@@ -161,88 +163,4 @@ pub(crate) fn build_with_receipt(
         },
         receipt,
     ))
-}
-
-fn publish_macos_plan(
-    app: &App,
-    mode: BuildMode,
-    options: &BuildOptions,
-) -> Result<(PlanRef, ConfigurationPlan)> {
-    let sdk = crate::project::sdk::locate_existing().unwrap_or_else(|| {
-        crate::project::sdk::ResolvedSdk {
-            framework: crate::project::toolchain::framework().unwrap_or_else(|_| app.root.clone()),
-            tools: None,
-            origin: crate::project::sdk::SdkOrigin::Checkout,
-        }
-    });
-    let fingerprint = crate::workflow::plan::sdk_fingerprint(&sdk);
-    let native = crate::plugins::prepare(app, "macos", options.verbose)?;
-    let graph = crate::plugins::graph::resolve_graph(
-        app,
-        &fingerprint,
-        crate::plugins::graph::TargetPlatform::Macos,
-    )?;
-    let descriptors = native.descriptor_snapshot(&graph, graph.graph_digest.clone())?;
-    let selection = match mode {
-        BuildMode::Debug => crate::plugins::select::select(
-            &graph,
-            &descriptors,
-            &app.android.permissions,
-            crate::plugins::select::SelectionInput::Debug,
-        )?,
-        BuildMode::Release => {
-            let entry = app.entry_for(Some("macos"));
-            let bundle_options = bundler::BundleOptions {
-                root: app.root.clone(),
-                assets_dir: Some(app.assets().to_path_buf()),
-                entry,
-                framework: sdk.framework.clone(),
-                release: true,
-                split: true,
-                hot: false,
-                plugins: Some(native.linker_manifest()),
-                defines: app.defines(&options.defines),
-                declared_packages: app.enforce_dependencies.then(|| app.dependencies.clone()),
-                ..Default::default()
-            };
-            let linked = bundler::bundle(bundle_options)?;
-            let usage = crate::plugins::select::NativeUsage::from_bundle(&linked);
-            crate::plugins::select::select(
-                &graph,
-                &descriptors,
-                &app.android.permissions,
-                crate::plugins::select::SelectionInput::Release(&usage),
-            )?
-        }
-    };
-    let plan = crate::workflow::plan::build_configuration_plan(
-        app,
-        &sdk,
-        &graph,
-        &descriptors,
-        selection,
-        app.flavor.as_deref(),
-        mode,
-        &options.defines,
-    )?;
-    // Publish and release `publication.lock` and `plugins.lock` BEFORE xcodebuild runs.
-    let plan_ref = crate::workflow::plan::publish_plan(app, &sdk, &graph, &descriptors, &plan)?;
-    drop(native);
-    Ok((plan_ref, plan))
-}
-
-fn sync_build_out_link_files(build_out: &std::path::Path, flags: &[String]) -> Result<()> {
-    let link_lib = build_out.join("link/libimpasto_app.a");
-    let dst_lib = build_out.join("libimpasto_app.a");
-    if link_lib.is_file() && link_lib != dst_lib {
-        std::fs::copy(&link_lib, &dst_lib)?;
-    }
-    let link_rsp = build_out.join("link/linker.rsp");
-    let dst_rsp = build_out.join("linker.rsp");
-    if link_rsp.is_file() && link_rsp != dst_rsp {
-        std::fs::copy(&link_rsp, &dst_rsp)?;
-    } else if !dst_rsp.is_file() {
-        crate::platforms::darwin::cargo::write_linker_response_file(&dst_rsp, flags)?;
-    }
-    Ok(())
 }

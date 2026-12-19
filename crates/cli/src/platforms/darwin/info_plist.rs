@@ -1,7 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "iOS manifest helpers wired into platforms/ios in PR 9"
-)]
 //! Unified Darwin `Info.plist`, entitlements, and privacy manifest helpers.
 
 use std::collections::BTreeSet;

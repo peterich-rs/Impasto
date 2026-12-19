@@ -1,11 +1,9 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
+//! iOS application build orchestration on the shared Darwin backend.
 
-use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Result, bail};
 
 mod delivery;
 mod devices;
@@ -14,6 +12,7 @@ mod manifest;
 pub(crate) mod usbmuxd;
 mod watch;
 
+pub(crate) use crate::platforms::darwin::{lock_directory, require_output};
 pub(crate) use crate::project::ios_config::IosPlatform;
 pub(crate) use delivery::{archive, export_ipa, xcframework};
 #[cfg(target_os = "macos")]
@@ -22,15 +21,21 @@ use devices::{RunDevice, choose_device};
 #[cfg(target_os = "macos")]
 pub(crate) use devices::{physical_devices, simulators};
 pub(crate) use manifest::{
-    app_plist, bundle_id, plist_xml, verify_runner_privacy, write_privacy_manifest,
+    app_plist, bundle_id, plist_json, plist_xml, swift_sources, write_privacy_manifest,
 };
-use manifest::{configured_url_types, plist_json, swift_sources, write_entitlements};
 
-use crate::{
-    plugins::{self, NativeBuild},
-    project::{app::App, toolchain},
-    workflow::build::{BuildOptions, PlatformArtifact, bundle_for_host, manifest_snapshot},
+use crate::platforms::darwin::info_plist::{prepare_ios_info_plist, write_ios_entitlements};
+use crate::platforms::darwin::xcconfig::ToolchainPaths;
+use crate::platforms::darwin::xcode::{
+    XcodeBuildOptions, build_darwin_receipt, darwin_build_project, publish_darwin_plan,
+    run_xcodebuild, sync_build_out_link_files,
 };
+use crate::platforms::darwin::{DarwinPlatform, DarwinSdk, DarwinTarget};
+use crate::project::app::App;
+use crate::project::toolchain;
+use crate::workflow::build::{BuildOptions, PlatformArtifact};
+use crate::workflow::plan::{BuildMode, ConfigurationPlan, PlanRef};
+use crate::workflow::request::{ArtifactReceipt, ArtifactSpec, IosArtifactKind};
 
 fn require_platform(app: &App) -> Result<()> {
     app.require("ios")?;
@@ -49,81 +54,132 @@ fn build_artifact(
     options: &BuildOptions,
     platform: IosPlatform,
 ) -> Result<PlatformArtifact> {
+    let (artifact, _receipt) = build_with_receipt(app, options, platform)?;
+    Ok(artifact)
+}
+
+fn build_with_receipt(
+    app: &App,
+    options: &BuildOptions,
+    platform: IosPlatform,
+) -> Result<(PlatformArtifact, ArtifactReceipt)> {
     let prepared = prepare_application(app, options, platform)?;
-    let application = prepared.path.join(format!(
+    let application = prepared.build_out.join(format!(
         "xcode/Build/Products/{}-{}/Impasto.app",
         prepared.configuration,
         platform.sdk()
     ));
     crate::project::branding::clean_product(&application)?;
-    let mut command = prepared.xcodebuild();
-    command.arg("build");
-    let step = toolchain::Step::start(format!(
-        "Building iOS app with Xcode ({}, {})",
-        platform.sdk(),
-        prepared.configuration
-    ));
-    toolchain::run_verbose(command, "Build iOS application", prepared.verbose)?;
-    step.finish();
+    run_xcodebuild(
+        &prepared.xcodebuild_options("build", None),
+        &format!(
+            "Building iOS app with Xcode ({}, {})",
+            platform.sdk(),
+            prepared.configuration
+        ),
+    )?;
     verify_application(&application, !options.debug)?;
+    let expected_bundle_id = bundle_id(app);
     crate::project::branding::verify_bundle_id(
         app,
         &application.join("Info.plist"),
-        &bundle_id(app),
+        &expected_bundle_id,
     )?;
     if platform == IosPlatform::Device {
         verify_signature(&application)?;
     }
-    Ok(PlatformArtifact {
-        path: application.clone(),
-        plugin_manifest: prepared.plugin_manifest,
-        script_mode: options.script_mode,
-        packaged_script: Some(application.join(if options.debug { "app.js" } else { "app.bin" })),
-    })
+
+    let script_name = if options.debug { "app.js" } else { "app.bin" };
+    let packaged_script = application.join(script_name);
+    let installed_contract = application.join("plugins-manifest.json");
+    let receipt = build_darwin_receipt(
+        &prepared.plan.plan_id,
+        DarwinPlatform::Ios,
+        ArtifactSpec::Ios(IosArtifactKind::App),
+        options.script_mode,
+        &expected_bundle_id,
+        app.flavor.as_deref(),
+        prepared.target.archs.clone(),
+        platform == IosPlatform::Device,
+        packaged_script.clone(),
+        installed_contract.clone(),
+        None,
+        &[
+            (packaged_script.clone(), "script"),
+            (installed_contract.clone(), "installed-contract"),
+        ],
+    )?;
+    let plugin_manifest = std::fs::read(&installed_contract).ok();
+    Ok((
+        PlatformArtifact {
+            path: application,
+            plugin_manifest,
+            script_mode: options.script_mode,
+            packaged_script: Some(packaged_script),
+        },
+        receipt,
+    ))
 }
 
 struct PreparedApplication {
-    path: PathBuf,
-    project: PathBuf,
-    framework: PathBuf,
+    build_out: PathBuf,
+    project_dir: PathBuf,
     configuration: &'static str,
     platform: IosPlatform,
-    architecture: &'static str,
-    verbose: bool,
+    target: DarwinTarget,
+    flavor_slug: String,
+    plan_ref: PlanRef,
+    plan: ConfigurationPlan,
+    toolchain: ToolchainPaths,
+    app_root: PathBuf,
     info_plist: Option<PathBuf>,
-    plugin_manifest: Option<Vec<u8>>,
-    _lock: fs::File,
-    _native: NativeBuild,
+    trace: bool,
+    verbose: bool,
 }
 
 impl PreparedApplication {
-    fn xcodebuild(&self) -> Command {
-        let mut command = Command::new("xcodebuild");
-        command
-            .current_dir(&self.project)
-            .env("IMPASTO_ROOT", &self.framework)
-            .args(["-project", "Runner.xcodeproj", "-scheme", "Runner"])
-            .args(["-configuration", self.configuration])
-            .args(["-sdk", self.platform.sdk(), "-destination"])
-            .arg(match self.platform {
-                IosPlatform::Device => "generic/platform=iOS",
-                IosPlatform::Simulator => "generic/platform=iOS Simulator",
-            })
-            .arg("-derivedDataPath")
-            .arg(self.path.join("xcode"))
-            .arg(format!("ARCHS={}", self.architecture));
-        if let Some(plist) = &self.info_plist {
-            let mut argument = std::ffi::OsString::from("INFOPLIST_FILE=");
-            argument.push(plist);
-            command.arg(argument);
+    fn xcodebuild_options(&self, action: &str, archive_path: Option<PathBuf>) -> XcodeBuildOptions {
+        let arch = self
+            .target
+            .archs
+            .first()
+            .map(String::as_str)
+            .unwrap_or("arm64");
+        let sdk = self.target.sdk;
+        let resources = self.build_out.join("resources");
+        let mut extra_args = vec![
+            format!("IMPASTO_APP_ROOT={}", self.app_root.display()).into(),
+            "IMPASTO_PLATFORM=ios".into(),
+            format!("IMPASTO_FLAVOR={}", self.flavor_slug).into(),
+            format!("IMPASTO_PLAN_VIEW={}", self.plan_ref.view_path.display()).into(),
+            format!("IMPASTO_BUILD_OUT={}", self.build_out.display()).into(),
+            format!("IMPASTO_RESOURCES={}", resources.display()).into(),
+            format!("IMPASTO_CLI={}", self.toolchain.impasto_cli.display()).into(),
+            format!("IMPASTO_CARGO={}", self.toolchain.cargo.display()).into(),
+            format!("IMPASTO_RUSTUP={}", self.toolchain.rustup.display()).into(),
+            format!("IMPASTO_TOOLCHAIN_PATH={}", self.toolchain.toolchain_path).into(),
+        ];
+        if self.trace {
+            extra_args.push("IMPASTO_TRACE=1".into());
         }
-        if !self.verbose {
-            command.arg("-quiet");
+        if self.verbose {
+            extra_args.push("IMPASTO_VERBOSE=1".into());
         }
-        if self.platform == IosPlatform::Simulator {
-            command.arg("CODE_SIGNING_ALLOWED=NO");
+        XcodeBuildOptions {
+            project_dir: self.project_dir.clone(),
+            configuration: self.configuration.to_owned(),
+            sdk,
+            destination: sdk.destination(arch),
+            derived_data: self.build_out.join("xcode"),
+            archs: self.target.archs.clone(),
+            info_plist: self.info_plist.clone(),
+            code_signing_allowed: (self.platform == IosPlatform::Simulator).then_some(false),
+            archive_path,
+            action: action.to_owned(),
+            verbose: self.verbose,
+            extra_env: Vec::new(),
+            extra_args,
         }
-        command
     }
 }
 
@@ -138,180 +194,84 @@ fn prepare_application(
             "Set ios.development_team in app.toml to build for an iOS device. Use --ios-simulator to build for a simulator"
         );
     }
-    let framework = toolchain::framework()?;
     crate::project::create::scaffold(app)?;
-    let (target, architecture) = platform.target()?;
-    let profile = if options.debug { "debug" } else { "release" };
-    let configuration = if options.debug { "Debug" } else { "Release" };
-    let base = app.build_dir().join("ios");
-    let path = base.join(platform.sdk()).join(profile);
-    let lock = lock_directory(&path)?;
-    let step = toolchain::Step::start("Preparing iOS plugins");
-    let mut native = plugins::prepare(app, "ios", options.verbose)?;
-    step.finish();
-    let minimum = "15.0";
-    let step = toolchain::Step::start(format!("Bundling iOS application ({profile})"));
-    let bundle = bundle_for_host(app, options, "ios", &path.join("bundle"), &mut native)?;
-    step.finish();
-    let rust_target_dir = toolchain::target_dir(&app.root.join("build/ios/target"))?;
-    let archive_lock = lock_directory(&rust_target_dir.join(".impasto-ios"))?;
-    let step = toolchain::Step::start(format!("Compiling iOS Rust host ({target}, {profile})"));
-    let flags = build_rust(
-        &native.workspace,
-        &rust_target_dir,
-        target,
-        options,
-        &native.package,
-        minimum,
-        native.native_exports(),
-    )?;
-    step.finish();
-    let library = path.join("libimpasto_app.a");
-    fs::copy(
-        rust_target_dir
-            .join(target)
-            .join(profile)
-            .join("libimpasto_app.a"),
-        &library,
-    )?;
-    drop(archive_lock);
-    let resources = path.join("resources");
-    crate::workflow::build::stage_assets(
-        app,
-        &framework,
-        &resources,
-        &bundle,
-        "ios",
-        options.trace,
-    )?;
-    let glue = app.generated_dir().join("darwin/ios");
-    let sdk = platform.sdk();
-    let settings = crate::workflow::build::darwin_settings(&library, &resources, &flags)?;
-    let signing = app.ios.provisioning_profile.as_ref().map_or_else(
-        || "CODE_SIGN_STYLE = Automatic\n".to_owned(),
-        |profile| {
-            let certificate = app.ios.signing_certificate.as_deref().unwrap_or("Apple Development");
-            format!("CODE_SIGN_STYLE = Manual\nPROVISIONING_PROFILE_SPECIFIER = {profile}\nCODE_SIGN_IDENTITY = {certificate}\n")
-        }
-    );
-    let families = match app.ios.device_families.as_slice() {
-        [] => "1,2".to_owned(),
-        values => values
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join(","),
-    };
-    let domains = write_entitlements(&glue, &app.ios)?;
-    let team = app.ios.development_team.as_deref().unwrap_or_default();
-    let sdk_settings = settings
-        .lines()
-        .map(|line| line.replacen(" = ", &format!("[sdk={sdk}*] = "), 1) + "\n")
-        .collect::<String>();
-    plugins::write(
-        &glue.join(format!("{configuration}.{sdk}.xcconfig")),
-        &sdk_settings,
-    )?;
-    let swift_debug = if options.debug {
-        "SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) DEBUG\n"
+
+    let mode = if options.debug {
+        BuildMode::Debug
     } else {
-        ""
+        BuildMode::Release
     };
-    plugins::write(
-        &glue.join(format!("{configuration}.xcconfig")),
-        &format!(
-            "DEVELOPMENT_TEAM = {team}\nTARGETED_DEVICE_FAMILY = {families}\n{signing}{domains}{swift_debug}#include? \"{configuration}.iphoneos.xcconfig\"\n#include? \"{configuration}.iphonesimulator.xcconfig\"\n",
-        ),
-    )?;
-    let background_modes = native
-        .inputs()
-        .projects
-        .iter()
-        .flat_map(|project| project.background_modes.iter().cloned())
-        .collect::<std::collections::BTreeSet<_>>();
-    let source = app.root.join("ios/Runner/Info.plist");
-    let mut updates = plist::Dictionary::new();
-    updates.extend(
-        app.ios
-            .usage_descriptions
-            .iter()
-            .map(|(key, text)| (key.clone(), plist::Value::String(text.clone()))),
-    );
-    if let Some(urls) = configured_url_types(&source, &app.ios.url_schemes)? {
-        updates.insert("CFBundleURLTypes".to_owned(), plist::Value::Array(urls));
+    let configuration = if options.debug { "Debug" } else { "Release" };
+    let target = DarwinTarget::from_ios_platform(platform)?;
+    let flavor_slug = app.flavor.as_deref().unwrap_or("default").to_owned();
+
+    // Publish immutable plan and release write locks BEFORE invoking xcodebuild.
+    let (plan_ref, plan, _sdk_root) = publish_darwin_plan(app, DarwinPlatform::Ios, mode, options)?;
+
+    let build_out = app
+        .root
+        .join("build/darwin/ios")
+        .join(&flavor_slug)
+        .join(format!(
+            "{configuration}-{}",
+            DarwinSdk::from_ios_platform(platform).as_str()
+        ));
+    let resources = build_out.join("resources");
+    let glue = app.generated_dir().join("darwin/ios");
+    let _entitlements = write_ios_entitlements(&glue, &app.ios)?;
+
+    let project_dir = darwin_build_project(app, DarwinPlatform::Ios, &build_out)?;
+    let toolchain = ToolchainPaths::detect()?;
+
+    let pbx_path = project_dir.join("Runner.xcodeproj/project.pbxproj");
+    let uses_backend = std::fs::read_to_string(&pbx_path)
+        .is_ok_and(|text| text.contains("xcode-backend assemble"));
+    if !uses_backend {
+        let output = crate::workflow::assemble::assemble_darwin_direct(
+            &plan_ref,
+            DarwinPlatform::Ios,
+            mode,
+            options.script_mode,
+            &target,
+            &build_out,
+            &options.defines,
+            options.trace,
+            options.verbose,
+        )?;
+        sync_build_out_link_files(&build_out, &output.linker_flags)?;
+        crate::platforms::darwin::backend::write_owned_resources_manifest(&resources)?;
     }
-    if !background_modes.is_empty() {
-        let document = plist_json(&source)?;
-        let configured = document.get("UIBackgroundModes");
-        let mut modes = configured
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if configured.is_some_and(|value| !value.is_array()) {
-            bail!("UIBackgroundModes must be an array of strings");
-        }
-        for mode in background_modes {
-            if !modes
-                .iter()
-                .any(|existing| existing.as_str() == Some(&mode))
-            {
-                modes.push(Value::String(mode));
-            }
-        }
-        updates.insert(
-            "UIBackgroundModes".to_owned(),
-            plist::Value::Array(
-                modes
-                    .into_iter()
-                    .map(|mode| {
-                        mode.as_str()
-                            .map(|mode| plist::Value::String(mode.to_owned()))
-                            .context("UIBackgroundModes must be an array of strings")
-                    })
-                    .collect::<Result<_>>()?,
-            ),
-        );
-    }
-    let brand = crate::project::branding::ios(app, sdk, &resources)?;
-    crate::project::branding::record_product_files(&resources)?;
-    let info_plist = crate::project::branding::write_info(
-        &source,
-        &path.join("Info.plist"),
+
+    let background_modes = plan
+        .darwin_view
+        .as_ref()
+        .map(|view| &view.background_modes)
+        .cloned()
+        .unwrap_or_default();
+    let info_plist = prepare_ios_info_plist(
         app,
-        brand,
-        updates,
+        platform.sdk(),
+        &resources,
+        &build_out.join("Info.plist"),
+        &background_modes,
+        &plan.selection.usage_description_keys,
     )?;
-    verify_runner_privacy(
-        info_plist.as_deref().unwrap_or(&source),
-        &native.inputs().usage_description_keys,
-    )?;
-    let plugin_manifest = manifest_snapshot(Some(&native))?;
-    let project = crate::project::sync::darwin_build_project(app, "ios", &path)?;
+
     Ok(PreparedApplication {
-        path,
-        project,
-        framework,
+        build_out,
+        project_dir,
         configuration,
         platform,
-        architecture,
-        verbose: options.verbose,
+        target,
+        flavor_slug,
+        plan_ref,
+        plan,
+        toolchain,
+        app_root: app.root.clone(),
         info_plist,
-        plugin_manifest,
-        _lock: lock,
-        _native: native,
+        trace: options.trace,
+        verbose: options.verbose,
     })
-}
-
-pub(crate) fn lock_directory(path: &Path) -> Result<fs::File> {
-    fs::create_dir_all(path)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.join(".build.lock"))?;
-    lock.lock().context("Lock iOS build artifacts")?;
-    Ok(lock)
 }
 
 fn verify_application(application: &Path, release: bool) -> Result<()> {
@@ -340,139 +300,6 @@ fn verify_signature(application: &Path) -> Result<()> {
     toolchain::run(command, "Verify the iOS app signature")
 }
 
-pub(crate) fn build_rust(
-    framework: &Path,
-    target_dir: &Path,
-    target: &str,
-    options: &BuildOptions,
-    package: &str,
-    minimum: &str,
-    native_exports: &str,
-) -> Result<String> {
-    build_rust_with_exports(
-        framework,
-        target_dir,
-        target,
-        options,
-        package,
-        minimum,
-        native_exports,
-        None,
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit inputs keep Darwin Rust host invocation auditable"
-)]
-pub(crate) fn build_rust_with_exports(
-    framework: &Path,
-    target_dir: &Path,
-    target: &str,
-    options: &BuildOptions,
-    package: &str,
-    minimum: &str,
-    native_exports: &str,
-    exports_json_path: Option<&Path>,
-) -> Result<String> {
-    // rustc bundles the native static archives into libembedder_ios.a. The
-    // Swift application's link step still needs the system frameworks/libraries.
-    // Read plain diagnostics even when the caller forces Cargo colors in CI.
-    let mut command = Command::new("cargo");
-    command
-        .current_dir(framework)
-        .args(["rustc", "--color", "never", "--locked", "-p", package])
-        .arg("--target-dir")
-        .arg(target_dir)
-        .env_remove("SDKROOT")
-        .env("IMPASTO_NATIVE_EXPORTS", native_exports)
-        .env(
-            if target.ends_with("apple-darwin") {
-                "MACOSX_DEPLOYMENT_TARGET"
-            } else {
-                "IPHONEOS_DEPLOYMENT_TARGET"
-            },
-            minimum,
-        );
-    if let Some(exports_path) = exports_json_path {
-        command.env("IMPASTO_EXPORTS_JSON_PATH", exports_path);
-    }
-    if !target.ends_with("apple-darwin") {
-        command.args(["--target", target]);
-    }
-    if !options.debug {
-        // Xcode 27's strip can leave host proc-macro dylibs unloadable by dyld.
-        command.args([
-            "--release",
-            "--config",
-            "profile.release.build-override.strip = \"none\"",
-        ]);
-    }
-    command.args(["--", "--print", "native-static-libs"]);
-    let host_label = if target.ends_with("apple-darwin") {
-        "macOS"
-    } else {
-        "iOS"
-    };
-    let output = toolchain::run_capture(
-        command,
-        &format!("Build the {host_label} Rust host"),
-        options.verbose,
-    )?;
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        if options.verbose {
-            bail!(
-                "Building the {host_label} Rust host failed ({})",
-                output.status
-            );
-        }
-        bail!(
-            "Building the {host_label} Rust host failed ({})\n{diagnostics}",
-            output.status
-        );
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let flags = diagnostics
-        .lines()
-        .chain(stdout.lines())
-        .find_map(|line| {
-            line.split_once("native-static-libs:")
-                .map(|(_, flags)| flags.trim())
-        })
-        .context("Cargo did not report the system linker flags required by the static iOS host")?;
-    if !flags.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_' | b'+' | b'.')
-    }) {
-        bail!("Cargo returned invalid iOS static linker flags");
-    }
-    // This is diagnostic output from our Cargo invocation. Xcode accepts the
-    // space-separated -l flags and -framework NAME pairs reported by rustc, while
-    // Xcode's own clang driver already supplies libclang_rt.<platform>.a without -L.
-    Ok(filter_darwin_static_libs(flags))
-}
-
-fn filter_darwin_static_libs(flags: &str) -> String {
-    let mut kept = Vec::new();
-    let mut tokens = flags.split_whitespace();
-    while let Some(token) = tokens.next() {
-        if token.starts_with("-lclang_rt.") {
-            continue;
-        }
-        if token == "-l" {
-            if let Some(next) = tokens.next()
-                && !next.starts_with("clang_rt.")
-            {
-                kept.push(token);
-                kept.push(next);
-            }
-            continue;
-        }
-        kept.push(token);
-    }
-    kept.join(" ")
-}
-
 pub(crate) fn run(
     app: App,
     options: &BuildOptions,
@@ -488,30 +315,4 @@ pub(crate) fn run(
     }
     let path = build(&app, options, device.platform())?;
     device.install_and_launch(&path, &app, options, None, attach)
-}
-
-pub(super) fn require_output(output: Output, action: &str) -> Result<String> {
-    if !output.status.success() {
-        bail!(
-            "{action} failed ({})\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    String::from_utf8(output.stdout).with_context(|| format!("{action} returned invalid UTF-8"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::filter_darwin_static_libs;
-
-    #[test]
-    fn filter_darwin_static_libs_strips_clang_rt_entries() {
-        let input =
-            "-framework Metal -lc++ -lclang_rt.osx -l clang_rt.iossim -lobjc -lclang_rt.ios";
-        assert_eq!(
-            filter_darwin_static_libs(input),
-            "-framework Metal -lc++ -lobjc"
-        );
-    }
 }

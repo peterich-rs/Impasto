@@ -736,10 +736,3 @@ pub(crate) fn write_darwin_into(
         dir,
     )
 }
-
-/// Mirror the editable shell for a flavored build so Xcode can resolve its
-/// local Swift package and configs without changing the checked-in project.
-pub(crate) fn darwin_build_project(app: &App, platform: &str, build: &Path) -> Result<PathBuf> {
-    let platform = crate::platforms::darwin::DarwinPlatform::parse(platform)?;
-    crate::platforms::darwin::xcode::darwin_build_project(app, platform, build)
-}
