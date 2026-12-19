@@ -219,7 +219,6 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
         package,
         data,
         crates: resolved.crates,
-        native_exports: String::new(),
         _lock: lock,
     })
 }

@@ -22,7 +22,6 @@ mod resolution;
 pub(crate) mod select;
 
 pub use generated::prepare;
-use generated::{write_runtime_exports, write_runtime_registry};
 pub(crate) use resolution::{crate_name, discover, plugin_crate, valid_package_name};
 
 #[derive(Deserialize)]
@@ -353,19 +352,10 @@ pub struct NativeBuild {
     pub package: String,
     data: Manifest,
     crates: Vec<(PathBuf, String)>,
-    native_exports: String,
     _lock: fs::File,
 }
 
 impl NativeBuild {
-    pub fn inputs(&self) -> &Platform {
-        &self.data.platform_inputs
-    }
-
-    pub(crate) fn native_exports(&self) -> &str {
-        &self.native_exports
-    }
-
     pub fn linker_manifest(&self) -> bundler::PluginManifest {
         self.data.linker_manifest()
     }
@@ -465,79 +455,6 @@ impl NativeBuild {
         } else {
             name
         })))
-    }
-
-    pub(crate) fn prune(&mut self, app: &App, linked: &bundler::Bundle) -> Result<()> {
-        use std::fmt::Write as _;
-        let described = self
-            .data
-            .modules
-            .iter()
-            .map(|module| module.owner.as_str())
-            .collect::<BTreeSet<_>>();
-        let local = app
-            .native
-            .as_ref()
-            .map(|local| cargo_package(&app.root.join(&local.path)))
-            .transpose()?
-            .map(|(_, name)| name);
-        let mut retained = self
-            .data
-            .modules
-            .iter()
-            .filter(|module| linked.native_use.contains_key(&module.specifier))
-            .map(|module| module.owner.clone())
-            .collect::<BTreeSet<_>>();
-        retained.extend(
-            self.crates
-                .iter()
-                .filter(|(_, name)| !described.contains(name.as_str()))
-                .map(|(_, name)| name.clone()),
-        );
-        retained.extend(local);
-        let (retained, dependencies) = self.data.dependency_closure(retained);
-        let inputs = &mut self.data.platform_inputs;
-        let permissions = inputs.permissions_for(linked, &dependencies, &retained);
-        let permissions_changed = inputs.android_permissions != permissions;
-        inputs.android_permissions = permissions;
-        inputs
-            .permission_attribute_rules
-            .retain(|owner, _| retained.contains(owner));
-        inputs.resolve_permission_attributes()?;
-        let crates_pruned = self.crates.iter().any(|(_, name)| !retained.contains(name));
-        self.data
-            .modules
-            .retain(|module| retained.contains(&module.owner));
-        for module in &mut self.data.modules {
-            if module.selectable_exports
-                && let Some(Some(names)) = linked.native_use.get(&module.specifier)
-                && !names.is_empty()
-                && names.len() < module.exports.len()
-            {
-                for name in names {
-                    writeln!(self.native_exports, "{}\t{name}", module.specifier)?;
-                }
-                module.exports.retain(|name| names.contains(name));
-                module.export_abi.retain(|name, _| names.contains(name));
-                module.typescript.clear();
-            }
-        }
-        let platform = &self.data.platform;
-        let registry = self.workspace.join(format!("registry-{platform}"));
-        write_runtime_exports(&registry, &self.data.modules)?;
-        if !crates_pruned && !permissions_changed {
-            return Ok(());
-        }
-        if crates_pruned {
-            self.data.platform_inputs.projects.retain(|project| {
-                retained
-                    .iter()
-                    .any(|name| name.replace('-', "_") == project.gradle_module)
-            });
-            write_runtime_registry(&registry, &self.crates, Some(&retained))?;
-        }
-        let framework = toolchain::framework()?;
-        crate::project::sync::platform(app, platform, &framework, &self.data.platform_inputs)
     }
 
     pub(crate) fn descriptor_snapshot(

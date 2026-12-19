@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub struct BuildOptions {
@@ -253,33 +252,6 @@ fn owned_exports(manifest: bundler::PluginManifest) -> Vec<(String, Vec<String>)
         .collect()
 }
 
-pub(crate) fn manifest_snapshot(native: Option<&NativeBuild>) -> Result<Option<Vec<u8>>> {
-    native.map(NativeBuild::snapshot).transpose()
-}
-
-pub(crate) fn bundle_for_host(
-    app: &App,
-    options: &BuildOptions,
-    target: &str,
-    directory: &Path,
-    native: &mut NativeBuild,
-) -> Result<PathBuf> {
-    let linked = link_source(
-        app,
-        &app.entry_for(Some(target)),
-        options,
-        Some(native.linker_manifest()),
-    )?;
-    if !options.debug {
-        native.prune(app, &linked)?;
-    }
-    let exports = owned_exports(native.linker_manifest());
-    let contract = native.snapshot_for(&linked)?;
-    let output = write_bundle(options, Some(target), directory, exports, linked, None)?;
-    fs::write(directory.join("plugins-manifest.json"), contract)?;
-    Ok(output)
-}
-
 fn write_bundle(
     options: &BuildOptions,
     target: Option<&str>,
@@ -502,87 +474,6 @@ pub(crate) fn escape_xml(value: &str) -> String {
 }
 pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     crate::platforms::macos::build(app, options)
-}
-
-pub(crate) fn stage_assets(
-    app: &App,
-    framework: &Path,
-    resources: &Path,
-    bundle: &Path,
-    platform: &str,
-    trace: bool,
-) -> Result<()> {
-    let directory = resources
-        .parent()
-        .context("Missing app resources directory")?;
-    fs::create_dir_all(directory)?;
-    let staging = tempfile::tempdir_in(directory)?;
-    let stage = staging.path().join("resources");
-    fs::create_dir_all(&stage)?;
-    let script = bundle.file_name().context("Missing app script name")?;
-    fs::copy(bundle, stage.join(script))?;
-    if let Some(manifest) = bundle
-        .parent()
-        .map(|parent| parent.join("plugins-manifest.json"))
-        && manifest.is_file()
-    {
-        fs::copy(manifest, stage.join("plugins-manifest.json"))?;
-    }
-    if bundle
-        .extension()
-        .is_some_and(|extension| extension == "js")
-    {
-        let map = bundle.with_extension("js.map");
-        if map.is_file() {
-            fs::copy(&map, stage.join("app.js.map"))?;
-        }
-    }
-    fs::write(stage.join("app.modules"), app.modules(platform)?)?;
-    let asset_directory = if platform == "android" {
-        "images"
-    } else {
-        "assets"
-    };
-    fs::create_dir(stage.join(asset_directory))?;
-    if app.assets().exists() || app.explicit_assets {
-        let assets = app
-            .assets()
-            .canonicalize()
-            .with_context(|| format!("Read app assets directory {}", app.assets().display()))?;
-        anyhow::ensure!(
-            !stage.canonicalize()?.starts_with(&assets),
-            "The app assets directory cannot contain the build resources directory: {}",
-            assets.display()
-        );
-        copy_tree(&assets, &stage.join(asset_directory), &[".DS_Store"])
-            .with_context(|| format!("Copy app assets directory {}", assets.display()))?;
-    }
-    for notice in ["LICENSE", "NOTICE"] {
-        fs::copy(framework.join(notice), stage.join(notice))?;
-    }
-    if platform == "android" {
-        fs::create_dir(stage.join("fonts"))?;
-        for file in ["Sans.ttf", "NOTICE"] {
-            fs::copy(
-                framework.join("crates/raster/assets/fonts").join(file),
-                stage.join("fonts").join(file),
-            )?;
-        }
-        if trace {
-            fs::write(stage.join("app.trace"), "1")?;
-        }
-    }
-    let previous = staging.path().join("previous");
-    if resources.exists() {
-        fs::rename(resources, &previous)?;
-    }
-    if let Err(error) = fs::rename(stage, resources) {
-        if previous.exists() {
-            fs::rename(previous, resources).context("Restore previous app resources")?;
-        }
-        return Err(error.into());
-    }
-    Ok(())
 }
 
 pub fn copy_tree(from: &Path, to: &Path, skip: &[&str]) -> Result<()> {
