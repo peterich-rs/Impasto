@@ -640,23 +640,21 @@ impl Runtime {
         &self,
         mut on_error: impl FnMut(&Ctx<'_>, rquickjs::Error) -> bool,
     ) -> Result<u32, JsError> {
-        let mut remaining_jobs = self.state.limits.job_batch;
-        let (ran, _) =
-            self.run_due_timers_with_jobs(&mut remaining_jobs, &mut on_error, &mut None)?;
+        let (ran, _, _) = self.run_due_timers_with_jobs(&mut on_error, &mut None)?;
         Ok(ran)
     }
 
     fn run_due_timers_with_jobs(
         &self,
-        remaining_jobs: &mut u32,
         on_error: &mut dyn FnMut(&Ctx<'_>, rquickjs::Error) -> bool,
         job_failure: &mut Option<JsError>,
-    ) -> Result<(u32, u32), JsError> {
+    ) -> Result<(u32, u32, bool), JsError> {
         let state = &self.state;
         state.ensure_open()?;
         let _budget = state.vm.budget("timer");
         let mut ran = 0u32;
         let mut jobs_ran = 0u32;
+        let mut jobs_backlogged = false;
         loop {
             if ran == state.limits.timer_batch {
                 break;
@@ -691,7 +689,10 @@ impl Runtime {
             result?;
             state.check_heap()?;
             if self.jobs_pending() {
-                let jobs = self.checkpoint_with_limit(*remaining_jobs, &mut |ctx| {
+                // Each timer is its own task: drain that turn's microtasks up to
+                // job_batch. Sharing one drive-wide budget falsely trips
+                // LegacyStrict when many finite callbacks each enqueue a few jobs.
+                let jobs = self.checkpoint(|ctx| {
                     if !on_error(ctx, rquickjs::Error::Exception) {
                         job_failure.get_or_insert_with(|| {
                             state.script_error(ctx, rquickjs::Error::Exception)
@@ -701,8 +702,8 @@ impl Runtime {
                 match jobs {
                     Ok(report) => {
                         jobs_ran = jobs_ran.saturating_add(report.ran);
-                        *remaining_jobs = remaining_jobs.saturating_sub(report.ran);
                         if report.pending {
+                            jobs_backlogged = true;
                             break;
                         }
                     }
@@ -720,18 +721,10 @@ impl Runtime {
                 break;
             }
         }
-        Ok((ran, jobs_ran))
+        Ok((ran, jobs_ran, jobs_backlogged))
     }
 
     pub fn checkpoint(&self, mut failed: impl FnMut(&Ctx<'_>)) -> Result<JobReport, JobStop> {
-        self.checkpoint_with_limit(self.state.limits.job_batch, &mut failed)
-    }
-
-    fn checkpoint_with_limit(
-        &self,
-        limit: u32,
-        failed: &mut dyn FnMut(&Ctx<'_>),
-    ) -> Result<JobReport, JobStop> {
         if self.state.vm.is_active() {
             return Err(JobStop::Failed);
         }
@@ -739,7 +732,12 @@ impl Runtime {
         let Some(runtime) = self.state.vm.runtime() else {
             return Err(JobStop::Failed);
         };
-        let report = run_job_batch(&runtime, limit, || self.state.vm.exhausted(), &mut *failed);
+        let report = run_job_batch(
+            &runtime,
+            self.state.limits.job_batch,
+            || self.state.vm.exhausted(),
+            &mut failed,
+        );
         if self.state.vm.exhausted() {
             self.state
                 .vm
@@ -763,20 +761,15 @@ impl Runtime {
         Ok(report)
     }
 
-    fn drive_checkpoint(
-        &self,
-        remaining_jobs: &mut u32,
-        jobs_ran: &mut u32,
-    ) -> Result<bool, JsError> {
+    fn drive_checkpoint(&self, jobs_ran: &mut u32) -> Result<bool, JsError> {
         let state = &self.state;
         let mut failure = None;
-        let jobs = self.checkpoint_with_limit(*remaining_jobs, &mut |ctx| {
+        let jobs = self.checkpoint(|ctx| {
             failure = Some(state.script_error(ctx, rquickjs::Error::Exception));
         });
         match jobs {
             Ok(report) => {
                 *jobs_ran = jobs_ran.saturating_add(report.ran);
-                *remaining_jobs = remaining_jobs.saturating_sub(report.ran);
                 Ok(report.pending)
             }
             Err(JobStop::Limit) => {
@@ -793,7 +786,6 @@ impl Runtime {
         state.ensure_open()?;
         let mut events_delivered = 0;
         let mut jobs_ran = 0;
-        let mut remaining_jobs = state.limits.job_batch;
         let mut jobs_backlogged = false;
         for _ in 0..state.limits.event_batch {
             let event = state.inbox.pop().map(|event| (event, false)).or_else(|| {
@@ -806,7 +798,7 @@ impl Runtime {
             let Some((event, local)) = event else { break };
             self.deliver_routed_inner(event, local)?;
             events_delivered += 1;
-            if self.jobs_pending() && self.drive_checkpoint(&mut remaining_jobs, &mut jobs_ran)? {
+            if self.jobs_pending() && self.drive_checkpoint(&mut jobs_ran)? {
                 jobs_backlogged = true;
                 break;
             }
@@ -819,7 +811,7 @@ impl Runtime {
                 Ok(()) => {
                     events_delivered += 1;
                     if !jobs_backlogged && self.jobs_pending() {
-                        match self.drive_checkpoint(&mut remaining_jobs, &mut jobs_ran) {
+                        match self.drive_checkpoint(&mut jobs_ran) {
                             Ok(pending) => jobs_backlogged = pending,
                             Err(error) => {
                                 expiry_error.get_or_insert(error);
@@ -838,17 +830,14 @@ impl Runtime {
         let mut timers_ran = 0;
         if !jobs_backlogged {
             let mut job_failure = None;
-            let (ran, timer_jobs) = self.run_due_timers_with_jobs(
-                &mut remaining_jobs,
-                &mut |_, _| false,
-                &mut job_failure,
-            )?;
+            let (ran, timer_jobs, timer_jobs_backlogged) =
+                self.run_due_timers_with_jobs(&mut |_, _| false, &mut job_failure)?;
             timers_ran = ran;
             jobs_ran = jobs_ran.saturating_add(timer_jobs);
-            if !self.jobs_pending() || remaining_jobs > 0 {
-                let _ = self.drive_checkpoint(&mut remaining_jobs, &mut jobs_ran)?;
-            } else if state.drive_policy == DrivePolicy::LegacyStrict {
-                return Err(JsError::new(ErrorKind::JobLimit, "quickjs job round limit"));
+            // A Yielding checkpoint already spent this turn's job_batch. Do not
+            // grant a second batch in the same drive; leftover jobs wait.
+            if !timer_jobs_backlogged {
+                let _ = self.drive_checkpoint(&mut jobs_ran)?;
             }
         }
         let tickets: Vec<_> = state.tickets.borrow().keys().copied().collect();

@@ -768,6 +768,89 @@ fn checkpoint_reports_out_of_memory_when_a_job_catches_the_allocator_error() {
 }
 
 #[test]
+fn per_event_microtasks_may_exceed_one_job_batch_across_a_drive() {
+    let mut runtime = RuntimeBuilder::new().build().expect("runtime");
+    runtime
+        .eval_script("globalThis.seen = 0;", "init.js")
+        .expect("init");
+    runtime
+        .listen(
+            "probe",
+            "tick",
+            "(function () { for (var i = 0; i < 5; i++) Promise.resolve().then(function () { globalThis.seen += 1; }); })",
+        )
+        .expect("listen");
+    for _ in 0..8 {
+        runtime
+            .enqueue(IoEvent::Host(HostEvent {
+                module: "probe".into(),
+                event: "tick".into(),
+                payload: PluginValue::Null,
+            }))
+            .expect("enqueue");
+    }
+    runtime.drive(0).expect("drive");
+    runtime
+        .eval_script(
+            "if (globalThis.seen !== 40) throw new Error(String(globalThis.seen));",
+            "check.js",
+        )
+        .expect("seen");
+}
+
+#[test]
+fn one_event_still_hits_the_job_round_limit() {
+    let mut runtime = RuntimeBuilder::new().build().expect("runtime");
+    runtime
+        .listen(
+            "probe",
+            "tick",
+            "(function () { for (var i = 0; i < 40; i++) Promise.resolve().then(function () {}); })",
+        )
+        .expect("listen");
+    runtime
+        .enqueue(IoEvent::Host(HostEvent {
+            module: "probe".into(),
+            event: "tick".into(),
+            payload: PluginValue::Null,
+        }))
+        .expect("enqueue");
+    let error = runtime.drive(0).expect_err("limit");
+    assert!(
+        error.message.contains("job round limit"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn per_timer_microtasks_may_exceed_one_job_batch_across_a_drive() {
+    let mut runtime = RuntimeBuilder::new().build().expect("runtime");
+    runtime
+        .eval_script(
+            r#"
+        globalThis.seen = 0;
+        for (var t = 0; t < 8; t++) {
+            setTimeout(function () {
+                for (var i = 0; i < 5; i++) {
+                    Promise.resolve().then(function () { globalThis.seen += 1; });
+                }
+            }, 0);
+        }
+        "#,
+            "timers.js",
+        )
+        .expect("timers");
+    runtime.drive(0).expect("drive");
+    runtime
+        .eval_script(
+            "if (globalThis.seen !== 40) throw new Error(String(globalThis.seen));",
+            "check.js",
+        )
+        .expect("seen");
+}
+
+#[test]
 fn microtasks_queued_by_timer_run_before_next_timer() -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = RuntimeBuilder::new().build()?;
     runtime.eval_script(
