@@ -30,6 +30,7 @@ pub fn build_android(
     options: &BuildOptions,
     artifact: AndroidArtifactKind,
     local_install: bool,
+    maven_repo: Option<&Path>,
 ) -> Result<PlatformArtifact> {
     app.require("android")?;
     crate::project::create::scaffold(app)?;
@@ -57,11 +58,15 @@ pub fn build_android(
     let task_name = match artifact {
         AndroidArtifactKind::Apk => format!(":app:assemble{variant_name}"),
         AndroidArtifactKind::Appbundle => format!(":app:bundle{variant_name}"),
+        AndroidArtifactKind::Aar if maven_repo.is_some() => {
+            format!(":app:publishImpastoMaven{variant_name}")
+        }
         AndroidArtifactKind::Aar => format!(":app:impastoPackageAar{variant_name}"),
     };
     let artifact_label = match artifact {
         AndroidArtifactKind::Apk => "APK",
         AndroidArtifactKind::Appbundle => "App Bundle",
+        AndroidArtifactKind::Aar if maven_repo.is_some() => "Maven AAR",
         AndroidArtifactKind::Aar => "AAR",
     };
 
@@ -80,6 +85,7 @@ pub fn build_android(
                 &task_name,
                 options,
                 local_install,
+                maven_repo,
                 mode,
             );
             step.finish();
@@ -140,7 +146,22 @@ pub fn build_android(
         .map(|name| assemble_assets_dir.join(name))
         .filter(|path| path.is_file());
 
-    println!("{}", published.display());
+    if let Some(repo_dir) = maven_repo {
+        let maven_receipt_path = find_maven_receipt_path(&gradle_output, &variant_name, profile)?;
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&maven_receipt_path)?)
+            .with_context(|| format!("Parse {}", maven_receipt_path.display()))?;
+        let coordinate = raw["coordinate"]
+            .as_str()
+            .context("Maven receipt is missing 'coordinate'")?;
+        eprintln!(
+            "impasto: Published {coordinate} to {} (receipt: {})",
+            repo_dir.display(),
+            maven_receipt_path.display()
+        );
+        println!("{coordinate}");
+    } else {
+        println!("{}", published.display());
+    }
     Ok(PlatformArtifact {
         path: published,
         plugin_manifest,
@@ -220,6 +241,7 @@ fn run_gradle_build(
     task_name: &str,
     options: &BuildOptions,
     local_install: bool,
+    maven_repo: Option<&Path>,
     mode: BuildMode,
 ) -> Result<()> {
     let gradle = locate_gradle(project_dir)?;
@@ -253,6 +275,9 @@ fn run_gradle_build(
     }
     if local_install {
         command.arg("-PimpastoLocalSigning=true");
+    }
+    if let Some(repo_dir) = maven_repo {
+        command.arg(gradle_path_property("impastoMavenRepo", repo_dir));
     }
     if options.trace {
         command.arg("-PimpastoTrace=true");
@@ -364,6 +389,37 @@ fn find_receipt_path(
     }
     bail!(
         "Gradle did not write Android receipt {filename} under {}",
+        gradle_output.join("app/outputs/impasto").display()
+    )
+}
+
+fn find_maven_receipt_path(
+    gradle_output: &Path,
+    variant_name: &str,
+    mode: &str,
+) -> Result<PathBuf> {
+    let lower_variant = variant_name
+        .chars()
+        .enumerate()
+        .map(|(i, ch)| if i == 0 { ch.to_ascii_lowercase() } else { ch })
+        .collect::<String>();
+    let candidates = [
+        gradle_output
+            .join("app/outputs/impasto")
+            .join(&lower_variant)
+            .join("maven-receipt.json"),
+        gradle_output
+            .join("app/outputs/impasto")
+            .join(mode)
+            .join("maven-receipt.json"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "Gradle did not write Maven publish receipt maven-receipt.json under {}",
         gradle_output.join("app/outputs/impasto").display()
     )
 }

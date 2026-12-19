@@ -223,14 +223,20 @@ impl Manifest {
     }
 
     pub(crate) fn validate_update(&self, installed: &[u8], linked: &bundler::Bundle) -> Result<()> {
-        let installed: InstalledContract = serde_json::from_slice(installed)?;
+        let installed: InstalledContract = serde_json::from_slice(installed).context(
+            "The installed shell has an unreadable or legacy native contract (plugins-manifest.json). Run `impasto sync` and rebuild/reinstall the app",
+        )?;
         if installed.schema_version != self.schema_version
             || installed.platform != self.platform
             || installed.script_abi != SCRIPT_ABI
             || installed.build_identity != self.build_identity
         {
             bail!(
-                "The installed shell uses a different native contract version, platform, or flavor. Rebuild and reinstall the app"
+                "The installed shell uses a different native contract version (found schemaVersion={}, scriptAbi={}; expected schemaVersion={}, scriptAbi={}), platform, or flavor. Run `impasto sync` and rebuild/reinstall the app",
+                installed.schema_version,
+                installed.script_abi,
+                self.schema_version,
+                SCRIPT_ABI,
             );
         }
         let roots = self

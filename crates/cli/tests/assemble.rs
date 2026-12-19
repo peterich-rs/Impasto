@@ -132,6 +132,35 @@ mount(<Text>hello assemble</Text>);
             assert!(inputs_file.is_file());
             assert!(outputs_file.is_file());
             assert!(perf_json.is_file());
+            let telemetry: Value =
+                serde_json::from_slice(&fs::read(&perf_json).expect("read perf"))
+                    .expect("parse perf");
+            assert_eq!(telemetry["schemaVersion"], 1);
+            assert_eq!(telemetry["platform"], "android");
+            assert_eq!(telemetry["scriptMode"], script_mode);
+            assert!(telemetry["planId"].is_string());
+            assert!(telemetry["assemblyId"].is_string());
+            assert!(telemetry["totalMs"].is_u64());
+            let stages = telemetry["stages"].as_array().expect("stages array");
+            let stage_names: Vec<&str> = stages
+                .iter()
+                .map(|s| s["name"].as_str().expect("stage name"))
+                .collect();
+            assert_eq!(
+                stage_names,
+                vec![
+                    "open_plan",
+                    "link_bundle",
+                    "select_and_verify",
+                    "publish_assembly",
+                    "compile_native",
+                    "stage_outputs",
+                ]
+            );
+            assert_eq!(stages[3]["cacheHit"], false);
+            assert_eq!(stages[3]["invalidationReason"], "assembly_changed");
+            assert_eq!(stages[4]["cacheHit"], false);
+            assert_eq!(stages[4]["invalidationReason"], "skip_native");
 
             let dep_text = fs::read_to_string(&depfile).expect("read depfile");
             assert!(
@@ -169,11 +198,20 @@ mount(<Text>hello assemble</Text>);
                     out_dir.to_str().expect("utf8"),
                     "--inputs-file",
                     inputs_file.to_str().expect("utf8"),
+                    "--perf-json",
+                    perf_json.to_str().expect("utf8"),
                     "--skip-native",
                 ],
                 &[],
             );
             assert_success(&assemble_again);
+            let telemetry_again: Value =
+                serde_json::from_slice(&fs::read(&perf_json).expect("read perf again"))
+                    .expect("parse perf again");
+            let stages_again = telemetry_again["stages"].as_array().expect("stages again");
+            assert_eq!(stages_again[3]["name"], "publish_assembly");
+            assert_eq!(stages_again[3]["cacheHit"], true);
+            assert!(stages_again[3]["invalidationReason"].is_null());
             let mtime_after = fs::metadata(&inputs_file)
                 .expect("meta")
                 .modified()

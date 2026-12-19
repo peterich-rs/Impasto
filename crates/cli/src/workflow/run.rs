@@ -4,6 +4,7 @@ use crate::{
     project::toolchain,
     workflow::build::{self, BuildOptions},
     workflow::dev::{self, Delivery, Event, Running, Target},
+    workflow::ide_protocol::{IDE_PROTOCOL_VERSION, IdeEvent, MachineSink},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -21,6 +22,7 @@ pub struct RunOptions {
     pub trace: bool,
     pub no_watch: bool,
     pub devtools: bool,
+    pub machine: bool,
     pub defines: Vec<String>,
 }
 
@@ -29,6 +31,15 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
         !options.devtools || std::env::var("IMPASTO_DEVTOOLS").as_deref() != Ok("0"),
         "--devtools requires the DevTools agent to be enabled"
     );
+    let sink = if options.machine {
+        MachineSink::stdout()
+    } else {
+        MachineSink::disabled()
+    };
+    sink.emit(&IdeEvent::Connected {
+        protocol_version: IDE_PROTOCOL_VERSION,
+        cli_version: env!("CARGO_PKG_VERSION").to_owned(),
+    });
     let app = App::current_flavor(flavor)?;
     let device = options
         .device
@@ -61,6 +72,7 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
             device.strip_prefix("ios:"),
             watch,
             options.devtools,
+            &sink,
         );
     }
     if device != "macos" {
@@ -71,15 +83,19 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
         };
         let target = Android { serial };
         if watch {
-            return dev::run(&target, app, &settings, options.devtools);
+            return dev::run(&target, app, &settings, options.devtools, &sink);
         }
-        return target
-            .deploy(&app, &settings, options.devtools, None)
-            .map(|_| ());
+        let (artifact, _) = target.deploy(&app, &settings, options.devtools, None)?;
+        sink.emit(&IdeEvent::AppStarted {
+            app_id: app.name,
+            platform: "android".to_owned(),
+            artifact: artifact.path,
+        });
+        return Ok(());
     }
     if watch {
         #[cfg(unix)]
-        return dev::run(&Macos, app, &settings, options.devtools);
+        return dev::run(&Macos, app, &settings, options.devtools, &sink);
         #[cfg(not(unix))]
         anyhow::bail!("macOS development sessions require Unix");
     }
@@ -95,6 +111,11 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
     eprintln!("impasto: Launching {} (macOS)...", app.name);
     toolchain::log_command(&command, options.verbose);
     let child = command.spawn()?;
+    sink.emit(&IdeEvent::AppStarted {
+        app_id: app.name,
+        platform: "macos".to_owned(),
+        artifact: application.path,
+    });
     if options.devtools {
         crate::diagnostics::devtools::launch_native(Some(&child.id().to_string()))?;
     }
@@ -166,6 +187,7 @@ impl Target for Macos {
         Ok(Running {
             manifest: artifact.plugin_manifest,
             source: fs::read_to_string(artifact.path.join("Contents/Resources/app.js")).ok(),
+            artifact: artifact.path,
             channel: Delivery::Socket(channel),
             child: Some(child),
         })
@@ -338,6 +360,7 @@ impl Target for Android {
         Ok(Running {
             manifest: artifact.plugin_manifest,
             source: fs::read_to_string(script_path).ok(),
+            artifact: artifact.path,
             channel,
             child: None,
         })

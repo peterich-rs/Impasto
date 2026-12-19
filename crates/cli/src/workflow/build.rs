@@ -68,6 +68,7 @@ pub(crate) struct BuildTarget<'a> {
     pub ios_simulator: bool,
     pub export_options: Option<&'a Path>,
     pub installed_manifest: Option<&'a Path>,
+    pub maven_repo: Option<&'a Path>,
     pub size_request: crate::quality::size::Request<'a>,
 }
 
@@ -82,6 +83,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
         ios_simulator,
         export_options,
         installed_manifest,
+        maven_repo,
         size_request,
     } = target;
     if size_request.enabled() && target != "bundle" {
@@ -98,6 +100,9 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
     }
     if installed_manifest.is_some() && target != "bundle" {
         bail!("--installed-manifest applies only to build bundle");
+    }
+    if maven_repo.is_some() && target != "aar" {
+        bail!("--maven-repo applies only to build aar");
     }
     if options.debug && matches!(target, "ios-archive" | "ipa" | "ios-xcframework") {
         bail!("{target} supports release builds only");
@@ -171,6 +176,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
                 &options,
                 crate::workflow::request::AndroidArtifactKind::Apk,
                 false,
+                None,
             )?;
         }
         "aab" | "appbundle" => {
@@ -179,6 +185,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
                 &options,
                 crate::workflow::request::AndroidArtifactKind::Appbundle,
                 false,
+                None,
             )?;
         }
         "aar" => {
@@ -187,6 +194,7 @@ pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Resul
                 &options,
                 crate::workflow::request::AndroidArtifactKind::Aar,
                 false,
+                maven_repo,
             )?;
         }
         "macos" => {
@@ -454,6 +462,7 @@ pub fn apk(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
         options,
         crate::workflow::request::AndroidArtifactKind::Apk,
         true,
+        None,
     )
 }
 
@@ -462,8 +471,15 @@ fn android(
     options: &BuildOptions,
     artifact: crate::workflow::request::AndroidArtifactKind,
     local_install: bool,
+    maven_repo: Option<&Path>,
 ) -> Result<PlatformArtifact> {
-    crate::platforms::android::gradle::build_android(app, options, artifact, local_install)
+    crate::platforms::android::gradle::build_android(
+        app,
+        options,
+        artifact,
+        local_install,
+        maven_repo,
+    )
 }
 
 pub(crate) fn escape_xml(value: &str) -> String {

@@ -12,7 +12,7 @@ use platforms::devices;
 use plugins::packages;
 use project::{app, clean, create, sdk, sync};
 use quality::{analyze, doctor, size, test};
-use workflow::{assemble, build, distribute, plan, request, run};
+use workflow::{assemble, build, distribute, ide_protocol, plan, request, run};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -78,9 +78,14 @@ enum Command {
         /// Open Impasto DevTools attached to the launched debug app.
         #[arg(long, conflicts_with = "release")]
         devtools: bool,
+        /// Emit versioned NDJSON IDE events to stdout.
+        #[arg(long)]
+        machine: bool,
         #[arg(long = "define", value_name = "KEY=JS_EXPR")]
         defines: Vec<String>,
     },
+    /// Run the versioned NDJSON IDE daemon over stdin/stdout.
+    Daemon,
     /// List macOS, Android, and iOS development targets.
     Devices,
     /// Inspect the local framework development tools.
@@ -107,6 +112,9 @@ enum Command {
         /// Xcode export options for a locally exported IPA.
         #[arg(long)]
         export_options: Option<PathBuf>,
+        /// Publish packaged Android AAR and companion plugins to this local Maven repository.
+        #[arg(long)]
+        maven_repo: Option<PathBuf>,
         #[arg(long, conflicts_with = "release")]
         debug: bool,
         #[arg(long)]
@@ -327,6 +335,7 @@ pub fn main_entry() -> ExitCode {
             trace,
             no_watch,
             devtools,
+            machine,
             defines,
             watch: _,
         } => finish(run::run(
@@ -337,10 +346,12 @@ pub fn main_entry() -> ExitCode {
                 trace,
                 no_watch,
                 devtools,
+                machine,
                 defines,
             },
             cli.flavor.as_deref(),
         )),
+        Command::Daemon => finish(ide_protocol::run_daemon()),
         Command::Devices => {
             devices::run();
             ExitCode::SUCCESS
@@ -357,6 +368,7 @@ pub fn main_entry() -> ExitCode {
             size_json,
             ios_simulator,
             export_options,
+            maven_repo,
             debug,
             release: _,
             verbose,
@@ -384,6 +396,7 @@ pub fn main_entry() -> ExitCode {
                     ios_simulator,
                     export_options: export_options.as_deref(),
                     installed_manifest: installed_manifest.as_deref(),
+                    maven_repo: maven_repo.as_deref(),
                     size_request: size::Request {
                         summary: analyze_size,
                         path: size_json.as_deref(),
@@ -642,6 +655,25 @@ mod cli_args_tests {
         assert!(matches!(
             build.command,
             Command::Build { verbose: true, .. }
+        ));
+    }
+
+    #[test]
+    fn parses_daemon_machine_and_maven_repo_flags() {
+        let daemon = parse(&["impasto", "daemon"]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(daemon.command, Command::Daemon));
+
+        let run = parse(&["impasto", "run", "--machine"]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(run.command, Command::Run { machine: true, .. }));
+
+        let build = parse(&["impasto", "build", "aar", "--maven-repo", "/tmp/m2"])
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            build.command,
+            Command::Build {
+                maven_repo: Some(ref dir),
+                ..
+            } if dir == Path::new("/tmp/m2")
         ));
     }
 }

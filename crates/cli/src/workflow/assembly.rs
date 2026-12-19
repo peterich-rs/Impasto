@@ -63,6 +63,7 @@ pub struct AssemblyRef {
     pub native_exports_env: String,
     pub installed_contract_path: PathBuf,
     pub script_path: PathBuf,
+    pub cache_hit: bool,
 }
 
 /// Active shared lease protecting an immutable assembly directory from GC and clean.
@@ -171,6 +172,7 @@ pub fn publish_assembly(
     let installed_contract_path = final_dir.join("plugins-manifest.json");
     let script_path = final_dir.join("bundle").join(&payload.script_filename);
 
+    let mut cache_hit = true;
     if !final_dir.join("assembly.json").is_file() {
         let staging_dir = assemblies_root.join(format!(".staging-{}", random_hex_id()?));
         fs::create_dir_all(staging_dir.join("bundle"))?;
@@ -230,6 +232,7 @@ pub fn publish_assembly(
                     final_dir.display()
                 )
             })?;
+            cache_hit = false;
         }
     }
 
@@ -242,6 +245,7 @@ pub fn publish_assembly(
         native_exports_env,
         installed_contract_path,
         script_path,
+        cache_hit,
     })
 }
 

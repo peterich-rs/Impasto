@@ -5,11 +5,9 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use serde::Serialize;
 
 use crate::plugins::descriptors::DescriptorSnapshot;
 use crate::plugins::graph::{ResolvedGraph, TargetPlatform};
@@ -28,6 +26,7 @@ use crate::workflow::request::{
     MacosInvocation, NativeInvocation, NativeTarget, OutputLayout, PlanRefPath, ProducedFile,
     ScriptMode,
 };
+use crate::workflow::telemetry::{BuildTelemetry, TelemetryRecorder};
 
 /// Environment variable set while `impasto assemble` executes to prevent recursive calls.
 pub(crate) const IMPASTO_IN_ASSEMBLE_ENV: &str = "IMPASTO_IN_ASSEMBLE";
@@ -159,19 +158,6 @@ pub struct AssembleArgs {
     pub skip_native: bool,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PerfReport {
-    open_plan_ms: f64,
-    bundle_ms: f64,
-    select_ms: f64,
-    compile_ms: f64,
-    publish_assembly_ms: f64,
-    native_ms: f64,
-    stage_ms: f64,
-    total_ms: f64,
-}
-
 /// Entry point invoked from `Command::Assemble`.
 pub fn run_cli(args: AssembleArgs) -> Result<FrameworkOutputs> {
     let platform = TargetPlatform::parse(&args.platform)?;
@@ -243,7 +229,7 @@ pub fn run_cli(args: AssembleArgs) -> Result<FrameworkOutputs> {
         verbose: args.verbose,
     };
 
-    let (outputs, perf, inputs, output_files) = assemble_inner(
+    let (outputs, telemetry, inputs, output_files) = assemble_inner(
         &invocation,
         &defines,
         args.skip_native,
@@ -257,7 +243,7 @@ pub fn run_cli(args: AssembleArgs) -> Result<FrameworkOutputs> {
         write_list_if_changed(outputs_path, &output_files)?;
     }
     if let Some(perf_path) = &args.perf_json {
-        write_json_atomic(perf_path, &perf)?;
+        write_json_atomic(perf_path, &telemetry)?;
     }
     Ok(outputs)
 }
@@ -270,7 +256,7 @@ pub fn assemble(
     defines: &BTreeMap<String, String>,
     skip_native: bool,
 ) -> Result<FrameworkOutputs> {
-    let (outputs, _perf, _inputs, _output_files) =
+    let (outputs, _telemetry, _inputs, _output_files) =
         assemble_inner(invocation, defines, skip_native, None)?;
     Ok(outputs)
 }
@@ -329,19 +315,22 @@ fn assemble_inner(
     requested_flavor: Option<&str>,
 ) -> Result<(
     FrameworkOutputs,
-    PerfReport,
+    BuildTelemetry,
     BTreeSet<PathBuf>,
     BTreeSet<PathBuf>,
 )> {
-    let total_start = Instant::now();
-    let step_start = Instant::now();
+    let invocation_platform = target_platform(&invocation.target);
+    let mut telemetry =
+        TelemetryRecorder::new(invocation_platform.as_str(), invocation.script_mode);
+
+    telemetry.start_stage("open_plan");
     let lease = plan::open_plan(&invocation.plan.path)?;
     let plan = lease.load_plan()?;
+    telemetry.set_plan_id(&plan.plan_id);
     let impasto_dir = plan::locate_impasto_dir(lease.plan_dir())?;
     let sdk = resolve_sdk()?;
     let fingerprint = sdk_fingerprint(&sdk);
     let binding = load_local_binding(&impasto_dir)?;
-    let invocation_platform = target_platform(&invocation.target);
     let app_root = validate_binding_and_plan(
         &plan,
         binding.as_ref(),
@@ -353,10 +342,10 @@ fn assemble_inner(
     let app = App::load_flavor(&app_root, plan.flavor.as_deref())?;
     let graph = lease.load_graph()?;
     let descriptors = lease.load_descriptors()?;
-    let open_plan_ms = elapsed_ms(step_start);
+    telemetry.finish_stage(false, None);
 
     // Bundle using the requested script mode.
-    let step_start = Instant::now();
+    telemetry.start_stage("link_bundle");
     let (release, split, hot) = script_mode_bundle_flags(invocation.script_mode);
     let linker_manifest = linker_manifest_from(&graph, &descriptors);
     let entry = app.entry_for(Some(plan.platform.as_str()));
@@ -377,10 +366,10 @@ fn assemble_inner(
     for warning in &linked.warnings {
         eprintln!("{warning}");
     }
-    let bundle_ms = elapsed_ms(step_start);
+    telemetry.finish_stage(false, None);
 
     // Pure selection + configuration digest drift check.
-    let step_start = Instant::now();
+    telemetry.start_stage("select_and_verify");
     let usage = NativeUsage::from_bundle(&linked);
     let selection_input = match invocation.script_mode {
         ScriptMode::Development | ScriptMode::Debug => SelectionInput::Debug,
@@ -426,10 +415,10 @@ fn assemble_inner(
         }
         .into());
     }
-    let select_ms = elapsed_ms(step_start);
+    telemetry.finish_stage(false, None);
 
-    // Compile script / bytecode / symbols / source map.
-    let step_start = Instant::now();
+    // Compile script / bytecode / symbols / source map and publish immutable AssemblyPlan.
+    telemetry.start_stage("publish_assembly");
     let payload = compile_bundle_payload(
         invocation.script_mode,
         plan.platform,
@@ -438,10 +427,6 @@ fn assemble_inner(
         &linked,
         &linker_manifest,
     )?;
-    let compile_ms = elapsed_ms(step_start);
-
-    // Publish immutable AssemblyPlan.
-    let step_start = Instant::now();
     let asm_ref = assembly::publish_assembly(
         &app,
         &plan.plan_id,
@@ -452,19 +437,21 @@ fn assemble_inner(
         selection,
         payload,
     )?;
-    let publish_assembly_ms = elapsed_ms(step_start);
+    telemetry.set_assembly_id(&asm_ref.assembly_id);
+    let assembly_invalidation = (!asm_ref.cache_hit).then(|| "assembly_changed".to_owned());
+    telemetry.finish_stage(asm_ref.cache_hit, assembly_invalidation);
 
     // Optional native build hook (passes IMPASTO_EXPORTS_JSON_PATH + IMPASTO_NATIVE_EXPORTS).
-    let step_start = Instant::now();
+    telemetry.start_stage("compile_native");
     let (native_libs, linker_flags) = if skip_native {
         (Vec::new(), Vec::new())
     } else {
         build_native_hook(invocation, &lease, &asm_ref, &sdk, &app, &plan)?
     };
-    let native_ms = elapsed_ms(step_start);
+    telemetry.finish_stage(false, skip_native.then(|| "skip_native".to_owned()));
 
     // Atomically stage assets/resources + symbols + depfile + framework-outputs.json last.
-    let step_start = Instant::now();
+    telemetry.start_stage("stage_outputs");
     let mut dep_inputs = linked.inputs;
     dep_inputs.insert(app.root.join("app.toml"));
     dep_inputs.insert(lease.plan_dir().join("plan.json"));
@@ -491,19 +478,9 @@ fn assemble_inner(
     // Write framework-outputs.json LAST as atomic commit marker.
     write_json_atomic(&invocation.output.contract_path, &outputs)?;
     produced_paths.insert(invocation.output.contract_path.clone());
-    let stage_ms = elapsed_ms(step_start);
+    telemetry.finish_stage(false, None);
 
-    let perf = PerfReport {
-        open_plan_ms,
-        bundle_ms,
-        select_ms,
-        compile_ms,
-        publish_assembly_ms,
-        native_ms,
-        stage_ms,
-        total_ms: elapsed_ms(total_start),
-    };
-    Ok((outputs, perf, dep_inputs, produced_paths))
+    Ok((outputs, telemetry.finalize(), dep_inputs, produced_paths))
 }
 
 fn validate_binding_and_plan(
@@ -1036,8 +1013,4 @@ fn default_macos_arch() -> &'static str {
     } else {
         "arm64"
     }
-}
-
-fn elapsed_ms(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1000.0
 }

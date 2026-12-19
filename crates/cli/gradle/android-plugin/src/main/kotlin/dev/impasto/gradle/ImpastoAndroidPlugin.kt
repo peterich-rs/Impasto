@@ -11,7 +11,9 @@ import dev.impasto.gradle.model.VariantPlanState
 import dev.impasto.gradle.tasks.CopyImpastoAssetsTask
 import dev.impasto.gradle.tasks.CopyImpastoJniLibsTask
 import dev.impasto.gradle.tasks.ImpastoAssembleTask
+import dev.impasto.gradle.tasks.ImpastoMavenPublisher
 import dev.impasto.gradle.tasks.PackageImpastoAarTask
+import dev.impasto.gradle.tasks.PublishImpastoMavenTask
 import dev.impasto.gradle.tasks.RequireImpastoPlanTask
 import dev.impasto.gradle.tasks.WriteAndroidReceiptTask
 import org.gradle.api.GradleException
@@ -539,6 +541,47 @@ class ImpastoAndroidPlugin : Plugin<Project> {
         }
         // Keep reference live so strict configuration validates task registration.
         aarTask.let { }
+
+        val mavenRepoProp = project.providers.gradleProperty("impastoMavenRepo").orNull
+            ?.takeIf(String::isNotBlank)
+        val mavenRepoTarget = if (mavenRepoProp != null) {
+            project.file(mavenRepoProp)
+        } else {
+            project.layout.buildDirectory.dir("outputs/impasto/maven/${variant.name}").get().asFile
+        }
+        val appArtifactName = androidExt.defaultConfig.manifestPlaceholders["impastoAppLabel"]
+            ?.toString()
+            ?.takeIf(String::isNotBlank)
+            ?: project.rootProject.name.takeIf(String::isNotBlank)
+            ?: "impasto-app"
+        val appVersion = androidExt.defaultConfig.versionName?.takeIf(String::isNotBlank) ?: "0.1.0"
+        val mavenTask = project.tasks.register(
+            "publishImpastoMaven$capital",
+            PublishImpastoMavenTask::class.java,
+        ) {
+            group = "impasto"
+            description = "Publish packaged app and companion plugin AARs to a local Maven repository for ${variant.name}."
+            dependsOn(aarTask)
+            this.planId.set(plan.view.planId)
+            this.groupId.set(ImpastoMavenPublisher.DEFAULT_APP_GROUP)
+            this.appName.set(appArtifactName)
+            this.version.set(appVersion)
+            this.mode.set(plan.mode)
+            this.aarReceiptFile.set(aarTask.flatMap { it.receiptFile })
+            this.androidViewFile.set(plan.planDir.resolve("android-view.json"))
+            this.transitiveDependencies.set(
+                listOf(
+                    "androidx.activity:activity:1.10.1",
+                    "androidx.core:core:1.15.0",
+                    "androidx.window:window-java:1.2.0",
+                ),
+            )
+            this.mavenRepoDir.set(mavenRepoTarget)
+            this.mavenReceiptFile.set(
+                project.layout.buildDirectory.file("outputs/impasto/${variant.name}/maven-receipt.json"),
+            )
+        }
+        mavenTask.let { }
     }
 
     private fun wireUnpreparedVariant(
@@ -564,6 +607,7 @@ class ImpastoAndroidPlugin : Plugin<Project> {
             "assemble$capital",
             "bundle$capital",
             "impastoPackageAar$capital",
+            "publishImpastoMaven$capital",
         )
         project.tasks.matching { it.name in gatedTasks }.configureEach {
             dependsOn(requirePlan)

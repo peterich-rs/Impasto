@@ -306,13 +306,20 @@ pub(crate) fn run(
     requested: Option<&str>,
     watch: bool,
     attach: bool,
+    sink: &crate::workflow::ide_protocol::MachineSink,
 ) -> Result<()> {
     require_platform(&app)?;
     let device = choose_device(requested)?;
     device.ready()?;
     if watch {
-        return crate::workflow::dev::run(&device, app, options, attach);
+        return crate::workflow::dev::run(&device, app, options, attach, sink);
     }
     let path = build(&app, options, device.platform())?;
-    device.install_and_launch(&path, &app, options, None, attach)
+    device.install_and_launch(&path, &app, options, None, attach)?;
+    sink.emit(&crate::workflow::ide_protocol::IdeEvent::AppStarted {
+        app_id: app.name,
+        platform: "ios".to_owned(),
+        artifact: path,
+    });
+    Ok(())
 }
