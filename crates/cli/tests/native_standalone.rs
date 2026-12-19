@@ -155,6 +155,23 @@ mod tests {
                 plugins.remove(package_name);
             }
             fs::write(&manifest_path, document.to_string()).expect("update app.toml");
+
+            let pkg_json_path = self.root.join("package.json");
+            if pkg_json_path.is_file() {
+                let mut pkg: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&pkg_json_path).expect("read package.json"))
+                        .expect("parse package.json");
+                for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+                    if let Some(deps) = pkg.get_mut(section).and_then(|v| v.as_object_mut()) {
+                        deps.remove(package_name);
+                    }
+                }
+                fs::write(
+                    &pkg_json_path,
+                    serde_json::to_string_pretty(&pkg).expect("serialize package.json") + "\n",
+                )
+                .expect("update package.json");
+            }
         }
     }
 

@@ -283,10 +283,8 @@ impl ProjectMigrator for AndroidSettingsPluginMigrator {
         let extra_includes = extract_extra_includes(&before);
 
         let mut after = String::from(
-            r#"import java.util.Properties
-
-pluginManagement {
-    val localProperties = Properties()
+            r#"pluginManagement {
+    val localProperties = java.util.Properties()
     val localFile = settingsDir.resolve("local.properties")
     if (localFile.isFile) {
         localFile.reader(Charsets.UTF_8).use { localProperties.load(it) }
@@ -295,7 +293,7 @@ pluginManagement {
         ?: localProperties.getProperty("impasto.sdk")?.takeIf(String::isNotBlank)
         ?: System.getenv("IMPASTO_SDK")?.takeIf(String::isNotBlank)
         ?: error("Missing Impasto SDK location. Run `impasto sync --platform android` first.")
-    includeBuild(file(sdkRoot).resolve("crates/cli/gradle"))
+    includeBuild(settingsDir.resolve(sdkRoot).resolve("crates/cli/gradle").path)
     repositories {
         google()
         mavenCentral()
@@ -1312,7 +1310,9 @@ android {{
         );
 
         let settings = fs::read_to_string(root.join("android/settings.gradle.kts"))?;
-        assert!(settings.contains("includeBuild(file(sdkRoot).resolve(\"crates/cli/gradle\"))"));
+        assert!(settings.contains(
+            "includeBuild(settingsDir.resolve(sdkRoot).resolve(\"crates/cli/gradle\").path)"
+        ));
         assert!(settings.contains("id(\"dev.impasto.plugin-loader\")"));
 
         let app_gradle = fs::read_to_string(root.join("android/app/build.gradle.kts"))?;

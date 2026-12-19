@@ -20,6 +20,29 @@ pub(crate) fn configure(
     sources: &BTreeMap<String, PathBuf>,
     framework: &Path,
 ) -> Result<String> {
+    let (patches, registry) = configure_workspace(workspace, sources, framework)?;
+    if app.flavor.is_none() && app.root.join("rust/Cargo.toml").is_file() {
+        let config = app.root.join(".cargo/config.toml");
+        match fs::read_to_string(&config) {
+            Ok(existing) if !existing.starts_with(GENERATED) => {
+                // The generated workspace still provides a complete project for rust-analyzer.
+            }
+            Ok(_) => write(&config, &format!("{GENERATED}{registry}\n{patches}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(app.root.join(".cargo"))?;
+                write(&config, &format!("{GENERATED}{registry}\n{patches}"))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(patches)
+}
+
+pub(crate) fn configure_workspace(
+    workspace: &Path,
+    sources: &BTreeMap<String, PathBuf>,
+    framework: &Path,
+) -> Result<(String, String)> {
     let index = workspace.join("index");
     fs::create_dir_all(&index)?;
     let url = file_url(&index)?;
@@ -82,27 +105,19 @@ pub(crate) fn configure(
         bail!("Checking the local Cargo index failed ({status})");
     }
 
+    let registry = write_registry_config(workspace, &index)?;
+    Ok((patches, registry))
+}
+
+pub(crate) fn write_registry_config(workspace: &Path, index_dir: &Path) -> Result<String> {
+    let url = file_url(index_dir)?;
     let registry = format!("[registries.impasto]\nindex = {url:?}\n");
     fs::create_dir_all(workspace.join(".cargo"))?;
     write(
         &workspace.join(".cargo/config.toml"),
         &format!("{GENERATED}{registry}"),
     )?;
-    if app.flavor.is_none() && app.root.join("rust/Cargo.toml").is_file() {
-        let config = app.root.join(".cargo/config.toml");
-        match fs::read_to_string(&config) {
-            Ok(existing) if !existing.starts_with(GENERATED) => {
-                // The generated workspace still provides a complete project for rust-analyzer.
-            }
-            Ok(_) => write(&config, &format!("{GENERATED}{registry}\n{patches}"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(app.root.join(".cargo"))?;
-                write(&config, &format!("{GENERATED}{registry}\n{patches}"))?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(patches)
+    Ok(registry)
 }
 
 fn file_url(path: &Path) -> Result<String> {

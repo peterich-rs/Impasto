@@ -184,7 +184,8 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
         extra_groups.push_str(", A00000000000000000000021");
         extra_references.push_str(r#"
         A00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Runner/Runner.entitlements; sourceTree = "<group>"; };"#);
-        let entries = r#"
+        let mut entries = String::from(
+            r#"
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
@@ -193,8 +194,14 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 <key>NSHighResolutionCapable</key><true/>
-"#;
-        write_new(&runner.join("Info.plist"), &ios::plist_xml(entries))?;
+"#,
+        );
+        entries.push_str(
+            &crate::platforms::darwin::info_plist::usage_descriptions_xml(
+                &app.macos.usage_descriptions,
+            ),
+        );
+        write_new(&runner.join("Info.plist"), &ios::plist_xml(&entries))?;
         let entitlements = app
             .macos
             .entitlements

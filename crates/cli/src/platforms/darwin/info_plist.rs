@@ -1,6 +1,6 @@
 //! Unified Darwin `Info.plist`, entitlements, and privacy manifest helpers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -217,11 +217,42 @@ pub(crate) fn configured_url_types(
     Ok(Some(types))
 }
 
+pub(crate) fn usage_descriptions_xml(descriptions: &BTreeMap<String, String>) -> String {
+    let mut xml = String::new();
+    for (key, description) in descriptions {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            xml,
+            "  <key>{}</key>\n  <string>{}</string>",
+            escape_xml(key),
+            escape_xml(description)
+        );
+    }
+    xml
+}
+
 pub(crate) fn app_plist(app: &App, host: &Path) -> Result<String> {
     let mut plist = fs::read_to_string(host.join("template/Info.plist"))?;
     plist = plist.replace("@DISPLAY_NAME@", &escape_xml(&app.name));
-    plist = plist.replace("<!-- @URL_TYPES@ -->", "");
-    plist = plist.replace("<!-- @USAGE_DESCRIPTIONS@ -->", "");
+    let url_types = if app.ios.url_schemes.is_empty() {
+        String::new()
+    } else {
+        let schemes = app
+            .ios
+            .url_schemes
+            .iter()
+            .map(|scheme| format!("      <string>{}</string>", escape_xml(scheme)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "<key>CFBundleURLTypes</key>\n  <array>\n    <dict>\n      <key>CFBundleTypeRole</key>\n      <string>Editor</string>\n      <key>CFBundleURLSchemes</key>\n      <array>\n{schemes}\n      </array>\n    </dict>\n  </array>"
+        )
+    };
+    plist = plist.replace("<!-- @URL_TYPES@ -->", &url_types);
+    plist = plist.replace(
+        "<!-- @USAGE_DESCRIPTIONS@ -->",
+        &usage_descriptions_xml(&app.ios.usage_descriptions),
+    );
     if app.ios.share_window_state {
         plist = plist.replace(
             "<!-- @SHARED_WINDOW_STATE@ -->",

@@ -542,7 +542,7 @@ fn rewrite_manifest_for_wrapper(
     for line in manifest.lines() {
         let trimmed = line.trim();
         if skip_framework_continuation {
-            if trimmed.contains(".path") || !trimmed.ends_with(',') && !trimmed.contains("??") {
+            if trimmed.contains(".path") || trimmed.is_empty() {
                 skip_framework_continuation = false;
             }
             continue;
@@ -719,6 +719,9 @@ mod tests {
 import Foundation
 import PackageDescription
 
+let framework = ProcessInfo.processInfo.environment["IMPASTO_ROOT"] ??
+    root.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().path
 let host = ProcessInfo.processInfo.environment["IMPASTO_ROOT"].map {
     "\($0)/crates/embedder/ios/ImpastoHost"
 } ?? "../../crates/embedder/ios/ImpastoHost"
@@ -780,6 +783,7 @@ let package = Package(
             wrapper_manifest.contains(".package(name: \"ImpastoHost\", path: \"../ImpastoHost\")")
         );
         assert!(!wrapper_manifest.contains("IMPASTO_ROOT"));
+        assert!(!wrapper_manifest.contains("deletingLastPathComponent"));
         assert!(wrapper_manifest.contains("resources: [.process(\"Resources\")]"));
         assert!(out_dir.join("packages/ImpastoMyPlugin/Sources").exists());
 

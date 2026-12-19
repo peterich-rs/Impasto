@@ -156,8 +156,6 @@ pub fn sdk_fingerprint(sdk: &ResolvedSdk) -> String {
     let mut hasher = Sha256::new();
     hasher.update(crate::project::sdk::CLI_VERSION.as_bytes());
     hasher.update(b"\0");
-    hasher.update(sdk.origin.to_string().as_bytes());
-    hasher.update(b"\0");
     hasher.update(framework.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     hasher.update(&compat_raw);
@@ -795,11 +793,10 @@ fn stage_plan_contents(
         )?;
     }
 
-    stage_cargo_workspace(app, sdk, graph, plan, staging_dir, final_dir)
+    stage_cargo_workspace(sdk, graph, plan, staging_dir, final_dir)
 }
 
 fn stage_cargo_workspace(
-    app: &App,
     sdk: &ResolvedSdk,
     graph: &ResolvedGraph,
     plan: &ConfigurationPlan,
@@ -814,7 +811,7 @@ fn stage_cargo_workspace(
     let registry_dir_name = format!("registry-{target}");
     let entry_dir_name = format!("entry-{target}");
     let registry = workspace.join(&registry_dir_name);
-    let final_registry = final_workspace.join(&registry_dir_name);
+    let relative_registry = Path::new("..").join(&registry_dir_name);
     let entry = workspace.join(&entry_dir_name);
     fs::create_dir_all(registry.join("src"))?;
     fs::create_dir_all(entry.join("src"))?;
@@ -878,17 +875,15 @@ fn stage_cargo_workspace(
     generated::write_runtime_exports(&registry, &legacy_modules)?;
     generated::write_entry(
         &entry,
-        &final_registry,
+        &relative_registry,
         &sdk.framework,
         target,
         &registry_name,
         &package_name,
     )?;
 
-    let mut patches = String::from("[patch.impasto]\n");
-    for (name, path) in &sources {
-        writeln!(patches, "{name} = {{ path = {} }}", path_literal(path)?)?;
-    }
+    let (patches, _) =
+        crate::plugins::local_registry::configure_workspace(&workspace, &sources, &sdk.framework)?;
     let framework_lock = sdk.framework.join("Cargo.lock");
     if framework_lock.is_file() {
         fs::copy(&framework_lock, workspace.join("Cargo.lock"))?;
@@ -909,17 +904,30 @@ fn stage_cargo_workspace(
             "[workspace]\nresolver = \"3\"\nmembers = [{registry_dir_name:?}, {entry_dir_name:?}]\n{profiles}\n{patches}"
         ),
     )?;
+    resolve_plan_cargo_lock(&workspace)?;
+    // Repoint the local registry index URL to the published plan directory after
+    // resolving Cargo.lock inside the temporary staging directory.
+    crate::plugins::local_registry::write_registry_config(
+        &workspace,
+        &final_workspace.join("index"),
+    )?;
+    Ok(())
+}
 
-    // Reuse existing local registry index URL if already configured for this app.
-    let legacy_index = app.generated_dir().join("cargo/index");
-    if legacy_index.join("config.json").is_file()
-        && let Ok(url) = url::Url::from_directory_path(&legacy_index)
-    {
-        fs::create_dir_all(workspace.join(".cargo"))?;
-        crate::plugins::write(
-            &workspace.join(".cargo/config.toml"),
-            &format!("[registries.impasto]\nindex = {:?}\n", url.as_str()),
-        )?;
+fn resolve_plan_cargo_lock(workspace: &Path) -> Result<()> {
+    let mut command = std::process::Command::new("cargo");
+    command
+        .current_dir(workspace)
+        .args(["metadata", "--format-version", "1"]);
+    crate::project::toolchain::apply_offline_flag(&mut command);
+    let output = command
+        .output()
+        .context("Run cargo metadata to resolve plan Cargo.lock")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "Failed to resolve plan Cargo.lock: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     Ok(())
 }
@@ -1090,6 +1098,23 @@ targets = ["android"]
             origin: SdkOrigin::Checkout,
         };
         Ok((dir, app, sdk))
+    }
+
+    #[test]
+    fn sdk_fingerprint_ignores_discovery_origin() -> Result<()> {
+        let framework = crate::project::toolchain::framework()?;
+        let checkout = ResolvedSdk {
+            framework: framework.clone(),
+            tools: None,
+            origin: SdkOrigin::Checkout,
+        };
+        let from_env = ResolvedSdk {
+            framework,
+            tools: None,
+            origin: SdkOrigin::Env,
+        };
+        assert_eq!(sdk_fingerprint(&checkout), sdk_fingerprint(&from_env));
+        Ok(())
     }
 
     #[test]

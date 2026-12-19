@@ -234,6 +234,7 @@ fn build_cargo_command(
         .env("IMPASTO_EXPORTS_JSON_PATH", &spec.exports_json_path)
         .env("IMPASTO_NATIVE_EXPORTS", &spec.native_exports_env)
         .env("ANDROID_NDK_HOME", ndk)
+        .env("ANDROID_NDK", ndk)
         .env(format!("CC_{target_key}"), &linker)
         .env(format!("CXX_{target_key}"), &cxx)
         .env(format!("AR_{target_key}"), &ar)
