@@ -259,7 +259,11 @@ where
         settle: Arc::new(move |token| {
             let io = io.clone();
             Settle::new(move |result| {
-                let _ = io.send(Command::Event(IoEvent::Plugin { token, result }));
+                let flush = !IN_CONTROL_SETTLE.get();
+                let _ = io.send(Command::Event {
+                    event: IoEvent::Plugin { token, result },
+                    flush,
+                });
             })
         }),
     };
@@ -362,25 +366,41 @@ where
                 _ => bail!("invalid test event {kind}"),
             },
             Command::Request { args, settle } => {
-                let result = match text(&args, 0) {
-                    Ok("traceReset") => {
+                let cmd = text(&args, 0).ok();
+                let is_control = matches!(
+                    cmd,
+                    Some("frames" | "clockAdvance" | "clockInstall" | "traceReset" | "traceRead")
+                );
+                let result = match cmd {
+                    Some("traceReset") => {
                         trace = driver.frames;
                         Ok(PluginValue::Null)
                     }
-                    Ok("traceRead") => Ok(trace_values(&driver.frames, &trace)),
+                    Some("traceRead") => Ok(trace_values(&driver.frames, &trace)),
                     _ => driver.command(&args),
+                };
+                struct ResetControl;
+                impl Drop for ResetControl {
+                    fn drop(&mut self) {
+                        IN_CONTROL_SETTLE.set(false);
+                    }
+                }
+                let _reset = if is_control {
+                    IN_CONTROL_SETTLE.set(true);
+                    Some(ResetControl)
+                } else {
+                    None
                 };
                 settle.send(match result {
                     Ok(value) => PluginResult::Done(value),
                     Err(message) => PluginResult::Failed { message },
                 });
-                if !driver.virtual_clock {
-                    driver.frame(16.).with_context(|| current.clone())?;
-                }
             }
-            Command::Event(event) => {
+            Command::Event { event, flush } => {
                 driver.session.io_event(event);
-                driver.flush_delivery().with_context(|| current.clone())?;
+                if flush {
+                    driver.flush_delivery().with_context(|| current.clone())?;
+                }
             }
             Command::Delivery(delivery) => {
                 driver.session.io_delivery(delivery);
@@ -448,8 +468,15 @@ impl MethodExec for AsyncMethods {
     }
 }
 
+thread_local! {
+    static IN_CONTROL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 enum Command {
-    Event(IoEvent),
+    Event {
+        event: IoEvent,
+        flush: bool,
+    },
     Delivery(Delivery),
     Report {
         kind: String,
@@ -551,16 +578,14 @@ impl Driver {
     }
 
     fn frame(&mut self, interval: f64) -> Result<()> {
+        self.now += interval;
         let time = if self.virtual_clock {
-            self.now += interval;
             FrameTime {
                 interval_ms: interval,
                 ..FrameTime::at(self.now)
             }
         } else {
-            let time = FrameTime::at(self.now);
-            self.now += interval;
-            time
+            FrameTime::at(self.now)
         };
         let frame = self.session.frame(time);
         match frame.ime {

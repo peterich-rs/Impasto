@@ -157,6 +157,7 @@ pub(in crate::tree) enum SubtreeHitPolicy {
 pub(super) fn radius_shapes_hit(node: NodeRef<'_>) -> bool {
     node.paint_flags()
         .contains(crate::tree::node::PaintFlags::CLIP)
+        || node.is_scroll()
         || node.is_text()
         || node.is_image()
         || node.is_pointer()
@@ -388,13 +389,30 @@ pub(super) fn point_in_clip_shape(
             path.contains_point(f64::from(lx), f64::from(ly), rule)
         }
         ClipShape::Path { even_odd, data } => {
-            let path = crate::canvas::Path2D::from_svg(data);
+            use std::cell::RefCell;
+            const MAX_CACHED_CLIP_PATHS: usize = 64;
+            thread_local! {
+                static CLIP_PATH_CACHE: RefCell<rustc_hash::FxHashMap<std::sync::Arc<str>, crate::canvas::Path2D>> =
+                    RefCell::new(rustc_hash::FxHashMap::default());
+            }
             let rule = if *even_odd {
                 crate::canvas::FillRule::EvenOdd
             } else {
                 crate::canvas::FillRule::NonZero
             };
-            path.contains_point(f64::from(lx), f64::from(ly), rule)
+            CLIP_PATH_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(path) = cache.get(data) {
+                    return path.contains_point(f64::from(lx), f64::from(ly), rule);
+                }
+                let path = crate::canvas::Path2D::from_svg(data);
+                let hit = path.contains_point(f64::from(lx), f64::from(ly), rule);
+                if cache.len() >= MAX_CACHED_CLIP_PATHS {
+                    cache.clear();
+                }
+                cache.insert(std::sync::Arc::clone(data), path);
+                hit
+            })
         }
     }
 }

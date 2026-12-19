@@ -188,7 +188,6 @@ final class ImpastoPlatformViews {
     }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    defer { CATransaction.commit() }
     let ids = Set(frame.views.map(\.id))
     for id in installed.keys.filter({ !ids.contains($0) }) {
       installed.removeValue(forKey: id)?.removeFromSuperview()
@@ -218,6 +217,7 @@ final class ImpastoPlatformViews {
       }
     }
     for drawable in drawables { drawable.present() }
+    CATransaction.commit()
     lastSerial = frame.serial
     if frame.resets {
       overlays.removeAll()

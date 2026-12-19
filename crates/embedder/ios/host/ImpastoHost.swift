@@ -69,7 +69,7 @@ public final class ImpastoHost {
     private let platformViews = ImpastoPlatformViews()
 
     private lazy var frameClock = FrameClock { [weak self] token, timestamp, target in
-        guard let self, let handle = connection.handle, surface != nil else { return }
+        guard let self, let handle = connection.handle else { return }
         impasto_ios_frame(handle, token, timestamp, target)
     }
 
@@ -529,11 +529,12 @@ public final class ImpastoHost {
         case IMPASTO_IOS_EVENT_BACK_ENABLED:
             backEnabled = value != 0
         case IMPASTO_IOS_EVENT_FRAME_REQUESTED:
-            if state == .ready && surface != nil {
-                frameClock.request(value, cadence: message)
-            }
+            let parts = message.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, let order = UInt64(parts[0]) else { return }
+            frameClock.request(value, order: order, cadence: String(parts[1]))
         case IMPASTO_IOS_EVENT_FRAME_CANCELLED:
-            frameClock.cancel(value)
+            guard let order = UInt64(message) else { return }
+            frameClock.cancel(value, order: order)
         case IMPASTO_IOS_EVENT_FRAME_SUBMITTED:
             waitForPresentation(surfaceID: value)
         case IMPASTO_IOS_EVENT_FRAME_PRESENTED:
@@ -801,7 +802,6 @@ public final class ImpastoHost {
 
     private func retireSurface() {
         externalTextures.setActive(false)
-        frameClock.disconnect()
         display = nil
         guard let surface, let handle = connection.handle else { return }
         self.surface = nil
@@ -987,6 +987,7 @@ private func releaseImpastoContext(_ rawContext: UnsafeMutableRawPointer?) {
 @MainActor
 private final class FrameClock: NSObject {
     private var lifetime: DisplayLinkLifetime?
+    private var latestOrder: UInt64 = 0
     private var token: UInt64?
     private var shortCircuitToken: UInt64?
     private var pendingPointerDown = false
@@ -1002,7 +1003,7 @@ private final class FrameClock: NSObject {
     }
 
     func bind(to scene: UIWindowScene) {
-        disconnect()
+        invalidateLink()
         let target = FrameClockTarget(self)
         let selector = #selector(FrameClockTarget.tick(_:))
         let link: CADisplayLink
@@ -1018,7 +1019,7 @@ private final class FrameClock: NSObject {
         link = scene.screen.displayLink(withTarget: target, selector: selector)
             ?? CADisplayLink(target: target, selector: selector)
         #endif
-        link.isPaused = true
+        link.isPaused = (token == nil && shortCircuitToken == nil)
         link.add(to: .main, forMode: .common)
         lifetime = DisplayLinkLifetime(link)
         configureRate()
@@ -1057,7 +1058,9 @@ private final class FrameClock: NSObject {
         }
     }
 
-    func request(_ token: UInt64, cadence: String) {
+    func request(_ token: UInt64, order: UInt64, cadence: String) {
+        guard Int64(bitPattern: order &- latestOrder) > 0 else { return }
+        latestOrder = order
         shortCircuitToken = nil
         idleTicks = Self.idleTickLimit
         if self.cadence != cadence {
@@ -1085,7 +1088,9 @@ private final class FrameClock: NSObject {
         self.token = token
     }
 
-    func cancel(_ request: UInt64) {
+    func cancel(_ request: UInt64, order: UInt64) {
+        guard Int64(bitPattern: order &- latestOrder) > 0 else { return }
+        latestOrder = order
         if token == request {
             token = nil
         }
@@ -1094,12 +1099,17 @@ private final class FrameClock: NSObject {
         }
     }
 
+    private func invalidateLink() {
+        lifetime?.invalidate()
+        lifetime = nil
+    }
+
     func disconnect() {
+        latestOrder = 0
         token = nil
         shortCircuitToken = nil
         pendingPointerDown = false
-        lifetime?.invalidate()
-        lifetime = nil
+        invalidateLink()
     }
 
     fileprivate func tick(_ link: CADisplayLink) {

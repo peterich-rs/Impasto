@@ -281,6 +281,33 @@ impl Tree {
         constraint: Option<Constraint>,
     ) -> Result<(), Error> {
         self.node(id)?;
+        if let Some(spec) = constraint {
+            let valid = match spec {
+                Constraint::Anchor(a) => {
+                    let pt_ok = match a.anchor {
+                        AnchorTarget::Node(_) => true,
+                        AnchorTarget::Point { x, y } => x.is_finite() && y.is_finite(),
+                    };
+                    pt_ok && a.offset[0].is_finite() && a.offset[1].is_finite()
+                }
+                Constraint::Bounds(b) => {
+                    let mode_ok = match b.mode {
+                        BoundsLinkMode::Underline { height, inset_x } => {
+                            height.is_finite() && inset_x.is_finite()
+                        }
+                        BoundsLinkMode::Fill { inset } => inset.is_finite(),
+                        BoundsLinkMode::MatchRect => true,
+                    };
+                    let anim_ok = b
+                        .animate
+                        .is_none_or(|(s, d)| s.is_finite() && d.is_finite());
+                    mode_ok && anim_ok
+                }
+            };
+            if !valid {
+                return Err(Error::BadNumber);
+            }
+        }
         if self
             .constraints
             .entries

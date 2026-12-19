@@ -97,7 +97,7 @@ pub fn module(args: TokenStream, item: ItemStruct) -> Result<TokenStream> {
 
             fn __impasto_module(owner: Option<::std::sync::Arc<Self>>) -> Result<::impasto::abi::Module, ::impasto::PluginInitError> {
                 let mut types = ::impasto::TsTypes::default();
-                let methods = Self::__impasto_bindings::<#plugin>(owner, None, &mut types);
+                let methods = Self::__impasto_bindings::<#plugin>(owner, None, Some(&mut types));
                 #event_types
                 let declarations = types.render()?;
                 static DECLARATIONS: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new();
@@ -151,14 +151,14 @@ pub fn object(item: ItemStruct, local: bool) -> Result<TokenStream> {
                         Self::__impasto_bindings::<::impasto::macro_support::AllExports>(
                             Some(owner),
                             Some(cancel),
-                            &mut ::impasto::TsTypes::default(),
+                            None,
                         )
                     },
                 ))
             }),
             quote!(Self::__impasto_bindings::<
                 ::impasto::macro_support::AllExports,
-            >(None, None, types)),
+            >(None, None, Some(types))),
         )
     };
     Ok(quote! {
@@ -241,7 +241,7 @@ pub fn export(mut item: ItemImpl, local: bool) -> Result<TokenStream> {
             fn __impasto_bindings<Selection: ::impasto::macro_support::ExportSelection>(
                 owner: Option<::std::sync::Arc<Self>>,
                 lifetime: Option<::impasto::CancelToken>,
-                types: &mut ::impasto::TsTypes,
+                mut types: Option<&mut ::impasto::TsTypes>,
             ) -> Vec<::impasto::abi::Method> {
                 let _ = (&owner, &lifetime, &types);
                 let mut methods = Vec::new();
@@ -262,7 +262,8 @@ fn local_object(item: ItemImpl, entries: &[Binding]) -> TokenStream {
 
         impl #owner {
             fn __impasto_local_metadata(types: &mut ::impasto::TsTypes) -> Vec<::impasto::abi::Method> {
-                let _ = types;
+                let mut types: Option<&mut ::impasto::TsTypes> = Some(types);
+                let _ = &mut types;
                 vec![#(#declarations),*]
             }
         }
@@ -640,8 +641,18 @@ impl Binding {
                         let settle = settle.with_scope(scope.clone());
                         exec.spawn(Box::pin(async move {
                             let task = async move { #ret };
-                            if let Some(outcome) = ::impasto::macro_support::scoped(task, request, scope).await {
-                                settle.send(#finish);
+                            match ::impasto::macro_support::scoped(task, request.clone(), scope).await {
+                                Some(outcome) => settle.send(#finish),
+                                None => {
+                                    let message = if request.is_cancelled() {
+                                        "request cancelled"
+                                    } else {
+                                        "native resource is closed"
+                                    };
+                                    settle.send(::impasto::abi::PluginResult::Rejected {
+                                        message: message.into(),
+                                    });
+                                }
                             }
                         }));
                     })
@@ -693,7 +704,13 @@ impl Binding {
                         match ::impasto::macro_support::scoped(task, cancel.clone(), scope).await {
                             Some(Ok(())) => terminal.finish(),
                             Some(Err(message)) => terminal.fail(message),
-                            None => terminal.finish(),
+                            None => {
+                                if cancel.is_cancelled() {
+                                    terminal.finish();
+                                } else {
+                                    terminal.fail("native resource is closed".into());
+                                }
+                            }
                         }
                     }));
                 })
@@ -739,11 +756,17 @@ impl Binding {
             use ::impasto::abi::Method;
             #receiver
             #lifetime
-            let parameters: Vec<String> = vec![#(#declarations),*];
-            let returns = #returns;
-            static TYPES: ::std::sync::OnceLock<(String, String)> = ::std::sync::OnceLock::new();
-            let (parameters, returns) = TYPES.get_or_init(|| (parameters.join(", "), returns));
-            #constructor.with_types(parameters, returns).strict_arguments() #awaits_user
+            let method = #constructor;
+            let method = if let Some(types) = types.as_deref_mut() {
+                let parameters: Vec<String> = vec![#(#declarations),*];
+                let returns = #returns;
+                static TYPES: ::std::sync::OnceLock<(String, String)> = ::std::sync::OnceLock::new();
+                let (parameters, returns) = TYPES.get_or_init(|| (parameters.join(", "), returns));
+                method.with_types(parameters, returns)
+            } else {
+                method
+            };
+            method.strict_arguments() #awaits_user
         })
     }
 }

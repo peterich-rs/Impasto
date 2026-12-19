@@ -127,7 +127,8 @@ export function Combobox(props: ComboboxProps) {
     if (!node) return;
     const bindings: MotionBindings = { opacity: animOpacity };
     if (!reduceMotion()) bindings.scale = animScale;
-    return bindMotion(node, bindings);
+    const unbind = bindMotion(node, bindings);
+    cleanup(unbind);
   });
 
   cleanup(() => {

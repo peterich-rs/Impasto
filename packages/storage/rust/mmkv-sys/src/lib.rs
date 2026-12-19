@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const DEFAULT_STORE_ID: &str = "mmkv.default";
 const AES128_MAX_KEY_LEN: usize = 16;
@@ -293,30 +293,12 @@ struct StoreInner {
     handle: RwLock<Option<HandleCell>>,
 }
 
-impl Drop for StoreInner {
-    fn drop(&mut self) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let registry = store_registry();
-            let mut map = registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = map.get(&self.registry_key)
-                && existing.strong_count() == 0
-            {
-                map.remove(&self.registry_key);
-            }
-            let mut guard = self
-                .handle
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(mut cell) = guard.take() {
-                cell.0.pin_mut().close_handle();
-            }
-        }));
-    }
+struct StoreEntry {
+    inner: Arc<StoreInner>,
+    open_handles: usize,
 }
 
-type RegistryMap = HashMap<(PathBuf, String), Weak<StoreInner>>;
+type RegistryMap = HashMap<(PathBuf, String), StoreEntry>;
 static REGISTRY: OnceLock<Mutex<RegistryMap>> = OnceLock::new();
 
 fn store_registry() -> &'static Mutex<RegistryMap> {
@@ -324,9 +306,57 @@ fn store_registry() -> &'static Mutex<RegistryMap> {
 }
 
 /// Safe, thread-safe handle to a single MMKV instance inside a namespace root.
-#[derive(Clone)]
 pub struct MmkvStore {
     inner: Arc<StoreInner>,
+}
+
+impl Clone for MmkvStore {
+    fn clone(&self) -> Self {
+        let mut map = store_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&self.inner.registry_key)
+            && Arc::ptr_eq(&entry.inner, &self.inner)
+        {
+            entry.open_handles = entry.open_handles.saturating_add(1);
+        }
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for MmkvStore {
+    fn drop(&mut self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut map = store_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let close = if let Some(entry) = map.get_mut(&self.inner.registry_key)
+                && Arc::ptr_eq(&entry.inner, &self.inner)
+            {
+                entry.open_handles = entry.open_handles.saturating_sub(1);
+                if entry.open_handles == 0 {
+                    map.remove(&self.inner.registry_key);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if close {
+                let mut guard = self
+                    .inner
+                    .handle
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(mut cell) = guard.take() {
+                    cell.0.pin_mut().close_handle();
+                }
+            }
+        }));
+    }
 }
 
 impl fmt::Debug for MmkvStore {
@@ -367,8 +397,9 @@ impl MmkvStore {
         let mut map = store_registry()
             .lock()
             .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
-        if let Some(live) = map.get(&registry_key).and_then(Weak::upgrade) {
-            let current = live
+        if let Some(entry) = map.get_mut(&registry_key) {
+            let current = entry
+                .inner
                 .crypt
                 .lock()
                 .map_err(|_| MmkvError::Native("storage crypt lock poisoned".into()))?;
@@ -378,7 +409,13 @@ impl MmkvStore {
                 )));
             }
             drop(current);
-            return Ok(Self { inner: live });
+            entry.open_handles = entry
+                .open_handles
+                .checked_add(1)
+                .ok_or_else(|| MmkvError::Native("storage handle count overflow".into()))?;
+            return Ok(Self {
+                inner: Arc::clone(&entry.inner),
+            });
         }
 
         let (has_key, key_bytes, aes256) = match &crypt {
@@ -396,7 +433,13 @@ impl MmkvStore {
             crypt: Mutex::new(crypt),
             handle: RwLock::new(Some(HandleCell(handle))),
         });
-        map.insert(registry_key, Arc::downgrade(&inner));
+        map.insert(
+            registry_key,
+            StoreEntry {
+                inner: Arc::clone(&inner),
+                open_handles: 1,
+            },
+        );
         Ok(Self { inner })
     }
 
@@ -648,7 +691,7 @@ impl MmkvStore {
             .lock()
             .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
         let key = (root.clone(), id.clone());
-        if map.get(&key).and_then(Weak::upgrade).is_some() {
+        if map.contains_key(&key) {
             return Err(MmkvError::Busy(format!(
                 "storage '{id}' is still open; close all handles before deleting"
             )));
@@ -936,5 +979,37 @@ mod tests {
             ),
             Err(MmkvError::CryptKeyInvalid(_))
         ));
+    }
+
+    #[test]
+    fn concurrent_open_clone_drop_never_invalidates_live_handle() {
+        let dir = TempDir::new().unwrap();
+        let start = Barrier::new(6);
+        thread::scope(|scope| {
+            for worker in 0..6 {
+                let root = dir.path();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for iter in 0..40 {
+                        let store = MmkvStore::open(
+                            root,
+                            StoreConfig {
+                                id: Some("open-drop-race".into()),
+                                ..StoreConfig::default()
+                            },
+                        )
+                        .unwrap();
+                        let cloned = store.clone();
+                        let key = format!("w{worker}:{iter}");
+                        store.set_string(&key, "alive").unwrap();
+                        drop(store);
+                        assert_eq!(cloned.get_string(&key).unwrap().as_deref(), Some("alive"));
+                        drop(cloned);
+                    }
+                });
+            }
+        });
+        assert!(MmkvStore::remove_storage(dir.path(), "open-drop-race").unwrap());
     }
 }

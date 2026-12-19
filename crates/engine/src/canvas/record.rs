@@ -561,11 +561,12 @@ impl Recorder {
             return Ok(());
         };
         let fitted = fit_radii(w, h, corner_radii(radii));
+        let max_radius = fitted.into_iter().fold(0.0_f64, f64::max);
         let rect = RoundedRect::from_rect(
             Rect::new(x, y, x + w, y + h),
             RoundedRectRadii::new(fitted[0], fitted[1], fitted[2], fitted[3]),
         );
-        let path = rect.to_path(self.tolerance());
+        let path = rect.to_path(self.arc_tolerance(max_radius));
         if fitted.iter().all(|radius| *radius == fitted[0]) {
             self.append_primitive(&path, false, rect.rect(), fitted[0])
         } else {
@@ -593,7 +594,7 @@ impl Recorder {
         }
         let sweep = path::arc_sweep(start, end, ccw);
         let arc = kurbo::Arc::new((cx, cy), (radius, radius), start, sweep, 0.0);
-        let path = arc.to_path(self.tolerance());
+        let path = arc.to_path(self.arc_tolerance(radius));
         if radius > 0.0 && sweep.abs() == std::f64::consts::TAU {
             let rect = Rect::new(cx - radius, cy - radius, cx + radius, cy + radius);
             self.append_primitive(&path, true, rect, radius)
@@ -628,7 +629,7 @@ impl Recorder {
         }
         let sweep = path::arc_sweep(start, end, ccw);
         let arc = kurbo::Arc::new((cx, cy), (rx, ry), start, sweep, rotation);
-        self.append_user(&arc.to_path(self.tolerance()), true)
+        self.append_user(&arc.to_path(self.arc_tolerance(rx.max(ry))), true)
     }
 
     pub fn arc_to(
@@ -1384,6 +1385,11 @@ impl Recorder {
             1.0
         };
         (CURVE_PIXELS / ratio).max(1.0e-4)
+    }
+
+    fn arc_tolerance(&self, radius: f64) -> f64 {
+        const MAX_ARC_CHORDS: f64 = 4096.0;
+        (radius / MAX_ARC_CHORDS).max(self.tolerance())
     }
 
     fn add_segments(&mut self, count: usize) -> Result<(), CanvasError> {

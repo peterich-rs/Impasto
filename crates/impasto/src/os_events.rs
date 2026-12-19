@@ -28,9 +28,18 @@ impl fmt::Debug for NativeEventChannel {
 
 struct Channel {
     native: NativeChannel,
-    // Serialize start/stop dispatch without blocking event delivery or acknowledgments.
-    control: Mutex<()>,
     state: Mutex<State>,
+}
+
+enum ControlOp {
+    Start {
+        topic: String,
+        params: String,
+        generation: u64,
+    },
+    Stop {
+        topic: String,
+    },
 }
 
 #[derive(Default)]
@@ -38,6 +47,8 @@ struct State {
     closed: bool,
     next: u64,
     topics: HashMap<String, Topic>,
+    dispatching: bool,
+    pending: VecDeque<ControlOp>,
 }
 
 struct Topic {
@@ -85,7 +96,6 @@ impl NativeEventChannel {
     pub fn new(native: NativeChannel) -> Self {
         Self(Arc::new(Channel {
             native,
-            control: Mutex::default(),
             state: Mutex::default(),
         }))
     }
@@ -169,13 +179,7 @@ impl NativeEventChannel {
                 buffer.events.push_back(payload.to_owned());
                 wakes.extend(buffer.waker.take());
             }
-            if topic
-                .subscribers
-                .values()
-                .any(|subscriber| subscriber.latest)
-            {
-                topic.latest = Some(payload.to_owned());
-            }
+            topic.latest = Some(payload.to_owned());
             overflow && !std::mem::replace(&mut topic.overflow_reported, true)
         };
         if overflow {
@@ -200,11 +204,6 @@ impl NativeEventChannel {
     }
 
     fn retire(&self, close: bool) {
-        let control = self
-            .0
-            .control
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let topics = {
             let mut state = self
                 .0
@@ -212,12 +211,15 @@ impl NativeEventChannel {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.closed |= close;
-            std::mem::take(&mut state.topics)
+            let topics = std::mem::take(&mut state.topics);
+            for topic in topics.keys() {
+                state.pending.push_back(ControlOp::Stop {
+                    topic: topic.clone(),
+                });
+            }
+            topics
         };
-        for topic in topics.keys() {
-            self.0.stop(topic);
-        }
-        drop(control);
+        self.0.drain_control();
         for (_, topic) in topics {
             topic.close(ChannelError::WindowDetached);
         }
@@ -233,10 +235,6 @@ impl Channel {
         params: &str,
         subscriber: Arc<Subscriber>,
     ) -> Result<(u64, Option<Ready>), ChannelError> {
-        let control = self
-            .control
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let (id, ready, start) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.closed {
@@ -276,30 +274,67 @@ impl Channel {
                 waiters.insert(id, ready);
                 receiver
             });
-            (id, ready, entry.generation == id)
+            let start = entry.generation == id;
+            if start {
+                state.pending.push_back(ControlOp::Start {
+                    topic: topic.to_owned(),
+                    params: params.to_owned(),
+                    generation: id,
+                });
+            }
+            (id, ready, start)
         };
         if start {
-            let weak = Arc::downgrade(self);
-            let name = topic.to_owned();
-            let payload = serde_json::json!({ "topic": topic, "params": params }).to_string();
-            let sent = self.native.notify(
-                START,
-                &payload,
-                Box::new(move |reply| {
-                    if let Some(channel) = weak.upgrade() {
-                        channel.started(&name, id, reply.map(|_| ()));
-                    }
-                }),
-            );
-            if let Err(error) = sent {
-                drop(control);
-                self.started(topic, id, Err(error));
-            }
+            self.drain_control();
         }
         Ok((id, ready))
     }
 
-    fn started(&self, name: &str, generation: u64, result: Result<(), ChannelError>) {
+    fn drain_control(self: &Arc<Self>) {
+        loop {
+            let op = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if state.dispatching {
+                    return;
+                }
+                let Some(op) = state.pending.pop_front() else {
+                    return;
+                };
+                state.dispatching = true;
+                op
+            };
+            let _guard = DispatchGuard(self);
+            match op {
+                ControlOp::Start {
+                    topic,
+                    params,
+                    generation,
+                } => {
+                    let weak = Arc::downgrade(self);
+                    let name = topic.clone();
+                    let payload =
+                        serde_json::json!({ "topic": topic, "params": params }).to_string();
+                    let sent = self.native.notify(
+                        START,
+                        &payload,
+                        Box::new(move |reply| {
+                            if let Some(channel) = weak.upgrade() {
+                                channel.started(&name, generation, reply.map(|_| ()));
+                            }
+                        }),
+                    );
+                    if let Err(error) = sent {
+                        self.started(&topic, generation, Err(error));
+                    }
+                }
+                ControlOp::Stop { topic } => {
+                    self.stop(&topic);
+                }
+            }
+        }
+    }
+
+    fn started(self: &Arc<Self>, name: &str, generation: u64, result: Result<(), ChannelError>) {
         let (waiters, removed, idle) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let Some(topic) = state
@@ -336,11 +371,7 @@ impl Channel {
         let _ = self.native.notify(STOP, &payload, Box::new(|_| {}));
     }
 
-    fn stop_if_unused(&self, topic: &str, generation: Option<u64>) {
-        let _control = self
-            .control
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+    fn stop_if_unused(self: &Arc<Self>, topic: &str, generation: Option<u64>) {
         let stopped = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.topics.get(topic).is_some_and(|entry| {
@@ -349,17 +380,20 @@ impl Channel {
                     && generation.is_none_or(|generation| generation == entry.generation)
             }) {
                 state.topics.remove(topic);
+                state.pending.push_back(ControlOp::Stop {
+                    topic: topic.to_owned(),
+                });
                 true
             } else {
                 false
             }
         };
         if stopped {
-            self.stop(topic);
+            self.drain_control();
         }
     }
 
-    fn unsubscribe(&self, topic: &str, id: u64) {
+    fn unsubscribe(self: &Arc<Self>, topic: &str, id: u64) {
         let (idle, pending) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let Some(entry) = state.topics.get_mut(topic) else {
@@ -379,6 +413,19 @@ impl Channel {
         if idle {
             self.stop_if_unused(topic, None);
         }
+    }
+}
+
+struct DispatchGuard<'a>(&'a Channel);
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.dispatching = false;
     }
 }
 
@@ -505,5 +552,69 @@ mod tests {
         channel.close();
         assert_eq!(*sent.lock().unwrap(), [START, STOP]);
         assert_eq!(Pin::new(&mut oldest).poll_next(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn latest_replay_updates_while_only_discrete_subscriber_is_active() {
+        let native = Arc::new_cyclic(|channel: &Weak<NativeChannel>| {
+            let channel = Weak::clone(channel);
+            NativeChannel::new(move |id, _, _| channel.upgrade().unwrap().complete(id, Ok(None)))
+        });
+        let channel = NativeEventChannel::new((*native).clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(discrete)) =
+            std::pin::pin!(channel.subscribe("battery/level", "{}", 4)).poll(&mut cx)
+        else {
+            panic!("discrete subscriber did not attach");
+        };
+        let Poll::Ready(Ok(initial_watch)) =
+            std::pin::pin!(channel.subscribe_latest("battery/level", "{}", 1)).poll(&mut cx)
+        else {
+            panic!("initial watch subscriber did not attach");
+        };
+        assert!(channel.emit("battery/level", "80%"));
+        drop(initial_watch);
+        assert!(channel.emit("battery/level", "15%"));
+        let Poll::Ready(Ok(mut late_watch)) =
+            std::pin::pin!(channel.subscribe_latest("battery/level", "{}", 1)).poll(&mut cx)
+        else {
+            panic!("late watch subscriber did not attach");
+        };
+        assert_eq!(
+            Pin::new(&mut late_watch).poll_next(&mut cx),
+            Poll::Ready(Some("15%".into()))
+        );
+        drop(late_watch);
+        drop(discrete);
+    }
+
+    #[test]
+    fn reentrant_close_during_start_callback_does_not_deadlock_and_preserves_order() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let slot: Arc<Mutex<Option<NativeEventChannel>>> = Arc::new(Mutex::new(None));
+        let native = Arc::new_cyclic(|channel: &Weak<NativeChannel>| {
+            let channel = Weak::clone(channel);
+            let sent = Arc::clone(&sent);
+            let slot = Arc::clone(&slot);
+            NativeChannel::new(move |id, operation, _| {
+                sent.lock().unwrap().push(operation.to_owned());
+                if operation == START {
+                    if let Some(ev) = slot.lock().unwrap().clone() {
+                        ev.close();
+                    }
+                    channel.upgrade().unwrap().complete(id, Ok(None));
+                }
+                true
+            })
+        });
+        let channel = NativeEventChannel::new((*native).clone());
+        *slot.lock().unwrap() = Some(channel.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let result = std::pin::pin!(channel.subscribe("reentrant/topic", "{}", 1)).poll(&mut cx);
+        assert!(matches!(
+            result,
+            Poll::Ready(Err(ChannelError::WindowDetached))
+        ));
+        assert_eq!(*sent.lock().unwrap(), [START, STOP]);
     }
 }

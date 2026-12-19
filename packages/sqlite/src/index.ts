@@ -75,6 +75,8 @@ export async function openDatabase(options: OpenDatabaseOptions): Promise<Databa
       } catch (error) {
         await lease.finish(false).catch(() => undefined);
         throw error;
+      } finally {
+        lease.close();
       }
     },
     migrate: migrations => handle.migrate(migrations.map(migration => ({ ...migration, up: [...migration.up] }))),

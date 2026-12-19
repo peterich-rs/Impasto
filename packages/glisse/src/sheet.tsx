@@ -183,7 +183,8 @@ export function Sheet(props: SheetProps) {
   effect(() => {
     const node = panelNode();
     if (!node) return;
-    return bindMotion(node, { translateY: ySpring.value });
+    const unbind = bindMotion(node, { translateY: ySpring.value });
+    cleanup(unbind);
   });
 
   effect(() => {

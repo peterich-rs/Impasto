@@ -474,13 +474,16 @@ fn write_entry(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn impasto_macos_run(open_url: Option<host::OpenUrl>) -> u8 {{
-    run(open_url, None)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(open_url, None))).unwrap_or(1)
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callbacks) -> u8 {{
-    // SAFETY: the AppKit host retains the callbacks and their context until run returns.
-    run(None, unsafe {{ callbacks.as_ref() }}.copied())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+        // SAFETY: the AppKit host retains the callbacks and their context until run returns.
+        run(None, unsafe {{ callbacks.as_ref() }}.copied())
+    }}))
+    .unwrap_or(1)
 }}
 "#
             ),
@@ -488,7 +491,7 @@ pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callback
         "ios" => (
             "lib.rs",
             format!(
-                "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_install_app_plugins() -> bool {{\n    host::install_plugins({bundle})\n}}\n"
+                "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_install_app_plugins() -> bool {{\n    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host::install_plugins({bundle}))).unwrap_or(false)\n}}\n"
             ),
         ),
         "android" => (
@@ -512,7 +515,10 @@ fn android_entry(framework: &Path, install: &str) -> Result<String> {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> jint {{
-    if {install} {{ 0x0001_0006 }} else {{ -1 }}
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+        if {install} {{ 0x0001_0006 }} else {{ -1 }}
+    }}))
+    .unwrap_or(-1)
 }}
 "#
     );
@@ -547,7 +553,12 @@ pub extern "system" fn JNI_OnLoad(_: *mut std::ffi::c_void, _: *mut std::ffi::c_
             quote! {
                 #(#conditions)*
                 #[unsafe(no_mangle)]
-                pub #signature { host::app_jni::#name(#(#params),*) }
+                pub #signature {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        host::app_jni::#name(#(#params),*)
+                    }))
+                    .unwrap_or_default()
+                }
             }
             .to_token_stream()
         )?;

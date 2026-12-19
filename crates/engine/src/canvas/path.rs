@@ -57,9 +57,12 @@ impl Path2D {
     }
 
     pub fn from_svg(data: &str) -> Self {
+        if data.len() > MAX_RECORD_BYTES {
+            return Self::new();
+        }
         let path = match BezPath::from_svg(data) {
-            Ok(path) => path,
-            Err(_) => BezPath::new(),
+            Ok(path) if path.elements().len() <= MAX_SEGMENTS => path,
+            _ => BezPath::new(),
         };
         let segments = path.elements().len();
         Self {
@@ -291,7 +294,14 @@ impl Path2D {
             Rect::new(x, y, x + w, y + h),
             RoundedRectRadii::new(fitted[0], fitted[1], fitted[2], fitted[3]),
         );
-        self.push_elements(rect.to_path(0.25).elements().iter().copied())
+        self.push_elements(
+            rect.to_path(arc_path_tolerance(
+                fitted.into_iter().fold(0.0_f64, f64::max),
+            ))
+            .elements()
+            .iter()
+            .copied(),
+        )
     }
 
     pub fn arc(
@@ -314,7 +324,10 @@ impl Path2D {
         }
         let sweep = arc_sweep(start, end, ccw);
         let arc = kurbo::Arc::new((cx, cy), (radius, radius), start, sweep, 0.0);
-        self.push_elements(connect_arc(self.current_point(), &arc.to_path(0.25)))
+        self.push_elements(connect_arc(
+            self.current_point(),
+            &arc.to_path(arc_path_tolerance(radius)),
+        ))
     }
 
     #[expect(
@@ -343,7 +356,10 @@ impl Path2D {
         }
         let sweep = arc_sweep(start, end, ccw);
         let arc = kurbo::Arc::new((cx, cy), (rx, ry), start, sweep, rotation);
-        self.push_elements(connect_arc(self.current_point(), &arc.to_path(0.25)))
+        self.push_elements(connect_arc(
+            self.current_point(),
+            &arc.to_path(arc_path_tolerance(rx.max(ry))),
+        ))
     }
 
     pub fn arc_to(
@@ -466,6 +482,11 @@ pub(crate) fn fit_radii(w: f64, h: f64, radii: [f64; 4]) -> [f64; 4] {
         .map(|(side, limit)| limit / side)
         .fold(1.0, f64::min);
     radii.map(|radius| radius * scale)
+}
+
+fn arc_path_tolerance(radius: f64) -> f64 {
+    const MAX_ARC_CHORDS: f64 = 4096.0;
+    (radius / MAX_ARC_CHORDS).max(0.25)
 }
 
 pub(crate) fn arc_sweep(start: f64, end: f64, ccw: bool) -> f64 {

@@ -256,17 +256,25 @@ impl Tree {
             return Ok(());
         };
         let text = node.text().ok_or(Error::NotText)?;
+        let transform = text.style.text_transform;
+        let apply_transform =
+            text.editor.is_none() && transform != crate::scene::TextTransform::None;
         let children = text
             .inline_anchors
             .iter()
             .filter_map(|anchor| {
                 let child = self.store.nodes.get(anchor.node)?;
-                let byte_index = utf16_byte(&text.utf8, anchor.utf16_index)?;
+                let orig_byte = utf16_byte(&text.utf8, anchor.utf16_index)?;
                 if child.parent() != Some(id)
-                    || !text.utf8.get(byte_index..)?.starts_with('\u{fffc}')
+                    || !text.utf8.get(orig_byte..)?.starts_with('\u{fffc}')
                 {
                     return None;
                 }
+                let byte_index = if apply_transform {
+                    transformed_offset(text, transform, anchor.utf16_index).1
+                } else {
+                    orig_byte
+                };
                 Some((
                     child.has_layout().then_some(child.idx)?,
                     crate::text::InlineBoxKey {
@@ -284,6 +292,23 @@ impl Tree {
             .arena
             .set_inline(&self.store.nodes, paragraph, children);
         Ok(())
+    }
+
+    pub(super) fn display_utf16_range(&self, id: NodeId, start: u32, end: u32) -> (u32, u32) {
+        let Ok(node) = self.node(id) else {
+            return (start, end);
+        };
+        let Some(text) = node.text() else {
+            return (start, end);
+        };
+        let transform = text.style.text_transform;
+        if text.editor.is_some() || transform == crate::scene::TextTransform::None {
+            return (start, end);
+        }
+        (
+            transformed_offset(text, transform, start).0,
+            transformed_offset(text, transform, end).0,
+        )
     }
 
     /// Copies a UTF-16 range, replacing inline objects with their alternative text.
@@ -346,6 +371,9 @@ impl Tree {
 
     pub fn set_font_size(&mut self, id: NodeId, font_size: f32) -> Result<(), Error> {
         finite_number(font_size)?;
+        if font_size < 0.0 {
+            return Err(Error::BadNumber);
+        }
         {
             let mut node = self.node_mut(id)?;
             let Some(text) = node.text_mut() else {
@@ -550,8 +578,33 @@ impl Tree {
         }
         if self.viewport.set_pixel_scale(scale) {
             self.canvas_geometry_changed();
+            self.snap_resting_scrolls();
+            self.mark_text_dirty();
+            self.scene.bump_layer_epoch();
+            self.mark_paint();
         }
         Ok(())
+    }
+
+    fn snap_resting_scrolls(&mut self) {
+        let scrolls: Vec<NodeId> = self
+            .store
+            .nodes
+            .topo
+            .iter()
+            .enumerate()
+            .filter_map(|(index, topo)| {
+                topo.is_live().then_some(NodeId {
+                    index: crate::cast::u32_from_usize(index),
+                    generation: topo.generation,
+                })
+            })
+            .collect();
+        for id in scrolls {
+            if self.scroll_phase(id).ok() == Some(crate::motion::ScrollPhase::Idle) {
+                self.settle_scroll_pixels(id);
+            }
+        }
     }
 
     pub fn pixel_scale(&self) -> f32 {
@@ -698,7 +751,18 @@ impl Tree {
         if start == end {
             return Ok(Vec::new());
         }
-        let key = self.text_key(id)?;
+        let (start, end) = if let Some(raw) = self.secure_source_text(id) {
+            (
+                crate::text::grapheme_index(&raw, start),
+                crate::text::grapheme_index(&raw, end),
+            )
+        } else {
+            (start, end)
+        };
+        if start == end {
+            return Ok(Vec::new());
+        }
+        let key = self.text_key_for_editing(id)?;
         Ok(self.layout.shaper.selection_rects(&key, start, end))
     }
 
@@ -713,14 +777,33 @@ impl Tree {
         if !matches {
             return Vec::new();
         }
-        let Ok(key) = self.text_key(id) else {
+        let Ok(key) = self.text_key_for_editing(id) else {
             return Vec::new();
         };
-        self.layout.shaper.metrics(&key).lines.to_vec()
+        let mut lines = self.layout.shaper.metrics(&key).lines.to_vec();
+        if let Some(raw) = self.secure_source_text(id) {
+            for line in &mut lines {
+                line.start = crate::text::grapheme_unit(&raw, line.start);
+                line.end = crate::text::grapheme_unit(&raw, line.end);
+                line.end_with_break = crate::text::grapheme_unit(&raw, line.end_with_break);
+            }
+        }
+        lines
     }
 
     pub(super) fn word_at(&mut self, id: NodeId, text: &str, unit: u32) -> (u32, u32) {
-        if let Ok(key) = self.text_key(id)
+        if let Some(raw) = self.secure_source_text(id)
+            && raw.as_ref() == text
+            && let Ok(key) = self.text_key_for_editing(id)
+        {
+            let mapped = crate::text::grapheme_index(&raw, unit);
+            let (s, e) = self.layout.shaper.word_range(&key, mapped);
+            return (
+                crate::text::grapheme_unit(&raw, s),
+                crate::text::grapheme_unit(&raw, e),
+            );
+        }
+        if let Ok(key) = self.text_key_for_editing(id)
             && key.text.as_ref() == text
         {
             return self.layout.shaper.word_range(&key, unit);
@@ -734,8 +817,16 @@ impl Tree {
         unit: u32,
         affinity: crate::text::Affinity,
     ) -> Result<crate::text::Caret, Error> {
-        let key = self.text_key(id)?;
-        Ok(self.layout.shaper.caret_at_unit(&key, unit, affinity))
+        let key = self.text_key_for_editing(id)?;
+        let raw = self.secure_source_text(id);
+        let mapped = raw
+            .as_deref()
+            .map_or(unit, |s| crate::text::grapheme_index(s, unit));
+        let mut caret = self.layout.shaper.caret_at_unit(&key, mapped, affinity);
+        if let Some(raw) = raw {
+            caret.unit = crate::text::grapheme_unit(&raw, caret.unit);
+        }
+        Ok(caret)
     }
 
     pub(super) fn caret_at_local(
@@ -744,8 +835,12 @@ impl Tree {
         x: f32,
         y: f32,
     ) -> Result<crate::text::Caret, Error> {
-        let key = self.text_key(id)?;
-        Ok(self.layout.shaper.caret_at_point(&key, x, y))
+        let key = self.text_key_for_editing(id)?;
+        let mut caret = self.layout.shaper.caret_at_point(&key, x, y);
+        if let Some(raw) = self.secure_source_text(id) {
+            caret.unit = crate::text::grapheme_unit(&raw, caret.unit);
+        }
+        Ok(caret)
     }
 
     pub fn text_clipboard(&self, id: NodeId) -> Result<Option<String>, Error> {
@@ -770,19 +865,27 @@ impl Tree {
         id: NodeId,
         edit: impl FnOnce(&mut TextPayload),
     ) -> Result<(), Error> {
-        let same = {
+        let (same, transform_changed) = {
             let mut node = self.node_mut(id)?;
             let Some(text) = node.text_mut() else {
                 return Err(Error::NotText);
             };
             let style = Arc::clone(&text.style);
+            let old_transform = text.style.text_transform;
+            let has_inlines = !text.inline_anchors.is_empty();
             let color = text.color;
             let utf8 = Arc::clone(&text.utf8);
             edit(text);
-            color == text.color && utf8 == text.utf8 && *style == *text.style
+            (
+                color == text.color && utf8 == text.utf8 && *style == *text.style,
+                has_inlines && old_transform != text.style.text_transform,
+            )
         };
         if same {
             return Ok(());
+        }
+        if transform_changed {
+            self.refresh_inline_layout(id)?;
         }
         self.touch_measure(id)
     }
@@ -792,11 +895,7 @@ impl Tree {
     pub fn caret_at(&mut self, id: NodeId, x: f32, y: f32) -> Result<crate::text::Caret, Error> {
         let (local_x, local_y) = self.scene_to_layout(id, x, y).ok_or(Error::BadNumber)?;
         let (abs_x, abs_y) = self.text_origin(id)?;
-        let key = self.text_key(id)?;
-        Ok(self
-            .layout
-            .shaper
-            .caret_at_point(&key, local_x - abs_x, local_y - abs_y))
+        self.caret_at_local(id, local_x - abs_x, local_y - abs_y)
     }
 
     /// Absolute layout point of the paragraph's content origin.
@@ -854,8 +953,20 @@ impl Tree {
 
     /// UTF-16 word range around `unit` in a text node.
     pub fn word_range(&mut self, id: NodeId, unit: u32) -> Result<(u32, u32), Error> {
-        let key = self.text_key(id)?;
-        Ok(self.layout.shaper.word_range(&key, unit))
+        let key = self.text_key_for_editing(id)?;
+        let raw = self.secure_source_text(id);
+        let mapped = raw
+            .as_deref()
+            .map_or(unit, |s| crate::text::grapheme_index(s, unit));
+        let (start, end) = self.layout.shaper.word_range(&key, mapped);
+        if let Some(raw) = raw {
+            Ok((
+                crate::text::grapheme_unit(&raw, start),
+                crate::text::grapheme_unit(&raw, end),
+            ))
+        } else {
+            Ok((start, end))
+        }
     }
 
     /// Content box, hidden ancestors, and inherited layout direction.
@@ -935,7 +1046,20 @@ impl Tree {
         self.layout.shaper.metrics(&key).size
     }
 
+    fn secure_source_text(&self, id: NodeId) -> Option<Arc<str>> {
+        let text = self.node(id).ok()?.text()?;
+        (text.secure && !text.utf8.is_empty()).then(|| Arc::clone(&text.utf8))
+    }
+
+    fn text_key_for_editing(&self, id: NodeId) -> Result<crate::text::MetricsKey, Error> {
+        self.text_key_inner(id, true)
+    }
+
     pub(super) fn text_key(&self, id: NodeId) -> Result<crate::text::MetricsKey, Error> {
+        self.text_key_inner(id, false)
+    }
+
+    fn text_key_inner(&self, id: NodeId, editing: bool) -> Result<crate::text::MetricsKey, Error> {
         let node = self.node(id)?;
         let text = node.text().ok_or(Error::NotText)?;
         let transform = text.style.text_transform;
@@ -952,7 +1076,9 @@ impl Tree {
                     })
                     .collect()
             });
-        let display: Arc<str> = if let Some(ref spans) = transformed_spans {
+        let display: Arc<str> = if editing && text.editor.is_some() && text.utf8.is_empty() {
+            Arc::from("")
+        } else if let Some(ref spans) = transformed_spans {
             Arc::from(
                 spans
                     .iter()
@@ -1237,5 +1363,137 @@ impl Tree {
             }
         }
         Ok((!selected.is_empty()).then(|| selected.join("\n")))
+    }
+}
+
+fn transformed_offset(
+    text: &TextPayload,
+    transform: crate::scene::TextTransform,
+    orig_utf16: u32,
+) -> (u32, usize) {
+    if text.spans.is_empty() {
+        return transform.map_utf16_offset(text.display_text(), orig_utf16);
+    }
+    let mut seen_utf16 = 0u32;
+    let mut out_utf16 = 0u32;
+    let mut out_byte = 0usize;
+    for span in text.spans.iter() {
+        let span_u16 = crate::text::utf16_len(&span.utf8);
+        if orig_utf16 <= seen_utf16.saturating_add(span_u16) {
+            let (du, db) =
+                transform.map_utf16_offset(&span.utf8, orig_utf16.saturating_sub(seen_utf16));
+            return (out_utf16.saturating_add(du), out_byte + db);
+        }
+        let transformed = transform.apply(&span.utf8);
+        seen_utf16 = seen_utf16.saturating_add(span_u16);
+        out_utf16 = out_utf16.saturating_add(crate::text::utf16_len(&transformed));
+        out_byte += transformed.len();
+    }
+    (out_utf16, out_byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_input_with_placeholder_queries_empty_caret() -> Result<(), Error> {
+        let mut tree = Tree::new(crate::text::MonoShaper::new());
+        let root = tree.sized(200.0, 40.0)?;
+        let input = tree.text("", 16.0, [0, 0, 0, 255])?;
+        tree.set_input_presentation(input, Arc::from("Enter password here"), false)?;
+        tree.text_edit(input, Edit::Load(String::new()))?;
+        tree.add_child(root, input)?;
+        tree.layout()?;
+
+        let caret = tree.caret_at(input, 120.0, 10.0)?;
+        assert_eq!(caret.unit, 0);
+        assert_eq!(caret.x, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn secure_input_masks_emoji_as_single_bullet_and_maps_offsets() -> Result<(), Error> {
+        let mut tree = Tree::new(crate::text::MonoShaper::new());
+        let root = tree.sized(200.0, 40.0)?;
+        let input = tree.text("😀a", 16.0, [0, 0, 0, 255])?;
+        tree.set_input_presentation(input, Arc::from(""), true)?;
+        tree.text_edit(input, Edit::Load("😀a".to_owned()))?;
+        tree.add_child(root, input)?;
+        tree.layout()?;
+
+        let display = tree
+            .node(input)?
+            .text()
+            .ok_or(Error::NotText)?
+            .display_text();
+        assert_eq!(display.as_ref(), "••");
+        assert_eq!(tree.caret_at_unit(input, 2)?.unit, 2);
+        assert_eq!(tree.caret_at_unit(input, 3)?.unit, 3);
+        let rects = tree.selection_rects(input, 0, 2)?;
+        assert_eq!(rects.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn text_transform_remaps_link_and_inline_anchor_offsets() -> Result<(), Error> {
+        let mut tree = Tree::new(crate::text::MonoShaper::new());
+        let root = tree.sized(300.0, 60.0)?;
+        let source = "straße \u{fffc} link";
+        let text = tree.text(source, 16.0, [0, 0, 0, 255])?;
+        let inline = tree.sized(12.0, 12.0)?;
+        tree.add_child(root, text)?;
+        tree.add_child(text, inline)?;
+        tree.edit_text(text, |payload| {
+            payload.style_mut().text_transform = crate::scene::TextTransform::Uppercase;
+        })?;
+        let obj_u16 = crate::text::utf16_len("straße ");
+        let link_start = crate::text::utf16_len("straße \u{fffc} ");
+        let link_end = crate::text::utf16_len(source);
+        tree.set_text_inline_boxes(
+            text,
+            vec![InlineAnchor {
+                utf16_index: obj_u16,
+                node: inline,
+                align: InlineAlign::Middle,
+                alt_text: String::new(),
+            }],
+        )?;
+        tree.set_text_runs(
+            text,
+            Vec::new(),
+            vec![TextLink {
+                id: 7,
+                start: link_start,
+                end: link_end,
+            }],
+        )?;
+        tree.layout()?;
+
+        // In "STRASSE \u{fffc} LINK", "ß" expanded from 1 to 2 UTF-16 units.
+        let (mapped_start, mapped_end) = tree.display_utf16_range(text, link_start, link_end);
+        assert_eq!((mapped_start, mapped_end), (link_start + 1, link_end + 1));
+        let key = tree.text_key(text)?;
+        assert_eq!(key.inline_boxes.len(), 1);
+        assert_eq!(
+            key.inline_boxes[0].byte_index,
+            "STRASSE ".len(),
+            "inline anchor byte index must point at U+FFFC in transformed string"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn set_pixel_scale_bumps_layer_epoch_and_marks_paint_without_canvases() -> Result<(), Error> {
+        let mut tree = Tree::new(crate::text::MonoShaper::new());
+        let root = tree.sized(100.0, 100.0)?;
+        tree.layout()?;
+        let _ = tree.record()?;
+        let epoch_before = tree.layer_epoch();
+        let _ = root;
+        tree.set_pixel_scale(2.0)?;
+        assert_ne!(tree.layer_epoch(), epoch_before);
+        assert!(tree.scene.needs_paint);
+        Ok(())
     }
 }

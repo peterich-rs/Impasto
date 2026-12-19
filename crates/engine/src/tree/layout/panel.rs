@@ -121,11 +121,27 @@ impl Tree {
             .filter(|idx| self.store.nodes.topo[idx.slot()].is_layout_active())
             .ok_or(Error::NoRoot)?;
         let definite = match space {
-            SubtreeSpace::Definite { width, height } => Size {
-                width: Some(width),
-                height,
-            },
-            SubtreeSpace::MaxContent | SubtreeSpace::CappedMax(_) => Size::NONE,
+            SubtreeSpace::Definite { width, height } => {
+                if !width.is_finite() || width < 0.0 {
+                    return Err(Error::BadNumber);
+                }
+                if let Some(h) = height
+                    && (!h.is_finite() || h < 0.0)
+                {
+                    return Err(Error::BadNumber);
+                }
+                Size {
+                    width: Some(width),
+                    height,
+                }
+            }
+            SubtreeSpace::MaxContent => Size::NONE,
+            SubtreeSpace::CappedMax(cap) => {
+                if !cap.is_finite() || cap < 0.0 {
+                    return Err(Error::BadNumber);
+                }
+                Size::NONE
+            }
         };
         let started = Instant::now();
         let mut measured = Vec::new();

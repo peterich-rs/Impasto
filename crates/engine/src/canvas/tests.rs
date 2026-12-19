@@ -617,6 +617,19 @@ fn path2d_length_point_at_and_trim() {
 }
 
 #[test]
+fn huge_arc_flattens_with_bounded_segments() {
+    let budget = Rc::new(Budget::session());
+    let mut recorder = new_recorder(&budget);
+    ok(recorder.arc(0.0, 0.0, 1e54, 0.0, std::f64::consts::TAU, false));
+    let mut path = Path2D::new();
+    ok(path.arc(0.0, 0.0, 1e54, 0.0, std::f64::consts::TAU, false));
+    assert!(path.segments() > 0 && path.segments() <= super::MAX_SEGMENTS);
+
+    let oversized = "M 0 0 ".repeat(super::MAX_RECORD_BYTES / 5);
+    assert_eq!(Path2D::from_svg(&oversized).segments(), 0);
+}
+
+#[test]
 fn path2d_cache_key_propagates_with_fill_rule() {
     let budget = Rc::new(Budget::session());
     let mut path = Path2D::new();

@@ -52,7 +52,8 @@ VARIABLES
     inboxOpen,         \* BOOLEAN: surface_cmds::apply(Opened) closure in Inbox::completions
     rasterUiFrames,    \* 0..1: raster_frame closures queued on Raster runner
     rasterCompQueue,   \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
-    bootState          \* Boot-phase Inbox binding, queued SurfaceReady, and DropWait fast-ack
+    bootState,         \* Boot-phase Inbox binding, queued SurfaceReady, and DropWait fast-ack
+    hostClock          \* Async host vsync dispatch channel with monotonic order tags & surface/clock preservation
 
 coreVars == <<
     vsyncPending, vsyncInFlight,
@@ -65,7 +66,7 @@ coreVars == <<
     rasterUiFrames, rasterCompQueue
 >>
 
-vars == << coreVars, prefetch, motionDeadline, bootState >>
+vars == << coreVars, prefetch, motionDeadline, bootState, hostClock >>
 
 TypeOK ==
     /\ vsyncPending \in AllToks
@@ -98,9 +99,19 @@ TypeOK ==
     /\ rasterUiFrames \in 0..1
     /\ rasterCompQueue \subseteq RasterToks
     /\ bootState \in [bound: BOOLEAN, queuedReady: BOOLEAN, pendingAck: BOOLEAN]
+    /\ hostClock \in [surfaceReady: BOOLEAN,
+                      hostTok: AllToks,
+                      asyncTok: AllToks,
+                      asyncIsCancel: BOOLEAN,
+                      asyncFresh: BOOLEAN]
 
 EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
 InitialBoot == [bound |-> FALSE, queuedReady |-> FALSE, pendingAck |-> FALSE]
+InitialHostClock == [surfaceReady |-> TRUE,
+                     hostTok |-> NONE,
+                     asyncTok |-> NONE,
+                     asyncIsCancel |-> FALSE,
+                     asyncFresh |-> FALSE]
 
 Init ==
     /\ vsyncPending = NONE
@@ -132,6 +143,7 @@ Init ==
     /\ rasterUiFrames = 0
     /\ rasterCompQueue = {}
     /\ bootState = InitialBoot
+    /\ hostClock = InitialHostClock
 
 \* ---------------------------------------------------------------------------
 \* Helper predicates for the two-step UI actions (on_command -> stop -> arm)
@@ -788,6 +800,7 @@ BoundReached ==
     /\ rasterUiFrames = 0
     /\ rasterCompQueue = {}
     /\ bootState = InitialBoot
+    /\ hostClock = InitialHostClock
     /\ InboxEmpty(inboxFrames, inboxCommits, inboxWakes, inboxInterrupt, inboxCompletions, inboxRetire, inboxOpen)
     /\ UNCHANGED coreVars
 
@@ -899,15 +912,82 @@ PostBindRequestRetire ==
     /\ rasterSurfaceOpen
     /\ ~bootState.pendingAck
     /\ bootState' = [bootState EXCEPT !.pendingAck = TRUE]
-    /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline, hostClock >>
+
+\* ---------------------------------------------------------------------------
+\* 20. Async host vsync dispatch channel & surface-nil / clock-rebind preservation
+\*     (iOS bridge.rs DisplayLink + ImpastoHost.swift FrameClock,
+\*      Android vsync.rs FrameClock + FrameScheduler.kt)
+\*
+\* Exact bisimulation of monotonic order tags (C-01):
+\*   Whenever a newer inline main-thread request/cancel supersedes an already-queued
+\*   async DispatchQueue/Handler message, `asyncFresh` flips to FALSE (order < latestOrder).
+\*   HostDeliverAsync drops stale messages (!asyncFresh), preventing an earlier async
+\*   Raster request from clobbering a newer inline UI token.
+\*
+\* Surface-nil / clock-rebind preservation (C-02):
+\*   HostSurfaceToggle models host surface detach/nil and CADisplayLink/Choreographer
+\*   rebind. Neither drops `hostTok`, and incoming requests still update `hostTok`
+\*   even when `~surfaceReady`.
+\* ---------------------------------------------------------------------------
+
+HostDeliverAsync ==
+    /\ hostClock.asyncTok /= NONE
+    /\ hostClock' = IF hostClock.asyncFresh
+                    THEN [hostClock EXCEPT
+                              !.hostTok = IF hostClock.asyncIsCancel THEN NONE ELSE hostClock.asyncTok,
+                              !.asyncTok = NONE,
+                              !.asyncIsCancel = FALSE,
+                              !.asyncFresh = FALSE]
+                    ELSE [hostClock EXCEPT
+                              !.asyncTok = NONE,
+                              !.asyncIsCancel = FALSE,
+                              !.asyncFresh = FALSE]
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline, bootState >>
+
+\* Host surface becomes nil (retireSurface) or rebinds its display-link/Choreographer.
+\* `hostTok` and `asyncTok` are preserved across both transitions.
+HostSurfaceToggle ==
+    /\ hostClock' = [hostClock EXCEPT !.surfaceReady = ~hostClock.surfaceReady]
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline, bootState >>
+
+\* Synchronize hostClock with a CoreNext transition on `vsyncPending`.
+\* - Pop (vsyncPending -> NONE while vsyncInFlight changes): host clock fired and consumed its token.
+\* - No change to vsyncPending: hostClock unchanged.
+\* - Change to vsyncPending (request or cancel): either delivered inline on main thread
+\*   (superseding any queued async message by marking asyncFresh = FALSE) or queued asynchronously
+\*   from Raster thread (only when no fresh async message is already queued).
+HostSyncInline ==
+    IF vsyncPending' = vsyncPending THEN
+        hostClock
+    ELSE IF vsyncPending' = NONE /\ vsyncInFlight' = vsyncPending THEN
+        [hostClock EXCEPT !.hostTok = NONE]
+    ELSE
+        [hostClock EXCEPT
+             !.hostTok = vsyncPending',
+             !.asyncFresh = FALSE]
+
+HostSyncAsync ==
+    /\ vsyncPending' /= vsyncPending
+    /\ ~(vsyncPending' = NONE /\ vsyncInFlight' = vsyncPending)
+    /\ ~hostClock.asyncFresh
+    /\ vsyncPending' \in RasterToks \/ vsyncPending' = NONE
+    /\ hostClock' = [hostClock EXCEPT
+                         !.asyncTok = IF vsyncPending' = NONE THEN vsyncPending ELSE vsyncPending',
+                         !.asyncIsCancel = (vsyncPending' = NONE),
+                         !.asyncFresh = TRUE]
 
 Next ==
-    \/ BootQueueSurfaceReady
-    \/ BootFastAckRetire
-    \/ BootBindInbox
+    \/ (BootQueueSurfaceReady /\ UNCHANGED hostClock)
+    \/ (BootFastAckRetire /\ UNCHANGED hostClock)
+    \/ (BootBindInbox /\ UNCHANGED hostClock)
     \/ PostBindRequestRetire
+    \/ HostDeliverAsync
+    \/ HostSurfaceToggle
     \/ /\ bootState.bound
        /\ CoreNext
+       /\ (vsyncPending' = NONE /\ vsyncInFlight' = vsyncPending) =>
+              hostClock.hostTok = vsyncPending
        /\ bootState' = [
               bootState EXCEPT
                   !.queuedReady = IF rasterSurfaceOpen' THEN FALSE ELSE @,
@@ -917,12 +997,13 @@ Next ==
                       THEN EmptyPrefetch ELSE prefetch
        /\ motionDeadline' = IF uiPaused' \/ schedArmed' /= NONE \/ compExpected' /= NONE \/ uiCompGen' /= NONE
                             THEN "idle" ELSE motionDeadline
-    \/ /\ bootState.bound /\ UiPrepareContent /\ UNCHANGED << motionDeadline, bootState >>
-    \/ /\ bootState.bound /\ UiAbortPrefetch /\ UNCHANGED << motionDeadline, bootState >>
-    \/ /\ bootState.bound /\ UiPublishPrefetch /\ UNCHANGED << motionDeadline, bootState >>
-    \/ /\ bootState.bound /\ RasterInstallPrefetch /\ UNCHANGED << motionDeadline, bootState >>
-    \/ /\ bootState.bound /\ UiArmMotionDeadline /\ UNCHANGED bootState
-    \/ /\ bootState.bound /\ UiSettleMotionDeadline /\ UNCHANGED bootState
+       /\ (hostClock' = HostSyncInline \/ HostSyncAsync)
+    \/ /\ bootState.bound /\ UiPrepareContent /\ UNCHANGED << motionDeadline, bootState, hostClock >>
+    \/ /\ bootState.bound /\ UiAbortPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock >>
+    \/ /\ bootState.bound /\ UiPublishPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock >>
+    \/ /\ bootState.bound /\ RasterInstallPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock >>
+    \/ /\ bootState.bound /\ UiArmMotionDeadline /\ UNCHANGED << bootState, hostClock >>
+    \/ /\ bootState.bound /\ UiSettleMotionDeadline /\ UNCHANGED << bootState, hostClock >>
 
 Spec == Init /\ [][Next]_vars
 
@@ -972,5 +1053,16 @@ BootSurfaceAckSafe ==
             (~rasterSurfaceOpen /\ ~uiSurfaceOpen /\ ~inboxOpen /\ ~inboxRetire /\ ~bootState.pendingAck))
     /\ ((rasterSurfaceOpen \/ uiSurfaceOpen \/ inboxOpen) =>
             (bootState.bound /\ ~bootState.queuedReady))
+
+\* Whenever Rust holds a pending vsync token and no fresh async host dispatch is still queued,
+\* the platform host clock must hold that exact token regardless of surfaceReady/rebind (C-01, C-02).
+HostPendingTokenPreserved ==
+    (vsyncPending /= NONE /\ ~hostClock.asyncFresh) =>
+        (hostClock.hostTok = vsyncPending)
+
+\* No stale or phantom UI token may overwrite the host clock when Rust is idle.
+HostNoPhantomToken ==
+    (vsyncPending = NONE /\ ~hostClock.asyncFresh) =>
+        (hostClock.hostTok = NONE)
 
 ====

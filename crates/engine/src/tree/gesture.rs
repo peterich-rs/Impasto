@@ -236,6 +236,13 @@ impl PointerTable {
         self.touches
             .retain(|_, t| t.target.is_none_or(|n| n.index != index));
         self.active_rotations.retain(|node, _| node.index != index);
+        if self.pending_tap.as_ref().is_some_and(|tap| {
+            tap.node.index == index
+                || tap.double_tap_node.is_some_and(|n| n.index == index)
+                || tap.focus.is_some_and(|n| n.index == index)
+        }) {
+            self.pending_tap = None;
+        }
     }
 }
 
@@ -371,9 +378,45 @@ impl Tree {
 
     pub fn pointer_with_history(
         &mut self,
-        event: PointerEvent,
+        mut event: PointerEvent,
         history: &[PointerSample],
     ) -> Vec<Gesture> {
+        let coords_finite = event.x.is_finite() && event.y.is_finite();
+        let all_finite = coords_finite
+            && event.dx.is_finite()
+            && event.dy.is_finite()
+            && event.zoom.is_finite()
+            && event.time_ms.is_finite();
+        if !all_finite {
+            if event.phase == Phase::Cancel {
+                let (fx, fy) = if coords_finite {
+                    (event.x, event.y)
+                } else {
+                    self.interaction
+                        .pointers
+                        .routes
+                        .get(&event.pointer)
+                        .and_then(|r| r.drag.as_ref().map(|d| (d.last_x, d.last_y)))
+                        .unwrap_or((0.0, 0.0))
+                };
+                event.x = fx;
+                event.y = fy;
+                if !event.dx.is_finite() {
+                    event.dx = 0.0;
+                }
+                if !event.dy.is_finite() {
+                    event.dy = 0.0;
+                }
+                if !event.zoom.is_finite() {
+                    event.zoom = 0.0;
+                }
+                if !event.time_ms.is_finite() {
+                    event.time_ms = 0.0;
+                }
+            } else {
+                return Vec::new();
+            }
+        }
         if event.kind == PointerKind::Mouse {
             self.interaction.cursor_pointer =
                 (event.phase != Phase::Cancel).then_some((event.x, event.y));
@@ -1022,10 +1065,40 @@ impl Tree {
             .pointers
             .pending_tap
             .as_ref()
-            .is_some_and(|tap| self.contains(root, tap.node))
+            .is_some_and(|tap| {
+                self.contains(root, tap.node)
+                    || tap.double_tap_node.is_some_and(|n| self.contains(root, n))
+                    || tap.focus.is_some_and(|n| self.contains(root, n))
+            })
         {
             self.interaction.pointers.pending_tap = None;
         }
+        let mut touches = std::mem::take(&mut self.interaction.pointers.touches);
+        touches.retain(|_, t| t.target.is_none_or(|n| !self.contains(root, n)));
+        self.interaction.pointers.touches = touches;
+        let mut active_rotations = std::mem::take(&mut self.interaction.pointers.active_rotations);
+        active_rotations.retain(|&target, session| {
+            if self.contains(root, target) {
+                let mut sample =
+                    PointerEvent::new(Phase::Cancel, session.last_x, session.last_y, 0.0);
+                sample.kind = PointerKind::Touch;
+                sample.pointer = session.pointer_b;
+                sample.buttons = crate::input::Buttons::empty();
+                gestures.push(Gesture::Rotate {
+                    id: target,
+                    angle: session.cumulative,
+                    delta: 0.0,
+                    x: session.last_x,
+                    y: session.last_y,
+                    phase: Phase::Cancel,
+                    pointer: sample,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        self.interaction.pointers.active_rotations = active_rotations;
 
         let mut captures = std::mem::take(&mut self.interaction.pointers.captures);
         captures.retain(|_, id| !self.contains(root, *id));
@@ -1083,10 +1156,24 @@ impl Tree {
                     }
                     self.sync_scroll_phase(scroll);
                 }
-            } else if let Some(drag) = route.drag.as_mut()
-                && drag.hit.is_some_and(|hit| self.contains(root, hit))
-            {
-                drag.hit = None;
+            } else {
+                if let Some(drag) = route.drag.as_mut()
+                    && drag.hit.is_some_and(|hit| self.contains(root, hit))
+                {
+                    drag.hit = None;
+                }
+                let mut kept_sims = Vec::with_capacity(route.simultaneous_drags.len());
+                for sim in std::mem::take(&mut route.simultaneous_drags) {
+                    if self.contains(root, sim) {
+                        gestures.push(Gesture::DragEnd(sim, 0.0, 0.0));
+                    } else {
+                        kept_sims.push(sim);
+                    }
+                }
+                route.simultaneous_drags = kept_sims;
+                route
+                    .swipe_candidates
+                    .retain(|(node, _)| !self.contains(root, *node));
             }
             !route.is_empty()
         });

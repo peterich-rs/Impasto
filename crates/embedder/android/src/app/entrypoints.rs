@@ -107,17 +107,23 @@ fn with_env<'local, T: Default>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+fn jni_guard<T: Default>(work: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default()
+}
+
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeCreateWindowSession(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
 ) -> jlong {
-    let id = super::NEXT_HOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    super::WINDOW_SESSIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(id, embedder::WindowSession::default());
-    id
+    jni_guard(|| {
+        let id = super::NEXT_HOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::WINDOW_SESSIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id, embedder::WindowSession::default());
+        id
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -126,10 +132,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeCloseWindowSessi
     _class: JObject<'_>,
     id: jlong,
 ) {
-    super::WINDOW_SESSIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .remove(&id);
+    jni_guard(|| {
+        super::WINDOW_SESSIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -233,8 +241,10 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePlatformPending(
     handle: jlong,
     request: jlong,
 ) -> jboolean {
-    host(handle).is_some_and(|host| {
-        u64::try_from(request).is_ok_and(|id| host.bridge.native_channel.contains(id))
+    jni_guard(|| {
+        host(handle).is_some_and(|host| {
+            u64::try_from(request).is_ok_and(|id| host.bridge.native_channel.contains(id))
+        })
     })
 }
 
@@ -244,7 +254,9 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeDetach(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    detach(handle);
+    jni_guard(|| {
+        detach(handle);
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -254,9 +266,11 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeReleaseWindow(
     handle: jlong,
     keep_plugin_state: jboolean,
 ) {
-    if let Some(host) = host(handle) {
-        release_window(&host, keep_plugin_state);
-    }
+    jni_guard(|| {
+        if let Some(host) = host(handle) {
+            release_window(&host, keep_plugin_state);
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -310,10 +324,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSupportsHardware
     _class: JObject<'local>,
     handle: jlong,
 ) -> jboolean {
-    host(handle).is_some_and(|host| {
-        host.bridge
-            .hardware_buffers
-            .load(std::sync::atomic::Ordering::Acquire)
+    jni_guard(|| {
+        host(handle).is_some_and(|host| {
+            host.bridge
+                .hardware_buffers
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
     })
 }
 
@@ -355,9 +371,11 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTextureRejected<
     _class: JObject<'local>,
     handle: jlong,
 ) {
-    if let Some(host) = host(handle) {
-        host.link.post(Command::ExternalTextureRejected);
-    }
+    jni_guard(|| {
+        if let Some(host) = host(handle) {
+            host.link.post(Command::ExternalTextureRejected);
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -524,12 +542,14 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeStopDevelopment(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    if let Some(host) = host(handle) {
-        host.development
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-    }
+    jni_guard(|| {
+        if let Some(host) = host(handle) {
+            host.development
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
+    })
 }
 
 #[cfg(debug_assertions)]
@@ -562,13 +582,15 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSessionReady(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    let first = host.ui(|ui| !std::mem::replace(&mut ui.session_ready, true));
-    if first {
-        publish_metrics(&host);
-    }
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        let first = host.ui(|ui| !std::mem::replace(&mut ui.session_ready, true));
+        if first {
+            publish_metrics(&host);
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -620,10 +642,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeIsCurrentSurface
     handle: jlong,
     surface: jlong,
 ) -> jboolean {
-    host(handle).is_some_and(|host| {
-        host.ui(|ui| {
-            ui.window.as_ref().and_then(|window| window.id)
-                == Some(embedder::SurfaceId(surface as u64))
+    jni_guard(|| {
+        host(handle).is_some_and(|host| {
+            host.ui(|ui| {
+                ui.window.as_ref().and_then(|window| window.id)
+                    == Some(embedder::SurfaceId(surface as u64))
+            })
         })
     })
 }
@@ -634,10 +658,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeResume(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.link.post(Command::Lifecycle(Lifecycle::Resumed));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.link.post(Command::Lifecycle(Lifecycle::Resumed));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -646,10 +672,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeInactive(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.link.post(Command::Lifecycle(Lifecycle::Inactive));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.link.post(Command::Lifecycle(Lifecycle::Inactive));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -658,10 +686,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHidden(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.link.post(Command::Lifecycle(Lifecycle::Hidden));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.link.post(Command::Lifecycle(Lifecycle::Hidden));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -670,10 +700,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTrimMemory(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.link.post(Command::MemoryWarning);
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.link.post(Command::MemoryWarning);
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -682,9 +714,11 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeDismissIme(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    if let Some(host) = host(handle) {
-        host.link.post(Command::ImeDismissed);
-    }
+    jni_guard(|| {
+        if let Some(host) = host(handle) {
+            host.link.post(Command::ImeDismissed);
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -694,10 +728,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeFocus(
     handle: jlong,
     focused: jboolean,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.link.post(Command::WindowFocus(focused));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.link.post(Command::WindowFocus(focused));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -706,16 +742,18 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeBack(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.clear_pending();
-    let visible = host.ui(|ui| ui.ime_client || ui.ime_bottom > 0);
-    if visible {
-        host.link.post(Command::ImeDismissed);
-    } else {
-        host.link.post(Command::Input(EditEvent::Back));
-    }
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.clear_pending();
+        let visible = host.ui(|ui| ui.ime_client || ui.ime_bottom > 0);
+        if visible {
+            host.link.post(Command::ImeDismissed);
+        } else {
+            host.link.post(Command::Input(EditEvent::Back));
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -726,20 +764,22 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeBackGesture(
     phase: jint,
     value: f32,
 ) {
-    use engine::session::BackGesture;
-    let Some(host) = host(handle) else {
-        return;
-    };
-    let event = match phase {
-        0 => BackGesture::Started {
-            from_right: value > 0.0,
-        },
-        1 if value.is_finite() => BackGesture::Progress(value.clamp(0.0, 1.0)),
-        2 => BackGesture::Cancelled,
-        3 => BackGesture::Committed,
-        _ => return,
-    };
-    host.link.post(Command::BackGesture(event));
+    jni_guard(|| {
+        use engine::session::BackGesture;
+        let Some(host) = host(handle) else {
+            return;
+        };
+        let event = match phase {
+            0 => BackGesture::Started {
+                from_right: value > 0.0,
+            },
+            1 if value.is_finite() => BackGesture::Progress(value.clamp(0.0, 1.0)),
+            2 => BackGesture::Cancelled,
+            3 => BackGesture::Committed,
+            _ => return,
+        };
+        host.link.post(Command::BackGesture(event));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -856,9 +896,11 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeInvalidate(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    if let Some(host) = host(handle) {
-        host.link.post(Command::Invalidate);
-    }
+    jni_guard(|| {
+        if let Some(host) = host(handle) {
+            host.link.post(Command::Invalidate);
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -894,18 +936,20 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceChanged(
     width: jint,
     height: jint,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.ui(|ui| {
-        let pixels = pixel_size(width, height);
-        if let Some(window) = ui.window.as_mut()
-            && pixels != window.pixels
-        {
-            window.pixels = pixels;
-        }
-    });
-    publish_metrics(&host);
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.ui(|ui| {
+            let pixels = pixel_size(width, height);
+            if let Some(window) = ui.window.as_mut()
+                && pixels != window.pixels
+            {
+                window.pixels = pixels;
+            }
+        });
+        publish_metrics(&host);
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -914,10 +958,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceDestroyed
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    destroy_surface(&host);
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        destroy_surface(&host);
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -941,32 +987,34 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeMetrics(
     gesture_right: jint,
     gesture_bottom: jint,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    let dismissed = host.ui(|ui| {
-        let dismissed = ui.ime_bottom > 0 && ime_bottom == 0;
-        ui.ime_bottom = ime_bottom;
-        ui.viewport = Some(Viewport {
-            width_px: width,
-            height_px: height,
-            density,
-            pad_left,
-            pad_top,
-            pad_right,
-            pad_bottom,
-            ime_left,
-            ime_top,
-            ime_right,
-            ime_bottom,
-            gestures: [gesture_left, gesture_top, gesture_right, gesture_bottom],
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        let dismissed = host.ui(|ui| {
+            let dismissed = ui.ime_bottom > 0 && ime_bottom == 0;
+            ui.ime_bottom = ime_bottom;
+            ui.viewport = Some(Viewport {
+                width_px: width,
+                height_px: height,
+                density,
+                pad_left,
+                pad_top,
+                pad_right,
+                pad_bottom,
+                ime_left,
+                ime_top,
+                ime_right,
+                ime_bottom,
+                gestures: [gesture_left, gesture_top, gesture_right, gesture_bottom],
+            });
+            dismissed
         });
-        dismissed
-    });
-    if dismissed {
-        host.link.post(Command::ImeDismissed);
-    }
-    publish_metrics(&host);
+        if dismissed {
+            host.link.post(Command::ImeDismissed);
+        }
+        publish_metrics(&host);
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1093,18 +1141,20 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeZoom(
     time_ms: jlong,
     density: f32,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    let Some((x, y)) = scene_point(x, y, density) else {
-        return;
-    };
-    if !scale.is_finite() || scale <= 0.0 {
-        return;
-    }
-    let mut event = engine::input::PointerEvent::zoom(x, y, time_ms as f64, scale);
-    event.kind = engine::input::PointerKind::Touch;
-    host.link.post(Command::Pointer(event));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        let Some((x, y)) = scene_point(x, y, density) else {
+            return;
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let mut event = engine::input::PointerEvent::zoom(x, y, time_ms as f64, scale);
+        event.kind = engine::input::PointerKind::Touch;
+        host.link.post(Command::Pointer(event));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1117,86 +1167,88 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
     meta: jint,
     unicode: jint,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    let down = action == 0;
-    let shift = meta & 1 != 0;
-    let ctrl = meta & 2 != 0;
-    let ime = host.ui(|ui| ui.ime_client);
-    let modifiers = engine::input::Modifiers::from_bits(meta as u8);
-    let character = char::from_u32(unicode as u32).filter(|ch| !ch.is_control());
-    if !down {
-        let key = character.map(Key::Char).or_else(|| {
-            let KeyOutcome::Edit { edit, shift } =
-                textinput::map_key(true, key_code as u32, ime, shift, ctrl)?
-            else {
-                return None;
-            };
-            let EditEvent::Key(press) = edit_event(edit, shift)? else {
-                return None;
-            };
-            Some(press.key)
-        });
-        if action == 1
-            && let Some(key) = key
-        {
-            host.link.post(Command::Input(EditEvent::KeyUp(
-                engine::session::KeyPress::with_modifiers(key, modifiers),
-            )));
-        }
-        return;
-    }
-    if down {
-        let code = key_code as u32;
-        if code == textinput::KEY_COPY {
-            host.clear_pending();
-            host.link.post(Command::Input(EditEvent::Copy));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        let down = action == 0;
+        let shift = meta & 1 != 0;
+        let ctrl = meta & 2 != 0;
+        let ime = host.ui(|ui| ui.ime_client);
+        let modifiers = engine::input::Modifiers::from_bits(meta as u8);
+        let character = char::from_u32(unicode as u32).filter(|ch| !ch.is_control());
+        if !down {
+            let key = character.map(Key::Char).or_else(|| {
+                let KeyOutcome::Edit { edit, shift } =
+                    textinput::map_key(true, key_code as u32, ime, shift, ctrl)?
+                else {
+                    return None;
+                };
+                let EditEvent::Key(press) = edit_event(edit, shift)? else {
+                    return None;
+                };
+                Some(press.key)
+            });
+            if action == 1
+                && let Some(key) = key
+            {
+                host.link.post(Command::Input(EditEvent::KeyUp(
+                    engine::session::KeyPress::with_modifiers(key, modifiers),
+                )));
+            }
             return;
         }
-        if code == textinput::KEY_CUT {
-            host.clear_pending();
-            host.link.post(Command::Input(EditEvent::Cut));
-            return;
-        }
-        if code == textinput::KEY_PASTE {
-            host.clear_pending();
-            let text = host.bridge.clipboard_text();
-            host.link.post(Command::Input(EditEvent::Paste {
-                plain: text,
-                html: None,
-            }));
-            return;
-        }
-        if !ime && let Some(text) = character {
-            host.link.post(Command::Input(EditEvent::Key(
-                engine::session::KeyPress::with_modifiers(Key::Char(text), modifiers),
-            )));
-            if ctrl || modifiers.contains(engine::input::Modifiers::META) || text == ' ' {
+        if down {
+            let code = key_code as u32;
+            if code == textinput::KEY_COPY {
+                host.clear_pending();
+                host.link.post(Command::Input(EditEvent::Copy));
                 return;
             }
-            let edits = host.ui(|ui| ui.client.commit(&text.to_string()));
-            host.post_edits(edits);
-            return;
-        }
-    }
-    match textinput::map_key(down, key_code as u32, ime, shift, ctrl) {
-        Some(KeyOutcome::Dismiss) => {
-            host.clear_pending();
-            host.link.post(Command::ImeDismissed);
-        }
-        Some(KeyOutcome::Back) => {
-            host.clear_pending();
-            host.link.post(Command::Input(EditEvent::Back));
-        }
-        Some(KeyOutcome::Edit { edit, shift }) => {
-            host.clear_pending();
-            if let Some(event) = edit_event(edit, shift) {
-                host.link.post(Command::Input(event));
+            if code == textinput::KEY_CUT {
+                host.clear_pending();
+                host.link.post(Command::Input(EditEvent::Cut));
+                return;
+            }
+            if code == textinput::KEY_PASTE {
+                host.clear_pending();
+                let text = host.bridge.clipboard_text();
+                host.link.post(Command::Input(EditEvent::Paste {
+                    plain: text,
+                    html: None,
+                }));
+                return;
+            }
+            if !ime && let Some(text) = character {
+                host.link.post(Command::Input(EditEvent::Key(
+                    engine::session::KeyPress::with_modifiers(Key::Char(text), modifiers),
+                )));
+                if ctrl || modifiers.contains(engine::input::Modifiers::META) || text == ' ' {
+                    return;
+                }
+                let edits = host.ui(|ui| ui.client.commit(&text.to_string()));
+                host.post_edits(edits);
+                return;
             }
         }
-        None => {}
-    }
+        match textinput::map_key(down, key_code as u32, ime, shift, ctrl) {
+            Some(KeyOutcome::Dismiss) => {
+                host.clear_pending();
+                host.link.post(Command::ImeDismissed);
+            }
+            Some(KeyOutcome::Back) => {
+                host.clear_pending();
+                host.link.post(Command::Input(EditEvent::Back));
+            }
+            Some(KeyOutcome::Edit { edit, shift }) => {
+                host.clear_pending();
+                if let Some(event) = edit_event(edit, shift) {
+                    host.link.post(Command::Input(event));
+                }
+            }
+            None => {}
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1257,13 +1309,15 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAction(
     _class: JObject<'_>,
     handle: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.clear_pending();
-    host.link.post(Command::Input(EditEvent::Key(
-        engine::session::KeyPress::new(Key::Enter),
-    )));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.clear_pending();
+        host.link.post(Command::Input(EditEvent::Key(
+            engine::session::KeyPress::new(Key::Enter),
+        )));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1274,25 +1328,27 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeImeAction(
     client: jlong,
     action: jint,
 ) {
-    use engine::session::TextInputAction;
+    jni_guard(|| {
+        use engine::session::TextInputAction;
 
-    let Some(host) = host(handle) else {
-        return;
-    };
-    let action = match action {
-        2 => TextInputAction::Go,
-        3 => TextInputAction::Search,
-        4 => TextInputAction::Send,
-        5 => TextInputAction::Next,
-        6 => TextInputAction::Done,
-        7 => TextInputAction::Previous,
-        _ => TextInputAction::None,
-    };
-    host.clear_pending();
-    host.link.post(Command::Input(EditEvent::ImeAction {
-        client: u64::from_ne_bytes(client.to_ne_bytes()),
-        action,
-    }));
+        let Some(host) = host(handle) else {
+            return;
+        };
+        let action = match action {
+            2 => TextInputAction::Go,
+            3 => TextInputAction::Search,
+            4 => TextInputAction::Send,
+            5 => TextInputAction::Next,
+            6 => TextInputAction::Done,
+            7 => TextInputAction::Previous,
+            _ => TextInputAction::None,
+        };
+        host.clear_pending();
+        host.link.post(Command::Input(EditEvent::ImeAction {
+            client: u64::from_ne_bytes(client.to_ne_bytes()),
+            action,
+        }));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1302,23 +1358,25 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeContext(
     handle: jlong,
     kind: jint,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.clear_pending();
-    match kind {
-        1 => host.link.post(Command::Input(EditEvent::Copy)),
-        2 => host.link.post(Command::Input(EditEvent::Cut)),
-        3 => {
-            let text = host.bridge.clipboard_text();
-            host.link.post(Command::Input(EditEvent::Paste {
-                plain: text,
-                html: None,
-            }));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.clear_pending();
+        match kind {
+            1 => host.link.post(Command::Input(EditEvent::Copy)),
+            2 => host.link.post(Command::Input(EditEvent::Cut)),
+            3 => {
+                let text = host.bridge.clipboard_text();
+                host.link.post(Command::Input(EditEvent::Paste {
+                    plain: text,
+                    html: None,
+                }));
+            }
+            4 => host.link.post(Command::Input(EditEvent::SelectAll)),
+            _ => {}
         }
-        4 => host.link.post(Command::Input(EditEvent::SelectAll)),
-        _ => {}
-    }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1388,15 +1446,17 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeOnVsync(
     target_nanos: jlong,
     interval_nanos: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.clock.on_vsync(
-        FrameToken(token as u64),
-        frame_time_nanos,
-        target_nanos,
-        interval_nanos,
-    );
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.clock.on_vsync(
+            FrameToken(token as u64),
+            frame_time_nanos,
+            target_nanos,
+            interval_nanos,
+        );
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1407,10 +1467,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSemanticsEnabled
     enabled: jboolean,
     autofill: jboolean,
 ) {
-    if let Some(host) = host(handle) {
-        host.link.post(Command::SemanticsEnabled(enabled));
-        host.link.post(Command::AutofillEnabled(autofill));
-    }
+    jni_guard(|| {
+        if let Some(host) = host(handle) {
+            host.link.post(Command::SemanticsEnabled(enabled));
+            host.link.post(Command::AutofillEnabled(autofill));
+        }
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1420,12 +1482,14 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeActivate(
     handle: jlong,
     id: jlong,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    host.link.post(Command::SemanticsAction(
-        engine::semantics::SemanticsAction::Activate(engine::semantics::SemanticsId(id as u64)),
-    ));
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
+            return;
+        };
+        host.link.post(Command::SemanticsAction(
+            engine::semantics::SemanticsAction::Activate(engine::semantics::SemanticsId(id as u64)),
+        ));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1436,31 +1500,33 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeScroll(
     id: jlong,
     forward: jboolean,
 ) {
-    let Some(host) = host(handle) else {
-        return;
-    };
-    let id = engine::semantics::SemanticsId(id as u64);
-    let (dx, dy) = {
-        let nodes = host
-            .bridge
-            .semantics
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(node) = nodes.iter().find(|node| node.id == id) else {
+    jni_guard(|| {
+        let Some(host) = host(handle) else {
             return;
         };
-        if forward {
-            node.scroll_forward
-        } else {
-            node.scroll_backward
+        let id = engine::semantics::SemanticsId(id as u64);
+        let (dx, dy) = {
+            let nodes = host
+                .bridge
+                .semantics
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(node) = nodes.iter().find(|node| node.id == id) else {
+                return;
+            };
+            if forward {
+                node.scroll_forward
+            } else {
+                node.scroll_backward
+            }
+        };
+        if dx == 0.0 && dy == 0.0 {
+            return;
         }
-    };
-    if dx == 0.0 && dy == 0.0 {
-        return;
-    }
-    host.link.post(Command::SemanticsAction(
-        engine::semantics::SemanticsAction::Scroll { id, dx, dy },
-    ));
+        host.link.post(Command::SemanticsAction(
+            engine::semantics::SemanticsAction::Scroll { id, dx, dy },
+        ));
+    })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -1518,15 +1584,17 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSetSelection(
     start: jint,
     end: jint,
 ) {
-    if let (Some(host), Ok(start), Ok(end)) =
-        (host(handle), u32::try_from(start), u32::try_from(end))
-    {
-        host.link.post(Command::SemanticsAction(
-            engine::semantics::SemanticsAction::SetSelection {
-                id: engine::semantics::SemanticsId(id as u64),
-                start,
-                end,
-            },
-        ));
-    }
+    jni_guard(|| {
+        if let (Some(host), Ok(start), Ok(end)) =
+            (host(handle), u32::try_from(start), u32::try_from(end))
+        {
+            host.link.post(Command::SemanticsAction(
+                engine::semantics::SemanticsAction::SetSelection {
+                    id: engine::semantics::SemanticsId(id as u64),
+                    start,
+                    end,
+                },
+            ));
+        }
+    })
 }

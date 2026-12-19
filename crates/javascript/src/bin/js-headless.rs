@@ -14,11 +14,14 @@ const SOURCE: &str = r#"
     if (globalThis.compiledValue !== 42) throw Error("compiled script");
 
     let state;
-    const onChange = event => { state = event; };
+    let resolveChanged;
+    const changed = new Promise(resolve => { resolveChanged = resolve; });
+    const onChange = event => { state = event; resolveChanged(); };
     Echo.addEventListener("change", onChange);
     const data = { entries: [null, true, 42, "雪"] };
     if (JSON.stringify(copy(data)) !== JSON.stringify(data)) throw Error("sync host value");
     if (JSON.stringify(await later(data)) !== JSON.stringify(data)) throw Error("promise host value");
+    await changed;
     if (state.name !== "ready") throw Error("event payload");
     Echo.removeEventListener("change", onChange);
 

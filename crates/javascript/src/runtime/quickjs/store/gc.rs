@@ -27,19 +27,13 @@ pub(super) unsafe extern "C" fn store_node_mark(
     }
 }
 
-pub(super) fn release_store_node(rt: *mut qjs::JSRuntime, node: Rc<RefCell<StoreNode>>) {
-    if Rc::strong_count(&node) > 1 {
-        return;
-    }
-    let (raw, props, own_keys, children) = {
-        let mut state = node.borrow_mut();
-        (
-            std::mem::replace(&mut state.raw, UNDEFINED),
-            std::mem::take(&mut state.props),
-            state.own_keys.take(),
-            std::mem::take(&mut state.children),
-        )
-    };
+pub(super) fn release_store_node_parts(
+    rt: *mut qjs::JSRuntime,
+    raw: JsValue,
+    props: FxHashMap<qjs::JSAtom, VersionSignal>,
+    own_keys: Option<VersionSignal>,
+    children: FxHashMap<qjs::JSAtom, JsValue>,
+) {
     if let Some(vm_state) = opaque::of_runtime(rt) {
         let mut held_list = Vec::with_capacity(props.len() + usize::from(own_keys.is_some()));
         #[expect(
@@ -78,6 +72,23 @@ pub(super) fn release_store_node(rt: *mut qjs::JSRuntime, node: Rc<RefCell<Store
     }
 }
 
+pub(super) fn release_store_node(rt: *mut qjs::JSRuntime, node: Rc<RefCell<StoreNode>>) {
+    if Rc::strong_count(&node) > 1 {
+        return;
+    }
+    let (raw, props, own_keys, children) = {
+        let mut state = node.borrow_mut();
+        state.rt = ptr::null_mut();
+        (
+            std::mem::replace(&mut state.raw, UNDEFINED),
+            std::mem::take(&mut state.props),
+            state.own_keys.take(),
+            std::mem::take(&mut state.children),
+        )
+    };
+    release_store_node_parts(rt, raw, props, own_keys, children);
+}
+
 #[expect(
     unsafe_code,
     reason = "QuickJS finalizer for StoreObject and StoreArrayHandler"
@@ -91,6 +102,7 @@ pub(super) unsafe extern "C" fn store_node_finalize(rt: *mut qjs::JSRuntime, obj
         }
         Rc::from_raw(ptr)
     };
+    node.borrow_mut().primary_alive = false;
     release_store_node(rt, node);
 }
 
@@ -107,6 +119,11 @@ pub(super) unsafe extern "C" fn draft_mark(
             return;
         }
         let state = (*ptr).node.borrow();
+        // Only one owner marks `raw` and `children` per `StoreNode` so QuickJS
+        // GC never double-decrements their refcounts.
+        if state.primary_alive || state.draft_owners.first().copied() != Some(ptr.addr()) {
+            return;
+        }
         qjs::JS_MarkValue(rt, state.raw, mark_fn);
         for &child in state.children.values() {
             qjs::JS_MarkValue(rt, child, mark_fn);
@@ -117,13 +134,18 @@ pub(super) unsafe extern "C" fn draft_mark(
 #[expect(unsafe_code, reason = "QuickJS finalizer for StoreDraftHandler")]
 pub(super) unsafe extern "C" fn draft_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: `obj` owns one boxed `DraftData` in its opaque slot.
-    let draft = unsafe {
+    let (draft, addr) = unsafe {
         let ptr = qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)).cast::<DraftData>();
         if ptr.is_null() {
             return;
         }
-        *Box::from_raw(ptr)
+        (*Box::from_raw(ptr), ptr.addr())
     };
+    draft
+        .node
+        .borrow_mut()
+        .draft_owners
+        .retain(|&id| id != addr);
     release_store_node(rt, draft.node);
 }
 

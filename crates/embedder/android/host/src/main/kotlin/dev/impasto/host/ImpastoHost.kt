@@ -520,9 +520,10 @@ internal class WindowLifecycle(
     }
 
     private fun update() {
-        val activity = activityState ?: return
+        val activity = activityState
         val state = when {
             !attached -> State.HIDDEN
+            activity == null -> return
             activity == State.RESUMED && !focused -> State.INACTIVE
             else -> activity
         }

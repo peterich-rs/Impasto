@@ -1449,3 +1449,87 @@ fn idle_gc_needed_tracks_structural_mutations_not_text_updates() {
     assert!(!app.idle_gc_needed());
     assert!(app.take_faults().is_empty());
 }
+
+#[test]
+fn motion_clamp_and_diff_clamp_reject_invalid_bounds_in_js() {
+    let source = tsx(r#"
+        import { motionValue, diffClamp, mount, View } from "impasto";
+        const mv = motionValue(10);
+        const checkRangeError = (fn) => {
+            try { fn(); return false; } catch (e) { return e instanceof RangeError; }
+        };
+        globalThis.boundsResults = {
+            clampReversed: checkRangeError(() => mv.clamp(100, 0)),
+            clampNaN: checkRangeError(() => mv.clamp(NaN, 10)),
+            diffReversed: checkRangeError(() => diffClamp(mv, 100, 0)),
+            diffNaN: checkRangeError(() => diffClamp(mv, 0, NaN)),
+        };
+        mount(() => <View />);
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "motion-bounds.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open session");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    assert_eq!(app.take_script_error(), None);
+    app.test_eval(
+        r#"if (JSON.stringify(boundsResults) !== '{"clampReversed":true,"clampNaN":true,"diffReversed":true,"diffNaN":true}') throw new Error(JSON.stringify(boundsResults));"#,
+    )
+    .expect("boundsResults must all throw RangeError");
+}
+
+#[test]
+fn each_publishes_new_children_even_when_removed_row_cleanup_throws() {
+    let source = tsx(r#"
+        import { Text, View, signal, cleanup, mount } from "impasto";
+        const items = signal([{ id: 1, label: "first" }]);
+        globalThis.replaceItems = () => items.set([{ id: 2, label: "second" }]);
+        mount(() => (
+            <View>
+                <Each of={items()} key={(item) => item.id}>
+                    {(item) => {
+                        cleanup(() => {
+                            if (item().id === 1) throw new Error("cleanup boom");
+                        });
+                        return <Text>{item().label}</Text>;
+                    }}
+                </Each>
+            </View>
+        ));
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "each-cleanup-throw.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("open session");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    app.test_eval("replaceItems()").expect("replace items");
+    app.frame(session::FrameTime::at(16.0));
+    let texts = app
+        .semantics()
+        .expect("semantics update")
+        .nodes
+        .into_iter()
+        .map(|node| node.label)
+        .collect::<Vec<_>>();
+    assert!(
+        texts.contains(&"second".to_owned()),
+        "expected new item to be published: {texts:?}"
+    );
+    assert!(
+        !texts.contains(&"first".to_owned()),
+        "removed item must not remain as a zombie node: {texts:?}"
+    );
+    let faults = app.take_faults();
+    assert!(
+        faults.iter().any(|f| f.message.contains("cleanup boom")),
+        "expected cleanup error to be recorded as a fault: {faults:?}"
+    );
+}

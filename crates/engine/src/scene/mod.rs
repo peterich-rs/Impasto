@@ -26,7 +26,8 @@ pub use canvas::{
 };
 pub use command::{Command, DrawList, RectPaint};
 pub use compositor_program::{
-    CompositorProgram, CompositorProgramSample, ProgramBinding, apply_compositor_programs,
+    CompositorProgram, CompositorProgramRunner, CompositorProgramSample, ProgramBinding,
+    apply_compositor_programs,
 };
 pub use compositor_track::{
     CompositorBlockReason, CompositorEligibility, CompositorProp, CompositorSample,

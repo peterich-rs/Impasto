@@ -94,8 +94,10 @@ impl Tree {
     /// Marks the tree dirty and keeps the previous geometry until the next `layout`.
     /// Free space exists when the flex parent has a definite main-axis size.
     pub fn set_grow(&mut self, id: NodeId, grow: f32) -> Result<(), Error> {
-        // NaN is not zero or positive. `+∞` stays legal.
-        if grow < 0.0 || grow.is_nan() {
+        if !grow.is_finite() {
+            return Err(Error::BadNumber);
+        }
+        if grow < 0.0 {
             return Err(Error::NegativeGrow);
         }
         let mut style = self.node(id)?.style().as_ref().clone();
@@ -324,10 +326,12 @@ impl Tree {
             }
             node.paint_flags_mut().set(PaintFlags::CULL_PAINT, cull);
         }
+        if cull {
+            let gestures = self.conceal(id);
+            self.interaction.push_pending(gestures);
+        }
         self.mark_semantics_chain(id);
-        self.dirty_picture(id);
-        self.canvas_geometry_changed();
-        self.mark_paint();
+        self.repaint_ancestors(id);
         Ok(())
     }
 

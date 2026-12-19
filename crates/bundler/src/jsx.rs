@@ -411,6 +411,13 @@ fn is_dynamic(e: &Expression<'_>) -> bool {
         ) {
             self.0 = true;
         }
+        fn visit_binary_expression(&mut self, expr: &oxc::ast::ast::BinaryExpression<'a>) {
+            if matches!(expr.operator, oxc::ast::ast::BinaryOperator::In) {
+                self.0 = true;
+                return;
+            }
+            oxc::ast_visit::walk::walk_binary_expression(self, expr);
+        }
         fn visit_function(&mut self, _: &oxc::ast::ast::Function<'a>, _: ScopeFlags) {}
         fn visit_arrow_function_expression(
             &mut self,
@@ -1490,7 +1497,7 @@ impl<'a> Compiler<'a, '_> {
                 if let JSXChild::ExpressionContainer(c) = child
                     && let Some(e) = self.expression(c.unbox().expression)
                 {
-                    render = g.hole(e);
+                    render = g.hole(without_wrappers(e));
                 }
             }
             let then = format!(
@@ -1565,15 +1572,34 @@ impl<'a> Compiler<'a, '_> {
     }
 }
 
+fn unwrap_expr_wrappers<'a>(mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    loop {
+        match e {
+            Expression::ParenthesizedExpression(p) => e = &p.expression,
+            Expression::TSNonNullExpression(t) => e = &t.expression,
+            Expression::TSAsExpression(t) => e = &t.expression,
+            Expression::TSSatisfiesExpression(t) => e = &t.expression,
+            Expression::TSTypeAssertion(t) => e = &t.expression,
+            _ => return e,
+        }
+    }
+}
+
 /// Whether `children` are one function written in place, whitespace and
 /// `{/* comments */}` aside (`<If>`'s `{(value) => …}`).
 fn lone_function_child(children: &[JSXChild<'_>]) -> bool {
     let mut meaningful = children.iter().filter(|c| !is_blank_child(c));
     match (meaningful.next(), meaningful.next()) {
-        (Some(JSXChild::ExpressionContainer(c)), None) => matches!(
-            c.expression,
-            JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_)
-        ),
+        (Some(JSXChild::ExpressionContainer(c)), None) => c
+            .expression
+            .as_expression()
+            .map(unwrap_expr_wrappers)
+            .is_some_and(|e| {
+                matches!(
+                    e,
+                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                )
+            }),
         _ => false,
     }
 }

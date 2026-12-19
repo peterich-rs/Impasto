@@ -142,6 +142,56 @@ impl TextTransform {
             }
         }
     }
+
+    /// Maps a UTF-16 offset in `s` to `(utf16_offset, byte_offset)` in `self.apply(s)`.
+    pub fn map_utf16_offset(self, s: &str, orig_utf16: u32) -> (u32, usize) {
+        let mut seen_utf16 = 0u32;
+        let mut out_utf16 = 0u32;
+        let mut out_byte = 0usize;
+        let mut start = true;
+        for c in s.chars() {
+            if seen_utf16 >= orig_utf16 {
+                break;
+            }
+            let c_u16 = crate::cast::u32_from_usize(c.len_utf16());
+            seen_utf16 = seen_utf16.saturating_add(c_u16);
+            match self {
+                Self::None => {
+                    out_utf16 = out_utf16.saturating_add(c_u16);
+                    out_byte += c.len_utf8();
+                }
+                Self::Uppercase => {
+                    for u in c.to_uppercase() {
+                        out_utf16 =
+                            out_utf16.saturating_add(crate::cast::u32_from_usize(u.len_utf16()));
+                        out_byte += u.len_utf8();
+                    }
+                }
+                Self::Lowercase => {
+                    for l in c.to_lowercase() {
+                        out_utf16 =
+                            out_utf16.saturating_add(crate::cast::u32_from_usize(l.len_utf16()));
+                        out_byte += l.len_utf8();
+                    }
+                }
+                Self::Capitalize => {
+                    if start && c.is_alphanumeric() {
+                        for u in c.to_uppercase() {
+                            out_utf16 = out_utf16
+                                .saturating_add(crate::cast::u32_from_usize(u.len_utf16()));
+                            out_byte += u.len_utf8();
+                        }
+                        start = false;
+                    } else {
+                        out_utf16 = out_utf16.saturating_add(c_u16);
+                        out_byte += c.len_utf8();
+                        start |= c.is_whitespace();
+                    }
+                }
+            }
+        }
+        (out_utf16, out_byte)
+    }
 }
 
 /// Drop shadow drawn under text glyphs.

@@ -232,7 +232,7 @@ fn call<'js>(
                 tokens: Arc::new(tokens.clone()),
             });
             *host.dom.tokens.borrow_mut() = tokens;
-            host.refresh_native_signals(ctx)?;
+            host.refresh_theme_signals(ctx)?;
             Ok(undefined())
         }
         "setColorScheme" => {
@@ -243,7 +243,8 @@ fn call<'js>(
             };
             host.dom.dark.set(Some(dark));
             host.enqueue(Op::SetDark { dark });
-            host.refresh_native_signals(ctx)?;
+            host.refresh_platform_settings(ctx)?;
+            host.refresh_theme_signals(ctx)?;
             Ok(undefined())
         }
         "windowMetrics" | "platformSettings" | "colorScheme" => {
@@ -548,19 +549,171 @@ fn signal<'js>(host: &Host, ctx: &Ctx<'js>, name: String) -> js::Result<Value<'j
     if let Some(saved) = host.dom.signals.borrow().get(&name).cloned() {
         return saved.restore(ctx);
     }
+    let hash = signal_domain_hash(host, &name);
     let signal = reactive::signal(ctx, &read_signal(host, ctx, &name)?)?;
     host.dom
         .signals
         .borrow_mut()
-        .insert(name, GcRoot::new(ctx, signal.clone())?);
+        .insert(name.clone(), GcRoot::new(ctx, signal.clone())?);
+    if let Some(hash) = hash {
+        host.dom.signal_hashes.borrow_mut().insert(name, hash);
+    }
     Ok(signal)
 }
 
+fn hash_f32(hasher: &mut rustc_hash::FxHasher, value: f32) {
+    use std::hash::Hash;
+    value.to_bits().hash(hasher);
+}
+
+fn hash_insets(hasher: &mut rustc_hash::FxHasher, insets: engine::session::Insets) {
+    hash_f32(hasher, insets.top);
+    hash_f32(hasher, insets.right);
+    hash_f32(hasher, insets.bottom);
+    hash_f32(hasher, insets.left);
+}
+
+fn hash_rect_opt(hasher: &mut rustc_hash::FxHasher, rect: Option<engine::Rect>) {
+    use std::hash::Hash;
+    rect.is_some().hash(hasher);
+    if let Some(r) = rect {
+        hash_f32(hasher, r.x);
+        hash_f32(hasher, r.y);
+        hash_f32(hasher, r.w);
+        hash_f32(hasher, r.h);
+    }
+}
+
+fn signal_domain_hash(host: &Host, name: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    match name {
+        "windowMetrics" => {
+            let m = host.inner().window_metrics.get();
+            let d = host.inner().window_display.borrow();
+            hash_f32(&mut h, m.width);
+            hash_f32(&mut h, m.height);
+            hash_f32(&mut h, m.device_pixel_ratio);
+            hash_insets(&mut h, m.padding);
+            hash_insets(&mut h, m.view_insets);
+            hash_insets(&mut h, m.system_gesture_insets);
+            m.fullscreen.hash(&mut h);
+            hash_f32(&mut h, m.titlebar_area.x);
+            hash_f32(&mut h, m.titlebar_area.y);
+            hash_f32(&mut h, m.titlebar_area.w);
+            hash_f32(&mut h, m.titlebar_area.h);
+            hash_rect_opt(&mut h, m.keyboard_occlusion);
+            m.keyboard_animation.is_some().hash(&mut h);
+            if let Some(anim) = m.keyboard_animation {
+                anim.duration_ms.hash(&mut h);
+                std::mem::discriminant(&anim.curve).hash(&mut h);
+            }
+            d.display_id.hash(&mut h);
+            d.refresh_rate.is_some().hash(&mut h);
+            if let Some(rr) = d.refresh_rate {
+                hash_f32(&mut h, rr);
+            }
+            d.features.len().hash(&mut h);
+            for f in &d.features {
+                hash_f32(&mut h, f.bounds.x);
+                hash_f32(&mut h, f.bounds.y);
+                hash_f32(&mut h, f.bounds.w);
+                hash_f32(&mut h, f.bounds.h);
+                std::mem::discriminant(&f.kind).hash(&mut h);
+                f.posture.map(|p| std::mem::discriminant(&p)).hash(&mut h);
+                f.separating.hash(&mut h);
+            }
+            Some(h.finish())
+        }
+        "platformSettings" => {
+            let s = host.inner().platform.borrow();
+            s.locale.hash(&mut h);
+            hash_f32(&mut h, s.text_scale);
+            std::mem::discriminant(&s.brightness).hash(&mut h);
+            s.reduce_motion.hash(&mut h);
+            s.reduce_transparency.hash(&mut h);
+            s.bold_text.hash(&mut h);
+            s.high_contrast.hash(&mut h);
+            scheme(host).hash(&mut h);
+            Some(h.finish())
+        }
+        "colorScheme" => {
+            scheme(host).hash(&mut h);
+            Some(h.finish())
+        }
+        token => {
+            let dark = scheme(host) == "dark";
+            match host
+                .dom
+                .tokens
+                .borrow()
+                .get(token.trim_start_matches("token:"))
+            {
+                Some(Token::Number(n)) => {
+                    0u8.hash(&mut h);
+                    n.to_bits().hash(&mut h);
+                }
+                Some(Token::Font(f)) => {
+                    1u8.hash(&mut h);
+                    f.hash(&mut h);
+                }
+                Some(Token::Color(c)) => {
+                    2u8.hash(&mut h);
+                    let color = style::color::Rgba::from(if dark { c.dark } else { c.light });
+                    u32::from(color).hash(&mut h);
+                }
+                None => {
+                    3u8.hash(&mut h);
+                }
+            }
+            Some(h.finish())
+        }
+    }
+}
+
 impl Host {
-    pub(in crate::player::vm) fn refresh_native_signals(&self, ctx: &Ctx<'_>) -> js::Result<()> {
-        let signals = self.dom.signals.borrow().clone();
-        for (name, saved) in signals {
-            reactive::write(ctx, &saved.restore(ctx)?, &read_signal(self, ctx, &name)?)?;
+    fn refresh_signal_if_changed(&self, ctx: &Ctx<'_>, name: &str) -> js::Result<()> {
+        let saved = self.dom.signals.borrow().get(name).cloned();
+        let Some(saved) = saved else {
+            return Ok(());
+        };
+        let next_hash = signal_domain_hash(self, name);
+        if let Some(h) = next_hash
+            && self.dom.signal_hashes.borrow().get(name).copied() == Some(h)
+        {
+            return Ok(());
+        }
+        let value = read_signal(self, ctx, name)?;
+        reactive::write(ctx, &saved.restore(ctx)?, &value)?;
+        if let Some(h) = next_hash {
+            self.dom
+                .signal_hashes
+                .borrow_mut()
+                .insert(name.to_owned(), h);
+        }
+        Ok(())
+    }
+
+    pub(in crate::player::vm) fn refresh_window_metrics(&self, ctx: &Ctx<'_>) -> js::Result<()> {
+        self.refresh_signal_if_changed(ctx, "windowMetrics")
+    }
+
+    pub(in crate::player::vm) fn refresh_platform_settings(&self, ctx: &Ctx<'_>) -> js::Result<()> {
+        self.refresh_signal_if_changed(ctx, "platformSettings")?;
+        self.refresh_signal_if_changed(ctx, "colorScheme")
+    }
+
+    pub(in crate::player::vm) fn refresh_theme_signals(&self, ctx: &Ctx<'_>) -> js::Result<()> {
+        let names: Vec<String> = self
+            .dom
+            .signals
+            .borrow()
+            .keys()
+            .filter(|k| k.as_str() == "colorScheme" || k.starts_with("token:"))
+            .cloned()
+            .collect();
+        for name in names {
+            self.refresh_signal_if_changed(ctx, &name)?;
         }
         Ok(())
     }

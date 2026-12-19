@@ -97,7 +97,7 @@ impl<'a> Playback<'a> {
                 base_paint.set_anti_alias(true);
                 base_paint.set_style(PaintStyle::Fill);
                 base_paint.set_color(srgb_u8_to_color(color));
-                shape.draw(self.canvas, &base_paint);
+                shape.draw(self.surface.canvas(), &base_paint);
                 self.stats.draws = self.stats.draws.saturating_add(1);
             }
             if let Some(shader) = grad_shader {
@@ -105,7 +105,7 @@ impl<'a> Playback<'a> {
                 grad_paint.set_anti_alias(true);
                 grad_paint.set_style(PaintStyle::Fill);
                 grad_paint.set_shader(shader);
-                shape.draw(self.canvas, &grad_paint);
+                shape.draw(self.surface.canvas(), &grad_paint);
                 self.stats.draws = self.stats.draws.saturating_add(1);
             }
         }
@@ -125,20 +125,20 @@ impl<'a> Playback<'a> {
             stroke_paint.set_anti_alias(true);
             stroke_paint.set_color(srgb_u8_to_color(stroke_color));
             stroke_paint.set_style(PaintStyle::Stroke);
-            let saved = self.canvas.save();
-            shape.clip(self.canvas, ClipOp::Intersect, true);
+            let saved = self.surface.canvas().save();
+            shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
             if stroke_style == StrokeLineStyle::Solid {
                 stroke_paint.set_stroke_width(stroke_width * 2.0);
-                shape.draw(self.canvas, &stroke_paint);
+                shape.draw(self.surface.canvas(), &stroke_paint);
             } else {
                 let half = stroke_width * 0.5;
                 if let Some(inset_shape) = shape.inset([half; 4], corner_radius, corners) {
                     stroke_paint.set_stroke_width(stroke_width);
                     apply_stroke_line_style(&mut stroke_paint, stroke_style, stroke_width);
-                    inset_shape.draw(self.canvas, &stroke_paint);
+                    inset_shape.draw(self.surface.canvas(), &stroke_paint);
                 }
             }
-            self.canvas.restore_to_count(saved);
+            self.surface.canvas().restore_to_count(saved);
             self.stats.draws = self.stats.draws.saturating_add(1);
         }
     }
@@ -195,10 +195,10 @@ impl<'a> Playback<'a> {
         {
             paint.set_mask_filter(filter);
         }
-        let saved = self.canvas.save();
-        outer_shape.clip(self.canvas, ClipOp::Intersect, true);
-        self.canvas.draw_path(&ring_path, &paint);
-        self.canvas.restore_to_count(saved);
+        let saved = self.surface.canvas().save();
+        outer_shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
+        self.surface.canvas().draw_path(&ring_path, &paint);
+        self.surface.canvas().restore_to_count(saved);
     }
 
     pub(super) fn draw_border_rect(
@@ -234,10 +234,10 @@ impl<'a> Playback<'a> {
         }
 
         let outer = RectShape::from_corner_shape(outer_rect, corner_radius, corners);
-        let saved = self.canvas.save();
-        outer.clip(self.canvas, ClipOp::Intersect, true);
+        let saved = self.surface.canvas().save();
+        outer.clip(self.surface.canvas(), ClipOp::Intersect, true);
         if let Some(inner) = outer.inset(widths, corner_radius, corners) {
-            inner.clip(self.canvas, ClipOp::Difference, true);
+            inner.clip(self.surface.canvas(), ClipOp::Difference, true);
         }
 
         let (l, t, r, b) = (
@@ -273,7 +273,7 @@ impl<'a> Playback<'a> {
                 let mut paint = Paint::default();
                 paint.set_anti_alias(true);
                 paint.set_color(srgb_u8_to_color(borders.colors[idx]));
-                self.canvas.draw_path(&path, &paint);
+                self.surface.canvas().draw_path(&path, &paint);
                 self.stats.draws = self.stats.draws.saturating_add(1);
             }
         } else {
@@ -294,12 +294,12 @@ impl<'a> Playback<'a> {
                 paint.set_stroke_width(w);
                 paint.set_color(srgb_u8_to_color(borders.colors[idx]));
                 apply_stroke_line_style(&mut paint, borders.style, w);
-                self.canvas.draw_line(p0, p1, &paint);
+                self.surface.canvas().draw_line(p0, p1, &paint);
                 self.stats.draws = self.stats.draws.saturating_add(1);
             }
         }
 
-        self.canvas.restore_to_count(saved);
+        self.surface.canvas().restore_to_count(saved);
     }
 
     pub(super) fn draw_image(
@@ -338,8 +338,10 @@ impl<'a> Playback<'a> {
             paint.set_color_filter(cf);
         }
         let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
-        let saved = self.canvas.save();
-        self.canvas.clip_rect(dst_box, ClipOp::Intersect, true);
+        let saved = self.surface.canvas().save();
+        self.surface
+            .canvas()
+            .clip_rect(dst_box, ClipOp::Intersect, true);
 
         let canonical = gpu_img.geometry.transform.canonical();
         let identity_transform =
@@ -358,7 +360,7 @@ impl<'a> Playback<'a> {
                     slice_uv[2] * raw_w,
                     slice_uv[3] * raw_h,
                 );
-                self.canvas.draw_image_rect_with_sampling_options(
+                self.surface.canvas().draw_image_rect_with_sampling_options(
                     gpu_img.image(),
                     Some((&src, skia_safe::canvas::SrcRectConstraint::Fast)),
                     dst_rect,
@@ -371,48 +373,50 @@ impl<'a> Playback<'a> {
                 let sx = dst_rect.width() / (u_span * disp_w);
                 let sy = dst_rect.height() / (v_span * disp_h);
 
-                let slice_save = self.canvas.save();
-                self.canvas.clip_rect(dst_rect, ClipOp::Intersect, true);
-                self.canvas.translate((
+                let slice_save = self.surface.canvas().save();
+                self.surface
+                    .canvas()
+                    .clip_rect(dst_rect, ClipOp::Intersect, true);
+                self.surface.canvas().translate((
                     dst_rect.left - slice_uv[0] * disp_w * sx,
                     dst_rect.top - slice_uv[1] * disp_h * sy,
                 ));
-                self.canvas.scale((sx, sy));
+                self.surface.canvas().scale((sx, sy));
                 if canonical.flip_x {
-                    self.canvas.translate((disp_w, 0.0));
-                    self.canvas.scale((-1.0, 1.0));
+                    self.surface.canvas().translate((disp_w, 0.0));
+                    self.surface.canvas().scale((-1.0, 1.0));
                 }
                 let raw_dst = match canonical.rotation {
                     Rotation::Deg0 => Rect::from_xywh(0.0, 0.0, disp_w, disp_h),
                     Rotation::Deg90 => {
-                        self.canvas.translate((disp_w, 0.0));
-                        self.canvas.rotate(90.0, None);
+                        self.surface.canvas().translate((disp_w, 0.0));
+                        self.surface.canvas().rotate(90.0, None);
                         Rect::from_xywh(0.0, 0.0, disp_h, disp_w)
                     }
                     Rotation::Deg180 => {
-                        self.canvas.translate((disp_w, disp_h));
-                        self.canvas.rotate(180.0, None);
+                        self.surface.canvas().translate((disp_w, disp_h));
+                        self.surface.canvas().rotate(180.0, None);
                         Rect::from_xywh(0.0, 0.0, disp_w, disp_h)
                     }
                     Rotation::Deg270 => {
-                        self.canvas.translate((0.0, disp_h));
-                        self.canvas.rotate(270.0, None);
+                        self.surface.canvas().translate((0.0, disp_h));
+                        self.surface.canvas().rotate(270.0, None);
                         Rect::from_xywh(0.0, 0.0, disp_h, disp_w)
                     }
                 };
-                self.canvas.draw_image_rect_with_sampling_options(
+                self.surface.canvas().draw_image_rect_with_sampling_options(
                     gpu_img.image(),
                     None,
                     raw_dst,
                     sampling,
                     &paint,
                 );
-                self.canvas.restore_to_count(slice_save);
+                self.surface.canvas().restore_to_count(slice_save);
             }
             self.stats.draws = self.stats.draws.saturating_add(1);
         }
 
-        self.canvas.restore_to_count(saved);
+        self.surface.canvas().restore_to_count(saved);
     }
 
     pub(super) fn draw_shader_effect(
@@ -514,9 +518,45 @@ impl<'a> Playback<'a> {
                 .and_then(|source| self.textures.get(source.as_ref()))
                 .filter(|img| img.width > 0 && img.height > 0)
                 .and_then(|img| {
-                    let sx = rect.width() / img.width as f32;
-                    let sy = rect.height() / img.height as f32;
-                    let local_matrix = Matrix::scale((sx, sy));
+                    let (disp_w, disp_h) = img.display_size();
+                    let raw_w = img.width();
+                    let raw_h = img.height();
+                    if disp_w <= 0.0 || disp_h <= 0.0 || raw_w <= 0.0 || raw_h <= 0.0 {
+                        return None;
+                    }
+                    let canonical = img.geometry.transform.canonical();
+                    let par = img.geometry.pixel_aspect_ratio;
+                    let par_w = raw_w * par;
+                    let mut local_matrix = Matrix::scale((par, 1.0));
+                    let (rot_w, rot_h) = match canonical.rotation {
+                        Rotation::Deg0 => (par_w, raw_h),
+                        Rotation::Deg90 => {
+                            local_matrix.post_rotate(90.0, None);
+                            local_matrix.post_translate((raw_h, 0.0));
+                            (raw_h, par_w)
+                        }
+                        Rotation::Deg180 => {
+                            local_matrix.post_rotate(180.0, None);
+                            local_matrix.post_translate((par_w, raw_h));
+                            (par_w, raw_h)
+                        }
+                        Rotation::Deg270 => {
+                            local_matrix.post_rotate(270.0, None);
+                            local_matrix.post_translate((0.0, par_w));
+                            (raw_h, par_w)
+                        }
+                    };
+                    if canonical.flip_x {
+                        local_matrix.post_scale((-1.0, 1.0), None);
+                        local_matrix.post_translate((rot_w, 0.0));
+                    }
+                    if canonical.flip_y {
+                        local_matrix.post_scale((1.0, -1.0), None);
+                        local_matrix.post_translate((0.0, rot_h));
+                    }
+                    let sx = rect.width() / disp_w;
+                    let sy = rect.height() / disp_h;
+                    local_matrix.post_scale((sx, sy), None);
                     img.image().to_shader(
                         (TileMode::Clamp, TileMode::Clamp),
                         sampling,
@@ -534,27 +574,45 @@ impl<'a> Playback<'a> {
         }
 
         if let Some(backdrop_name) = &compiled.backdrop_child {
-            let saved = self.canvas.save();
-            self.canvas.translate((rect.left, rect.top));
+            let saved = self.surface.canvas().save();
+            self.surface.canvas().translate((rect.left, rect.top));
             let local_rect = Rect::from_wh(rect.width(), rect.height());
-            self.canvas.clip_rect(local_rect, ClipOp::Intersect, true);
-            if let Some(filter) = image_filters::runtime_shader(&builder, backdrop_name, None) {
-                let rec = SaveLayerRec::default()
-                    .bounds(&local_rect)
-                    .backdrop(&filter);
-                let layer_saved = self.canvas.save_layer(&rec);
-                self.canvas.restore_to_count(layer_saved);
-                self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
-                self.stats.shader_effect_passes = self.stats.shader_effect_passes.saturating_add(1);
-                self.stats.passes = self.stats.passes.saturating_add(1);
-                self.stats.draws = self.stats.draws.saturating_add(1);
+            self.surface
+                .canvas()
+                .clip_rect(local_rect, ClipOp::Intersect, true);
+            let drew_direct = if self.layer_depth == 0 {
+                let ctm = self.surface.canvas().local_to_device_as_3x3();
+                self.draw_backdrop_shader_direct(
+                    shader_id,
+                    &mut builder,
+                    backdrop_name,
+                    local_rect,
+                    &ctm,
+                )
             } else {
-                self.effect_failures.push(EffectFailure {
-                    shader: shader_id,
-                    reason: "failed to construct Skia backdrop runtime shader filter".to_owned(),
-                });
+                false
+            };
+            if !drew_direct {
+                if let Some(filter) = image_filters::runtime_shader(&builder, backdrop_name, None) {
+                    let rec = SaveLayerRec::default()
+                        .bounds(&local_rect)
+                        .backdrop(&filter);
+                    let layer_saved = self.surface.canvas().save_layer(&rec);
+                    self.surface.canvas().restore_to_count(layer_saved);
+                    self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
+                    self.stats.shader_effect_passes =
+                        self.stats.shader_effect_passes.saturating_add(1);
+                    self.stats.passes = self.stats.passes.saturating_add(1);
+                    self.stats.draws = self.stats.draws.saturating_add(1);
+                } else {
+                    self.effect_failures.push(EffectFailure {
+                        shader: shader_id,
+                        reason: "failed to construct Skia backdrop runtime shader filter"
+                            .to_owned(),
+                    });
+                }
             }
-            self.canvas.restore_to_count(saved);
+            self.surface.canvas().restore_to_count(saved);
             return;
         }
 
@@ -562,7 +620,7 @@ impl<'a> Playback<'a> {
         if let Some(shader) = builder.make_shader(&local_matrix) {
             let mut paint = Paint::default();
             paint.set_shader(shader);
-            self.canvas.draw_rect(rect, &paint);
+            self.surface.canvas().draw_rect(rect, &paint);
             self.stats.shader_effect_passes = self.stats.shader_effect_passes.saturating_add(1);
             self.stats.draws = self.stats.draws.saturating_add(1);
         } else {
@@ -571,6 +629,77 @@ impl<'a> Playback<'a> {
                 reason: "failed to instantiate Skia runtime shader".to_owned(),
             });
         }
+    }
+
+    fn draw_backdrop_shader_direct(
+        &mut self,
+        shader_id: ShaderProgramId,
+        builder: &mut RuntimeShaderBuilder,
+        backdrop_name: &str,
+        local_rect: Rect,
+        ctm: &Matrix,
+    ) -> bool {
+        let Some(inv_ctm) = ctm.invert() else {
+            return false;
+        };
+        let (dev_rect, _) = ctm.map_rect(local_rect);
+        let margin_f = (crate::damage::SHADER_BACKDROP_MARGIN * self.point_scale).ceil();
+        if !margin_f.is_finite() || margin_f < 0.0 || margin_f >= i32::MAX as f32 {
+            return false;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "margin_f is validated finite and within 0..i32::MAX"
+        )]
+        let margin_px = margin_f as i32;
+        let Ok(surf_w) = i32::try_from(self.pixels.width) else {
+            return false;
+        };
+        let Ok(surf_h) = i32::try_from(self.pixels.height) else {
+            return false;
+        };
+        let surface_bounds = skia_safe::IRect::from_wh(surf_w, surf_h);
+        let mut snap_rect: skia_safe::IRect = skia_safe::RoundOut::round_out(&dev_rect);
+        snap_rect.outset((margin_px, margin_px));
+        let Some(snap_rect) = skia_safe::IRect::intersect(&snap_rect, &surface_bounds) else {
+            return true;
+        };
+        let Some(snapshot) = self.surface.image_snapshot_with_bounds(snap_rect) else {
+            return false;
+        };
+        let snap_offset = Matrix::translate((snap_rect.left() as f32, snap_rect.top() as f32));
+        let backdrop_local_matrix = inv_ctm * snap_offset;
+        let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+        let Some(backdrop_shader) = snapshot.to_shader(
+            (TileMode::Clamp, TileMode::Clamp),
+            sampling,
+            &backdrop_local_matrix,
+        ) else {
+            return false;
+        };
+        if let Err(err) = builder.set_child(backdrop_name, backdrop_shader) {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: err.to_string(),
+            });
+            return true;
+        }
+        let Some(shader) = builder.make_shader(&Matrix::new_identity()) else {
+            self.effect_failures.push(EffectFailure {
+                shader: shader_id,
+                reason: "failed to instantiate Skia backdrop runtime shader".to_owned(),
+            });
+            return true;
+        };
+        let mut paint = Paint::default();
+        paint.set_shader(shader);
+        paint.set_blend_mode(SkBlendMode::Src);
+        self.surface.canvas().draw_rect(local_rect, &paint);
+        self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
+        self.stats.shader_effect_passes = self.stats.shader_effect_passes.saturating_add(1);
+        self.stats.passes = self.stats.passes.saturating_add(1);
+        self.stats.draws = self.stats.draws.saturating_add(1);
+        true
     }
 }
 

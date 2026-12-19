@@ -98,7 +98,8 @@ export function Dialog(props: DialogProps) {
   effect(() => {
     const node = scrimNode();
     if (!node) return;
-    return bindMotion(node, { opacity: spring.value });
+    const unbind = bindMotion(node, { opacity: spring.value });
+    cleanup(unbind);
   });
 
   effect(() => {
@@ -106,7 +107,8 @@ export function Dialog(props: DialogProps) {
     if (!node) return;
     const bindings: MotionBindings = { opacity: spring.value };
     if (!reduceMotion()) bindings.scale = panelScale;
-    return bindMotion(node, bindings);
+    const unbind = bindMotion(node, bindings);
+    cleanup(unbind);
   });
 
   effect(() => {

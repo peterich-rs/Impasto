@@ -106,6 +106,10 @@ impl SkPathCache {
         built
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (u64, u64) {
         (self.hits, self.misses)

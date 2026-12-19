@@ -296,7 +296,8 @@ export function Sidebar(props: SidebarProps) {
   effect(() => {
     const node = mobileScrimNode();
     if (!node) return;
-    return bindMotion(node, { opacity: mobileSpring.value });
+    const unbind = bindMotion(node, { opacity: mobileSpring.value });
+    cleanup(unbind);
   });
 
   effect(() => {

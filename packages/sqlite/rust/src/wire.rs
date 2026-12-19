@@ -32,9 +32,7 @@ impl FromPluginValue for Cell {
             PluginValue::F64(value) if value.fract() == 0.0 && value.abs() <= safe => {
                 Value::Integer(value as i64)
             }
-            PluginValue::F64(value) if value.is_finite() && value.fract() != 0.0 => {
-                Value::Real(value)
-            }
+            PluginValue::F64(value) if value.is_finite() => Value::Real(value),
             PluginValue::Map(fields) if fields.len() == 1 => {
                 let (name, value) = &fields[0];
                 if name == "integer"
@@ -174,5 +172,28 @@ impl Params {
             _ => return Err(SqlError::mismatch()),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f64_outside_js_safe_integer_range_stays_real() {
+        let large = 9_007_199_254_740_992.0;
+        let cell = Cell::from_value(PluginValue::F64(large)).expect("large finite f64");
+        assert_eq!(cell.0, Value::Real(large));
+
+        let neg_large = -1.0e20;
+        let cell = Cell::from_value(PluginValue::F64(neg_large)).expect("negative large f64");
+        assert_eq!(cell.0, Value::Real(neg_large));
+
+        let safe_int = 9_007_199_254_740_991.0;
+        let cell = Cell::from_value(PluginValue::F64(safe_int)).expect("safe integer f64");
+        assert_eq!(cell.0, Value::Integer(9_007_199_254_740_991));
+
+        assert!(Cell::from_value(PluginValue::F64(f64::NAN)).is_err());
+        assert!(Cell::from_value(PluginValue::F64(f64::INFINITY)).is_err());
     }
 }

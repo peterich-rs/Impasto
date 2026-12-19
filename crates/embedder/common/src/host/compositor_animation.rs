@@ -407,7 +407,13 @@ impl CompositorMode {
     }
 
     pub(super) fn prepare_content(&self, generation: u64) -> bool {
+        if !self.running() {
+            return false;
+        }
         let mut active = lock(&self.active);
+        if !self.running() {
+            return false;
+        }
         let Some(run) = active.as_mut().filter(|run| run.generation == generation) else {
             return false;
         };

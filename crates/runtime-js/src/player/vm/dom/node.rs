@@ -195,6 +195,7 @@ pub(in crate::player::vm) struct Dom {
     class_strings: RefCell<FxHashMap<AtomId, (GcAtom, Arc<str>)>>,
     pub(super) subscribers: RefCell<HashMap<&'static str, Vec<(u64, Saved)>>>,
     pub(super) signals: RefCell<HashMap<String, Saved>>,
+    pub(super) signal_hashes: RefCell<HashMap<String, u64>>,
     pub(super) tokens: RefCell<style::Tokens>,
     pub(in crate::player::vm) dark: Cell<Option<bool>>,
     pub(in crate::player::vm) shaders: RefCell<HashMap<String, Saved>>,

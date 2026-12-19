@@ -128,6 +128,7 @@ pub struct RequestInfo<'a> {
 /// Emits each stage once, including cancellation when the owner drops a transfer.
 pub struct RequestTrace {
     sink: Arc<dyn DiagnosticsSink>,
+    active: bool,
     raw_headers: bool,
     start: Instant,
     token: String,
@@ -141,6 +142,21 @@ pub struct RequestTrace {
 impl RequestTrace {
     /// Publishes a new pending network row.
     pub fn new(sink: Arc<dyn DiagnosticsSink>, request: RequestInfo<'_>) -> Self {
+        let active = sink.is_network_capture_active();
+        if !active {
+            return Self {
+                sink,
+                active: false,
+                raw_headers: false,
+                start: Instant::now(),
+                token: String::new(),
+                hops: HopLog::default(),
+                body: None,
+                preview: Vec::new(),
+                response_bytes: 0,
+                finished: true,
+            };
+        }
         let raw_headers = sink.capture_raw_headers();
         let start = Instant::now();
         let token = next_token().to_string();
@@ -162,6 +178,7 @@ impl RequestTrace {
         .emit(sink.as_ref(), "http", "network.start");
         Self {
             sink,
+            active: true,
             raw_headers,
             start,
             token,
@@ -180,6 +197,9 @@ impl RequestTrace {
 
     /// Updates the row when the final response begins streaming.
     pub fn head(&mut self, status: u16, url: &str, redirected: bool, headers: &[(String, String)]) {
+        if !self.active {
+            return;
+        }
         NetworkEvent {
             token: self.token.clone(),
             status: Some(status),
@@ -195,6 +215,9 @@ impl RequestTrace {
     /// Records bounded samples as data is received.
     pub fn chunk(&mut self, bytes: &[u8]) {
         self.response_bytes = self.response_bytes.saturating_add(bytes.len());
+        if !self.active {
+            return;
+        }
         let count = bytes
             .len()
             .min(PREVIEW_LIMIT.saturating_sub(self.preview.len()));
@@ -207,7 +230,9 @@ impl RequestTrace {
 
     /// Completes the observation with the transfer's terminal result.
     pub fn finish(mut self, error: Option<&str>, canceled: bool) {
-        self.emit_finish(error, canceled);
+        if self.active {
+            self.emit_finish(error, canceled);
+        }
     }
 
     fn elapsed_ms(&self) -> f64 {

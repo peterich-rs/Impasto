@@ -36,6 +36,7 @@ pub(super) fn wrap_draft(
                 c"draft handler init failed".as_ptr(),
             ));
         }
+        node.borrow_mut().draft_owners.push(ptr.addr());
         let proxy = qjs::JS_NewProxy(cx, raw, handler);
         qjs::JS_FreeValue(cx, handler);
         qjs::JS_FreeValue(cx, raw);
@@ -99,12 +100,17 @@ pub(super) unsafe extern "C" fn draft_trap_get(
             return qjs::JS_EXCEPTION;
         }
         let child = r::untracked(JsHost(cx), || read_prop(cx, &data.node, atom));
-        qjs::JS_FreeAtom(cx, atom);
         if qjs::JS_IsException(child) {
+            qjs::JS_FreeAtom(cx, atom);
             return child;
         }
+        let frozen = is_frozen_data_prop(cx, &data.node, atom);
+        qjs::JS_FreeAtom(cx, atom);
         if let Some(child_node) = node_of_proxy(cx, child) {
             qjs::JS_FreeValue(cx, child);
+            if frozen {
+                return qjs::JS_DupValue(cx, child_node.borrow().raw);
+            }
             match wrap_draft(cx, &child_node, &data.revoked) {
                 Ok(d) => d,
                 Err(exc) => exc,
@@ -176,6 +182,346 @@ pub(super) unsafe extern "C" fn draft_trap_delete(
         match res {
             Ok(()) => qjs::JS_TRUE,
             Err(exc) => exc,
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "QuickJS Draft Proxy defineProperty trap")]
+pub(super) unsafe extern "C" fn draft_trap_define_property(
+    cx: *mut JsContext,
+    this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let sc = classes(cx);
+    // SAFETY: `this` is a live `StoreDraftHandler` on `cx`.
+    unsafe {
+        let ptr = qjs::JS_GetOpaque(this, sc.draft_handler).cast::<DraftData>();
+        if ptr.is_null() {
+            return qjs::JS_FALSE;
+        }
+        let data = &*ptr;
+        if data.revoked.get() {
+            return qjs::JS_ThrowTypeError(cx, c"cannot mutate a revoked store draft".as_ptr());
+        }
+        let prop = reactive::arg(argc, argv, 1);
+        let desc = reactive::arg(argc, argv, 2);
+        if !qjs::JS_IsObject(desc) {
+            return qjs::JS_ThrowTypeError(cx, c"property descriptor must be an object".as_ptr());
+        }
+        let atom = qjs::JS_ValueToAtom(cx, prop);
+        if atom == qjs::JS_ATOM_NULL {
+            return qjs::JS_EXCEPTION;
+        }
+
+        let mut flags: c_int = 0;
+        let mut value = UNDEFINED;
+        let mut getter = UNDEFINED;
+        let mut setter = UNDEFINED;
+
+        let has_prop_str = |name: &std::ffi::CStr| -> c_int {
+            let key = qjs::JS_NewAtom(cx, name.as_ptr());
+            let has = qjs::JS_HasProperty(cx, desc, key);
+            qjs::JS_FreeAtom(cx, key);
+            has
+        };
+
+        let read_bool_flag = |name: &std::ffi::CStr, flag: u32| -> Result<Option<c_int>, JsValue> {
+            let has = has_prop_str(name);
+            if has < 0 {
+                return Err(qjs::JS_EXCEPTION);
+            }
+            if has == 0 {
+                return Ok(None);
+            }
+            let v = qjs::JS_GetPropertyStr(cx, desc, name.as_ptr());
+            if qjs::JS_IsException(v) {
+                return Err(v);
+            }
+            let b = qjs::JS_ToBool(cx, v);
+            qjs::JS_FreeValue(cx, v);
+            if b < 0 {
+                return Err(qjs::JS_EXCEPTION);
+            }
+            Ok(Some(if b != 0 { flag as c_int } else { 0 }))
+        };
+
+        let cleanup = |cx, v, g, s, a| {
+            qjs::JS_FreeValue(cx, v);
+            qjs::JS_FreeValue(cx, g);
+            qjs::JS_FreeValue(cx, s);
+            qjs::JS_FreeAtom(cx, a);
+        };
+
+        for (name, has_flag, val_flag) in [
+            (
+                c"configurable",
+                qjs::JS_PROP_HAS_CONFIGURABLE,
+                qjs::JS_PROP_CONFIGURABLE,
+            ),
+            (
+                c"enumerable",
+                qjs::JS_PROP_HAS_ENUMERABLE,
+                qjs::JS_PROP_ENUMERABLE,
+            ),
+            (
+                c"writable",
+                qjs::JS_PROP_HAS_WRITABLE,
+                qjs::JS_PROP_WRITABLE,
+            ),
+        ] {
+            match read_bool_flag(name, val_flag) {
+                Ok(Some(bit)) => flags |= (has_flag as c_int) | bit,
+                Ok(None) => {}
+                Err(exc) => {
+                    qjs::JS_FreeAtom(cx, atom);
+                    return exc;
+                }
+            }
+        }
+
+        let has_value = has_prop_str(c"value");
+        if has_value < 0 {
+            qjs::JS_FreeAtom(cx, atom);
+            return qjs::JS_EXCEPTION;
+        }
+        if has_value > 0 {
+            let v = qjs::JS_GetPropertyStr(cx, desc, c"value".as_ptr());
+            if qjs::JS_IsException(v) {
+                qjs::JS_FreeAtom(cx, atom);
+                return v;
+            }
+            value = unwrap_raw_owned(cx, v);
+            qjs::JS_FreeValue(cx, v);
+            flags |= qjs::JS_PROP_HAS_VALUE as c_int;
+        }
+
+        let has_get = has_prop_str(c"get");
+        if has_get < 0 {
+            cleanup(cx, value, getter, setter, atom);
+            return qjs::JS_EXCEPTION;
+        }
+        if has_get > 0 {
+            getter = qjs::JS_GetPropertyStr(cx, desc, c"get".as_ptr());
+            if qjs::JS_IsException(getter) {
+                qjs::JS_FreeValue(cx, value);
+                qjs::JS_FreeAtom(cx, atom);
+                return getter;
+            }
+            flags |= qjs::JS_PROP_HAS_GET as c_int;
+        }
+
+        let has_set = has_prop_str(c"set");
+        if has_set < 0 {
+            cleanup(cx, value, getter, setter, atom);
+            return qjs::JS_EXCEPTION;
+        }
+        if has_set > 0 {
+            setter = qjs::JS_GetPropertyStr(cx, desc, c"set".as_ptr());
+            if qjs::JS_IsException(setter) {
+                qjs::JS_FreeValue(cx, value);
+                qjs::JS_FreeValue(cx, getter);
+                qjs::JS_FreeAtom(cx, atom);
+                return setter;
+            }
+            flags |= qjs::JS_PROP_HAS_SET as c_int;
+        }
+
+        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let rc = qjs::JS_DefineProperty(cx, raw, atom, value, getter, setter, flags);
+        qjs::JS_FreeValue(cx, raw);
+        cleanup(cx, value, getter, setter, atom);
+        if rc < 0 {
+            return qjs::JS_EXCEPTION;
+        }
+        if rc > 0 {
+            evict_child(cx, &data.node, atom);
+            bump_prop(cx, &data.node, atom);
+            bump_own_keys(cx, &data.node);
+            qjs::JS_TRUE
+        } else {
+            qjs::JS_FALSE
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "QuickJS Draft Proxy has trap")]
+pub(super) unsafe extern "C" fn draft_trap_has(
+    cx: *mut JsContext,
+    this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let sc = classes(cx);
+    // SAFETY: `this` is a live `StoreDraftHandler` on `cx`.
+    unsafe {
+        let ptr = qjs::JS_GetOpaque(this, sc.draft_handler).cast::<DraftData>();
+        if ptr.is_null() {
+            return qjs::JS_FALSE;
+        }
+        let data = &*ptr;
+        if data.revoked.get() {
+            return qjs::JS_ThrowTypeError(cx, c"cannot inspect a revoked store draft".as_ptr());
+        }
+        let prop = reactive::arg(argc, argv, 1);
+        let atom = qjs::JS_ValueToAtom(cx, prop);
+        if atom == qjs::JS_ATOM_NULL {
+            return qjs::JS_EXCEPTION;
+        }
+        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let res = qjs::JS_HasProperty(cx, raw, atom);
+        qjs::JS_FreeValue(cx, raw);
+        qjs::JS_FreeAtom(cx, atom);
+        if res < 0 {
+            qjs::JS_EXCEPTION
+        } else {
+            js_bool(res > 0)
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "QuickJS Draft Proxy ownKeys trap")]
+pub(super) unsafe extern "C" fn draft_trap_own_keys(
+    cx: *mut JsContext,
+    this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    let sc = classes(cx);
+    // SAFETY: `this` is a live `StoreDraftHandler` on `cx`.
+    unsafe {
+        let ptr = qjs::JS_GetOpaque(this, sc.draft_handler).cast::<DraftData>();
+        if ptr.is_null() {
+            return qjs::JS_NewArray(cx);
+        }
+        let data = &*ptr;
+        if data.revoked.get() {
+            return qjs::JS_ThrowTypeError(cx, c"cannot inspect a revoked store draft".as_ptr());
+        }
+        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
+        let mut len: u32 = 0;
+        let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK) as c_int;
+        let rc = qjs::JS_GetOwnPropertyNames(cx, &mut tab, &mut len, raw, flags);
+        qjs::JS_FreeValue(cx, raw);
+        if rc < 0 {
+            return qjs::JS_EXCEPTION;
+        }
+        let arr = qjs::JS_NewArray(cx);
+        if qjs::JS_IsException(arr) {
+            qjs::JS_FreePropertyEnum(cx, tab, len);
+            return arr;
+        }
+        for i in 0..len {
+            let atom = (*tab.add(i as usize)).atom;
+            let key = qjs::JS_AtomToValue(cx, atom);
+            if qjs::JS_IsException(key)
+                || qjs::JS_DefinePropertyValueUint32(cx, arr, i, key, qjs::JS_PROP_C_W_E as c_int)
+                    < 0
+            {
+                qjs::JS_FreePropertyEnum(cx, tab, len);
+                qjs::JS_FreeValue(cx, arr);
+                return qjs::JS_EXCEPTION;
+            }
+        }
+        qjs::JS_FreePropertyEnum(cx, tab, len);
+        arr
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "QuickJS Draft Proxy getOwnPropertyDescriptor trap"
+)]
+pub(super) unsafe extern "C" fn draft_trap_get_own_prop_desc(
+    cx: *mut JsContext,
+    this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let sc = classes(cx);
+    // SAFETY: `this` is a live `StoreDraftHandler` on `cx`.
+    unsafe {
+        let ptr = qjs::JS_GetOpaque(this, sc.draft_handler).cast::<DraftData>();
+        if ptr.is_null() {
+            return UNDEFINED;
+        }
+        let data = &*ptr;
+        if data.revoked.get() {
+            return qjs::JS_ThrowTypeError(cx, c"cannot inspect a revoked store draft".as_ptr());
+        }
+        let prop = reactive::arg(argc, argv, 1);
+        let atom = qjs::JS_ValueToAtom(cx, prop);
+        if atom == qjs::JS_ATOM_NULL {
+            return qjs::JS_EXCEPTION;
+        }
+        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let mut desc = qjs::JSPropertyDescriptor {
+            flags: 0,
+            value: UNDEFINED,
+            getter: UNDEFINED,
+            setter: UNDEFINED,
+        };
+        let res = qjs::JS_GetOwnProperty(cx, &mut desc, raw, atom);
+        qjs::JS_FreeValue(cx, raw);
+        if res <= 0 {
+            qjs::JS_FreeAtom(cx, atom);
+            return if res < 0 {
+                qjs::JS_EXCEPTION
+            } else {
+                UNDEFINED
+            };
+        }
+        let out = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(out) {
+            qjs::JS_FreeAtom(cx, atom);
+            qjs::JS_FreeValue(cx, desc.value);
+            qjs::JS_FreeValue(cx, desc.getter);
+            qjs::JS_FreeValue(cx, desc.setter);
+            return out;
+        }
+        let is_getset = (desc.flags & qjs::JS_PROP_GETSET as c_int) != 0;
+        let is_configurable = (desc.flags & qjs::JS_PROP_CONFIGURABLE as c_int) != 0;
+        let is_writable = (desc.flags & qjs::JS_PROP_WRITABLE as c_int) != 0;
+        let body_ok = if is_getset {
+            qjs::JS_SetPropertyStr(cx, out, c"get".as_ptr(), desc.getter) >= 0
+                && qjs::JS_SetPropertyStr(cx, out, c"set".as_ptr(), desc.setter) >= 0
+        } else {
+            let value = if !is_configurable && !is_writable {
+                desc.value
+            } else {
+                let wrapped = wrap_child(cx, &data.node, atom, desc.value);
+                if qjs::JS_IsException(wrapped) {
+                    wrapped
+                } else if let Some(child_node) = node_of_proxy(cx, wrapped) {
+                    qjs::JS_FreeValue(cx, wrapped);
+                    match wrap_draft(cx, &child_node, &data.revoked) {
+                        Ok(d) => d,
+                        Err(exc) => exc,
+                    }
+                } else {
+                    wrapped
+                }
+            };
+            !qjs::JS_IsException(value)
+                && qjs::JS_SetPropertyStr(cx, out, c"value".as_ptr(), value) >= 0
+                && qjs::JS_SetPropertyStr(cx, out, c"writable".as_ptr(), js_bool(is_writable)) >= 0
+        };
+        let ok = body_ok
+            && qjs::JS_SetPropertyStr(
+                cx,
+                out,
+                c"enumerable".as_ptr(),
+                js_bool((desc.flags & qjs::JS_PROP_ENUMERABLE as c_int) != 0),
+            ) >= 0
+            && qjs::JS_SetPropertyStr(cx, out, c"configurable".as_ptr(), js_bool(is_configurable))
+                >= 0;
+        qjs::JS_FreeAtom(cx, atom);
+        if ok {
+            out
+        } else {
+            qjs::JS_FreeValue(cx, out);
+            qjs::JS_EXCEPTION
         }
     }
 }

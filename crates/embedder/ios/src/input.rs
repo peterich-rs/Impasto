@@ -300,7 +300,10 @@ pub unsafe extern "C" fn impasto_ios_keyboard_geometry(
         {
             return;
         }
-        let previous = *host.viewport.borrow();
+        let previous = *host
+            .viewport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(mut metrics) = previous {
             metrics.view_insets.bottom = bottom.clamp(0.0, metrics.height);
             metrics.inset_bottom = metrics.padding.bottom.max(metrics.view_insets.bottom);

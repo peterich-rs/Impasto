@@ -214,12 +214,15 @@ impl ListDriver {
             && self.len > 0
             && *new_len > self.len
             && !self.mirror_main()
-            && !self.has_row_prefix()
+            && (!self.has_row_prefix() || (self.cols() == 1 && self.row_prefix.is_uniform()))
             && !self.plan.uses_masonry()
             && !self.plan.uses_span_grid()
             && self.plan.spans().is_empty()
         {
             self.prefix.extend_estimated(*new_len as usize);
+            if self.has_row_prefix() {
+                self.row_prefix.extend_estimated(*new_len as usize);
+            }
             if !self.item_types.is_empty() {
                 self.item_types.resize(*new_len as usize, 0);
             }
@@ -305,9 +308,16 @@ impl ListDriver {
                 }
             }
         }
-        let (from, offset) = self
-            .pending_anchor
-            .unwrap_or((self.previous_offset, self.previous_offset));
+        let live_offset = self
+            .nodes
+            .viewport
+            .and_then(|vp| tree.scroll_offset(vp).ok())
+            .map(|(x, y)| match self.layout.axis {
+                super::ListAxis::Vertical => y,
+                super::ListAxis::Horizontal => x,
+            })
+            .unwrap_or(self.previous_offset);
+        let (from, offset) = self.pending_anchor.unwrap_or((live_offset, live_offset));
         let anchor = self
             .placed
             .then(|| self.anchor_after_update(offset, map))

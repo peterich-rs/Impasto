@@ -953,6 +953,7 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
         };
         if !present_retry
             && let Some(generation) = runtime.compositor.generation
+            && runtime.compositor.mode.running()
             && let Some(session) = runtime.session.as_mut()
         {
             use engine::session::ScriptInvalidation;

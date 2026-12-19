@@ -557,7 +557,10 @@ impl Tree {
 
     pub(super) fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
         let root = self.store.root?;
-        if self.store.platform_views.is_empty() || self.motion.motions.is_empty() {
+        let graph_targets = self.motion.graph_engine.active_binding_nodes();
+        if self.store.platform_views.is_empty()
+            || (self.motion.motions.is_empty() && graph_targets.is_empty())
+        {
             return None;
         }
         let mut order = HashMap::new();
@@ -588,6 +591,7 @@ impl Tree {
                 self.motion_targets(motion)
                     .map(|(target, scroll)| (target, scroll, motion.node))
             })
+            .chain(graph_targets.into_iter().map(|node| (node, false, node)))
             .collect();
         for view in views {
             let clip = self.visible_scene_rect(view).ok();
@@ -749,6 +753,13 @@ impl Tree {
                 }
             }
         }
+        for target in self.motion.graph_engine.active_binding_nodes() {
+            if let Some(node) = self.geometry_observer_below(target) {
+                return Err(CompositorBlockReason::GeometryObserver {
+                    node: node.to_raw(),
+                });
+            }
+        }
         if let Some((view, motion)) = self.platform_view_conflict() {
             return Err(CompositorBlockReason::PlatformViewPresent {
                 node: view.to_raw(),
@@ -781,7 +792,16 @@ impl Tree {
             }
         }
         let programs = self.scene.layers.programs.as_ref();
+        let mut bound_timelines = 0usize;
         for entry in &self.motion.graph_engine.timelines {
+            if !self
+                .motion
+                .graph_engine
+                .has_live_binding(&entry.timeline.targets)
+            {
+                continue;
+            }
+            bound_timelines += 1;
             if !programs
                 .iter()
                 .any(|program| program.id == entry.timeline.id)
@@ -789,9 +809,7 @@ impl Tree {
                 return Err(CompositorBlockReason::UnsupportedTrack { node: 0 });
             }
         }
-        if self.motion.motions.len() != tracks.len()
-            || self.motion.graph_engine.timelines.len() != programs.len()
-        {
+        if self.motion.motions.len() != tracks.len() || bound_timelines != programs.len() {
             return Err(CompositorBlockReason::PendingUiWork);
         }
         Ok(())
@@ -1292,6 +1310,106 @@ mod platform_conflicts {
         tree.layout()?;
         animate(&mut tree, scroll, AnimProp::ScrollY, 120.0);
         assert_eq!(tree.drag_region_conflict(), Some(scroll));
+        Ok(())
+    }
+
+    #[test]
+    fn style_flush_preserves_bind_motion_and_derived_retire_does_not_block_compositing()
+    -> Result<(), Error> {
+        use crate::motion::{DerivedOp, Easing, StartPolicy, TimelineSpec};
+
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 400.0, 400.0)?;
+        let root = tree.column(0.0)?;
+        let card = tree.sized(100.0, 100.0)?;
+        let scroll = tree.scroll()?;
+        tree.set_size(scroll, 200.0, 200.0)?;
+        let filler = tree.sized(200.0, 600.0)?;
+        tree.add_child(root, card)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, filler)?;
+        tree.layout()?;
+
+        // 1. Style flush preserves channels driven by bind_motion.
+        let src = tree.create_motion_value(42.0);
+        let derived = tree
+            .create_derived_value(DerivedOp::AddConst(src, 8.0))
+            .expect("derived");
+        tree.bind_motion(derived, card, AnimProp::TranslateX)?;
+        assert!((tree.read_motion_prop(card, AnimProp::TranslateX) - 50.0).abs() < 1e-4);
+
+        tree.set_inline_style(
+            card,
+            Some(style::StylePatch::parse([(
+                "transform",
+                style::StyleValue::Str("translateX(0)"),
+            )])?),
+        )?;
+        tree.layout()?;
+        assert!((tree.read_motion_prop(card, AnimProp::TranslateX) - 50.0).abs() < 1e-4);
+
+        // 2. Active timeline driving a derived binding on `card` retires transitively when `card`
+        // is discarded, leaving an unrelated compositor scroll completely eligible.
+        let spec = TimelineSpec::Timing {
+            target: src,
+            from: Some(0.0),
+            to: 100.0,
+            duration_ms: 200.0,
+            easing: Easing::Linear,
+        };
+        let tl_id = tree.play_timeline(spec, StartPolicy::AbsoluteTime, None, vec![], vec![]);
+        tree.remove(root, card)?;
+        let _ = tree.discard_detached();
+        let ended = tree.take_timeline_end_events();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, tl_id);
+        assert_eq!(
+            ended[0].reason,
+            crate::motion::MotionEndReason::TargetRemoved
+        );
+        assert_eq!(tree.active_timeline_count(), 0);
+
+        // 3. A pure-script timeline with zero live node bindings never poisons unrelated scrolls.
+        let script_val = tree.create_motion_value(0.0);
+        tree.play_timeline(
+            TimelineSpec::Timing {
+                target: script_val,
+                from: Some(0.0),
+                to: 100.0,
+                duration_ms: 200.0,
+                easing: Easing::Linear,
+            },
+            StartPolicy::AbsoluteTime,
+            None,
+            vec![],
+            vec![],
+        );
+        animate(&mut tree, scroll, AnimProp::ScrollY, 120.0);
+        tree.layout()?;
+        tree.record_layers()?;
+        tree.clear_paint();
+        let scene = tree.layer_tree();
+        assert_eq!(
+            tree.compositor_eligibility(&scene.tracks, |_| false),
+            Ok(())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn detach_cancels_active_motion_so_detached_subtree_does_not_block_compositing()
+    -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 400.0, 400.0)?;
+        let root = tree.column(0.0)?;
+        let child = tree.sized(50.0, 50.0)?;
+        tree.add_child(root, child)?;
+        tree.layout()?;
+
+        animate(&mut tree, child, AnimProp::TranslateX, 100.0);
+        assert_eq!(tree.motion.motions.len(), 1);
+        let _ = tree.detach(root, child)?;
+        assert!(tree.motion.motions.is_empty());
         Ok(())
     }
 }

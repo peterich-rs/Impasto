@@ -247,19 +247,9 @@ impl Host {
         dom::node::update_input_baseline(self, id, text);
     }
 
-    fn enter_script(&self) {
+    pub(super) fn enter_turn(&self) -> TurnGuard<'_> {
         self.turn_depth.set(self.turn_depth.get() + 1);
-    }
-
-    fn leave_script(&self) -> Result<(), String> {
-        self.turn_depth.set(self.turn_depth.get() - 1);
-        if self.turn_depth.get() == 0
-            && let Err(error) = self.commit_pending()
-        {
-            self.check_exhausted()?;
-            return Err(error.to_string());
-        }
-        Ok(())
+        TurnGuard(Some(self))
     }
 
     pub(super) fn with_turn<R>(
@@ -267,9 +257,9 @@ impl Host {
         body: impl for<'js> FnOnce(Ctx<'js>) -> Result<R, String>,
     ) -> Result<R, String> {
         self.check_exhausted()?;
-        self.enter_script();
+        let guard = self.enter_turn();
         let result = self.with(body);
-        self.leave_script()?;
+        guard.finish()?;
         self.check_exhausted()?;
         result
     }
@@ -450,7 +440,7 @@ impl Host {
     pub(super) fn drain(&self) -> Result<(), Error> {
         self.check_exhausted().map_err(Error::Script)?;
         let _budget = self.budget("jobs", 0);
-        self.enter_script();
+        let guard = self.enter_turn();
         let checkpoint = self.runtime.checkpoint(|ctx| {
             if self.runtime.extension().exhausted() {
                 drop(ctx.catch());
@@ -458,7 +448,7 @@ impl Host {
                 self.stash(ctx, js::Error::Exception);
             }
         });
-        self.leave_script().map_err(Error::Script)?;
+        guard.finish().map_err(Error::Script)?;
         if let Err(stop) = checkpoint {
             self.check_exhausted().map_err(Error::Script)?;
             if stop == javascript::runtime::extension::JobStop::Limit {
@@ -468,7 +458,7 @@ impl Host {
             }
             return Err(self.script_error());
         }
-        self.enter_script();
+        let guard = self.enter_turn();
         self.with(|ctx| {
             for reason in self.runtime.extension().take_rejection_values(&ctx) {
                 if self.runtime.extension().exhausted() {
@@ -496,8 +486,36 @@ impl Host {
                 (self.inner().log)(3, &message);
             }
         });
-        self.leave_script().map_err(Error::Script)?;
+        guard.finish().map_err(Error::Script)?;
         self.check_exhausted().map_err(Error::Script)
+    }
+}
+
+pub(super) struct TurnGuard<'a>(Option<&'a Host>);
+
+impl TurnGuard<'_> {
+    pub(super) fn finish(mut self) -> Result<(), String> {
+        let Some(host) = self.0.take() else {
+            return Ok(());
+        };
+        let depth = host.turn_depth.get().saturating_sub(1);
+        host.turn_depth.set(depth);
+        if depth == 0
+            && !host.closing.get()
+            && let Err(error) = host.commit_pending()
+        {
+            host.check_exhausted()?;
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.take() {
+            host.turn_depth.set(host.turn_depth.get().saturating_sub(1));
+        }
     }
 }
 
@@ -695,9 +713,9 @@ impl JsVm {
             ProgramKind::Trusted(bytecode) => {
                 let _budget = self.host.budget("eval", 0);
                 self.host.check_exhausted().map_err(Error::Script)?;
-                self.host.enter_script();
+                let guard = self.host.enter_turn();
                 let promise = self.host.runtime.load_trusted_root(bytecode);
-                self.host.leave_script().map_err(Error::Script)?;
+                guard.finish().map_err(Error::Script)?;
                 self.host.check_exhausted().map_err(Error::Script)?;
                 let promise = promise.map_err(compiler::map_bytecode)?;
                 self.host.drain()?;
@@ -727,9 +745,15 @@ impl JsVm {
     }
     pub(super) fn drain_local_io(&self) {
         if self.host.check_exhausted().is_ok() {
-            self.host.enter_script();
-            self.host.runtime.drain_local_io(|_error| {});
-            let _ = self.host.leave_script();
+            let guard = self.host.enter_turn();
+            self.host.runtime.drain_local_io(|error| {
+                self.host
+                    .runtime
+                    .extension()
+                    .record_error(error.message, String::new());
+                self.host.report("io");
+            });
+            let _ = guard.finish();
         }
     }
 
@@ -741,9 +765,15 @@ impl JsVm {
             self.emit_host_event(event);
             return;
         }
-        self.host.enter_script();
-        let _ = self.host.runtime.deliver_event(event);
-        let _ = self.host.leave_script();
+        let guard = self.host.enter_turn();
+        if let Err(error) = self.host.runtime.deliver_event(event) {
+            self.host
+                .runtime
+                .extension()
+                .record_error(error.message, String::new());
+            self.host.report("event");
+        }
+        let _ = guard.finish();
     }
 
     pub(super) fn deliver_routed(&self, delivery: engine::session::Delivery) {
@@ -756,23 +786,32 @@ impl JsVm {
             self.emit_host_event(event);
             return;
         }
-        self.host.enter_script();
-        let _ = self.host.runtime.deliver_routed(delivery);
-        let _ = self.host.leave_script();
+        let guard = self.host.enter_turn();
+        if let Err(error) = self.host.runtime.deliver_routed(delivery) {
+            self.host
+                .runtime
+                .extension()
+                .record_error(error.message, String::new());
+            self.host.report("event");
+        }
+        let _ = guard.finish();
     }
 
     pub(super) fn emit_host_event(&self, event: javascript::host::HostEvent) {
         if self.host.check_exhausted().is_err() {
             return;
         }
-        self.host.enter_script();
-        let _ = self.host.runtime.emit_host_event(event, |ctx, _error| {
-            if ctx.has_exception() {
+        let guard = self.host.enter_turn();
+        let _ = self.host.runtime.emit_host_event(event, |ctx, error| {
+            if !self.host.runtime.extension().exhausted() {
+                self.host.stash(ctx, error);
+                let _ = self.host.record_fault("event", Some(ctx));
+            } else if ctx.has_exception() {
                 drop(ctx.catch());
             }
             !self.host.runtime.extension().exhausted()
         });
-        let _ = self.host.leave_script();
+        let _ = guard.finish();
     }
 
     fn prepare_shutdown(&self) {

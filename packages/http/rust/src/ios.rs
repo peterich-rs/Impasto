@@ -146,6 +146,15 @@ define_class!(
                 completion.call((ptr::null_mut(),));
                 return;
             };
+            if is_https_downgrade(response.URL().as_deref(), &url) {
+                let _ = state.send.send(Received::Completed(Err(HttpError::new(
+                    HttpFailure::Network,
+                    "insecure HTTP redirect from HTTPS",
+                ))));
+                completion.call((ptr::null_mut(),));
+                task.cancel();
+                return;
+            }
             if reject_plaintext(&url, state.pins.as_deref()) {
                 let _ = state.send.send(Received::Completed(Err(pin_mismatch())));
                 completion.call((ptr::null_mut(),));
@@ -541,6 +550,14 @@ fn attach_cookies(request: &NSMutableURLRequest, url: &NSURL, jar: Option<&Cooki
     {
         request.setValue_forHTTPHeaderField(Some(&NSString::from_str(&value)), &field);
     }
+}
+
+fn is_https_downgrade(from: Option<&NSURL>, to: &NSURL) -> bool {
+    from.and_then(NSURL::scheme)
+        .is_some_and(|scheme| scheme.to_string().eq_ignore_ascii_case("https"))
+        && to
+            .scheme()
+            .is_some_and(|scheme| scheme.to_string().eq_ignore_ascii_case("http"))
 }
 
 fn reject_plaintext(url: &NSURL, pins: Option<&Pins>) -> bool {

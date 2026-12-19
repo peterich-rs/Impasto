@@ -217,7 +217,7 @@ export function Glass(props: GlassProps) {
   effect(() => {
     const node = rootNode();
     if (!node || !own.interactive) return;
-    return press.bindTransform(node);
+    cleanup(press.bindTransform(node));
   });
 
   // Bind Liquid Glass `press_glow` (`uniform:22`) directly to Raster CompositorProgram

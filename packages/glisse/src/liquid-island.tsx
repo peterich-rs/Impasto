@@ -107,10 +107,11 @@ export function LiquidIslandShell(props: LiquidIslandShellProps) {
   effect(() => {
     const node = contentNode();
     if (!node) return;
-    return bindMotion(node, {
+    const unbind = bindMotion(node, {
       opacity: contentAlpha,
       translateY: contentShiftY,
     });
+    cleanup(unbind);
   });
 
   const clearPhases = () => {

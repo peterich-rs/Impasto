@@ -346,6 +346,7 @@ if (!abortedOk) throw new Error("AbortController did not cancel in-flight HTTP r
 
     let bundled = TempBundle::pack("http_packages", &source);
     let hub = Arc::new(DiagnosticsHub::new());
+    hub.set_network_capture(true);
     let result = run_bundled_module(&bundled, Some(Arc::clone(&hub)));
     release_hang.store(true, Ordering::Relaxed);
     result.expect("http integration script failed");
@@ -535,6 +536,7 @@ for (const socket of pool) {{
 
     let bundled = TempBundle::pack("websocket_packages", &source);
     let hub = Arc::new(DiagnosticsHub::new());
+    hub.set_network_capture(true);
     let outcome = run_bundled_module(&bundled, Some(Arc::clone(&hub)));
     let _ = stop_tx.send(true);
 

@@ -1,5 +1,6 @@
 import {
   bindMotion,
+  cleanup,
   effect,
   signal,
   split,
@@ -268,7 +269,8 @@ export function DisclosureCard(props: DisclosureCardProps) {
   effect(() => {
     const node = chevronNode();
     if (!node) return;
-    return bindMotion(node, { rotate: rotSpring.value });
+    const unbind = bindMotion(node, { rotate: rotSpring.value });
+    cleanup(unbind);
   });
 
   effect(() => {

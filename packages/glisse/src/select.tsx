@@ -92,7 +92,7 @@ export function Select(props: SelectProps) {
   effect(() => {
     const node = triggerNode();
     if (!node) return;
-    return press.bindTransform(node);
+    cleanup(press.bindTransform(node));
   });
 
   const openSpring = createMotionSpring(0, ...SELECT_SPRING, reduceMotion);

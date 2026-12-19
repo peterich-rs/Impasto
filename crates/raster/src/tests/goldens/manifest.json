@@ -133,7 +133,7 @@
     "sheet_effects_color": {
       "dpr": 2.0,
       "height": 480,
-      "sha256": "8e141da2096e32f975cdffc64c9a75af2558b86d5800b0d378357fbe0d380764",
+      "sha256": "87eb6683c4650911db8bf9139b043e15cd0db960a2efd4615f31095c121d0ac7",
       "thresholds": {
         "edge_outlier_ratio": 0.001,
         "edge_tol": 6,

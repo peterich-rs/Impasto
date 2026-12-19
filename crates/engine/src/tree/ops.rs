@@ -649,6 +649,12 @@ impl Tree {
                 damping,
                 retarget,
             } => {
+                let threshold = crate::motion::RestThreshold::for_prop(prop);
+                if !crate::motion::is_valid_spring_params(
+                    from, to, stiffness, damping, 1.0, threshold,
+                ) {
+                    return Err(Error::BadNumber);
+                }
                 let (x0, v0) = if retarget {
                     self.motion_state(id, prop).unwrap_or((from, 0.0))
                 } else {
@@ -663,7 +669,7 @@ impl Tree {
                         target: to,
                         stiffness,
                         damping,
-                        threshold: crate::motion::RestThreshold::for_prop(prop),
+                        threshold,
                     }),
                 ))
             }

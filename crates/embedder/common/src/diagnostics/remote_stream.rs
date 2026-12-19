@@ -322,7 +322,7 @@ impl Subscription {
     }
 
     pub(super) fn subscribe(&mut self, request: Subscribe, hub: &TelemetryHub) -> Value {
-        for channel in [Channel::Runtime, Channel::Resources] {
+        for channel in [Channel::Runtime, Channel::Resources, Channel::Network] {
             let previous = self.channels.contains(&channel);
             let next = request.channels.contains(&channel);
             if previous != next {
@@ -432,7 +432,7 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        for channel in [Channel::Runtime, Channel::Resources] {
+        for channel in [Channel::Runtime, Channel::Resources, Channel::Network] {
             if self.channels.contains(&channel) {
                 self.hub.runtime_reader(channel, false);
             }

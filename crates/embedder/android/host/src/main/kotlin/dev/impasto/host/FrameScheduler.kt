@@ -47,6 +47,21 @@ internal class FrameScheduler(private val view: ImpastoView) {
     fun cancel() {
         primedByTouch = false
         pending = null
+        removeCallback()
+    }
+
+    fun pause() {
+        primedByTouch = false
+        removeCallback()
+    }
+
+    fun resume() {
+        if (pending != null) {
+            postCallback()
+        }
+    }
+
+    private fun removeCallback() {
         if (!posted) return
         posted = false
         if (Build.VERSION.SDK_INT >= 33 && timeline != null) {

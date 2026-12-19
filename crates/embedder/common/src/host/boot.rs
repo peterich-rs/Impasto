@@ -56,19 +56,54 @@ fn install_panic_hook(hub: Arc<crate::diagnostics::DiagnosticsHub>) {
 }
 
 pub(crate) fn host_os_version() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("/usr/bin/sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .unwrap_or_default()
-    }
-    #[cfg(not(target_os = "macos"))]
-    String::new()
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                let mut len = 0usize;
+                let name = c"kern.osproductversion";
+                #[expect(
+                    unsafe_code,
+                    reason = "reading static macOS kern.osproductversion string via libc::sysctlbyname"
+                )]
+                // SAFETY: querying required buffer size first, then filling a zero-initialized buffer of that size.
+                unsafe {
+                    if libc::sysctlbyname(
+                        name.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut len,
+                        std::ptr::null_mut(),
+                        0,
+                    ) == 0
+                        && len > 0
+                        && len <= 128
+                    {
+                        let mut buf = vec![0u8; len];
+                        if libc::sysctlbyname(
+                            name.as_ptr(),
+                            buf.as_mut_ptr().cast(),
+                            &mut len,
+                            std::ptr::null_mut(),
+                            0,
+                        ) == 0
+                        {
+                            let end = buf.iter().position(|&b| b == 0).unwrap_or(len.min(buf.len()));
+                            if let Ok(text) = std::str::from_utf8(&buf[..end]) {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    return trimmed.to_owned();
+                                }
+                            }
+                        }
+                    }
+                }
+                String::new()
+            }
+            #[cfg(not(target_os = "macos"))]
+            String::new()
+        })
+        .clone()
 }
 pub fn start(runtime: crate::HostRuntime, boot: Boot) -> Result<Link, BootError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);

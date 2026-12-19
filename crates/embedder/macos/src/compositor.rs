@@ -220,48 +220,56 @@ impl Compositor {
     }
 }
 
+fn ffi_guard<T: Default>(work: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default()
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn impasto_macos_compositor_layers(
     layers: *const *mut c_void,
     count: usize,
 ) -> bool {
-    let Some(host) = ACTIVE.with_borrow(Weak::upgrade) else {
-        return false;
-    };
-    let mut state = host.state();
-    if state.closed
-        || state.requested != Some(count)
-        || !(1..=12).contains(&count)
-        || layers.is_null()
-    {
-        return false;
-    }
-    // SAFETY: the Swift host lends the layer array for this main-thread call.
-    let pointers = unsafe { std::slice::from_raw_parts(layers, count) };
-    let retained = pointers
-        .iter()
-        .map(|p| {
-            // SAFETY: each pointer names a live CAMetalLayer retained by the Swift registry.
-            unsafe { Layer::retain(p.cast::<CAMetalLayer>()) }.map(Arc::new)
-        })
-        .collect::<Option<Vec<_>>>();
-    let Some(layers) = retained else {
-        return false;
-    };
-    state.layers = layers;
-    state.configured = true;
-    state.requested = None;
-    if let Some(poster) = &state.poster {
-        poster.post(Command::Invalidate);
-    }
-    true
+    ffi_guard(|| {
+        let Some(host) = ACTIVE.with_borrow(Weak::upgrade) else {
+            return false;
+        };
+        let mut state = host.state();
+        if state.closed
+            || state.requested != Some(count)
+            || !(1..=12).contains(&count)
+            || layers.is_null()
+        {
+            return false;
+        }
+        // SAFETY: the Swift host lends the layer array for this main-thread call.
+        let pointers = unsafe { std::slice::from_raw_parts(layers, count) };
+        let retained = pointers
+            .iter()
+            .map(|p| {
+                // SAFETY: each pointer names a live CAMetalLayer retained by the Swift registry.
+                unsafe { Layer::retain(p.cast::<CAMetalLayer>()) }.map(Arc::new)
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(layers) = retained else {
+            return false;
+        };
+        state.layers = layers;
+        state.configured = true;
+        state.requested = None;
+        if let Some(poster) = &state.poster {
+            poster.post(Command::Invalidate);
+        }
+        true
+    })
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn impasto_macos_compositor_ack(serial: u64, ok: bool) {
-    if let Some(host) = ACTIVE.with_borrow(Weak::upgrade) {
-        host.ack(serial, ok);
-    }
+    ffi_guard(|| {
+        if let Some(host) = ACTIVE.with_borrow(Weak::upgrade) {
+            host.ack(serial, ok);
+        }
+    });
 }
 
 /// Caller retains the layer until this function returns.

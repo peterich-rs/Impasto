@@ -37,6 +37,9 @@ pub const PARTIAL_REDRAW_MAX_FRACTION: f64 = 0.55;
 /// Extra safety margin (scene points) added to filter kernels and clips for AA coverage.
 const FILTER_AA_PAD: f32 = 2.0;
 
+/// Conservative refraction sampling margin (scene points) for `iBackdrop` runtime shaders.
+pub(crate) const SHADER_BACKDROP_MARGIN: f32 = 32.0;
+
 /// Returns the conservative viewport bounds in logical scene points for frustum culling.
 pub(crate) fn viewport_logical_rect(pixels: PixelSize, scale: f32) -> Option<Rect> {
     if !pixels.is_usable() || !scale.is_finite() || scale <= 0.0 {
@@ -852,15 +855,18 @@ fn collect_picture_backdrops(
                         .map_bounds(local)
                         .expand(FILTER_AA_PAD)
                         .intersect(active_clip_world);
-                    // Playback clips the runtime shader SaveLayer to `local_rect` before capturing
-                    // `iBackdrop`, so its input sampling is bounded by `output`.
-                    if matches!(output, PaintBounds::Unbounded) {
+                    let input = cur
+                        .map_bounds(local.expand(SHADER_BACKDROP_MARGIN + FILTER_AA_PAD))
+                        .intersect(active_clip_world);
+                    if matches!(output, PaintBounds::Unbounded)
+                        || matches!(input, PaintBounds::Unbounded)
+                    {
                         cache.has_unbounded_backdrop = true;
                     } else if !matches!(output, PaintBounds::Empty) {
                         cache.backdrops.push(BackdropRegion {
                             layer: layer_id,
                             output_bounds: output,
-                            input_sample_bounds: output,
+                            input_sample_bounds: input.union(output),
                         });
                     }
                 }

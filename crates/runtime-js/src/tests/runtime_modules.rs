@@ -466,9 +466,10 @@ fn the_same_host_binding_script_runs_in_headless_and_ui() {
     )
     .expect("UI");
     session.io_delivery(receive.try_recv().expect("module completion"));
+    session.frame(session::FrameTime::at(100.0));
     session.io_event(event());
     session.frame(session::FrameTime::at(100.0));
-    assert_eq!(headless.borrow().as_slice(), ["sync", "event", "promise"]);
+    assert_eq!(headless.borrow().as_slice(), ["sync", "promise", "event"]);
     assert_eq!(ui.borrow().as_slice(), headless.borrow().as_slice());
 }
 

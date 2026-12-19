@@ -196,6 +196,11 @@ pub trait DiagnosticsSink: Send + Sync + 'static {
     fn capture_raw_headers(&self) -> bool {
         false
     }
+
+    /// Whether any observer is actively capturing network events and bodies.
+    fn is_network_capture_active(&self) -> bool {
+        true
+    }
 }
 
 /// A key-value store owned by a platform window or window group.

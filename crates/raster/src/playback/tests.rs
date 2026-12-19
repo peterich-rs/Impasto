@@ -167,7 +167,7 @@ fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
     };
 
     let first = render_tree(
-        surface.canvas(),
+        &mut surface,
         &make_tree(16.0, 16.0),
         None,
         &fonts,
@@ -190,7 +190,7 @@ fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
 
     // Second render at a different (x, y) position with identical shape/sigma/color hits cache.
     let second = render_tree(
-        surface.canvas(),
+        &mut surface,
         &make_tree(40.0, 48.0),
         None,
         &fonts,
@@ -210,4 +210,209 @@ fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
     );
     assert_eq!(second.stats.offscreen_passes, 0);
     assert_eq!(second.stats.passes, 1);
+}
+
+#[test]
+fn tapered_backdrop_blur_and_material_blur_underlying_pixels() {
+    use engine::scene::BackdropMaterial;
+    use skia_safe::{AlphaType, ColorSpace, ColorType, ImageInfo};
+
+    let (w, h) = (64usize, 64usize);
+    let info = ImageInfo::new(
+        (64, 64),
+        ColorType::RGBA8888,
+        AlphaType::Premul,
+        Some(ColorSpace::new_srgb()),
+    );
+    let Some(mut surface) = skia_safe::surfaces::raster(&info, None, None) else {
+        panic!("failed to create raster test surface");
+    };
+    let read_rgba = |s: &mut Surface| -> Vec<u8> {
+        let mut buf = vec![0u8; w * h * 4];
+        let unpremul = info.with_alpha_type(AlphaType::Unpremul);
+        assert!(s.image_snapshot().read_pixels(
+            &unpremul,
+            &mut buf,
+            w * 4,
+            (0, 0),
+            skia_safe::image::CachingHint::Disallow,
+        ));
+        buf
+    };
+
+    // Draw sharp left-black / right-white split, then tapered BackdropBlur directly over it.
+    {
+        let c = surface.canvas();
+        c.clear(Color::BLACK);
+        let mut white = Paint::default();
+        white.set_color(Color::WHITE);
+        c.draw_rect(Rect::from_xywh(32.0, 0.0, 32.0, 64.0), &white);
+        apply_backdrop_blur(c, Rect::from_xywh(0.0, 0.0, 64.0, 64.0), Some(0.8), 6.0);
+    }
+    let blur_rgba = read_rgba(&mut surface);
+    // Just left of the edge near the top (taper alpha ~ 1.0), blur must bleed white into black.
+    let left_edge = &blur_rgba[(8 * w + 30) * 4..(8 * w + 30) * 4 + 4];
+    assert!(
+        left_edge[0] > 20 && left_edge[0] < 240 && left_edge[3] > 240,
+        "tapered backdrop blur did not blur underlying content at (30, 8): {left_edge:?}"
+    );
+
+    // Same check for BackdropMaterial with taper > 0.
+    {
+        let c = surface.canvas();
+        c.clear(Color::BLACK);
+        let mut white = Paint::default();
+        white.set_color(Color::WHITE);
+        c.draw_rect(Rect::from_xywh(32.0, 0.0, 32.0, 64.0), &white);
+        let mat = BackdropMaterial {
+            sigma: 6.0,
+            saturation: 1.0,
+            brightness: 1.0,
+            tint: [0.0, 0.0, 0.0, 0.0],
+            taper: 0.8,
+        };
+        apply_backdrop_material(c, Rect::from_xywh(0.0, 0.0, 64.0, 64.0), &mat);
+    }
+    let mat_rgba = read_rgba(&mut surface);
+    let mat_left = &mat_rgba[(8 * w + 30) * 4..(8 * w + 30) * 4 + 4];
+    assert!(
+        mat_left[0] > 20 && mat_left[0] < 240 && mat_left[3] > 240,
+        "tapered backdrop material did not blur underlying content at (30, 8): {mat_left:?}"
+    );
+}
+
+#[test]
+fn backdrop_runtime_shader_preserves_physical_pixels_at_1x_2x_3x() {
+    use engine::scene::{BACKDROP_TEXTURE, ShaderProgram, ShaderProgramId};
+    use skia_safe::{AlphaType, ColorSpace, ColorType, ImageInfo};
+
+    let identity_sksl = "
+        uniform shader iBackdrop;
+        half4 main(float2 coord) {
+            return iBackdrop.eval(coord);
+        }
+    ";
+
+    for scale_int in [1u32, 2, 3] {
+        let scale = scale_int as f32;
+        let logical_w = 24u32;
+        let logical_h = 16u32;
+        let px_w = logical_w * scale_int;
+        let px_h = logical_h * scale_int;
+        let info = ImageInfo::new(
+            (px_w as i32, px_h as i32),
+            ColorType::RGBA8888,
+            AlphaType::Premul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let Some(mut surface) = skia_safe::surfaces::raster(&info, None, None) else {
+            panic!("failed to create raster test surface at {scale}x");
+        };
+
+        // Paint alternating 1-physical-pixel vertical stripes (255, 0, 255, 0, ...).
+        let stripe_w = 1.0 / scale;
+        let mut cmds: Vec<Command> = (0..px_w)
+            .map(|x| {
+                let v = if x % 2 == 0 { 255 } else { 0 };
+                Command::Rect {
+                    x: x as f32 * stripe_w,
+                    y: 0.0,
+                    w: stripe_w,
+                    h: logical_h as f32,
+                    corner_radius: 0.0,
+                    color: [v, v, v, 255],
+                    stroke_width: 0.0,
+                    stroke_color: [0, 0, 0, 0],
+                    stroke_style: StrokeLineStyle::Solid,
+                    gradient: None,
+                    shadow: None,
+                    box_shadows: Arc::from([]),
+                }
+            })
+            .collect();
+        cmds.push(Command::ShaderEffect {
+            bounds: [4.0, 2.0, 16.0, 12.0],
+            shader: ShaderProgramId(7),
+            uniforms: Arc::from([]),
+            textures: Arc::from([Arc::<str>::from(BACKDROP_TEXTURE)]),
+        });
+
+        let mut tree = LayerTree::empty();
+        tree.shader_programs = Arc::from([ShaderProgram {
+            id: ShaderProgramId(7),
+            source: Arc::from(identity_sksl),
+            animated: false,
+        }]);
+        let picture_id = PictureId(1);
+        tree.pictures.push(Arc::new(Picture::new(
+            picture_id,
+            1,
+            (0.0, 0.0),
+            Arc::from(cmds),
+        )));
+        tree.layers.push(Layer {
+            kind: LayerKind::Picture {
+                picture: picture_id,
+            },
+            parent: None,
+            first_child: None,
+            next: None,
+        });
+
+        let fonts = FontLibrary::default();
+        let textures = FxHashMap::default();
+        let mut effects = RuntimeEffectCache::default();
+        let mut path_cache = crate::canvas2d::SkPathCache::default();
+        let mut text_cache = TextPlaybackCache::default();
+        let mut shadows = ShadowCache::default();
+        let overrides = HashMap::new();
+        let uniforms = HashMap::new();
+
+        let out = render_tree(
+            &mut surface,
+            &tree,
+            None,
+            &fonts,
+            &textures,
+            &mut effects,
+            &mut path_cache,
+            &mut text_cache,
+            &mut shadows,
+            None,
+            &overrides,
+            &uniforms,
+            None,
+            None,
+            scale,
+            PixelSize::new(px_w, px_h),
+            0.0,
+        );
+        assert!(
+            out.effect_failures.is_empty(),
+            "unexpected shader failures at {scale}x: {:?}",
+            out.effect_failures
+        );
+
+        let mut rgba = vec![0u8; px_w as usize * px_h as usize * 4];
+        let unpremul = info.with_alpha_type(AlphaType::Unpremul);
+        assert!(surface.image_snapshot().read_pixels(
+            &unpremul,
+            &mut rgba,
+            px_w as usize * 4,
+            (0, 0),
+            skia_safe::image::CachingHint::Disallow,
+        ));
+
+        let x0 = (4 * scale_int) as usize;
+        let x1 = (20 * scale_int) as usize;
+        let y = (8 * scale_int) as usize;
+        for x in x0..x1 {
+            let expected = if x % 2 == 0 { 255u8 } else { 0u8 };
+            let r = rgba[(y * px_w as usize + x) * 4];
+            assert_eq!(
+                r, expected,
+                "iBackdrop lost 1px physical fidelity at {scale}x (x={x}, y={y}): got {r}, expected {expected}"
+            );
+        }
+    }
 }

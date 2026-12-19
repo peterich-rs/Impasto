@@ -1072,12 +1072,12 @@ impl Host {
 
     pub(in crate::player) fn apply_settings(&self) -> Result<(), String> {
         let _budget = self.budget("settings", 0);
-        self.with_turn(|ctx| self.finish(&ctx, "settings", self.refresh_native_signals(&ctx)))
+        self.with_turn(|ctx| self.finish(&ctx, "settings", self.refresh_platform_settings(&ctx)))
     }
 
     pub(in crate::player) fn apply_window_metrics(&self) -> Result<(), String> {
         let _budget = self.budget("window metrics", 0);
-        self.with_turn(|ctx| self.finish(&ctx, "window metrics", self.refresh_native_signals(&ctx)))
+        self.with_turn(|ctx| self.finish(&ctx, "window metrics", self.refresh_window_metrics(&ctx)))
     }
 
     pub(in crate::player) fn set_clock(&self, mono: i64) {
@@ -1107,12 +1107,12 @@ impl Host {
             return Ok(());
         }
         let mut result = Ok(());
-        self.enter_script();
+        let guard = self.enter_turn();
         let due = self.runtime.run_due_timers(|ctx, error| {
             self.keep_first_error(ctx, "timer", error, &mut result);
             !self.is_halted() && !self.runtime.extension().exhausted()
         });
-        self.leave_script()?;
+        guard.finish()?;
         self.check_exhausted()?;
         if let Err(error) = due
             && result.is_ok()
@@ -1137,7 +1137,7 @@ impl Host {
         let mut output = Ok(());
         let turn = self.runtime.timer_turn();
         let now_ms = self.runtime.performance_now();
-        self.enter_script();
+        let guard = self.enter_turn();
         let result = (|| -> Result<(), String> {
             loop {
                 let callback = poll_raf_timer(&mut self.raf.borrow_mut(), turn);
@@ -1156,7 +1156,7 @@ impl Host {
             }
             Ok(())
         })();
-        self.leave_script()?;
+        guard.finish()?;
         result?;
         self.raf.borrow_mut().retain(|timer| timer.active);
         output

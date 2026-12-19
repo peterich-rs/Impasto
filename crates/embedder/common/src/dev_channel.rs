@@ -197,7 +197,7 @@ impl Development {
             )?
             .write(&mut reader)?;
         }
-        let hello = Frame::read(&mut reader)?;
+        let hello = Frame::read_with_limit(&mut reader, dev_protocol::MAX_HANDSHAKE_PAYLOAD)?;
         self.authenticate(&hello)?;
         let ack = HelloAck {
             ok: true,
@@ -363,7 +363,10 @@ impl Development {
     }
 
     fn exchange_file(&self, mut request: &[u8], poster: &Poster) -> io::Result<Vec<u8>> {
-        self.authenticate(&Frame::read(&mut request)?)?;
+        self.authenticate(&Frame::read_with_limit(
+            &mut request,
+            dev_protocol::MAX_HANDSHAKE_PAYLOAD,
+        )?)?;
         let frame = Frame::read(&mut request)?;
         if !request.is_empty() {
             return Err(invalid("trailing data in development request"));

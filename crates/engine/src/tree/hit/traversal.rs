@@ -53,49 +53,29 @@ impl HitCtx<'_> {
             self.hit_path(scene_x, scene_y, &mut path);
             return path.contains(id);
         }
-        let Some((
-            transformed,
-            matrix_or_backface,
-            clipped_shape,
-            shaped,
-            w,
-            h,
-            radius,
-            corners,
-            scale_x,
-            scale_y,
-        )) = self.tree.get(id).map(|node| {
-            let geom = self
-                .tree
-                .effective_transform(id)
-                .unwrap_or_else(|| node.transform());
-            let has_clip_shape = node.clip_shape().is_some();
-            let has_matrix = geom.matrix4.is_some()
-                || geom.backface_hidden
-                || node
-                    .parent()
-                    .and_then(|pid| self.tree.get(pid)?.transform_geom()?.child_perspective)
-                    .is_some();
-            (
-                !geom.is_identity(),
-                has_matrix,
-                has_clip_shape,
-                radius_shapes_hit(node),
-                node.w(),
-                node.h(),
-                node.corner_radius(),
-                node.corners(),
-                geom.scale_x,
-                geom.scale_y,
-            )
-        })
+        let Some((transformed, shaped, w, h, radius, corners, scale_x, scale_y, parent)) =
+            self.tree.get(id).map(|node| {
+                let geom = self
+                    .tree
+                    .effective_transform(id)
+                    .unwrap_or_else(|| node.transform());
+                (
+                    !geom.is_identity(),
+                    radius_shapes_hit(node),
+                    node.w(),
+                    node.h(),
+                    node.corner_radius(),
+                    node.corners(),
+                    geom.scale_x,
+                    geom.scale_y,
+                    node.parent(),
+                )
+            })
         else {
             return false;
         };
-        if transformed && !matrix_or_backface && !clipped_shape {
-            return scale_x.abs() >= SCALE_EPSILON
-                && scale_y.abs() >= SCALE_EPSILON
-                && self.transformed_box_contains(id, scene_x, scene_y);
+        if transformed && (scale_x.abs() < SCALE_EPSILON || scale_y.abs() < SCALE_EPSILON) {
+            return false;
         }
         let Some((x, y)) = self
             .ancestor_paint(id, transformed)
@@ -114,11 +94,62 @@ impl HitCtx<'_> {
         if x < bx || y < by || x >= bx + w || y >= by + h {
             return false;
         }
-        !shaped
+        let hit_self = !shaped
             || corners.map_or_else(
                 || rounded_contains(bx, by, w, h, radius, x, y),
                 |shape| shape.contains([w, h], [x - bx, y - by]),
-            )
+            );
+        if !hit_self {
+            return false;
+        }
+        let mut cursor = parent;
+        while let Some(ancestor_id) = cursor {
+            let Some(ancestor) = self.tree.get(ancestor_id) else {
+                return false;
+            };
+            let clips = ancestor.is_scroll()
+                || ancestor
+                    .paint_flags()
+                    .contains(crate::tree::node::PaintFlags::CLIP);
+            let has_shape = ancestor.clip_shape().is_some();
+            if clips || has_shape {
+                let anc_transformed = self
+                    .tree
+                    .effective_transform(ancestor_id)
+                    .is_some_and(|g| !g.is_identity());
+                let Some((ax, ay)) = self
+                    .ancestor_paint(ancestor_id, anc_transformed)
+                    .and_then(|paint| paint.scene_to_layout(scene_x, scene_y))
+                else {
+                    return false;
+                };
+                let Ok((abx, aby)) = self.tree.layout_point(ancestor_id) else {
+                    return false;
+                };
+                let (aw, ah) = (ancestor.w(), ancestor.h());
+                if let Some(shape) = ancestor.clip_shape()
+                    && !point_in_clip_shape(shape, abx, aby, aw, ah, ax, ay)
+                {
+                    return false;
+                }
+                if clips {
+                    if ax < abx || ay < aby || ax >= abx + aw || ay >= aby + ah {
+                        return false;
+                    }
+                    if radius_shapes_hit(ancestor) {
+                        let inside_round = ancestor.corners().map_or_else(
+                            || rounded_contains(abx, aby, aw, ah, ancestor.corner_radius(), ax, ay),
+                            |shape| shape.contains([aw, ah], [ax - abx, ay - aby]),
+                        );
+                        if !inside_round {
+                            return false;
+                        }
+                    }
+                }
+            }
+            cursor = ancestor.parent();
+        }
+        true
     }
 
     /// Fills `out` from the root to the leaf under the scene point. The buffer is cleared first.
@@ -269,14 +300,6 @@ impl HitCtx<'_> {
                     },
                     |shape| shape.contains([node.w(), node.h()], [x - abs_x, y - abs_y]),
                 ));
-        if !inside
-            && (node.is_scroll()
-                || node
-                    .paint_flags()
-                    .contains(crate::tree::node::PaintFlags::CLIP))
-        {
-            return None;
-        }
         let expanded =
             allow_slop
                 && node.w() > 0.0
@@ -289,6 +312,26 @@ impl HitCtx<'_> {
                             && y < abs_y + node.h() + bottom
                     },
                 );
+        let clipped = node.is_scroll()
+            || node
+                .paint_flags()
+                .contains(crate::tree::node::PaintFlags::CLIP);
+        if !inside && clipped {
+            if !expanded
+                || matches!(
+                    policy,
+                    SubtreeHitPolicy::SkipSubtree | SubtreeHitPolicy::SelfAndChildren(false)
+                )
+            {
+                return None;
+            }
+            path.push(crate::input::HitEntry {
+                id,
+                x: x - abs_x,
+                y: y - abs_y,
+            });
+            return Some(id);
+        }
         path.push(crate::input::HitEntry {
             id,
             x: x - abs_x,
@@ -545,15 +588,5 @@ impl HitCtx<'_> {
             current = node.parent();
         }
         Ok(rect)
-    }
-
-    fn transformed_box_contains(&self, id: NodeId, scene_x: f32, scene_y: f32) -> bool {
-        let Ok(box_) = self.scene_rect(id) else {
-            return false;
-        };
-        scene_x >= box_.x
-            && scene_y >= box_.y
-            && scene_x < box_.x + box_.w
-            && scene_y < box_.y + box_.h
     }
 }

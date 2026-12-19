@@ -3,15 +3,17 @@
 mod wire;
 mod worker;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicU32, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use impasto::{ImpastoError, ImpastoType, PluginContext, PluginInitError, PluginRegistrar};
+use impasto::{
+    CanonicalPathRegistry, ImpastoError, ImpastoType, PluginContext, PluginInitError,
+    PluginRegistrar, canonicalize_target,
+};
 use impasto_file_system::{Scope, resolve_path};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, TransactionBehavior,
@@ -259,25 +261,114 @@ fn configure_key(_: &Connection, _: &Cell) -> Result<(), SqlError> {
     ))
 }
 
-type OpenDatabases = Mutex<BTreeMap<PathBuf, Weak<()>>>;
-static OPEN_DATABASES: OnceLock<OpenDatabases> = OnceLock::new();
+#[derive(Clone, PartialEq, Eq)]
+struct OpenProfile {
+    read_only: bool,
+    wal: bool,
+    encrypted: bool,
+    key_digest: Option<[u8; 32]>,
+}
 
-fn canonical_destination(file: &Path) -> Result<PathBuf, SqlError> {
-    for ancestor in file.ancestors() {
-        match ancestor.canonicalize() {
-            Ok(parent) => {
-                let suffix = file.strip_prefix(ancestor).map_err(|_| SqlError::scope())?;
-                return Ok(if suffix.as_os_str().is_empty() {
-                    parent
-                } else {
-                    parent.join(suffix)
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(SqlError::io()),
+impl OpenProfile {
+    fn from_options(options: &OpenOptions) -> Self {
+        Self {
+            read_only: options.read_only.unwrap_or(false),
+            wal: options.wal.unwrap_or(true),
+            encrypted: options.encryption_key.is_some(),
+            key_digest: options.encryption_key.as_ref().and_then(key_digest),
         }
     }
-    Err(SqlError::scope())
+}
+
+fn key_digest(key: &Cell) -> Option<[u8; 32]> {
+    use rusqlite::types::Value;
+    match &key.0 {
+        Value::Text(passphrase) => Some(impasto_crypto::sha256(passphrase.as_bytes())),
+        Value::Blob(bytes) => Some(impasto_crypto::sha256(bytes)),
+        _ => None,
+    }
+}
+
+enum Entry {
+    Opening,
+    Open {
+        worker: Weak<Worker>,
+        lease: Weak<()>,
+        options: OpenProfile,
+    },
+    Deleting,
+}
+
+struct DatabaseRegistry {
+    entries: CanonicalPathRegistry<Entry>,
+    changed: Condvar,
+}
+
+static OPEN_DATABASES: OnceLock<DatabaseRegistry> = OnceLock::new();
+
+fn database_registry() -> &'static DatabaseRegistry {
+    OPEN_DATABASES.get_or_init(|| DatabaseRegistry {
+        entries: CanonicalPathRegistry::new(),
+        changed: Condvar::new(),
+    })
+}
+
+pub(crate) struct PathLease {
+    token: Option<Arc<()>>,
+    path: PathBuf,
+}
+
+impl Drop for PathLease {
+    fn drop(&mut self) {
+        self.token.take();
+        if let Some(registry) = OPEN_DATABASES.get()
+            && let Ok(mut entries) = registry.entries.lock()
+        {
+            if matches!(
+                entries.get(&self.path),
+                Some(Entry::Open { lease, .. }) if lease.strong_count() == 0
+            ) {
+                entries.remove(&self.path);
+            }
+            registry.changed.notify_all();
+        }
+    }
+}
+
+struct OpenGuard<'a> {
+    path: PathBuf,
+    registry: &'a DatabaseRegistry,
+    active: bool,
+}
+
+impl Drop for OpenGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut entries) = self.registry.entries.lock() {
+            if matches!(entries.get(&self.path), Some(Entry::Opening)) {
+                entries.remove(&self.path);
+            }
+            self.registry.changed.notify_all();
+        }
+    }
+}
+
+struct DeleteGuard<'a> {
+    path: PathBuf,
+    registry: &'a DatabaseRegistry,
+}
+
+impl Drop for DeleteGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.registry.entries.lock() {
+            if matches!(entries.get(&self.path), Some(Entry::Deleting)) {
+                entries.remove(&self.path);
+            }
+            self.registry.changed.notify_all();
+        }
+    }
 }
 
 fn sidecars(file: &Path) -> Result<[PathBuf; 3], SqlError> {
@@ -297,18 +388,45 @@ fn sidecars(file: &Path) -> Result<[PathBuf; 3], SqlError> {
     Ok(result)
 }
 
-fn reserve_path(file: &Path) -> Result<Arc<()>, SqlError> {
-    let mut open = OPEN_DATABASES
-        .get_or_init(Mutex::default)
-        .lock()
-        .map_err(|_| SqlError::closed())?;
-    if let Some(live) = open.get(file).and_then(Weak::upgrade) {
-        return Ok(live);
+fn acquire_open_slot(path: &Path, profile: &OpenProfile) -> Result<Option<Arc<Worker>>, SqlError> {
+    let registry = database_registry();
+    let mut entries = registry.entries.lock().map_err(|_| SqlError::closed())?;
+    loop {
+        match entries.get(path) {
+            Some(Entry::Opening) => {
+                entries = registry
+                    .changed
+                    .wait(entries)
+                    .map_err(|_| SqlError::closed())?;
+            }
+            Some(Entry::Deleting) => return Err(SqlError::busy()),
+            Some(Entry::Open {
+                worker,
+                lease,
+                options,
+            }) => {
+                if let Some(shared) = worker.upgrade() {
+                    if options != profile {
+                        return Err(SqlError::mismatch());
+                    }
+                    return Ok(Some(shared));
+                }
+                if lease.strong_count() > 0 {
+                    // Previous worker is dropping and joining its threads; wait for FDs to close.
+                    entries = registry
+                        .changed
+                        .wait(entries)
+                        .map_err(|_| SqlError::closed())?;
+                } else {
+                    entries.remove(path);
+                }
+            }
+            None => {
+                entries.insert(path.to_owned(), Entry::Opening);
+                return Ok(None);
+            }
+        }
     }
-    open.retain(|_, lease| lease.strong_count() > 0);
-    let lease = Arc::new(());
-    open.insert(file.to_owned(), Arc::downgrade(&lease));
-    Ok(lease)
 }
 
 fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError> {
@@ -326,15 +444,29 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
         let writer = Connection::open_in_memory()?;
         configure(&writer, &options)?;
         return Ok(Database {
-            worker: Worker::new(writer, Vec::new(), None)?,
+            worker: Mutex::new(Some(Worker::new(writer, Vec::new(), None)?)),
             mode,
             runtime: ctx.runtime().clone(),
         });
     }
-    let path = canonical_destination(&path(ctx, &options.name, options.scope)?)?;
-    let lease = reserve_path(&path)?;
+    let path = canonicalize_target(&path(ctx, &options.name, options.scope)?)
+        .map_err(|_| SqlError::io())?;
+    let profile = OpenProfile::from_options(&options);
+    if let Some(shared) = acquire_open_slot(&path, &profile)? {
+        return Ok(Database {
+            worker: Mutex::new(Some(shared)),
+            mode,
+            runtime: ctx.runtime().clone(),
+        });
+    }
+    let registry = database_registry();
+    let mut guard = OpenGuard {
+        path: path.clone(),
+        registry,
+        active: true,
+    };
     sidecars(&path)?;
-    let writable = !options.read_only.unwrap_or(false);
+    let writable = !profile.read_only;
     if writable {
         std::fs::create_dir_all(path.parent().ok_or_else(SqlError::scope)?)
             .map_err(|_| SqlError::io())?;
@@ -346,7 +478,7 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
     };
     let writer = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     configure(&writer, &options)?;
-    let wal = if options.wal.unwrap_or(true) {
+    let wal = if profile.wal {
         if writable {
             writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?
         } else {
@@ -376,8 +508,27 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
     } else {
         Vec::new()
     };
+    let token = Arc::new(());
+    let lease_weak = Arc::downgrade(&token);
+    let lease = PathLease {
+        token: Some(token),
+        path: path.clone(),
+    };
+    let worker = Worker::new(writer, readers, Some(lease))?;
+    let mut entries = registry.entries.lock().map_err(|_| SqlError::closed())?;
+    entries.insert(
+        path,
+        Entry::Open {
+            worker: Arc::downgrade(&worker),
+            lease: lease_weak,
+            options: profile,
+        },
+    );
+    guard.active = false;
+    registry.changed.notify_all();
+    drop(entries);
     Ok(Database {
-        worker: Worker::new(writer, readers, Some(lease))?,
+        worker: Mutex::new(Some(worker)),
         mode,
         runtime: ctx.runtime().clone(),
     })
@@ -385,9 +536,19 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
 
 #[impasto::object]
 struct Database {
-    worker: Arc<Worker>,
+    worker: Mutex<Option<Arc<Worker>>>,
     mode: IntMode,
     runtime: impasto::Runtime,
+}
+
+impl Database {
+    fn active_worker(&self) -> Result<Arc<Worker>, SqlError> {
+        self.worker
+            .lock()
+            .map_err(|_| SqlError::closed())?
+            .clone()
+            .ok_or_else(SqlError::closed)
+    }
 }
 
 #[impasto::export]
@@ -395,22 +556,23 @@ impl Database {
     #[impasto::method(blocking)]
     pub fn execute(&self, sql: String, params: Option<Params>) -> Result<ExecuteResult, SqlError> {
         let mode = self.mode;
-        self.worker.write(None, move |conn| {
+        self.active_worker()?.write(None, move |conn| {
             execute(conn, SqlStatement { sql, params }, mode)
         })
     }
     #[impasto::method(blocking)]
     pub fn query(&self, sql: String, params: Option<Params>) -> Result<Rows, SqlError> {
         let mode = self.mode;
+        let worker = self.active_worker()?;
         let read_sql = sql.clone();
         let read_params = params.clone();
-        let result = self.worker.read(move |conn| {
+        let result = worker.read(move |conn| {
             query(conn, &read_sql, read_params.unwrap_or_default(), mode, true)
         })?;
         if let Some(result) = result {
             return Ok(result);
         }
-        self.worker.write(None, move |conn| {
+        worker.write(None, move |conn| {
             query(conn, &sql, params.unwrap_or_default(), mode, false)
                 .map(Option::unwrap_or_default)
         })
@@ -418,7 +580,7 @@ impl Database {
     #[impasto::method(blocking)]
     pub fn batch(&self, statements: Vec<SqlStatement>) -> Result<Vec<ExecuteResult>, SqlError> {
         let mode = self.mode;
-        self.worker.write(None, move |conn| {
+        self.active_worker()?.write(None, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let result = statements
                 .into_iter()
@@ -431,7 +593,7 @@ impl Database {
     #[impasto::method(resource)]
     pub async fn begin_transaction(&self) -> Result<SqlTransaction, SqlError> {
         // A lease waits on its own worker, independent of the JavaScript queue.
-        let worker = Arc::clone(&self.worker);
+        let worker = self.active_worker()?;
         let mode = self.mode;
         self.runtime
             .spawn_blocking_with_cancel(move |cancel| {
@@ -445,7 +607,7 @@ impl Database {
                 }
                 Ok(SqlTransaction {
                     lease,
-                    worker,
+                    worker: Mutex::new(Some(worker)),
                     mode,
                     sequence: AtomicU32::new(0),
                 })
@@ -455,7 +617,7 @@ impl Database {
     }
     #[impasto::method(blocking)]
     pub fn migrate(&self, migrations: Vec<Migration>) -> Result<MigrationReport, SqlError> {
-        self.worker
+        self.active_worker()?
             .write(None, move |conn| migrate(conn, migrations))
     }
     #[impasto::method(blocking)]
@@ -467,7 +629,7 @@ impl Database {
             "restart" => "PRAGMA wal_checkpoint(RESTART)",
             _ => return Err(SqlError::mismatch()),
         };
-        self.worker.write(None, move |conn| {
+        self.active_worker()?.write(None, move |conn| {
             let blocked = conn.query_row(mode, [], |row| row.get::<_, u32>(0))?;
             if blocked != 0 {
                 return Err(SqlError("busy", "Checkpoint could not finish"));
@@ -477,21 +639,40 @@ impl Database {
     }
     #[impasto::method(blocking)]
     pub fn dispose(&self) -> Result<(), SqlError> {
-        self.worker.close()
+        let worker = self.worker.lock().map_err(|_| SqlError::closed())?.take();
+        drop(worker);
+        Ok(())
     }
 }
 
 #[impasto::object]
 struct SqlTransaction {
-    worker: Arc<Worker>,
+    worker: Mutex<Option<Arc<Worker>>>,
     lease: u64,
     mode: IntMode,
     sequence: AtomicU32,
 }
 
+impl SqlTransaction {
+    fn active_worker(&self) -> Result<Arc<Worker>, SqlError> {
+        self.worker
+            .lock()
+            .map_err(|_| SqlError::closed())?
+            .clone()
+            .ok_or_else(SqlError::closed)
+    }
+}
+
 impl Drop for SqlTransaction {
     fn drop(&mut self) {
-        self.worker.drop_lease(self.lease);
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            worker.drop_lease(self.lease);
+        }
     }
 }
 
@@ -500,14 +681,14 @@ impl SqlTransaction {
     #[impasto::method(blocking)]
     pub fn execute(&self, sql: String, params: Option<Params>) -> Result<ExecuteResult, SqlError> {
         let mode = self.mode;
-        self.worker.write(Some(self.lease), move |conn| {
+        self.active_worker()?.write(Some(self.lease), move |conn| {
             execute(conn, SqlStatement { sql, params }, mode)
         })
     }
     #[impasto::method(blocking)]
     pub fn query(&self, sql: String, params: Option<Params>) -> Result<Rows, SqlError> {
         let mode = self.mode;
-        self.worker.write(Some(self.lease), move |conn| {
+        self.active_worker()?.write(Some(self.lease), move |conn| {
             query(conn, &sql, params.unwrap_or_default(), mode, false)
                 .map(Option::unwrap_or_default)
         })
@@ -515,14 +696,14 @@ impl SqlTransaction {
     #[impasto::method(blocking)]
     pub fn savepoint(&self) -> Result<u32, SqlError> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
-        self.worker.write(Some(self.lease), move |conn| {
+        self.active_worker()?.write(Some(self.lease), move |conn| {
             conn.execute_batch(&format!("SAVEPOINT impasto_{id}"))?;
             Ok(id)
         })
     }
     #[impasto::method(blocking)]
     pub fn release_savepoint(&self, id: u32, rollback: bool) -> Result<(), SqlError> {
-        self.worker.write(Some(self.lease), move |conn| {
+        self.active_worker()?.write(Some(self.lease), move |conn| {
             if rollback {
                 conn.execute_batch(&format!("ROLLBACK TO impasto_{id}"))?;
             }
@@ -531,7 +712,13 @@ impl SqlTransaction {
     }
     #[impasto::method(blocking)]
     pub fn finish(&self, commit: bool) -> Result<(), SqlError> {
-        self.worker.end(self.lease, commit)
+        let worker = self
+            .worker
+            .lock()
+            .map_err(|_| SqlError::closed())?
+            .take()
+            .ok_or_else(SqlError::closed)?;
+        worker.end(self.lease, commit)
     }
 }
 
@@ -637,23 +824,29 @@ impl Sqlite {
     }
     #[impasto::method(blocking)]
     pub fn delete_database(&self, name: String, scope: Option<Scope>) -> Result<(), SqlError> {
-        let file = canonical_destination(&path(&self.0, &name, scope)?)?;
-        let open = OPEN_DATABASES
-            .get_or_init(Mutex::default)
-            .lock()
-            .map_err(|_| SqlError::closed())?;
-        if open
-            .get(&file)
-            .is_some_and(|lease| lease.strong_count() > 0)
+        let file =
+            canonicalize_target(&path(&self.0, &name, scope)?).map_err(|_| SqlError::io())?;
+        let registry = database_registry();
         {
-            return Err(SqlError::busy());
+            let mut entries = registry.entries.lock().map_err(|_| SqlError::closed())?;
+            entries.retain(|_, entry| match entry {
+                Entry::Open { lease, .. } => lease.strong_count() > 0,
+                Entry::Opening | Entry::Deleting => true,
+            });
+            if entries.contains_key(&file) {
+                return Err(SqlError::busy());
+            }
+            entries.insert(file.clone(), Entry::Deleting);
         }
+        let _guard = DeleteGuard {
+            path: file.clone(),
+            registry,
+        };
         let sidecars = sidecars(&file)?;
         remove(&file)?;
         for sidecar in sidecars {
             remove(&sidecar)?;
         }
-        drop(open);
         Ok(())
     }
 }
@@ -789,6 +982,66 @@ mod tests {
         sqlite_b.delete_database("shared-window.sqlite".into(), None)?;
         let db_path = path(&ctx_b, "shared-window.sqlite", None)?;
         assert!(!db_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn two_opens_on_same_canonical_path_share_worker_and_check_options() -> Result<(), SqlError> {
+        let dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+        let ctx_a = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+        let ctx_b = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+        let opts = |read_only: bool| OpenOptions {
+            name: "shared-pool.sqlite".into(),
+            scope: None,
+            read_only: Some(read_only),
+            wal: Some(true),
+            foreign_keys: None,
+            busy_timeout_ms: None,
+            read_pool_size: Some(1),
+            int64_mode: None,
+            encryption_key: None,
+        };
+
+        let db_a = open(&ctx_a, opts(false))?;
+        let db_b = open(&ctx_b, opts(false))?;
+        assert!(Arc::ptr_eq(&db_a.active_worker()?, &db_b.active_worker()?));
+
+        let mismatch = open(&ctx_b, opts(true)).err().map(|error| error.code());
+        assert_eq!(mismatch, Some("mismatch"));
+
+        db_a.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)".into(), None)?;
+        db_a.dispose()?;
+        assert_eq!(
+            db_a.execute("SELECT 1".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("closed")
+        );
+        // Window B keeps working after Window A disposes its handle.
+        assert_eq!(
+            db_b.query("SELECT count(*) FROM items".into(), None)?.len(),
+            1
+        );
+
+        let sqlite_a = Sqlite::init(&ctx_a).map_err(|_| SqlError::io())?;
+        assert_eq!(
+            sqlite_a
+                .delete_database("shared-pool.sqlite".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("busy")
+        );
+
+        db_b.dispose()?;
+        sqlite_a.delete_database("shared-pool.sqlite".into(), None)?;
         Ok(())
     }
 }

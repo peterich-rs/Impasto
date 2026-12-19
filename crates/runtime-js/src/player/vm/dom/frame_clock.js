@@ -90,7 +90,7 @@
         return;
       }
       const rawDt = lastTickMs === null ? 0 : nowMs - lastTickMs;
-      lastTickMs = nowMs;
+      lastTickMs = lastTickMs === null ? nowMs : Math.max(lastTickMs, nowMs);
       dispatchTick(rawDt, nowMs);
     };
 
@@ -105,11 +105,19 @@
         const entry = { fn: callback };
         const wasEmpty = listeners.size === 0;
         listeners.add(entry);
-        if (wasEmpty && !paused) {
-          lastTickMs = performance.now();
-          schedule();
-        } else {
-          syncFrameRate();
+        try {
+          if (wasEmpty && !paused) {
+            lastTickMs = performance.now();
+            schedule();
+          } else {
+            syncFrameRate();
+          }
+        } catch (error) {
+          listeners.delete(entry);
+          if (listeners.size === 0) {
+            lastTickMs = null;
+          }
+          throw error;
         }
         let active = true;
         return () => {
@@ -131,13 +139,14 @@
       pause() {
         if (disposed || paused) return;
         paused = true;
+        lastTickMs = null;
         cancelScheduled();
       },
       resume() {
         if (disposed || !paused) return;
         paused = false;
         if (listeners.size > 0) {
-          lastTickMs = performance.now();
+          lastTickMs = null;
           schedule();
         }
       },

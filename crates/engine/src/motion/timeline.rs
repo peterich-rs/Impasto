@@ -209,6 +209,7 @@ enum ActiveNode {
         velocity: Option<f32>,
         threshold: RestThreshold,
         started: Option<(f64, Spring)>,
+        completed_end_ms: Option<f64>,
     },
     Decay {
         target: ValueId,
@@ -219,6 +220,7 @@ enum ActiveNode {
         bounce: bool,
         threshold: RestThreshold,
         started: Option<(f64, DecaySimulation)>,
+        completed_end_ms: Option<f64>,
     },
     Keyframes {
         target: ValueId,
@@ -290,6 +292,7 @@ impl ActiveNode {
                 velocity: *velocity,
                 threshold: *threshold,
                 started: None,
+                completed_end_ms: None,
             },
             TimelineSpec::Decay {
                 target,
@@ -308,6 +311,7 @@ impl ActiveNode {
                 bounce: *bounce,
                 threshold: *threshold,
                 started: None,
+                completed_end_ms: None,
             },
             TimelineSpec::Keyframes {
                 target,
@@ -361,14 +365,28 @@ impl ActiveNode {
                     *start += delta_ms;
                 }
             }
-            Self::Spring { started, .. } => {
+            Self::Spring {
+                started,
+                completed_end_ms,
+                ..
+            } => {
                 if let Some((start, _)) = started {
                     *start += delta_ms;
                 }
+                if let Some(end) = completed_end_ms {
+                    *end += delta_ms;
+                }
             }
-            Self::Decay { started, .. } => {
+            Self::Decay {
+                started,
+                completed_end_ms,
+                ..
+            } => {
                 if let Some((start, _)) = started {
                     *start += delta_ms;
+                }
+                if let Some(end) = completed_end_ms {
+                    *end += delta_ms;
                 }
             }
             Self::Keyframes { started_ms, .. } | Self::Delay { started_ms, .. } => {
@@ -466,7 +484,11 @@ impl ActiveNode {
                 velocity,
                 threshold,
                 started,
+                completed_end_ms,
             } => {
+                if let Some(end_ms) = *completed_end_ms {
+                    return StepOutcome::Completed { end_ms };
+                }
                 let (s_ms, spring) = *started.get_or_insert_with(|| {
                     let x0 = from.unwrap_or_else(|| graph.get(*target).unwrap_or(0.0));
                     let v0_per_sec = velocity.unwrap_or_else(|| graph.velocity(*target));
@@ -480,6 +502,7 @@ impl ActiveNode {
                 let elapsed = (now_ms - s_ms).max(0.0);
                 if spring.done(elapsed) {
                     graph.set_with_velocity(*target, spring.target, 0.0);
+                    *completed_end_ms = Some(now_ms);
                     StepOutcome::Completed { end_ms: now_ms }
                 } else {
                     let x = spring.x(elapsed);
@@ -497,7 +520,11 @@ impl ActiveNode {
                 bounce,
                 threshold,
                 started,
+                completed_end_ms,
             } => {
+                if let Some(end_ms) = *completed_end_ms {
+                    return StepOutcome::Completed { end_ms };
+                }
                 let (s_ms, decay) = *started.get_or_insert_with(|| {
                     let x0 = from.unwrap_or_else(|| graph.get(*target).unwrap_or(0.0));
                     let v0_per_sec = velocity.unwrap_or_else(|| graph.velocity(*target));
@@ -517,6 +544,7 @@ impl ActiveNode {
                 let (x, v_per_ms, done) = decay.sample_all(elapsed);
                 if done {
                     graph.set_with_velocity(*target, x, 0.0);
+                    *completed_end_ms = Some(now_ms);
                     StepOutcome::Completed { end_ms: now_ms }
                 } else {
                     graph.set_with_velocity(*target, x, v_per_ms * 1000.0);
@@ -712,6 +740,7 @@ impl ActiveNode {
                 bounce,
                 threshold,
                 started,
+                ..
             } => {
                 let terminal = if let Some((_, decay)) = started {
                     decay.terminal()
@@ -858,7 +887,15 @@ impl ActiveTimeline {
             }
         }
         match self.root.tick(self.started_ms, now_ms, graph) {
-            StepOutcome::Running => TimelineTick::Running,
+            StepOutcome::Running => {
+                // Prevent past-deadline busy-spinning on non-converging springs past 30s.
+                if let Some(end) = &mut self.expected_end_ms
+                    && *end <= now_ms
+                {
+                    *end = now_ms + 1_000.0;
+                }
+                TimelineTick::Running
+            }
             StepOutcome::Completed { .. } => TimelineTick::Completed,
         }
     }

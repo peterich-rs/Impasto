@@ -46,7 +46,7 @@ pub struct RenderSurface {
     pub(crate) pixels: PixelSize,
     device: u64,
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-    pub(crate) backend: SurfaceBackend,
+    pub(crate) backend: Option<SurfaceBackend>,
 }
 
 impl RenderSurface {
@@ -244,7 +244,7 @@ impl Rasterizer {
                 handle,
                 pixels,
                 device,
-                backend,
+                backend: Some(backend),
             })
         }
         #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
@@ -421,6 +421,8 @@ impl Rasterizer {
         surface: &mut RenderSurface,
         pixels: PixelSize,
     ) -> Result<(), Status> {
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        drop(surface.backend.take());
         self.discard_device();
         #[expect(
             unsafe_code,
@@ -446,7 +448,9 @@ impl Rasterizer {
         let Some(crate::GpuBackend::Metal(metal)) = gpu_ref.as_ref() else {
             return Err(Status::NotReady);
         };
-        let SurfaceBackend::Metal(metal_surface) = &mut surface.backend;
+        let Some(SurfaceBackend::Metal(metal_surface)) = &mut surface.backend else {
+            return Err(Status::SurfaceLost);
+        };
         metal_surface.configure(metal, pixels)?;
         surface.pixels = pixels;
         Ok(())
@@ -468,8 +472,9 @@ impl Rasterizer {
         #[cfg(target_os = "android")]
         {
             match surface.backend {
-                SurfaceBackend::Vulkan(_) => self.present_android_vulkan(surface, pixels),
-                SurfaceBackend::Gles(_) => self.present_android_egl(surface, pixels),
+                Some(SurfaceBackend::Vulkan(_)) => self.present_android_vulkan(surface, pixels),
+                Some(SurfaceBackend::Gles(_)) => self.present_android_egl(surface, pixels),
+                None => Err(Status::SurfaceLost),
             }
         }
         #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
@@ -570,12 +575,14 @@ impl Rasterizer {
                 DamageRect::Rect(_) => {
                     if let Some(sk_clip) = resolved_damage.to_physical_sk_rect() {
                         pic_cache.begin_frame();
-                        let canvas = target.surface.canvas();
-                        let saved = canvas.save();
-                        canvas.clip_rect(sk_clip, ClipOp::Intersect, false);
-                        canvas.clear(Color::TRANSPARENT);
+                        let saved = target.surface.canvas().save();
+                        target
+                            .surface
+                            .canvas()
+                            .clip_rect(sk_clip, ClipOp::Intersect, false);
+                        target.surface.canvas().clear(Color::TRANSPARENT);
                         let out = crate::playback::render_tree(
-                            canvas,
+                            &mut target.surface,
                             &frame.tree,
                             Some(&frame.picture_index),
                             &self.fonts,
@@ -593,7 +600,7 @@ impl Rasterizer {
                             pixels,
                             elapsed_secs,
                         );
-                        canvas.restore_to_count(saved);
+                        target.surface.canvas().restore_to_count(saved);
                         self.effect_failures = out.effect_failures;
                         let mut stats = out.stats;
                         stats.partial_redraw = true;
@@ -611,7 +618,7 @@ impl Rasterizer {
                         pic_cache.begin_frame();
                         target.surface.canvas().clear(Color::TRANSPARENT);
                         let out = crate::playback::render_tree(
-                            target.surface.canvas(),
+                            &mut target.surface,
                             &frame.tree,
                             Some(&frame.picture_index),
                             &self.fonts,
@@ -641,7 +648,7 @@ impl Rasterizer {
                     pic_cache.begin_frame();
                     target.surface.canvas().clear(Color::TRANSPARENT);
                     let out = crate::playback::render_tree(
-                        target.surface.canvas(),
+                        &mut target.surface,
                         &frame.tree,
                         Some(&frame.picture_index),
                         &self.fonts,

@@ -102,14 +102,39 @@ function equal(left, right, seen = new Map()) {
   if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
   if (Object.getPrototypeOf(left) !== Object.getPrototypeOf(right)) return false;
   if (seen.has(left)) return seen.get(left) === right;
-  seen.set(left, right);
-  if (left instanceof Map) return left.size === right.size && Array.from(left).every(
-    ([key, value]) => right.has(key) && equal(value, right.get(key), seen));
-  if (left instanceof Set) return left.size === right.size && Array.from(left).every(value => right.has(value));
   if (left instanceof Date) return Object.is(left.getTime(), right.getTime());
-  const keys = Object.keys(left);
-  return keys.length === Object.keys(right).length && keys.every(key =>
-    Object.hasOwn(right, key) && equal(left[key], right[key], seen));
+  if (left instanceof RegExp) return left.source === right.source && left.flags === right.flags;
+  if (left instanceof ArrayBuffer) {
+    if (left.byteLength !== right.byteLength) return false;
+    const a = new Uint8Array(left);
+    const b = new Uint8Array(right);
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  if (ArrayBuffer.isView(left)) {
+    if (left.byteLength !== right.byteLength) return false;
+    const a = new Uint8Array(left.buffer, left.byteOffset, left.byteLength);
+    const b = new Uint8Array(right.buffer, right.byteOffset, right.byteLength);
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  seen.set(left, right);
+  try {
+    if (left instanceof Error) {
+      return left.name === right.name &&
+        left.message === right.message &&
+        equal(left.cause, right.cause, seen);
+    }
+    if (left instanceof Map) return left.size === right.size && Array.from(left).every(
+      ([key, value]) => right.has(key) && equal(value, right.get(key), seen));
+    if (left instanceof Set) return left.size === right.size && Array.from(left).every(value => right.has(value));
+    if (Array.isArray(left) && left.length !== right.length) return false;
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length && keys.every(key =>
+      Object.hasOwn(right, key) && equal(left[key], right[key], seen));
+  } finally {
+    seen.delete(left);
+  }
 }
 
 export function advanceFrames(count = 1, step = 16) {

@@ -15,6 +15,8 @@ import android.util.Log
 import android.view.Surface
 import java.io.IOException
 import java.time.Duration
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** One bounded producer surface for a scene image named external:<name>. */
 class ExternalTexture internal constructor(
@@ -51,6 +53,7 @@ class ExternalTexture internal constructor(
     private var reported = false
     private var hardwareFrames = 0
     private var readerClosed = false
+    private val retiredFrames = ConcurrentLinkedQueue<AutoCloseable>()
     private val reader = if (hardware && Build.VERSION.SDK_INT >= 33) {
         runCatching { hardwareReader(width, height, format) }.getOrElse { error ->
             Log.d("Impasto", "HardwareBuffer ImageReader unavailable", error)
@@ -65,18 +68,36 @@ class ExternalTexture internal constructor(
         reader.setOnImageAvailableListener(::frameAvailable, frames)
     }
 
+    private fun drainRetiredFrames() {
+        while (true) {
+            val frame = retiredFrames.poll() ?: break
+            frame.close()
+        }
+    }
+
+    private enum class HardwareResult { LEASED, FENCE_TIMEOUT, FALLBACK_CPU }
+
     private fun frameAvailable(reader: ImageReader) {
         try {
+            drainRetiredFrames()
             val image = reader.acquireLatestImage() ?: return
             var leased = false
             try {
                 if (Build.VERSION.SDK_INT >= 33 && reader.maxImages > 2) {
-                    leased = postHardwareFrame(image)
-                    if (leased) return
+                    when (postHardwareFrame(image)) {
+                        HardwareResult.LEASED -> {
+                            leased = true
+                            return
+                        }
+                        HardwareResult.FENCE_TIMEOUT -> return
+                        HardwareResult.FALLBACK_CPU -> {}
+                    }
                 }
                 val area = image.cropRect
                 if (area.width().toLong() * area.height() > 2_073_600L) {
-                    NativeBridge.nativeTextureRejected(owner)
+                    synchronized(lock) {
+                        if (!closed) NativeBridge.nativeTextureRejected(owner)
+                    }
                     if (!reported) {
                         reported = true
                         Log.w("Impasto", "External texture exceeds CPU readback budget")
@@ -113,6 +134,7 @@ class ExternalTexture internal constructor(
     }
 
     private fun closeReaderIfIdle() {
+        drainRetiredFrames()
         synchronized(lock) {
             if (closed && !readerClosed && hardwareFrames == 0) {
                 readerClosed = true
@@ -127,42 +149,52 @@ class ExternalTexture internal constructor(
             HardwareBuffer.USAGE_CPU_READ_OFTEN or HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
 
     @RequiresApi(33)
-    private fun postHardwareFrame(image: Image): Boolean {
+    private fun postHardwareFrame(image: Image): HardwareResult {
         val crop = image.cropRect
         if (crop.left != 0 || crop.top != 0 || crop.width() != image.width || crop.height() != image.height) {
-            return false
+            return HardwareResult.FALLBACK_CPU
         }
         val ready = try {
             image.fence.use { !it.isValid || it.await(Duration.ofMillis(8)) }
         } catch (error: IOException) {
             Log.d("Impasto", "HardwareBuffer fence unavailable", error)
-            false
+            return HardwareResult.FENCE_TIMEOUT
         }
-        if (!ready) return false
+        if (!ready) return HardwareResult.FENCE_TIMEOUT
         synchronized(lock) {
-            if (closed) return false
-            val buffer = image.hardwareBuffer ?: return false
+            if (closed) return HardwareResult.FENCE_TIMEOUT
+            val buffer = image.hardwareBuffer ?: return HardwareResult.FALLBACK_CPU
             val lease = HardwareFrame(image, buffer)
             if (NativeBridge.nativeHardwareTexture(owner, name, image.width, image.height, lease, transformBits, aspect)) {
                 hardwareFrames++
-                return true
+                return HardwareResult.LEASED
             }
             buffer.close()
-            return false
+            return HardwareResult.FALLBACK_CPU
         }
     }
 
     @RequiresApi(33)
-    private inner class HardwareFrame(private val image: Image, private val buffer: HardwareBuffer) {
+    private inner class HardwareFrame(
+        private val image: Image,
+        private val buffer: HardwareBuffer,
+    ) : AutoCloseable {
+        private val released = AtomicBoolean(false)
         fun buffer(): HardwareBuffer = buffer
         fun rgba(): ByteArray = readPixels(image)
         fun release() {
+            retiredFrames.add(this)
             frames.post {
-                buffer.close()
-                image.close()
-                synchronized(lock) { hardwareFrames-- }
+                drainRetiredFrames()
                 closeReaderIfIdle()
             }
+        }
+
+        override fun close() {
+            if (!released.compareAndSet(false, true)) return
+            buffer.close()
+            image.close()
+            synchronized(lock) { hardwareFrames-- }
         }
     }
 
