@@ -12,11 +12,14 @@ use crate::{project::app::App, project::toolchain};
 
 mod cargo;
 pub(crate) mod dependencies;
+pub(crate) mod descriptors;
 mod generated;
+pub(crate) mod graph;
 pub(crate) mod local_registry;
 pub(crate) mod packages;
 mod platform;
 mod resolution;
+pub(crate) mod select;
 
 pub use generated::prepare;
 use generated::{write_runtime_exports, write_runtime_registry};
@@ -121,14 +124,14 @@ struct AndroidPermissionRule {
     uses_permission_flags: BTreeSet<String>,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AndroidPermissionAttributes {
     pub max_sdk: Option<u32>,
     pub uses_permission_flags: BTreeSet<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SwiftFeature {
     pub product: String,
     pub module: String,
@@ -164,12 +167,12 @@ pub struct Platform {
     pub android_permission_attributes: BTreeMap<String, AndroidPermissionAttributes>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-struct PermissionMethod {
-    specifier: String,
-    export: String,
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct PermissionMethod {
+    pub specifier: String,
+    pub export: String,
     #[serde(default)]
-    object_export: Option<String>,
+    pub object_export: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
