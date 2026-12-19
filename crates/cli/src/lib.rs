@@ -10,7 +10,7 @@ mod workflow;
 use diagnostics::{devtools, symbols};
 use platforms::devices;
 use plugins::packages;
-use project::{app, clean, create, sdk, sync};
+use project::{app, clean, create, migrate, sdk, sync};
 use quality::{analyze, doctor, size, test};
 use workflow::{assemble, build, distribute, ide_protocol, plan, request, run};
 
@@ -161,6 +161,18 @@ enum Command {
         /// Disallow network access during dependency resolution.
         #[arg(long)]
         offline: bool,
+    },
+    /// Migrate native platform projects to the current template version.
+    Migrate {
+        /// Restrict migration to one platform (`android`, `ios`, or `macos`).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Preview unified diffs and conflicts without modifying files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Exit non-zero if any migration is pending.
+        #[arg(long)]
+        check: bool,
     },
     /// Internal command executed by Gradle and Xcode builds to assemble script, assets, and native outputs.
     #[command(hide = true)]
@@ -469,6 +481,11 @@ pub fn main_entry() -> ExitCode {
                 policy,
             ))
         }
+        Command::Migrate {
+            platform,
+            dry_run,
+            check,
+        } => finish(migrate::run(platform.as_deref(), dry_run, check)),
         Command::Assemble(args) => finish(assemble::run_cli(*args).map(|_| ())),
         Command::XcodeBackend { action, platform } => {
             finish(platforms::darwin::backend::run(&action, &platform))
@@ -749,6 +766,17 @@ mod cli_args_tests {
                     offline: true
                 }
             }
+        ));
+
+        let mig = parse(&["impasto", "migrate", "--platform", "android", "--dry-run"])
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            mig.command,
+            Command::Migrate {
+                platform: Some(ref p),
+                dry_run: true,
+                check: false,
+            } if p == "android"
         ));
     }
 }
