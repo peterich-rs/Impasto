@@ -1,8 +1,15 @@
 pub(crate) mod app;
 pub(crate) mod branding;
 pub(crate) mod clean;
+pub(crate) mod compat;
 pub(crate) mod create;
+pub(crate) mod file_lock;
+pub(crate) mod host_tools;
 pub(crate) mod ios_config;
+pub(crate) mod locks;
+pub(crate) mod migrate;
 pub(crate) mod sdk;
 pub(crate) mod sync;
 pub(crate) mod toolchain;
+pub(crate) mod transaction;
+pub(crate) mod version;

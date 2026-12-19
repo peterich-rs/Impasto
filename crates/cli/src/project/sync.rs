@@ -17,6 +17,14 @@ use crate::{
 
 pub(crate) const ANDROID_PERMISSIONS_MODULE: &str = "impasto-generated-permissions";
 
+pub(crate) fn android_permissions_module_name(digest_prefix: &str) -> String {
+    format!("{ANDROID_PERMISSIONS_MODULE}-{digest_prefix}")
+}
+
+pub(crate) fn android_permissions_namespace(digest_prefix: &str) -> String {
+    format!("dev.impasto.generated.permissions.p{digest_prefix}")
+}
+
 pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bool {
     !inputs.android_permissions.is_empty()
         || !app.android.permissions.is_empty()
@@ -25,24 +33,144 @@ pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bo
         || crate::project::branding::android_theme(app).starts_with("@style/")
 }
 
-pub fn run(platform: Option<&str>, flavor: Option<&str>) -> Result<()> {
+pub fn run_with_policy(
+    platform: Option<&str>,
+    flavor: Option<&str>,
+    mode: crate::workflow::plan::BuildMode,
+    policy: crate::workflow::request::ResolutionPolicy,
+) -> Result<()> {
+    crate::workflow::assemble::ensure_not_in_assemble("sync")?;
     let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
         anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
-        return sync(&App::for_plugin(root)?, platform);
+        return sync_with_options(
+            &App::for_plugin_with_policy(root, policy)?,
+            platform,
+            mode,
+            policy,
+        );
     }
-    let app = App::current_flavor(flavor)?;
+    let app = App::current_flavor_with_policy(flavor, policy)?;
     crate::project::create::scaffold(&app)?;
-    sync(&app, platform)
+    sync_with_options(&app, platform, mode, policy)
 }
 
 pub(crate) fn sync(app: &App, target: Option<&str>) -> Result<()> {
-    if let Some(target) = target {
+    sync_with_options(
+        app,
+        target,
+        crate::workflow::plan::BuildMode::Debug,
+        crate::workflow::request::ResolutionPolicy {
+            lockfile: crate::workflow::request::LockfilePolicy::Update,
+            network: crate::workflow::request::NetworkPolicy::Online,
+        },
+    )
+}
+
+pub(crate) fn sync_with_options(
+    app: &App,
+    target: Option<&str>,
+    mode: crate::workflow::plan::BuildMode,
+    policy: crate::workflow::request::ResolutionPolicy,
+) -> Result<()> {
+    crate::project::toolchain::with_network_policy(policy.network, || {
+        sync_with_options_inner(app, target, mode, policy)
+    })
+}
+
+fn sync_with_options_inner(
+    app: &App,
+    target: Option<&str>,
+    mode: crate::workflow::plan::BuildMode,
+    policy: crate::workflow::request::ResolutionPolicy,
+) -> Result<()> {
+    let targets: Vec<String> = if let Some(target) = target {
         app.require(target)?;
-        plugins::prepare(app, target, false)?;
+        vec![target.to_owned()]
     } else {
-        for target in &app.targets {
-            plugins::prepare(app, target, false)?;
+        app.targets.clone()
+    };
+    let active_target = target
+        .or_else(|| app.targets.first().map(String::as_str))
+        .context("Project declares no targets")?;
+    let sdk = crate::project::sdk::resolve_with_policy(policy.network)?;
+    let fingerprint = crate::workflow::plan::sdk_fingerprint(&sdk);
+    let is_app = app.root.join("app.toml").is_file();
+
+    for target in &targets {
+        let native = plugins::prepare_with_active_target(app, target, active_target, false)?;
+        if !is_app {
+            continue;
+        }
+        let target_platform = plugins::graph::TargetPlatform::parse(target)?;
+        let graph = plugins::graph::resolve_graph(app, &fingerprint, target_platform)?;
+        let descriptors = native.descriptor_snapshot(&graph, graph.graph_digest.clone())?;
+        let selection = match mode {
+            crate::workflow::plan::BuildMode::Debug => plugins::select::select(
+                &graph,
+                &descriptors,
+                &app.android.permissions,
+                plugins::select::SelectionInput::Debug,
+            )?,
+            crate::workflow::plan::BuildMode::Release => {
+                let entry = app.entry_for(Some(target));
+                let bundle_options = bundler::BundleOptions {
+                    root: app.root.clone(),
+                    assets_dir: Some(app.assets().to_path_buf()),
+                    entry,
+                    framework: sdk.framework.clone(),
+                    release: true,
+                    split: true,
+                    hot: false,
+                    plugins: Some(native.linker_manifest()),
+                    defines: app.defines(&BTreeMap::new()),
+                    declared_packages: app.enforce_dependencies.then(|| app.dependencies.clone()),
+                    ..Default::default()
+                };
+                let linked = bundler::bundle(bundle_options)?;
+                let usage = plugins::select::NativeUsage::from_bundle(&linked);
+                plugins::select::select(
+                    &graph,
+                    &descriptors,
+                    &app.android.permissions,
+                    plugins::select::SelectionInput::Release(&usage),
+                )?
+            }
+        };
+        let plan = crate::workflow::plan::build_configuration_plan(
+            app,
+            &sdk,
+            &graph,
+            &descriptors,
+            selection,
+            app.flavor.as_deref(),
+            mode,
+            &BTreeMap::new(),
+        )?;
+        let plan_ref = crate::workflow::plan::publish_plan(app, &sdk, &graph, &descriptors, &plan)?;
+        if matches!(
+            target_platform,
+            plugins::graph::TargetPlatform::Ios | plugins::graph::TargetPlatform::Macos
+        ) {
+            let darwin_platform = crate::platforms::darwin::DarwinPlatform::parse(target)?;
+            let dir = app.generated_dir().join("darwin").join(target);
+            let entitlements = if darwin_platform == crate::platforms::darwin::DarwinPlatform::Ios {
+                crate::platforms::darwin::info_plist::write_ios_entitlements(&dir, &app.ios)?
+            } else {
+                None
+            };
+            let toolchain = crate::platforms::darwin::xcconfig::ToolchainPaths::detect()?;
+            crate::platforms::darwin::xcconfig::write_sync_xcconfigs(
+                &crate::platforms::darwin::xcconfig::SyncXcconfigOptions {
+                    app,
+                    platform: darwin_platform,
+                    sdk_root: &sdk.framework,
+                    plan_view_path: &plan_ref.view_path,
+                    toolchain: &toolchain,
+                    entitlements_path: entitlements.as_deref(),
+                },
+                &dir,
+            )?;
         }
     }
     Ok(())
@@ -51,6 +179,8 @@ pub(crate) fn sync(app: &App, target: Option<&str>) -> Result<()> {
 pub(crate) fn typescript(
     app: &App,
     framework: &Path,
+    target: &str,
+    active_target: &str,
     entries: &BTreeMap<String, PathBuf>,
     types: &[PathBuf],
 ) -> Result<()> {
@@ -133,7 +263,9 @@ pub(crate) fn typescript(
             write_defines_dts(app, &type_root)?,
         ])
         .collect::<Vec<_>>();
-    let config = json!({
+    let target_dir = type_root.join(target);
+    fs::create_dir_all(&target_dir)?;
+    let target_config = json!({
         "compilerOptions": {
             "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
             "jsx": "preserve", "noEmit": true,
@@ -144,14 +276,21 @@ pub(crate) fn typescript(
         "files": files,
         "include": [app.root.join("src/**/*"), app.root.join("tests/**/*")],
     });
+    write(
+        &target_dir.join("tsconfig.target.json"),
+        &serde_json::to_string_pretty(&target_config)?,
+    )?;
     let file = if app.root.join("plugin.toml").is_file() && !app.root.join("app.toml").is_file() {
         "tsconfig.plugin.json"
     } else {
         "tsconfig.generated.json"
     };
+    let generated_config = json!({
+        "extends": format!("./types/{active_target}/tsconfig.target.json"),
+    });
     write(
         &generated.join(file),
-        &serde_json::to_string_pretty(&config)?,
+        &serde_json::to_string_pretty(&generated_config)?,
     )
 }
 
@@ -269,17 +408,50 @@ pub(crate) fn platform(app: &App, target: &str, framework: &Path, inputs: &Platf
 
 fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
     let directory = app.generated_dir().join("android");
+    write_android_into(app, framework, inputs, &directory, true)
+}
+
+pub(crate) fn write_android_into(
+    app: &App,
+    framework: &Path,
+    inputs: &Platform,
+    directory: &Path,
+    update_local_properties: bool,
+) -> Result<()> {
+    write_android_into_with_permissions(
+        app,
+        framework,
+        inputs,
+        directory,
+        ANDROID_PERMISSIONS_MODULE,
+        "dev.impasto.generated.permissions",
+        update_local_properties,
+    )
+}
+
+pub(crate) fn write_android_into_with_permissions(
+    app: &App,
+    framework: &Path,
+    inputs: &Platform,
+    directory: &Path,
+    permissions_module_name: &str,
+    permissions_namespace: &str,
+    update_local_properties: bool,
+) -> Result<()> {
     fs::create_dir_all(directory.join("kotlin"))?;
-    crate::project::branding::android(app, &directory)?;
+    crate::project::branding::android(app, directory)?;
     let theme = crate::project::branding::android_theme(app);
     if theme.starts_with("@style/") {
         let gradle = app.root.join("android/app/build.gradle.kts");
         let manifest = app.root.join("android/app/src/main/AndroidManifest.xml");
         if gradle.is_file() && manifest.is_file() {
+            let gradle_text = fs::read_to_string(&gradle)?;
+            let provides_placeholder = gradle_text.contains("impastoLaunchTheme")
+                || gradle_text.contains("id(\"dev.impasto.android\")");
             anyhow::ensure!(
-                fs::read_to_string(&gradle)?.contains("impastoLaunchTheme")
+                provides_placeholder
                     && fs::read_to_string(&manifest)?.contains("${impastoLaunchTheme}"),
-                "Declare the impastoLaunchTheme placeholder in app/build.gradle.kts and reference it in the main activity's android:theme"
+                "Declare the impastoLaunchTheme placeholder in app/build.gradle.kts (or apply id(\"dev.impasto.android\")) and reference it in the main activity's android:theme"
             );
         }
     }
@@ -313,20 +485,22 @@ fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
         modules.push(name);
     }
     if android_has_generated_manifest(app, inputs) {
-        let name = format!(":{ANDROID_PERMISSIONS_MODULE}");
+        let name = format!(":{permissions_module_name}");
         let project = directory.join("permissions");
         let manifest = project.join("src/main");
         fs::create_dir_all(&manifest)?;
         write(
             &project.join("build.gradle.kts"),
-            r#"plugins { id("com.android.library") }
-android {
-    namespace = "dev.impasto.generated.permissions"
+            &format!(
+                r#"plugins {{ id("com.android.library") }}
+android {{
+    namespace = "{permissions_namespace}"
     compileSdk = 35
-    defaultConfig { minSdk = 26 }
+    defaultConfig {{ minSdk = 26 }}
     sourceSets.getByName("main").res.srcDir("../branding")
-}
-"#,
+}}
+"#
+            ),
         )?;
         let xml = android_app_manifest(app, inputs)?;
         write(&manifest.join("AndroidManifest.xml"), &xml)?;
@@ -384,33 +558,53 @@ android {
         source
     });
     write(&directory.join("plugins.properties"), &props)?;
-    let local = app.root.join("android/local.properties");
-    if local.parent().is_some_and(Path::is_dir) {
-        let mut lines = match fs::read_to_string(&local) {
-            Ok(text) => text
-                .lines()
-                .filter(|line| !line.starts_with("impasto.sdk="))
-                .map(str::to_owned)
-                .collect::<Vec<_>>(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
-        if !lines.iter().any(|line| line.starts_with("sdk.dir="))
-            && let Some(sdk) =
-                std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
-        {
-            lines.push(format!(
-                "sdk.dir={}",
-                sdk.to_string_lossy().replace('\\', "\\\\")
-            ));
-        }
-        lines.push(format!(
-            "impasto.sdk={}",
-            framework.display().to_string().replace('\\', "\\\\")
-        ));
-        write(&local, &(lines.join("\n") + "\n"))?;
+    if update_local_properties {
+        write_android_local_properties(app, framework)?;
     }
     Ok(())
+}
+
+pub(crate) fn write_android_local_properties(app: &App, framework: &Path) -> Result<()> {
+    let local = app.root.join("android/local.properties");
+    if !local.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    let mut lines = match fs::read_to_string(&local) {
+        Ok(text) => text
+            .lines()
+            .filter(|line| !line.starts_with("impasto.sdk=") && !line.starts_with("impasto.cli="))
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if !lines.iter().any(|line| line.starts_with("sdk.dir="))
+        && let Some(sdk) =
+            std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
+    {
+        lines.push(format!(
+            "sdk.dir={}",
+            escape_properties_value(&sdk.to_string_lossy())
+        ));
+    }
+    lines.push(format!(
+        "impasto.sdk={}",
+        escape_properties_value(&framework.display().to_string())
+    ));
+    if let Ok(cli_exe) = std::env::current_exe() {
+        lines.push(format!(
+            "impasto.cli={}",
+            escape_properties_value(&cli_exe.display().to_string())
+        ));
+    }
+    write(&local, &(lines.join("\n") + "\n"))
+}
+
+fn escape_properties_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn android_permission_manifest(inputs: &Platform) -> Result<String> {
@@ -504,246 +698,160 @@ fn android_app_manifest(app: &App, inputs: &Platform) -> Result<String> {
 
 fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Result<()> {
     let dir = app.generated_dir().join("darwin").join(target);
-    let package = dir.join("ImpastoGeneratedPlugins");
-    let sources = package.join("Sources/ImpastoGeneratedPlugins");
-    fs::create_dir_all(&sources)?;
-    let aliases = dir.join("packages");
-    fs::create_dir_all(&aliases)?;
-    let host = framework
-        .join("crates/embedder")
-        .join(target)
-        .join("ImpastoHost");
-    let host_path = swift_string(host.to_str().context("SwiftPM host paths must be UTF-8")?);
-    let mut packages = format!("        .package(path: {host_path}),\n");
-    let mut products = String::from(
-        "                .product(name: \"ImpastoHost\", package: \"ImpastoHost\"),\n",
-    );
-    let mut imports = String::from("@_exported import ImpastoHost\n");
-    let mut calls = String::new();
-    let mut startup = String::new();
-    for plugin in &inputs.projects {
-        let alias = aliases.join(&plugin.package);
-        symlink(&plugin.path, &alias)?;
-        let path = swift_string(
-            alias
-                .to_str()
-                .context("SwiftPM plugin paths must be UTF-8")?,
-        );
-        let identity = swift_string(&plugin.package);
-        let product = swift_string(&plugin.package);
-        writeln!(packages, "        .package(path: {path}),")?;
-        writeln!(
-            products,
-            "                .product(name: {product}, package: {identity}),"
-        )?;
-        writeln!(imports, "import {}", plugin.module)?;
-        let class = plugin
-            .plugin_class
-            .as_deref()
-            .context("Missing Swift plugin registrar class")?;
-        if let Some(prepare) = &plugin.prepare {
-            writeln!(startup, "        {}.{class}.{prepare}()", plugin.module)?;
-        }
-        if let Some(features) = &plugin.features {
-            let mut feature_products = BTreeSet::new();
-            let mut feature_modules = BTreeSet::new();
-            let mut registrars = Vec::new();
-            for feature in &plugin.swift_features {
-                if feature_products.insert(&feature.product) {
-                    let product = swift_string(&feature.product);
-                    writeln!(
-                        products,
-                        "                .product(name: {product}, package: {identity}),"
-                    )?;
-                }
-                if feature_modules.insert(&feature.module) {
-                    writeln!(imports, "import {}", feature.module)?;
-                }
-                registrars.push(format!("{}.{}.self", feature.module, feature.registrar));
-            }
-            let names = features
-                .iter()
-                .map(|name| swift_string(name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let registrars = registrars.join(", ");
-            writeln!(
-                calls,
-                "        {}.{class}.register(with: host, enabled: [{names}], registrars: [{registrars}])",
-                plugin.module
-            )?;
-        } else {
-            writeln!(
-                calls,
-                "        {}.{class}.register(with: host)",
-                plugin.module
-            )?;
-        }
-    }
-    for entry in fs::read_dir(&aliases)? {
-        let entry = entry?;
-        if entry.file_type()?.is_symlink()
-            && !inputs
-                .projects
-                .iter()
-                .any(|plugin| entry.file_name() == plugin.package.as_str())
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    let platform = if target == "ios" {
-        ".iOS(.v15)"
-    } else {
-        ".macOS(.v13)"
-    };
-    write(
-        &package.join("Package.swift"),
-        &format!(
-            r#"// swift-tools-version: 5.9
-import PackageDescription
+    write_darwin_into(app, target, framework, inputs, &dir)
+}
 
-let package = Package(
-    name: "ImpastoGeneratedPlugins",
-    platforms: [{platform}],
-    products: [.library(name: "ImpastoGeneratedPlugins", targets: ["ImpastoGeneratedPlugins"])],
-    dependencies: [
-{packages}    ],
-    targets: [
-        .target(
-            name: "ImpastoGeneratedPlugins",
-            dependencies: [
-{products}            ]
-        ),
-    ]
-)
-"#
-        ),
+pub(crate) fn write_darwin_into(
+    app: &App,
+    target: &str,
+    framework: &Path,
+    inputs: &Platform,
+    dir: &Path,
+) -> Result<()> {
+    let platform = crate::platforms::darwin::DarwinPlatform::parse(target)?;
+    let sdk_host_dir = framework.join("crates/embedder").join(target);
+    crate::platforms::darwin::swiftpm::generate_plugins_package(
+        platform,
+        &inputs.projects,
+        dir,
+        &crate::platforms::darwin::swiftpm::PluginsPackageOptions {
+            host_mode: crate::platforms::darwin::swiftpm::SwiftHostMode::SourceMirror {
+                sdk_host_dir,
+            },
+            linker_flags: Vec::new(),
+            copy_plugin_sources: false,
+            package_at_root: false,
+            framework_root: Some(framework.to_path_buf()),
+        },
     )?;
-    let install = if target == "ios" {
-        "\n@_silgen_name(\"impasto_install_app_plugins\")\nprivate func installRustPlugins() -> Bool\n"
+    let entitlements = if platform == crate::platforms::darwin::DarwinPlatform::Ios {
+        crate::platforms::darwin::info_plist::write_ios_entitlements(dir, &app.ios)?
     } else {
-        ""
+        None
     };
-    let prepare = if target == "ios" {
-        format!(
-            "    public static func prepare() -> Bool {{\n{startup}        return installRustPlugins()\n    }}\n\n"
-        )
-    } else {
-        String::new()
-    };
-    write(
-        &sources.join("GeneratedPluginRegistrant.swift"),
-        &format!(
-            "{imports}{install}\n@MainActor\npublic enum GeneratedPluginRegistrant {{\n{prepare}    public static func register(with host: ImpastoHost) {{\n{calls}    }}\n}}\n"
-        ),
-    )?;
-    let (bundle_id, build_number, signing) = if target == "ios" {
-        (
-            crate::platforms::ios::bundle_id(app),
-            app.ios.build_number.unwrap_or(1),
-            "",
-        )
-    } else {
-        (app.macos_id(), 1, "CODE_SIGN_IDENTITY = -\n")
-    };
-    write(
-        &dir.join("Generated.xcconfig"),
-        &format!(
-            "PRODUCT_BUNDLE_IDENTIFIER = {bundle_id}\nMARKETING_VERSION = {}\nCURRENT_PROJECT_VERSION = {build_number}\n{signing}",
-            app.version,
-        ),
+    let toolchain = crate::platforms::darwin::xcconfig::ToolchainPaths::detect()?;
+    let plan_view_path = crate::workflow::plan::view_pointer_path(
+        &app.shared_generated_dir(),
+        platform.target_platform(),
+        app.flavor.as_deref(),
+        crate::workflow::plan::BuildMode::Debug,
+    );
+    crate::platforms::darwin::xcconfig::write_sync_xcconfigs(
+        &crate::platforms::darwin::xcconfig::SyncXcconfigOptions {
+            app,
+            platform,
+            sdk_root: framework,
+            plan_view_path: &plan_view_path,
+            toolchain: &toolchain,
+            entitlements_path: entitlements.as_deref(),
+        },
+        dir,
     )
 }
 
-/// Mirror the editable shell for a flavored build so Xcode can resolve its
-/// local Swift package and configs without changing the checked-in project.
-pub(crate) fn darwin_build_project(app: &App, platform: &str, build: &Path) -> Result<PathBuf> {
-    let original = app.root.join(platform);
-    if app.flavor.is_none() {
-        return Ok(original);
-    }
-    let shell = build.join("shell");
-    fs::create_dir_all(&shell)?;
-    let glue = app.generated_dir().join("darwin").join(platform);
-    let relative_to_root: PathBuf = shell
-        .strip_prefix(&app.root)?
-        .components()
-        .map(|_| "..")
-        .collect();
-    let source_package = format!("../.impasto/darwin/{platform}/ImpastoGeneratedPlugins");
-    let package = relative_to_root
-        .join(glue.strip_prefix(&app.root)?)
-        .join("ImpastoGeneratedPlugins");
-    let package = serde_json::to_string(&package)?;
-    for entry in fs::read_dir(&original)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == "Runner.xcodeproj" {
-            let project = shell.join(&name);
-            crate::workflow::build::copy_tree(&entry.path(), &project, &["xcuserdata"])?;
-            let file = project.join("project.pbxproj");
-            let text = fs::read_to_string(&file)?
-                .replace(&format!("\"{source_package}\""), &package)
-                .replace(&source_package, &package);
-            write(&file, &text)?;
-        } else if name == "Config" {
-            let configs = shell.join(&name);
-            crate::workflow::build::copy_tree(&entry.path(), &configs, &[])?;
-            for entry in fs::read_dir(configs)? {
-                let path = entry?.path();
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == "xcconfig")
-                {
-                    let text = fs::read_to_string(&path)?.replace(
-                        &format!("../../.impasto/darwin/{platform}/"),
-                        &format!("{}/", glue.display()),
-                    );
-                    write(&path, &text)?;
-                }
-            }
-        } else if !shell.join(&name).exists() {
-            symlink(&entry.path(), &shell.join(&name))?;
-        }
-    }
-    Ok(shell)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn swift_string(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    format!("\"{escaped}\"")
-}
+    #[test]
+    fn typescript_isolates_per_target_configs_and_preserves_active_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("app");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/main.tsx"), "")?;
+        fs::write(
+            root.join("app.toml"),
+            r#"
+name = "ts-views"
+version = "0.1.0"
+targets = ["ios", "android"]
+"#,
+        )?;
+        let app = App::load(&root)?;
+        let framework = crate::project::toolchain::framework()?;
 
-#[cfg(unix)]
-fn symlink(source: &Path, alias: &Path) -> Result<()> {
-    if fs::read_link(alias)
-        .as_deref()
-        .is_ok_and(|current| current == source)
-    {
-        return Ok(());
-    }
-    if fs::symlink_metadata(alias).is_ok() {
-        fs::remove_file(alias)?;
-    }
-    std::os::unix::fs::symlink(source, alias)?;
-    Ok(())
-}
+        let ios_dts = app.generated_dir().join("types/ios/module-0.d.ts");
+        let android_dts = app.generated_dir().join("types/android/module-0.d.ts");
+        fs::create_dir_all(ios_dts.parent().context("ios parent")?)?;
+        fs::create_dir_all(android_dts.parent().context("android parent")?)?;
+        fs::write(&ios_dts, "declare module '@test/ios' {}\n")?;
+        fs::write(&android_dts, "declare module '@test/android' {}\n")?;
 
-#[cfg(windows)]
-fn symlink(source: &Path, alias: &Path) -> Result<()> {
-    if fs::read_link(alias)
-        .as_deref()
-        .is_ok_and(|current| current == source)
-    {
-        return Ok(());
+        let ios_entries = BTreeMap::from([("@test/ios".to_owned(), ios_dts.clone())]);
+        let android_entries = BTreeMap::from([("@test/android".to_owned(), android_dts.clone())]);
+
+        // Syncing all platforms in order: active_target stays app.targets[0] ("ios").
+        typescript(
+            &app,
+            &framework,
+            "ios",
+            "ios",
+            &ios_entries,
+            std::slice::from_ref(&ios_dts),
+        )?;
+        typescript(
+            &app,
+            &framework,
+            "android",
+            "ios",
+            &android_entries,
+            std::slice::from_ref(&android_dts),
+        )?;
+
+        let ios_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("types/ios/tsconfig.target.json"),
+        )?)?;
+        let android_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir()
+                .join("types/android/tsconfig.target.json"),
+        )?)?;
+        let generated_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("tsconfig.generated.json"),
+        )?)?;
+
+        assert!(
+            ios_cfg["compilerOptions"]["paths"]
+                .get("@test/ios")
+                .is_some()
+        );
+        assert!(
+            ios_cfg["compilerOptions"]["paths"]
+                .get("@test/android")
+                .is_none()
+        );
+        assert!(
+            android_cfg["compilerOptions"]["paths"]
+                .get("@test/android")
+                .is_some()
+        );
+        assert!(
+            android_cfg["compilerOptions"]["paths"]
+                .get("@test/ios")
+                .is_none()
+        );
+        assert_eq!(generated_cfg["extends"], "./types/ios/tsconfig.target.json");
+
+        // Explicitly selecting --platform android switches tsconfig.generated.json
+        // without clobbering iOS's tsconfig.target.json.
+        typescript(
+            &app,
+            &framework,
+            "android",
+            "android",
+            &android_entries,
+            &[android_dts],
+        )?;
+        let generated_cfg: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("tsconfig.generated.json"),
+        )?)?;
+        assert_eq!(
+            generated_cfg["extends"],
+            "./types/android/tsconfig.target.json"
+        );
+        let ios_cfg_after: Value = serde_json::from_slice(&fs::read(
+            app.generated_dir().join("types/ios/tsconfig.target.json"),
+        )?)?;
+        assert_eq!(ios_cfg_after, ios_cfg);
+        Ok(())
     }
-    if fs::symlink_metadata(alias).is_ok() {
-        fs::remove_dir(alias)?;
-    }
-    std::os::windows::fs::symlink_dir(source, alias)?;
-    Ok(())
 }

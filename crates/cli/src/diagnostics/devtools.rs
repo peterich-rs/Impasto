@@ -221,6 +221,7 @@ pub(crate) fn launch_native(attach: Option<&str>) -> Result<()> {
                 &app,
                 &crate::workflow::build::BuildOptions {
                     debug: false,
+                    script_mode: crate::workflow::request::ScriptMode::Release,
                     hot: None,
                     verbose: false,
                     trace: false,

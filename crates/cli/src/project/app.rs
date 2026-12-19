@@ -306,16 +306,43 @@ impl App {
     }
 
     pub(crate) fn current_flavor(flavor: Option<&str>) -> Result<Self> {
+        Self::current_flavor_with_policy(
+            flavor,
+            crate::workflow::request::ResolutionPolicy {
+                lockfile: crate::workflow::request::LockfilePolicy::Update,
+                network: crate::workflow::request::NetworkPolicy::Online,
+            },
+        )
+    }
+
+    pub(crate) fn current_flavor_with_policy(
+        flavor: Option<&str>,
+        policy: crate::workflow::request::ResolutionPolicy,
+    ) -> Result<Self> {
         let cwd = std::env::current_dir()?;
         if cwd.join("app.toml").is_file() {
-            return Self::load_flavor(&cwd, flavor);
+            return Self::load_flavor_with_policy(&cwd, flavor, policy);
         }
         bail!("No app.toml found. Run from an application directory or pass --project <directory>");
     }
+
     pub(crate) fn for_plugin(root: PathBuf) -> Result<Self> {
+        Self::for_plugin_with_policy(
+            root,
+            crate::workflow::request::ResolutionPolicy {
+                lockfile: crate::workflow::request::LockfilePolicy::Update,
+                network: crate::workflow::request::NetworkPolicy::Online,
+            },
+        )
+    }
+
+    pub(crate) fn for_plugin_with_policy(
+        root: PathBuf,
+        policy: crate::workflow::request::ResolutionPolicy,
+    ) -> Result<Self> {
         let root = root.canonicalize()?;
         let (native, targets) = crate::plugins::plugin_crate(&root)?;
-        let discovered = crate::plugins::discover(&root, None)?;
+        let discovered = crate::plugins::discover_with_policy(&root, None, policy)?;
         let package: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("package.json"))?)?;
         let entry = root.join(
@@ -352,6 +379,21 @@ impl App {
     }
 
     pub(crate) fn load_flavor(root: &Path, flavor: Option<&str>) -> Result<Self> {
+        Self::load_flavor_with_policy(
+            root,
+            flavor,
+            crate::workflow::request::ResolutionPolicy {
+                lockfile: crate::workflow::request::LockfilePolicy::Update,
+                network: crate::workflow::request::NetworkPolicy::Online,
+            },
+        )
+    }
+
+    pub(crate) fn load_flavor_with_policy(
+        root: &Path,
+        flavor: Option<&str>,
+        policy: crate::workflow::request::ResolutionPolicy,
+    ) -> Result<Self> {
         let root = root.canonicalize()?;
         let path = root.join("app.toml");
         let mut manifest: Manifest = toml::from_str(
@@ -418,7 +460,7 @@ impl App {
         if !entry.is_file() {
             bail!("Missing {}", entry.display());
         }
-        let discovered = crate::plugins::discover(&root, None)?;
+        let discovered = crate::plugins::discover_with_policy(&root, None, policy)?;
         for name in manifest.plugins.keys() {
             if !manifest.dependencies.contains_key(name) || !discovered.plugins.contains_key(name) {
                 bail!(

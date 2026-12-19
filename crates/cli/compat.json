@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "cliVersion": "0.1.0",
+  "planSchemaVersion": 1,
+  "templateVersion": 1,
+  "rustMsrv": "1.85.0",
+  "java": {
+    "min": 17,
+    "recommended": 17
+  },
+  "gradle": {
+    "min": "8.11.1",
+    "recommended": "8.11.1"
+  },
+  "agp": {
+    "min": "8.7.0",
+    "maxExclusive": "10.0.0",
+    "recommended": "8.7.3"
+  },
+  "kotlin": {
+    "min": "2.1.0",
+    "recommended": "2.1.21"
+  },
+  "android": {
+    "compileSdk": 35,
+    "targetSdk": 35,
+    "minSdk": 26,
+    "ndk": "28.2.13676358"
+  },
+  "apple": {
+    "xcodeMin": "15.0",
+    "iosMin": "15.0",
+    "macosMin": "13.0",
+    "swiftTools": "5.9"
+  }
+}

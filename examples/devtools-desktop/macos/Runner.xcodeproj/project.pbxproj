@@ -29,7 +29,7 @@
         A00000000000000000000004 = {
             isa = PBXNativeTarget;
             buildConfigurationList = A0000000000000000000000E;
-            buildPhases = (A00000000000000000000009, A0000000000000000000000B, A00000000000000000000014, A0000000000000000000000C);
+            buildPhases = (A00000000000000000000019, A00000000000000000000009, A0000000000000000000000B, A00000000000000000000014, A0000000000000000000000C);
             buildRules = ();
             dependencies = ();
             name = Runner;
@@ -45,15 +45,25 @@
         A00000000000000000000009 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000A); runOnlyForDeploymentPostprocessing = 0; };
         A0000000000000000000000A = {isa = PBXBuildFile; fileRef = A00000000000000000000005; };
         A0000000000000000000000B = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000012); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000019 = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            name = "Impasto Assemble";
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/sh;
+            shellScript = "set -eu\nif [ -n \"${IMPASTO_TOOLCHAIN_PATH:-}\" ]; then\n  export PATH=\"$IMPASTO_TOOLCHAIN_PATH:$PATH\"\nfi\nIMPASTO_BIN=\"${IMPASTO_CLI:-$(command -v impasto || true)}\"\nif [ -z \"$IMPASTO_BIN\" ] || [ ! -x \"$IMPASTO_BIN\" ]; then\n  echo \"error: Impasto CLI not found. Run impasto sync before building in Xcode.\" >&2\n  exit 1\nfi\n\"$IMPASTO_BIN\" xcode-backend assemble macos\n";
+        };
         A0000000000000000000000C = {
             isa = PBXShellScriptBuildPhase;
             alwaysOutOfDate = 1;
             buildActionMask = 2147483647;
             files = ();
-            name = "Copy Impasto resources";
+            name = "Impasto Embed Resources";
             runOnlyForDeploymentPostprocessing = 0;
             shellPath = /bin/sh;
-            shellScript = "set -eu\nproducts=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$products\"\nrm -f \"$products/app.js\" \"$products/app.bin\"\nrm -rf \"$products/assets\"\ncp -R \"$IMPASTO_RESOURCES/.\" \"$products/\"\n";
+            shellScript = "set -eu\nif [ -n \"${IMPASTO_TOOLCHAIN_PATH:-}\" ]; then\n  export PATH=\"$IMPASTO_TOOLCHAIN_PATH:$PATH\"\nfi\nIMPASTO_BIN=\"${IMPASTO_CLI:-$(command -v impasto || true)}\"\nif [ -z \"$IMPASTO_BIN\" ] || [ ! -x \"$IMPASTO_BIN\" ]; then\n  echo \"error: Impasto CLI not found. Run impasto sync before building in Xcode.\" >&2\n  exit 1\nfi\n\"$IMPASTO_BIN\" xcode-backend embed macos\n";
         };
         A0000000000000000000000D = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000015, A00000000000000000000016); defaultConfigurationName = Release; };
         A0000000000000000000000E = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000017, A00000000000000000000018); defaultConfigurationName = Release; };

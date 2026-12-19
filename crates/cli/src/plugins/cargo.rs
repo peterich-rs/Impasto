@@ -70,15 +70,16 @@ pub(super) fn local_dependencies(
 }
 
 fn cargo_graph(workspace: &Path, triple: &str) -> Result<CargoGraph> {
-    let output = Command::new("cargo")
-        .current_dir(workspace)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--filter-platform",
-            triple,
-        ])
+    let mut command = Command::new("cargo");
+    command.current_dir(workspace).args([
+        "metadata",
+        "--format-version",
+        "1",
+        "--filter-platform",
+        triple,
+    ]);
+    crate::project::toolchain::apply_offline_flag(&mut command);
+    let output = command
         .output()
         .context("Resolve the plugin Cargo dependency graph")?;
     if !output.status.success() {

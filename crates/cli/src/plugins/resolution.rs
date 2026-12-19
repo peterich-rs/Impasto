@@ -9,12 +9,33 @@ use anyhow::{Context, Result, bail};
 use super::{
     Dependency, Discovery, JavaScriptPackage, Local, Plugin, Resolved, cargo_package, under,
 };
-use crate::{project::app::App, project::toolchain};
+use crate::{
+    project::app::App,
+    project::sdk,
+    project::toolchain,
+    workflow::request::{LockfilePolicy, NetworkPolicy, ResolutionPolicy},
+};
 
 pub(crate) fn discover(root: &Path, refresh: Option<Option<&str>>) -> Result<Discovery> {
-    let framework = toolchain::framework()?;
+    discover_with_policy(
+        root,
+        refresh,
+        ResolutionPolicy {
+            lockfile: LockfilePolicy::Update,
+            network: NetworkPolicy::Online,
+        },
+    )
+}
+
+pub(crate) fn discover_with_policy(
+    root: &Path,
+    refresh: Option<Option<&str>>,
+    policy: ResolutionPolicy,
+) -> Result<Discovery> {
+    let framework = sdk::resolve_with_policy(policy.network)?.framework;
     let root = root.canonicalize()?;
-    let mut resolver = crate::plugins::dependencies::Resolver::new(&root, &framework, refresh)?;
+    let mut resolver =
+        crate::plugins::dependencies::Resolver::new(&root, &framework, refresh, policy)?;
     let mut found = BTreeMap::<String, Dependency>::new();
     let mut edges = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     let mut pending = vec![root.clone()];
@@ -128,7 +149,7 @@ pub(crate) fn discover(root: &Path, refresh: Option<Option<&str>>) -> Result<Dis
     })
 }
 
-fn ordered_plugins(plugins: &BTreeMap<String, Dependency>) -> Result<Vec<&str>> {
+pub(super) fn ordered_plugins(plugins: &BTreeMap<String, Dependency>) -> Result<Vec<&str>> {
     fn visit<'a>(
         name: &'a str,
         plugins: &'a BTreeMap<String, Dependency>,
@@ -219,7 +240,10 @@ pub(super) fn resolve(app: &App, target: &str) -> Result<Resolved> {
     Ok(result)
 }
 
-fn resolve_source_entries(app: &App, entries: &mut BTreeMap<String, PathBuf>) -> Result<()> {
+pub(super) fn resolve_source_entries(
+    app: &App,
+    entries: &mut BTreeMap<String, PathBuf>,
+) -> Result<()> {
     let framework = toolchain::framework()?;
     for (name, root) in &app.sources {
         if root.join("plugin.toml").is_file() || root.starts_with(framework.join("packages")) {
@@ -242,7 +266,7 @@ fn resolve_source_entries(app: &App, entries: &mut BTreeMap<String, PathBuf>) ->
     Ok(())
 }
 
-fn dependency_features(
+pub(super) fn dependency_features(
     app: &App,
     target: &str,
     ordered: &[&str],
@@ -418,7 +442,7 @@ fn resolve_plugin(
     Ok(())
 }
 
-fn validate_platform(app: &App, target: &str, platform: &super::Platform) -> Result<()> {
+pub(super) fn validate_platform(app: &App, target: &str, platform: &super::Platform) -> Result<()> {
     let usage = match target {
         "ios" => Some(&app.ios.usage_descriptions),
         "macos" => Some(&app.macos.usage_descriptions),
@@ -446,7 +470,7 @@ fn validate_platform(app: &App, target: &str, platform: &super::Platform) -> Res
     Ok(())
 }
 
-fn version(version: &str) -> Result<Vec<u32>> {
+pub(super) fn version(version: &str) -> Result<Vec<u32>> {
     let mut parts = version
         .split('.')
         .map(str::parse)

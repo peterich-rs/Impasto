@@ -1,150 +1,138 @@
 //! Inspect local prerequisites and report fixes without invoking a build.
 
-use std::path::PathBuf;
-use std::process::Command;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
-pub(crate) fn run() {
-    check(
-        "Impasto CLI",
-        Some(crate::project::sdk::CLI_VERSION.to_owned()),
-        "Install impasto-cli with `cargo binstall impasto-cli`",
-    );
-    let impasto_sdk = crate::project::sdk::locate_existing()
-        .map(|sdk| format!("{} ({})", sdk.framework.display(), sdk.origin));
-    check(
-        "Impasto SDK",
-        impasto_sdk,
-        "Run `cargo impasto sdk install` or set IMPASTO_SDK",
-    );
-    check(
-        "Rust",
-        output("rustc", &["--version"]),
-        "Install Rust from https://rustup.rs",
-    );
-    let targets = output("rustup", &["target", "list", "--installed"]).unwrap_or_default();
-    let mut expected = vec!["aarch64-linux-android", "x86_64-linux-android"];
-    if cfg!(target_os = "macos") {
-        expected.extend(["aarch64-apple-ios", "aarch64-apple-ios-sim"]);
-    }
-    for target in expected {
-        let installed = targets
-            .split(" · ")
-            .any(|line| line == target)
-            .then_some("installed".into());
-        check(
-            target,
-            installed,
-            &format!("Run rustup target add {target}"),
-        );
-    }
-    check(
-        "adb",
-        output("adb", &["version"]),
-        "Install Android SDK Platform-Tools and add them to PATH",
-    );
-    let sdk = std::env::var_os("ANDROID_HOME")
-        .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
-        .map(PathBuf::from)
-        .or_else(default_sdk)
-        .filter(|path| path.is_dir());
-    check(
-        "Android SDK",
-        sdk.as_ref().map(|path| path.display().to_string()),
-        "Set ANDROID_HOME",
-    );
-    let ndk = sdk.as_ref().and_then(|path| {
-        let path = path.join("ndk");
-        std::fs::read_dir(&path)
-            .ok()?
-            .flatten()
-            .any(|entry| entry.path().join("source.properties").is_file())
-            .then(|| path.display().to_string())
-    });
-    check(
-        "Android NDK",
-        ndk,
-        "Install NDK (Side by side) in Android Studio SDK Manager",
-    );
-    let connected = crate::platforms::devices::android().ok().map(|devices| {
-        let ready = devices
-            .iter()
-            .filter(|device| device.state == "device")
-            .count();
-        format!("{ready} ready / {} detected", devices.len())
-    });
-    check(
-        "Android devices",
-        connected,
-        "Connect a device and authorize USB debugging",
-    );
+use crate::plugins::graph::TargetPlatform;
+use crate::project::compat::CompatibilityManifest;
+use crate::project::host_tools::{self, CheckStatus, ToolCheck};
+use crate::project::sdk;
 
-    #[cfg(target_os = "macos")]
-    apple();
+pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoctorReport {
+    pub schema_version: u32,
+    pub platform: Option<String>,
+    pub compat_schema_version: u32,
+    pub cli_version: String,
+    pub ok: bool,
+    pub checks: Vec<ToolCheck>,
 }
 
-fn default_sdk() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    Some(home.join(if cfg!(target_os = "macos") {
-        "Library/Android/sdk"
+pub(crate) fn run(platform: Option<&str>, json: bool) -> Result<()> {
+    let target = platform.map(TargetPlatform::parse).transpose()?;
+    let compat = match sdk::locate_existing() {
+        Some(resolved) => CompatibilityManifest::load_for_sdk(&resolved)?,
+        None => CompatibilityManifest::embedded()?,
+    };
+    let checks = host_tools::check_environment(target, &compat);
+    let report = build_report(target, &compat, checks);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        "Android/Sdk"
-    }))
+        println!("{}", format_text_report(&report));
+    }
+    Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn apple() {
-    check(
-        "Xcode",
-        output("xcodebuild", &["-version"]),
-        "Install Xcode and select it with xcode-select",
-    );
-    let simulator = crate::platforms::ios::simulators()
-        .ok()
-        .filter(|devices| !devices.is_empty())
-        .map(|devices| format!("{} available", devices.len()));
-    check(
-        "iOS Simulator",
-        simulator,
-        "Install a runtime in Xcode Settings > Components and create a simulator",
-    );
-    let signing = output("security", &["find-identity", "-v", "-p", "codesigning"])
-        .filter(|identities| identities.contains("Apple Development"));
-    let app = crate::project::app::App::current().ok();
-    let signing = signing.and_then(|_| match app {
-        Some(app) => app
-            .ios
-            .development_team
-            .map(|team| format!("{team} · Apple Development certificate available")),
-        None => Some("Apple Development certificate available".to_owned()),
+fn build_report(
+    platform: Option<TargetPlatform>,
+    compat: &CompatibilityManifest,
+    checks: Vec<ToolCheck>,
+) -> DoctorReport {
+    let ok = checks.iter().all(|check| {
+        !matches!(
+            check.status,
+            CheckStatus::Missing | CheckStatus::Incompatible
+        )
     });
-    check(
-        "Apple signing",
-        signing,
-        "Add an Apple Development certificate in Xcode and set ios.development_team in app.toml",
-    );
-    check(
-        "usbmuxd",
-        crate::platforms::ios::usbmuxd::devices()
-            .ok()
-            .map(|devices| format!("{} USB devices", devices.len())),
-        "Connect a trusted iPhone and check access to /var/run/usbmuxd",
-    );
+    DoctorReport {
+        schema_version: DOCTOR_SCHEMA_VERSION,
+        platform: platform.map(|p| p.as_str().to_owned()),
+        compat_schema_version: compat.schema_version,
+        cli_version: sdk::CLI_VERSION.to_owned(),
+        ok,
+        checks,
+    }
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    output.status.success().then(|| {
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(" · ")
-    })
+fn format_text_report(report: &DoctorReport) -> String {
+    let mut lines = Vec::with_capacity(report.checks.len());
+    for check in &report.checks {
+        let label = match check.status {
+            CheckStatus::Ok => "OK      ",
+            CheckStatus::Warning => "WARN    ",
+            CheckStatus::Missing => "MISSING ",
+            CheckStatus::Incompatible => "INCOMPAT",
+        };
+        let detail = check.detail.as_deref().unwrap_or("");
+        let fix = check.fix.as_deref().unwrap_or("");
+        let message = match (detail.is_empty(), fix.is_empty()) {
+            (false, true) => detail.to_owned(),
+            (true, false) => fix.to_owned(),
+            (false, false) => format!("{detail} — {fix}"),
+            (true, true) => String::new(),
+        };
+        if message.is_empty() {
+            lines.push(format!("{label} {}", check.name));
+        } else {
+            lines.push(format!("{label} {}  {message}", check.name));
+        }
+    }
+    lines.join("\n")
 }
 
-fn check(name: &str, result: Option<String>, fix: &str) {
-    match result {
-        Some(value) if !value.is_empty() => println!("OK      {name}  {value}"),
-        _ => println!("MISSING {name}  {fix}"),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_structured_doctor_json_report() -> Result<()> {
+        let compat = CompatibilityManifest::embedded()?;
+        let checks = vec![
+            ToolCheck {
+                name: "Impasto CLI".to_owned(),
+                status: CheckStatus::Ok,
+                detail: Some("0.1.0".to_owned()),
+                fix: None,
+            },
+            ToolCheck {
+                name: "Android NDK".to_owned(),
+                status: CheckStatus::Missing,
+                detail: None,
+                fix: Some("Install NDK".to_owned()),
+            },
+        ];
+        let report = build_report(Some(TargetPlatform::Android), &compat, checks);
+        assert!(!report.ok);
+        assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
+        assert_eq!(report.platform.as_deref(), Some("android"));
+        assert_eq!(report.compat_schema_version, compat.schema_version);
+
+        let value = serde_json::to_value(&report)?;
+        assert_eq!(value["schemaVersion"], 1);
+        assert_eq!(value["platform"], "android");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["checks"][0]["status"], "ok");
+        assert_eq!(value["checks"][1]["status"], "missing");
+
+        let rendered = format_text_report(&report);
+        assert!(rendered.contains("OK       Impasto CLI  0.1.0"));
+        assert!(rendered.contains("MISSING  Android NDK  Install NDK"));
+
+        let ok_report = build_report(
+            Some(TargetPlatform::Macos),
+            &compat,
+            vec![ToolCheck {
+                name: "Rust".to_owned(),
+                status: CheckStatus::Ok,
+                detail: Some("rustc 1.85.0".to_owned()),
+                fix: None,
+            }],
+        );
+        assert!(ok_report.ok);
+        Ok(())
     }
 }

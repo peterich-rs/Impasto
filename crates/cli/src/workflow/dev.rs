@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 use crate::{
     project::app::App,
     workflow::build::{self, BuildOptions},
+    workflow::ide_protocol::{IdeEvent, MachineSink},
     workflow::watch::{self, ProjectWatch, Scope, Tier},
 };
 
@@ -496,6 +497,7 @@ fn decode_receipt(frame: &Frame) -> io::Result<Receipt> {
 pub(crate) struct Running {
     pub(crate) manifest: Option<Vec<u8>>,
     pub(crate) source: Option<String>,
+    pub(crate) artifact: PathBuf,
     pub(crate) channel: Delivery,
     pub(crate) child: Option<Child>,
 }
@@ -590,6 +592,7 @@ pub(crate) fn run(
     mut app: App,
     options: &BuildOptions,
     attach: bool,
+    sink: &MachineSink,
 ) -> Result<()> {
     let (events, rx) = events()?;
     let mut watcher = ProjectWatch::new(
@@ -599,6 +602,11 @@ pub(crate) fn run(
     let mut installed = watcher.snapshot().clone();
     let mut applied = installed.clone();
     let mut live = target.launch(&app, options, &events, attach)?;
+    sink.emit(&IdeEvent::AppStarted {
+        app_id: app.name.clone(),
+        platform: target.platform().to_owned(),
+        artifact: live.artifact.clone(),
+    });
     watcher.set_scope(Scope::app(&app, &target.extra_inputs(&app)?))?;
     let mut revision = 0;
     let mut connected_before = false;
@@ -616,7 +624,13 @@ pub(crate) fn run(
                 Ok(changes) if !changes.is_empty() => retry = true,
                 Ok(_) => continue,
                 Err(error) => {
-                    eprintln!("impasto: Could not read file changes: {error:#}");
+                    let message = format!("Could not read file changes: {error:#}");
+                    eprintln!("impasto: {message}");
+                    sink.emit(&IdeEvent::Diagnostic {
+                        severity: "error".to_owned(),
+                        file: None,
+                        message,
+                    });
                     continue;
                 }
             },
@@ -650,6 +664,9 @@ pub(crate) fn run(
             }
             Event::ChildExited(pid, status) => {
                 if live.child.as_ref().is_some_and(|child| child.pid == pid) {
+                    sink.emit(&IdeEvent::AppStopped {
+                        exit_code: status.code(),
+                    });
                     ensure!(status.success(), "Application exited ({status})");
                     return Ok(());
                 }
@@ -657,10 +674,18 @@ pub(crate) fn run(
             }
             Event::Warning(message) => {
                 eprintln!("impasto: {message}");
+                sink.emit(&IdeEvent::Diagnostic {
+                    severity: "warning".to_owned(),
+                    file: None,
+                    message,
+                });
                 continue;
             }
             Event::RetryFiles => retry_scheduled = false,
-            Event::Shutdown => return Ok(()),
+            Event::Shutdown => {
+                sink.emit(&IdeEvent::AppStopped { exit_code: None });
+                return Ok(());
+            }
         }
         let changes = watch::changes(&applied, watcher.snapshot());
         if changes.is_empty() && !reconnected {
@@ -689,11 +714,20 @@ pub(crate) fn run(
                 Ok(())
             })();
             launch.map(|()| {
+                let rebuild_tier = tier.unwrap_or(Tier::NativeRust);
                 eprintln!(
-                    "impasto: {:?} rebuild ({}ms)",
-                    tier.unwrap_or(Tier::NativeRust),
+                    "impasto: {rebuild_tier:?} rebuild ({}ms)",
                     started.elapsed().as_millis()
-                )
+                );
+                sink.emit(&IdeEvent::AppStarted {
+                    app_id: app.name.clone(),
+                    platform: target.platform().to_owned(),
+                    artifact: live.artifact.clone(),
+                });
+                sink.emit(&IdeEvent::HotRestart {
+                    revision: next_revision(&mut revision),
+                    reason: format!("{rebuild_tier:?} rebuild"),
+                });
             })
         } else if live.channel.generation().is_none() {
             continue;
@@ -706,6 +740,7 @@ pub(crate) fn run(
                 &changes,
                 &mut metadata,
                 &mut revision,
+                sink,
             )
         };
         match result {
@@ -727,10 +762,15 @@ pub(crate) fn run(
             }
             Err(error) => {
                 eprintln!("impasto: Update failed: {error:#}");
+                let problem = diagnostic(&app.root, tier, &error);
+                sink.emit(&IdeEvent::Diagnostic {
+                    severity: "error".to_owned(),
+                    file: problem.file.clone(),
+                    message: problem.message.clone(),
+                });
                 if live.channel.generation().is_some()
                     && (!error.is::<DeviceRejected>() || tier == Some(Tier::AssetOnly))
                 {
-                    let problem = diagnostic(&app.root, tier, &error);
                     let _ = show(&mut live.channel, &mut revision, &problem);
                     overlay = Some(problem);
                 }
@@ -790,6 +830,10 @@ fn metadata_paths(path: &Path) -> impl Iterator<Item = PathBuf> {
     paths.into_iter()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep update dispatch linear and avoid bundling transient state"
+)]
 fn update(
     live: &mut Running,
     app: &App,
@@ -798,6 +842,7 @@ fn update(
     changes: &[PathBuf],
     metadata: &mut ImageMetadata,
     revision: &mut u64,
+    sink: &MachineSink,
 ) -> Result<()> {
     let started = Instant::now();
     let mut script = Vec::new();
@@ -840,6 +885,11 @@ fn update(
                 "impasto: Asset update ({assets} files · {}ms)",
                 started.elapsed().as_millis()
             );
+            sink.emit(&IdeEvent::HotReload {
+                revision: *revision,
+                tier: "asset".to_owned(),
+                apply_ms: asset_ms,
+            });
         }
         return Ok(());
     }
@@ -878,6 +928,11 @@ fn update(
                     "impasto: HMR patched {names} ({modules} · build {build_ms}ms · apply {}ms)",
                     receipt.apply_ms
                 );
+                sink.emit(&IdeEvent::HotReload {
+                    revision: *revision,
+                    tier: "hmr".to_owned(),
+                    apply_ms: receipt.apply_ms,
+                });
                 metadata.0.extend(changed_metadata);
                 return Ok(());
             }
@@ -891,10 +946,11 @@ fn update(
                         .error
                         .unwrap_or_else(|| "The device rejected the patch".to_owned()),
                 ),
+                sink,
             )
         }
         bundler::DeltaOutcome::FullReload { reason } => {
-            full_reload(live, source, revision, build_ms, reason)
+            full_reload(live, source, revision, build_ms, reason, sink)
         }
     };
     if result.is_ok() {
@@ -909,6 +965,7 @@ fn full_reload(
     revision: &mut u64,
     build_ms: u128,
     reason: bundler::ReloadReason,
+    sink: &MachineSink,
 ) -> Result<()> {
     let frame = Frame::source(next_revision(revision), false, &source)?;
     let receipt = live.channel.exchange(&frame, Kind::UpdateReceipt)?;
@@ -916,6 +973,10 @@ fn full_reload(
     accepted(receipt)?;
     live.source = Some(source);
     eprintln!("impasto: Full reload ({reason} · build {build_ms}ms · apply {apply_ms}ms)");
+    sink.emit(&IdeEvent::HotRestart {
+        revision: *revision,
+        reason: reason.to_string(),
+    });
     Ok(())
 }
 

@@ -12,15 +12,19 @@ use crate::{project::app::App, project::toolchain};
 
 mod cargo;
 pub(crate) mod dependencies;
-mod generated;
+pub(crate) mod descriptors;
+pub(crate) mod generated;
+pub(crate) mod graph;
 pub(crate) mod local_registry;
 pub(crate) mod packages;
 mod platform;
 mod resolution;
+pub(crate) mod select;
 
-pub use generated::prepare;
-use generated::{write_runtime_exports, write_runtime_registry};
-pub(crate) use resolution::{crate_name, discover, plugin_crate, valid_package_name};
+pub use generated::{prepare, prepare_with_active_target};
+pub(crate) use resolution::{
+    crate_name, discover, discover_with_policy, plugin_crate, valid_package_name,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,14 +125,14 @@ struct AndroidPermissionRule {
     uses_permission_flags: BTreeSet<String>,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AndroidPermissionAttributes {
     pub max_sdk: Option<u32>,
     pub uses_permission_flags: BTreeSet<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SwiftFeature {
     pub product: String,
     pub module: String,
@@ -164,12 +168,12 @@ pub struct Platform {
     pub android_permission_attributes: BTreeMap<String, AndroidPermissionAttributes>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-struct PermissionMethod {
-    specifier: String,
-    export: String,
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct PermissionMethod {
+    pub specifier: String,
+    pub export: String,
     #[serde(default)]
-    object_export: Option<String>,
+    pub object_export: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -221,14 +225,20 @@ impl Manifest {
     }
 
     pub(crate) fn validate_update(&self, installed: &[u8], linked: &bundler::Bundle) -> Result<()> {
-        let installed: InstalledContract = serde_json::from_slice(installed)?;
+        let installed: InstalledContract = serde_json::from_slice(installed).context(
+            "The installed shell has an unreadable or legacy native contract (plugins-manifest.json). Run `impasto sync` and rebuild/reinstall the app",
+        )?;
         if installed.schema_version != self.schema_version
             || installed.platform != self.platform
             || installed.script_abi != SCRIPT_ABI
             || installed.build_identity != self.build_identity
         {
             bail!(
-                "The installed shell uses a different native contract version, platform, or flavor. Rebuild and reinstall the app"
+                "The installed shell uses a different native contract version (found schemaVersion={}, scriptAbi={}; expected schemaVersion={}, scriptAbi={}), platform, or flavor. Run `impasto sync` and rebuild/reinstall the app",
+                installed.schema_version,
+                installed.script_abi,
+                self.schema_version,
+                SCRIPT_ABI,
             );
         }
         let roots = self
@@ -313,13 +323,13 @@ struct InstalledContract {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BuildIdentity {
-    flavor: String,
-    application_id: String,
+pub(crate) struct BuildIdentity {
+    pub flavor: String,
+    pub application_id: String,
 }
 
 impl BuildIdentity {
-    fn for_app(app: &App, platform: &str) -> Option<Self> {
+    pub(crate) fn for_app(app: &App, platform: &str) -> Option<Self> {
         let flavor = app.flavor.clone()?;
         let application_id = match platform {
             "android" => app.android_id(),
@@ -334,7 +344,7 @@ impl BuildIdentity {
 }
 
 // Increment when generated JavaScript requires a new scene or runtime binding.
-const SCRIPT_ABI: u32 = 4;
+pub(crate) const SCRIPT_ABI: u32 = 4;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -346,22 +356,14 @@ struct InstalledModule {
 
 pub struct NativeBuild {
     pub workspace: PathBuf,
+    #[allow(dead_code, reason = "retained for public NativeBuild metadata")]
     pub package: String,
     data: Manifest,
     crates: Vec<(PathBuf, String)>,
-    native_exports: String,
     _lock: fs::File,
 }
 
 impl NativeBuild {
-    pub fn inputs(&self) -> &Platform {
-        &self.data.platform_inputs
-    }
-
-    pub(crate) fn native_exports(&self) -> &str {
-        &self.native_exports
-    }
-
     pub fn linker_manifest(&self) -> bundler::PluginManifest {
         self.data.linker_manifest()
     }
@@ -463,77 +465,17 @@ impl NativeBuild {
         })))
     }
 
-    pub(crate) fn prune(&mut self, app: &App, linked: &bundler::Bundle) -> Result<()> {
-        use std::fmt::Write as _;
-        let described = self
-            .data
-            .modules
-            .iter()
-            .map(|module| module.owner.as_str())
-            .collect::<BTreeSet<_>>();
-        let local = app
-            .native
-            .as_ref()
-            .map(|local| cargo_package(&app.root.join(&local.path)))
-            .transpose()?
-            .map(|(_, name)| name);
-        let mut retained = self
-            .data
-            .modules
-            .iter()
-            .filter(|module| linked.native_use.contains_key(&module.specifier))
-            .map(|module| module.owner.clone())
-            .collect::<BTreeSet<_>>();
-        retained.extend(
-            self.crates
-                .iter()
-                .filter(|(_, name)| !described.contains(name.as_str()))
-                .map(|(_, name)| name.clone()),
-        );
-        retained.extend(local);
-        let (retained, dependencies) = self.data.dependency_closure(retained);
-        let inputs = &mut self.data.platform_inputs;
-        let permissions = inputs.permissions_for(linked, &dependencies, &retained);
-        let permissions_changed = inputs.android_permissions != permissions;
-        inputs.android_permissions = permissions;
-        inputs
-            .permission_attribute_rules
-            .retain(|owner, _| retained.contains(owner));
-        inputs.resolve_permission_attributes()?;
-        let crates_pruned = self.crates.iter().any(|(_, name)| !retained.contains(name));
-        self.data
-            .modules
-            .retain(|module| retained.contains(&module.owner));
-        for module in &mut self.data.modules {
-            if module.selectable_exports
-                && let Some(Some(names)) = linked.native_use.get(&module.specifier)
-                && !names.is_empty()
-                && names.len() < module.exports.len()
-            {
-                for name in names {
-                    writeln!(self.native_exports, "{}\t{name}", module.specifier)?;
-                }
-                module.exports.retain(|name| names.contains(name));
-                module.export_abi.retain(|name, _| names.contains(name));
-                module.typescript.clear();
-            }
-        }
-        let platform = &self.data.platform;
-        let registry = self.workspace.join(format!("registry-{platform}"));
-        write_runtime_exports(&registry, &self.data.modules)?;
-        if !crates_pruned && !permissions_changed {
-            return Ok(());
-        }
-        if crates_pruned {
-            self.data.platform_inputs.projects.retain(|project| {
-                retained
-                    .iter()
-                    .any(|name| name.replace('-', "_") == project.gradle_module)
-            });
-            write_runtime_registry(&registry, &self.crates, Some(&retained))?;
-        }
-        let framework = toolchain::framework()?;
-        crate::project::sync::platform(app, platform, &framework, &self.data.platform_inputs)
+    pub(crate) fn descriptor_snapshot(
+        &self,
+        graph: &graph::ResolvedGraph,
+        inputs_digest: String,
+    ) -> Result<descriptors::DescriptorSnapshot> {
+        descriptors::build_descriptor_snapshot_from_descriptors(
+            graph,
+            &self.data.modules,
+            inputs_digest,
+            self.data.watch_roots.clone(),
+        )
     }
 
     pub(crate) fn validate_update(&self, installed: &[u8], linked: &bundler::Bundle) -> Result<()> {

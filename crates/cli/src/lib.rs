@@ -10,9 +10,9 @@ mod workflow;
 use diagnostics::{devtools, symbols};
 use platforms::devices;
 use plugins::packages;
-use project::{app, clean, create, sdk, sync};
+use project::{app, clean, create, migrate, sdk, sync};
 use quality::{analyze, doctor, size, test};
-use workflow::{build, distribute, run};
+use workflow::{assemble, build, distribute, ide_protocol, plan, request, run};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -78,13 +78,25 @@ enum Command {
         /// Open Impasto DevTools attached to the launched debug app.
         #[arg(long, conflicts_with = "release")]
         devtools: bool,
+        /// Emit versioned NDJSON IDE events to stdout.
+        #[arg(long)]
+        machine: bool,
         #[arg(long = "define", value_name = "KEY=JS_EXPR")]
         defines: Vec<String>,
     },
+    /// Run the versioned NDJSON IDE daemon over stdin/stdout.
+    Daemon,
     /// List macOS, Android, and iOS development targets.
     Devices,
     /// Inspect the local framework development tools.
-    Doctor,
+    Doctor {
+        /// Scope checks to a specific platform (`android`, `ios`, or `macos`).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Emit the report as structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Pack a release artifact. Defaults to release; `--debug` keeps ESM.
     Build {
         /// `bundle`, `apk`, `appbundle`, `aar`, `ios`, `ios-archive`, `ipa`, `ios-xcframework`, or `macos`.
@@ -107,6 +119,9 @@ enum Command {
         /// Xcode export options for a locally exported IPA.
         #[arg(long)]
         export_options: Option<PathBuf>,
+        /// Publish packaged Android AAR and companion plugins to this local Maven repository.
+        #[arg(long)]
+        maven_repo: Option<PathBuf>,
         #[arg(long, conflicts_with = "release")]
         debug: bool,
         #[arg(long)]
@@ -114,6 +129,12 @@ enum Command {
         /// Stream detailed build tool output.
         #[arg(short = 'v', long)]
         verbose: bool,
+        /// Refuse to modify impasto.lock during dependency resolution.
+        #[arg(long)]
+        frozen: bool,
+        /// Disallow network access during dependency resolution and tool builds.
+        #[arg(long)]
+        offline: bool,
         #[arg(long = "define", value_name = "KEY=JS_EXPR")]
         defines: Vec<String>,
     },
@@ -131,7 +152,34 @@ enum Command {
     Sync {
         #[arg(long)]
         platform: Option<String>,
+        /// Select the release native closure and publish a pruned ConfigurationPlan.
+        #[arg(long)]
+        release: bool,
+        /// Refuse to modify impasto.lock during dependency resolution.
+        #[arg(long)]
+        frozen: bool,
+        /// Disallow network access during dependency resolution.
+        #[arg(long)]
+        offline: bool,
     },
+    /// Migrate native platform projects to the current template version.
+    Migrate {
+        /// Restrict migration to one platform (`android`, `ios`, or `macos`).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Preview unified diffs and conflicts without modifying files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Exit non-zero if any migration is pending.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Internal command executed by Gradle and Xcode builds to assemble script, assets, and native outputs.
+    #[command(hide = true)]
+    Assemble(Box<assemble::AssembleArgs>),
+    /// Internal command executed by Xcode Run Script phases to assemble or embed Darwin build outputs.
+    #[command(hide = true)]
+    XcodeBackend { action: String, platform: String },
     /// Type-check the app.
     Analyze {
         /// Select the plugin platform for type checking.
@@ -240,7 +288,14 @@ enum Command {
 #[derive(Subcommand)]
 enum PackagesCommand {
     /// Resolve dependencies and synchronize the app.
-    Get,
+    Get {
+        /// Refuse to modify impasto.lock during dependency resolution.
+        #[arg(long)]
+        frozen: bool,
+        /// Disallow network access during dependency resolution.
+        #[arg(long)]
+        offline: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -312,6 +367,7 @@ pub fn main_entry() -> ExitCode {
             trace,
             no_watch,
             devtools,
+            machine,
             defines,
             watch: _,
         } => finish(run::run(
@@ -322,18 +378,17 @@ pub fn main_entry() -> ExitCode {
                 trace,
                 no_watch,
                 devtools,
+                machine,
                 defines,
             },
             cli.flavor.as_deref(),
         )),
+        Command::Daemon => finish(ide_protocol::run_daemon()),
         Command::Devices => {
             devices::run();
             ExitCode::SUCCESS
         }
-        Command::Doctor => {
-            doctor::run();
-            ExitCode::SUCCESS
-        }
+        Command::Doctor { platform, json } => finish(doctor::run(platform.as_deref(), json)),
         Command::Build {
             target,
             platform,
@@ -342,17 +397,27 @@ pub fn main_entry() -> ExitCode {
             size_json,
             ios_simulator,
             export_options,
+            maven_repo,
             debug,
             release: _,
             verbose,
+            frozen,
+            offline,
             defines,
         } => finish(build::pack_defines(&defines).and_then(|defines| {
-            let app = app::App::current_flavor(cli.flavor.as_deref())?;
+            let resolution = resolution_policy(frozen, offline);
+            let app = app::App::current_flavor_with_policy(cli.flavor.as_deref(), resolution)?;
+            let script_mode = if debug {
+                request::ScriptMode::Debug
+            } else {
+                request::ScriptMode::Release
+            };
             build::build(
                 &app,
                 build::BuildOptions {
                     hot: None,
                     debug,
+                    script_mode,
                     verbose,
                     trace: false,
                     defines,
@@ -363,10 +428,12 @@ pub fn main_entry() -> ExitCode {
                     ios_simulator,
                     export_options: export_options.as_deref(),
                     installed_manifest: installed_manifest.as_deref(),
+                    maven_repo: maven_repo.as_deref(),
                     size_request: size::Request {
                         summary: analyze_size,
                         path: size_json.as_deref(),
                     },
+                    resolution,
                 },
             )
         })),
@@ -376,12 +443,18 @@ pub fn main_entry() -> ExitCode {
             release,
             defines,
         } => finish(build::pack_defines(&defines).and_then(|defines| {
+            let script_mode = if release {
+                request::ScriptMode::Release
+            } else {
+                request::ScriptMode::Debug
+            };
             build::pack(
                 &entry,
                 &output,
                 &build::BuildOptions {
                     hot: None,
                     debug: !release,
+                    script_mode,
                     verbose: false,
                     trace: false,
                     defines,
@@ -389,7 +462,34 @@ pub fn main_entry() -> ExitCode {
                 cli.flavor.as_deref(),
             )
         })),
-        Command::Sync { platform } => finish(sync::run(platform.as_deref(), cli.flavor.as_deref())),
+        Command::Sync {
+            platform,
+            release,
+            frozen,
+            offline,
+        } => {
+            let mode = if release {
+                plan::BuildMode::Release
+            } else {
+                plan::BuildMode::Debug
+            };
+            let policy = resolution_policy(frozen, offline);
+            finish(sync::run_with_policy(
+                platform.as_deref(),
+                cli.flavor.as_deref(),
+                mode,
+                policy,
+            ))
+        }
+        Command::Migrate {
+            platform,
+            dry_run,
+            check,
+        } => finish(migrate::run(platform.as_deref(), dry_run, check)),
+        Command::Assemble(args) => finish(assemble::run_cli(*args).map(|_| ())),
+        Command::XcodeBackend { action, platform } => {
+            finish(platforms::darwin::backend::run(&action, &platform))
+        }
         Command::Analyze {
             platform,
             tsc,
@@ -476,7 +576,24 @@ pub fn main_entry() -> ExitCode {
         Command::Clean => finish(clean::clean()),
         Command::Devtools(options) => finish(devtools::run(options)),
         Command::Packages { command } => match command {
-            PackagesCommand::Get => finish(packages::get()),
+            PackagesCommand::Get { frozen, offline } => finish(packages::get_with_policy(
+                resolution_policy(frozen, offline),
+            )),
+        },
+    }
+}
+
+fn resolution_policy(frozen: bool, offline: bool) -> request::ResolutionPolicy {
+    request::ResolutionPolicy {
+        lockfile: if frozen {
+            request::LockfilePolicy::Frozen
+        } else {
+            request::LockfilePolicy::Update
+        },
+        network: if offline {
+            request::NetworkPolicy::Offline
+        } else {
+            request::NetworkPolicy::Online
         },
     }
 }
@@ -538,7 +655,13 @@ mod cli_args_tests {
     #[test]
     fn parses_direct_impasto_invocation() {
         let cli = parse(&["impasto", "doctor"]).unwrap_or_else(|err| panic!("{err}"));
-        assert!(matches!(cli.command, Command::Doctor));
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                platform: None,
+                json: false
+            }
+        ));
     }
 
     #[test]
@@ -570,7 +693,13 @@ mod cli_args_tests {
     #[test]
     fn parses_direct_cargo_impasto_without_extra_subcommand() {
         let cli = parse(&["cargo-impasto", "doctor"]).unwrap_or_else(|err| panic!("{err}"));
-        assert!(matches!(cli.command, Command::Doctor));
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                platform: None,
+                json: false
+            }
+        ));
     }
 
     #[test]
@@ -582,6 +711,72 @@ mod cli_args_tests {
         assert!(matches!(
             build.command,
             Command::Build { verbose: true, .. }
+        ));
+    }
+
+    #[test]
+    fn parses_daemon_machine_and_maven_repo_flags() {
+        let daemon = parse(&["impasto", "daemon"]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(daemon.command, Command::Daemon));
+
+        let run = parse(&["impasto", "run", "--machine"]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(run.command, Command::Run { machine: true, .. }));
+
+        let build = parse(&["impasto", "build", "aar", "--maven-repo", "/tmp/m2"])
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            build.command,
+            Command::Build {
+                maven_repo: Some(ref dir),
+                ..
+            } if dir == Path::new("/tmp/m2")
+        ));
+    }
+
+    #[test]
+    fn parses_doctor_and_frozen_offline_flags() {
+        let doc = parse(&["impasto", "doctor", "--platform", "android", "--json"])
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            doc.command,
+            Command::Doctor {
+                platform: Some(ref p),
+                json: true
+            } if p == "android"
+        ));
+
+        let build = parse(&["impasto", "build", "apk", "--frozen", "--offline"])
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            build.command,
+            Command::Build {
+                frozen: true,
+                offline: true,
+                ..
+            }
+        ));
+
+        let pkgs = parse(&["impasto", "packages", "get", "--frozen", "--offline"])
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            pkgs.command,
+            Command::Packages {
+                command: PackagesCommand::Get {
+                    frozen: true,
+                    offline: true
+                }
+            }
+        ));
+
+        let mig = parse(&["impasto", "migrate", "--platform", "android", "--dry-run"])
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(matches!(
+            mig.command,
+            Command::Migrate {
+                platform: Some(ref p),
+                dry_run: true,
+                check: false,
+            } if p == "android"
         ));
     }
 }

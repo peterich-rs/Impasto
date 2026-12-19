@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 pub(crate) struct Android {
     pub(crate) serial: String,
     pub(crate) state: String,
-    model: String,
+    pub(crate) model: String,
 }
 
 pub(crate) fn android() -> Result<Vec<Android>> {

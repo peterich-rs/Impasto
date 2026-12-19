@@ -15,6 +15,15 @@ use super::{BuildIdentity, Descriptor, Manifest, NativeBuild, SCRIPT_ABI, path_l
 use crate::{project::app::App, project::toolchain};
 
 pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
+    prepare_with_active_target(app, target, target, verbose)
+}
+
+pub fn prepare_with_active_target(
+    app: &App,
+    target: &str,
+    active_target: &str,
+    verbose: bool,
+) -> Result<NativeBuild> {
     let mut resolved = resolve(app, target)?;
     let framework = toolchain::framework()?;
     let glue = app.generated_dir();
@@ -193,7 +202,10 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     }
     for path in fs::read_dir(&dir)? {
         let path = path?.path();
-        if path.is_file() && !types.contains(&path) {
+        if path.is_file()
+            && !types.contains(&path)
+            && path.file_name() != Some(std::ffi::OsStr::new("tsconfig.target.json"))
+        {
             fs::remove_file(path)?;
         }
     }
@@ -213,13 +225,19 @@ pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     };
     write_runtime_exports(&registry, &data.modules)?;
     write(&manifest, &serde_json::to_string(&data)?)?;
-    crate::project::sync::typescript(app, &framework, &data.entries, &data.types)?;
+    crate::project::sync::typescript(
+        app,
+        &framework,
+        target,
+        active_target,
+        &data.entries,
+        &data.types,
+    )?;
     Ok(NativeBuild {
         workspace,
         package,
         data,
         crates: resolved.crates,
-        native_exports: String::new(),
         _lock: lock,
     })
 }
@@ -381,7 +399,7 @@ fn write_blob(path: &Path, blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn write_runtime_registry(
+pub(crate) fn write_runtime_registry(
     registry: &Path,
     crates: &[(PathBuf, String)],
     retained: Option<&BTreeSet<String>>,
@@ -406,7 +424,15 @@ pub(super) fn write_runtime_registry(
     write(&registry.join("src/lib.rs"), &code)
 }
 
-pub(super) fn write_runtime_exports(registry: &Path, modules: &[Descriptor]) -> Result<()> {
+pub(crate) fn write_runtime_exports(registry: &Path, modules: &[Descriptor]) -> Result<()> {
+    write_exports_json(&registry.join("exports.json"), modules)
+}
+
+pub(crate) fn write_exports_json(path: &Path, modules: &[Descriptor]) -> Result<()> {
+    write(path, &format_exports_json(modules)?)
+}
+
+pub(crate) fn format_exports_json(modules: &[Descriptor]) -> Result<String> {
     let exports = modules
         .iter()
         .map(|module| {
@@ -418,10 +444,7 @@ pub(super) fn write_runtime_exports(registry: &Path, modules: &[Descriptor]) -> 
             })
         })
         .collect::<Vec<_>>();
-    write(
-        &registry.join("exports.json"),
-        &serde_json::to_string(&exports)?,
-    )
+    Ok(serde_json::to_string(&exports)?)
 }
 
 fn registry_sources_exist(manifest: &Path) -> Result<bool> {
@@ -436,7 +459,7 @@ fn registry_sources_exist(manifest: &Path) -> Result<bool> {
         .all(|path| Path::new(path).join("Cargo.toml").is_file()))
 }
 
-fn write_entry(
+pub(crate) fn write_entry(
     entry: &Path,
     registry: &Path,
     framework: &Path,
@@ -444,6 +467,7 @@ fn write_entry(
     registry_name: &str,
     package: &str,
 ) -> Result<()> {
+    fs::create_dir_all(entry.join("src"))?;
     let host = path_literal(&framework.join("crates/embedder").join(target))?;
     let registry = path_literal(registry)?;
     let extra = if target == "android" {
@@ -461,9 +485,39 @@ fn write_entry(
         "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{product}\n\n[dependencies]\nhost = {{ package = \"impasto-embedder-{target}\", path = {host}, default-features = false{extra} }}\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n"
     );
     write(&entry.join("Cargo.toml"), &config)?;
-    let bundle = format!(
-        "host::PluginBundle::verified(plugins::register, include_str!(\"../../registry-{target}/exports.json\"))"
+    let build_rs = format!(
+        r#"use std::env;
+use std::path::PathBuf;
+
+fn main() {{
+    println!("cargo:rerun-if-env-changed=IMPASTO_EXPORTS_JSON_PATH");
+    println!("cargo:rerun-if-env-changed=IMPASTO_NATIVE_EXPORTS");
+    if let Ok(path) = env::var("IMPASTO_EXPORTS_JSON_PATH") {{
+        if !path.is_empty() {{
+            println!("cargo:rerun-if-changed={{path}}");
+            return;
+        }}
+    }}
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let registry_fallback = manifest_dir.join("../registry-{target}/exports.json");
+    let plan_parent_fallback = manifest_dir.join("../../config-exports.json");
+    let sibling_fallback = manifest_dir.join("../config-exports.json");
+    let fallback = if registry_fallback.is_file() {{
+        registry_fallback
+    }} else if plan_parent_fallback.is_file() {{
+        plan_parent_fallback
+    }} else if sibling_fallback.is_file() {{
+        sibling_fallback
+    }} else {{
+        registry_fallback
+    }};
+    println!("cargo:rustc-env=IMPASTO_EXPORTS_JSON_PATH={{}}", fallback.display());
+    println!("cargo:rerun-if-changed={{}}", fallback.display());
+}}
+"#
     );
+    write(&entry.join("build.rs"), &build_rs)?;
+    let bundle = "host::PluginBundle::verified(plugins::register, include_str!(env!(\"IMPASTO_EXPORTS_JSON_PATH\")))";
     let (file, source) = match target {
         "macos" => (
             "lib.rs",

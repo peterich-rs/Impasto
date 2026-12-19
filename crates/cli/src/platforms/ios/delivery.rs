@@ -1,37 +1,55 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+//! iOS archive, IPA export, and XCFramework packaging on the shared Darwin backend.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use super::{
-    IosPlatform, build_rust, lock_directory, plist_json, plist_xml, prepare_application,
-    require_output, require_platform, swift_sources, verify_application, verify_signature,
+    IosPlatform, lock_directory, plist_json, plist_xml, prepare_application, require_output,
+    require_platform, swift_sources, verify_application, verify_signature,
 };
-use crate::{
-    plugins::{self, NativeBuild},
-    project::app::App,
-    project::toolchain,
-    workflow::build::{BuildOptions, bundle_for_host, copy_tree},
+use crate::platforms::darwin::DarwinPlatform;
+use crate::platforms::darwin::cargo::{
+    compile_single_triple_locked, dedupe_linker_flags, write_linker_response_file,
 };
+use crate::platforms::darwin::swiftpm::{
+    PluginsPackageOptions, SwiftHostMode, generate_plugins_package,
+};
+use crate::platforms::darwin::xcode::{
+    build_darwin_receipt, plan_darwin_projects, publish_darwin_plan, run_xcodebuild,
+};
+use crate::project::app::App;
+use crate::project::locks::CargoArtifactGuard;
+use crate::project::toolchain;
+use crate::workflow::build::{BuildOptions, copy_tree};
+use crate::workflow::plan::{BuildMode, open_plan};
+use crate::workflow::request::{ArtifactReceipt, ArtifactSpec, IosArtifactKind};
 
 pub(crate) fn archive(app: &App, options: &BuildOptions) -> Result<PathBuf> {
+    archive_with_receipt(app, options).map(|(path, _receipt)| path)
+}
+
+pub(crate) fn archive_with_receipt(
+    app: &App,
+    options: &BuildOptions,
+) -> Result<(PathBuf, ArtifactReceipt)> {
     let prepared = prepare_application(app, options, IosPlatform::Device)?;
-    let output = unique_directory(&prepared.path.join("archives"))?;
+    let output = unique_directory(&prepared.build_out.join("archives"))?;
     let archive = output.join("Impasto.xcarchive");
-    let mut command = prepared.xcodebuild();
-    command.arg("-archivePath").arg(&archive).arg("archive");
-    let step = toolchain::Step::start("Archiving iOS application with Xcode");
-    toolchain::run_verbose(command, "Archive the iOS application", prepared.verbose)?;
-    step.finish();
+    run_xcodebuild(
+        &prepared.xcodebuild_options("archive", Some(archive.clone())),
+        "Archiving iOS application with Xcode",
+    )?;
     let application = archive.join("Products/Applications/Impasto.app");
+    let expected_bundle_id = super::bundle_id(app);
     crate::project::branding::verify_bundle_id(
         app,
         &application.join("Info.plist"),
-        &super::bundle_id(app),
+        &expected_bundle_id,
     )?;
     verify_application(&application, true)?;
     verify_signature(&application)?;
@@ -42,13 +60,37 @@ pub(crate) fn archive(app: &App, options: &BuildOptions) -> Result<PathBuf> {
     if mach_uuids(&dsym)? != uuids {
         bail!("The iOS archive and dSYM have different Mach-O UUIDs");
     }
-    let map = prepared.path.join("bundle/app.js.map");
-    fs::copy(&map, output.join("app.js.map"))
-        .with_context(|| format!("Copy iOS JavaScript source map {}", map.display()))?;
+    let map = prepared.build_out.join("resources/app.js.map");
+    let copied_map = output.join("app.js.map");
+    if map.is_file() {
+        fs::copy(&map, &copied_map)
+            .with_context(|| format!("Copy iOS JavaScript source map {}", map.display()))?;
+    }
     let plist = plist_json(&application.join("Info.plist"))?;
+    let packaged_script = application.join("app.bin");
+    let installed_contract = application.join("plugins-manifest.json");
+    let receipt = build_darwin_receipt(
+        &prepared.plan.plan_id,
+        DarwinPlatform::Ios,
+        ArtifactSpec::Ios(IosArtifactKind::Archive),
+        options.script_mode,
+        &expected_bundle_id,
+        app.flavor.as_deref(),
+        prepared.target.archs.clone(),
+        true,
+        packaged_script.clone(),
+        installed_contract.clone(),
+        Some(dsym),
+        &[
+            (packaged_script, "script"),
+            (installed_contract, "installed-contract"),
+            (copied_map, "source-map"),
+        ],
+    )?;
     fs::write(
         output.join("build.json"),
         serde_json::to_vec_pretty(&json!({
+            "planId": receipt.plan_id,
             "archive": "Impasto.xcarchive",
             "bundleId": plist["CFBundleIdentifier"],
             "version": plist["CFBundleShortVersionString"],
@@ -56,9 +98,10 @@ pub(crate) fn archive(app: &App, options: &BuildOptions) -> Result<PathBuf> {
             "machUuids": uuids,
             "symbols": "Impasto.xcarchive/dSYMs/Impasto.app.dSYM",
             "sourceMap": "app.js.map",
+            "receipt": receipt,
         }))?,
     )?;
-    Ok(archive)
+    Ok((archive, receipt))
 }
 
 pub(crate) fn export_ipa(
@@ -251,30 +294,57 @@ public enum ImpastoRustPlugins {
 
 pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> {
     require_platform(app)?;
-    let framework = toolchain::framework()?;
+    let (plan_ref, plan, framework) =
+        publish_darwin_plan(app, DarwinPlatform::Ios, BuildMode::Release, options)?;
+    let lease = open_plan(&plan_ref.view_path)?;
     let rust_target_dir = toolchain::target_dir(&app.root.join("build/ios/target"))?;
     let output = app.build_dir().join("ios/sdk");
     let _lock = lock_directory(&output)?;
     let staging = unique_directory(&output)?;
-    let step = toolchain::Step::start("Preparing iOS plugins");
-    let mut native = plugins::prepare(app, "ios", options.verbose)?;
-    step.finish();
-    let step = toolchain::Step::start("Bundling iOS application (release)");
-    let app_bundle = bundle_for_host(app, options, "ios", &staging.join("Bundle"), &mut native)?;
-    step.finish();
-    crate::workflow::build::stage_assets(
-        app,
-        &framework,
-        &staging.join("AppResources"),
-        &app_bundle,
-        "ios",
-        options.trace,
+
+    let assemble_out = staging.join("assemble");
+    let device_target =
+        crate::platforms::darwin::DarwinTarget::from_ios_platform(IosPlatform::Device)?;
+    let _assembled = crate::workflow::assemble::assemble(
+        &crate::workflow::request::NativeInvocation {
+            plan: plan_ref.to_contract(),
+            script_mode: options.script_mode,
+            target: crate::workflow::request::NativeTarget::Ios(
+                crate::workflow::request::IosInvocation {
+                    configuration: "Release".to_owned(),
+                    sdk_name: "iphoneos".to_owned(),
+                    archs: device_target.archs,
+                    min_ios: device_target.min_os,
+                },
+            ),
+            output: crate::workflow::request::OutputLayout {
+                assets_dir: staging.join("AppResources"),
+                jni_libs_dir: None,
+                link_dir: Some(assemble_out.join("link")),
+                contract_path: assemble_out.join("framework-outputs.json"),
+                depfile_path: None,
+                symbols_dir: Some(assemble_out.join("symbols")),
+            },
+            trace: options.trace,
+            verbose: options.verbose,
+        },
+        &options.defines,
+        true,
     )?;
+
+    let exports_json_path = lease.plan_dir().join("config-exports.json");
+    let native_exports_env = crate::plugins::select::format_native_exports_env(
+        &plan.selection.selectable_export_filters,
+    );
+    let workspace = lease.plan_dir().join("cargo");
     let temporary = tempfile::tempdir_in(&staging)?;
     let sources = FrameworkSources::stage(&framework, &temporary.path().join("sources"))?;
-    let _archive_lock = lock_directory(&rust_target_dir.join(".impasto-ios"))?;
-    let (device, mut flags) = build_framework(
-        &native,
+
+    let _artifact_guard = CargoArtifactGuard::acquire(&rust_target_dir)?;
+    let (device, mut raw_flags) = build_framework(
+        &workspace,
+        &exports_json_path,
+        &native_exports_env,
         &sources,
         &rust_target_dir,
         &temporary.path().join("device"),
@@ -282,14 +352,21 @@ pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> 
         options,
     )?;
     let (simulator, simulator_flags) = build_framework(
-        &native,
+        &workspace,
+        &exports_json_path,
+        &native_exports_env,
         &sources,
         &rust_target_dir,
         &temporary.path().join("simulator"),
         &[SIM_ARM, SIM_INTEL],
         options,
     )?;
-    flags.extend(simulator_flags);
+    raw_flags.extend(simulator_flags);
+    drop(_artifact_guard);
+
+    let linker_flags = dedupe_linker_flags(&raw_flags);
+    write_linker_response_file(&staging.join("linker.rsp"), &linker_flags)?;
+
     let result = staging.join("ImpastoHost.xcframework");
     let mut command = Command::new("xcodebuild");
     command
@@ -304,18 +381,61 @@ pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> 
     toolchain::run_verbose(command, "Assemble ImpastoHost.xcframework", options.verbose)?;
     step.finish();
     verify_xcframework(&result)?;
-    write_integration(app, &staging, &native, &flags)?;
+
+    let projects = plan_darwin_projects(&plan, lease.plan_dir());
+    let summary = generate_plugins_package(
+        DarwinPlatform::Ios,
+        &projects,
+        &staging,
+        &PluginsPackageOptions {
+            host_mode: SwiftHostMode::BinaryXcframework {
+                xcframework_path: result.clone(),
+            },
+            linker_flags: linker_flags.clone(),
+            copy_plugin_sources: true,
+            package_at_root: true,
+            framework_root: Some(framework),
+        },
+    )?;
+
+    let usage_keys = &plan.selection.usage_description_keys;
+    let info_plist: BTreeMap<_, _> = app
+        .ios
+        .usage_descriptions
+        .iter()
+        .filter(|(key, _)| usage_keys.contains(*key))
+        .collect();
+    fs::write(
+        staging.join("integration.json"),
+        serde_json::to_vec_pretty(&json!({
+            "planId": plan.plan_id,
+            "resources": "AppResources",
+            "package": summary.package_dir.join("Package.swift").strip_prefix(&staging).unwrap_or(Path::new("Package.swift")),
+            "host": "ImpastoHost.xcframework",
+            "linkerRsp": "linker.rsp",
+            "nativeLinkFlags": linker_flags,
+            "backgroundModes": summary.background_modes,
+            "usageDescriptionKeys": usage_keys,
+            "infoPlist": info_plist,
+        }))?,
+    )?;
     Ok(result)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep xcframework slice builds auditable"
+)]
 fn build_framework(
-    native: &NativeBuild,
+    workspace: &Path,
+    exports_json_path: &Path,
+    native_exports: &str,
     sources: &FrameworkSources,
     rust_target_dir: &Path,
     output: &Path,
     slices: &[Slice],
     options: &BuildOptions,
-) -> Result<(PathBuf, std::collections::BTreeSet<String>)> {
+) -> Result<(PathBuf, Vec<String>)> {
     let bundle = output.join("ImpastoHost.framework");
     let modules = bundle.join("Modules/ImpastoHost.swiftmodule");
     let headers = bundle.join("Headers");
@@ -342,25 +462,25 @@ fn build_framework(
         ),
     )?;
     let mut binaries = Vec::new();
-    let mut flags = std::collections::BTreeSet::new();
+    let mut flags = Vec::new();
+    let pkg = DarwinPlatform::Ios.app_package_name();
     for slice in slices {
-        let linker = build_rust(
-            &native.workspace,
+        let (library, linker_tokens) = compile_single_triple_locked(
+            workspace,
             rust_target_dir,
             slice.rust,
-            options,
-            &native.package,
-            "15.0",
-            native.native_exports(),
+            false,
+            options.verbose,
+            pkg,
+            DarwinPlatform::Ios.min_os_default(),
+            native_exports,
+            Some(exports_json_path),
         )?;
         let platform = if slice.simulator {
             "iphonesimulator"
         } else {
             "iphoneos"
         };
-        let library = rust_target_dir
-            .join(slice.rust)
-            .join("release/libimpasto_app.a");
         let binary = output.join(slice.swift_module);
         let swift_archive = output.join(format!("{}.a", slice.swift_module));
         let mut command = Command::new("xcrun");
@@ -398,7 +518,7 @@ fn build_framework(
             .arg(&swift_archive)
             .arg(&library);
         toolchain::run(combine, "Merge the Swift and Rust static libraries")?;
-        flags.insert(linker);
+        flags.extend(linker_tokens);
         binaries.push(binary);
     }
     let binary = bundle.join(FRAMEWORK);
@@ -414,132 +534,6 @@ fn build_framework(
         toolchain::run(command, "Merge iOS simulator architectures")?;
     }
     Ok((bundle, flags))
-}
-
-fn write_integration(
-    app: &App,
-    output: &Path,
-    native: &NativeBuild,
-    flags: &std::collections::BTreeSet<String>,
-) -> Result<()> {
-    use std::fmt::Write as _;
-
-    let host = output.join("crates/embedder/ios/ImpastoHost");
-    fs::create_dir_all(&host)?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        "../../../../ImpastoHost.xcframework",
-        host.join("ImpastoHost.xcframework"),
-    )?;
-    #[cfg(not(unix))]
-    copy_tree(
-        &output.join("ImpastoHost.xcframework"),
-        &host.join("ImpastoHost.xcframework"),
-        &[],
-    )?;
-    fs::write(
-        host.join("Package.swift"),
-        r#"// swift-tools-version: 5.9
-import PackageDescription
-
-let package = Package(
-    name: "ImpastoHost",
-    platforms: [.iOS(.v15)],
-    products: [.library(name: "ImpastoHost", targets: ["ImpastoHost"])],
-    targets: [.binaryTarget(name: "ImpastoHost", path: "ImpastoHost.xcframework")]
-)
-"#,
-    )?;
-    let mut packages =
-        ".package(name: \"ImpastoHost\", path: \"crates/embedder/ios/ImpastoHost\"),".to_owned();
-    let mut products = ".product(name: \"ImpastoHost\", package: \"ImpastoHost\"),".to_owned();
-    let mut source = String::from("@_exported import ImpastoHost\n");
-    let mut calls = String::new();
-    for project in &native.inputs().projects {
-        let relative = format!("NativePackages/{}", project.package);
-        copy_tree(
-            &project.path,
-            &output.join(&relative),
-            &[".build", ".swiftpm", ".git"],
-        )?;
-        writeln!(
-            packages,
-            ".package(name: {:?}, path: {relative:?}),",
-            project.package
-        )?;
-        writeln!(
-            products,
-            ".product(name: {name:?}, package: {name:?}),",
-            name = project.package
-        )?;
-        writeln!(source, "import {}", project.module)?;
-        let class = project
-            .plugin_class
-            .as_deref()
-            .context("Missing Swift plugin registrar class")?;
-        writeln!(
-            calls,
-            "        {}.{class}.register(with: host)",
-            project.module
-        )?;
-    }
-    let mut settings = std::collections::BTreeSet::new();
-    for linker in flags {
-        let mut arguments = linker.split_ascii_whitespace();
-        while let Some(argument) = arguments.next() {
-            if argument == "-framework"
-                && let Some(name) = arguments.next()
-            {
-                settings.insert(format!(".linkedFramework({name:?})"));
-            } else if let Some(name) = argument.strip_prefix("-l") {
-                settings.insert(format!(".linkedLibrary({name:?})"));
-            }
-        }
-    }
-    let settings = settings.into_iter().collect::<Vec<_>>().join(", ");
-    fs::write(
-        output.join("Package.swift"),
-        format!(
-            r#"// swift-tools-version: 5.9
-import PackageDescription
-let package = Package(
-    name: "ImpastoGeneratedPlugins",
-    platforms: [.iOS(.v15)],
-    products: [.library(name: "ImpastoGeneratedPlugins", targets: ["ImpastoGeneratedPlugins"])],
-    dependencies: [{packages}],
-    targets: [.target(name: "ImpastoGeneratedPlugins", dependencies: [{products}], linkerSettings: [{settings}])]
-)
-"#
-        ),
-    )?;
-    writeln!(
-        source,
-        r#"
-@MainActor
-public enum GeneratedPluginRegistrant {{
-    public static func prepare() -> Bool {{ ImpastoRustPlugins.install() }}
-    public static func register(with host: ImpastoHost) {{
-{calls}    }}
-}}
-"#
-    )?;
-    let source_path = output.join("Sources/ImpastoGeneratedPlugins");
-    fs::create_dir_all(&source_path)?;
-    fs::write(source_path.join("GeneratedPluginRegistrant.swift"), source)?;
-    fs::write(
-        output.join("integration.json"),
-        serde_json::to_vec_pretty(&json!({
-            "resources": "AppResources",
-            "package": "Package.swift",
-            "host": "ImpastoHost.xcframework",
-            "nativeLinkFlags": flags,
-            "impastoRoot": ".",
-            "infoPlist": app.ios.usage_descriptions.iter()
-                .filter(|(key, _)| native.inputs().usage_description_keys.contains(*key))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-        }))?,
-    )?;
-    Ok(())
 }
 
 fn verify_xcframework(framework: &Path) -> Result<()> {

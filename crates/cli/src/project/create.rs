@@ -108,26 +108,20 @@ fn android(app: &App, framework: &Path) -> Result<()> {
         return Ok(());
     }
     fs::create_dir(&root)?;
-    for name in [
-        "gradlew",
-        "gradlew.bat",
-        "gradle.properties",
-        "build.gradle.kts",
-        "app/build.gradle.kts",
-    ] {
+    for name in ["gradlew", "gradlew.bat", "gradle.properties"] {
         let target = root.join(name);
         fs::create_dir_all(target.parent().context("Missing Android directory")?)?;
         fs::copy(template.join(name), target)?;
     }
-    let build = root.join("build.gradle.kts");
-    let script = fs::read_to_string(&build)?;
-    fs::write(
-        build,
-        format!(
-            "{script}\nval output = rootProject.file(providers.gradleProperty(\"impastoGradleBuildDir\").getOrElse(\"../build/android/gradle\"))\nsubprojects {{ layout.buildDirectory.set(output.resolve(name)) }}\n"
-        ),
-    )?;
     copy_tree(&template.join("gradle"), &root.join("gradle"), &[])?;
+    write_new(
+        &root.join("build.gradle.kts"),
+        include_str!("../../templates/android/build.gradle.kts"),
+    )?;
+    write_new(
+        &root.join("app/build.gradle.kts"),
+        include_str!("../../templates/android/app.build.gradle.kts"),
+    )?;
     write_new(
         &root.join("settings.gradle.kts"),
         include_str!("../../templates/android/settings.gradle.kts"),
@@ -190,7 +184,8 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
         extra_groups.push_str(", A00000000000000000000021");
         extra_references.push_str(r#"
         A00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Runner/Runner.entitlements; sourceTree = "<group>"; };"#);
-        let entries = r#"
+        let mut entries = String::from(
+            r#"
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
@@ -199,8 +194,14 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 <key>NSHighResolutionCapable</key><true/>
-"#;
-        write_new(&runner.join("Info.plist"), &ios::plist_xml(entries))?;
+"#,
+        );
+        entries.push_str(
+            &crate::platforms::darwin::info_plist::usage_descriptions_xml(
+                &app.macos.usage_descriptions,
+            ),
+        );
+        write_new(&runner.join("Info.plist"), &ios::plist_xml(&entries))?;
         let entitlements = app
             .macos
             .entitlements
@@ -279,7 +280,6 @@ pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
     {
         bail!("--platforms expects unique values from ios, android, and macos");
     }
-    let framework = toolchain::framework()?;
     fs::create_dir(root)?;
     let package = format!("@plugins/{name}");
     let crate_name = crate::plugins::crate_name(&package);
@@ -305,7 +305,7 @@ pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
                 manifest,
                 "\n[android]\npath = \"android\"\npackage = {android_package:?}\nplugin_class = \"Plugin\""
             )?;
-            plugin_android(root, &android_package, &framework)?;
+            plugin_android(root, &android_package)?;
         } else {
             writeln!(
                 manifest,
@@ -454,7 +454,7 @@ import PackageDescription
 
 let host = ProcessInfo.processInfo.environment["IMPASTO_ROOT"].map {{
     "\($0)/crates/embedder/{target}/ImpastoHost"
-}} ?? "../../crates/embedder/{target}/ImpastoHost"
+}} ?? "../ImpastoHost"
 
 let package = Package(
     name: "{module}",
@@ -476,16 +476,17 @@ let package = Package(
     )
 }
 
-fn plugin_android(root: &Path, package: &str, framework: &Path) -> Result<()> {
+fn plugin_android(root: &Path, package: &str) -> Result<()> {
     let root = root.join("android");
-    let template = framework.join("packages/camera/android");
-    for file in ["settings.gradle.kts", "build.gradle.kts"] {
-        let original = fs::read_to_string(template.join(file))?;
-        let contents = original
-            .replace("impasto-camera", "impasto-plugin")
-            .replace("dev.impasto.plugins.camera", package);
-        write_new(&root.join(file), &contents)?;
-    }
+    write_new(
+        &root.join("settings.gradle.kts"),
+        include_str!("../../templates/plugin/android/settings.gradle.kts"),
+    )?;
+    write_new(
+        &root.join("build.gradle.kts"),
+        &include_str!("../../templates/plugin/android/build.gradle.kts")
+            .replace("@PACKAGE@", package),
+    )?;
     write_new(&root.join("consumer-rules.pro"), "")?;
     write_new(&root.join("src/main/AndroidManifest.xml"), "<manifest />\n")?;
     write_new(
