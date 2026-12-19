@@ -17,6 +17,14 @@ use crate::{
 
 pub(crate) const ANDROID_PERMISSIONS_MODULE: &str = "impasto-generated-permissions";
 
+pub(crate) fn android_permissions_module_name(digest_prefix: &str) -> String {
+    format!("{ANDROID_PERMISSIONS_MODULE}-{digest_prefix}")
+}
+
+pub(crate) fn android_permissions_namespace(digest_prefix: &str) -> String {
+    format!("dev.impasto.generated.permissions.p{digest_prefix}")
+}
+
 pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bool {
     !inputs.android_permissions.is_empty()
         || !app.android.permissions.is_empty()
@@ -374,6 +382,26 @@ pub(crate) fn write_android_into(
     directory: &Path,
     update_local_properties: bool,
 ) -> Result<()> {
+    write_android_into_with_permissions(
+        app,
+        framework,
+        inputs,
+        directory,
+        ANDROID_PERMISSIONS_MODULE,
+        "dev.impasto.generated.permissions",
+        update_local_properties,
+    )
+}
+
+pub(crate) fn write_android_into_with_permissions(
+    app: &App,
+    framework: &Path,
+    inputs: &Platform,
+    directory: &Path,
+    permissions_module_name: &str,
+    permissions_namespace: &str,
+    update_local_properties: bool,
+) -> Result<()> {
     fs::create_dir_all(directory.join("kotlin"))?;
     crate::project::branding::android(app, directory)?;
     let theme = crate::project::branding::android_theme(app);
@@ -418,20 +446,22 @@ pub(crate) fn write_android_into(
         modules.push(name);
     }
     if android_has_generated_manifest(app, inputs) {
-        let name = format!(":{ANDROID_PERMISSIONS_MODULE}");
+        let name = format!(":{permissions_module_name}");
         let project = directory.join("permissions");
         let manifest = project.join("src/main");
         fs::create_dir_all(&manifest)?;
         write(
             &project.join("build.gradle.kts"),
-            r#"plugins { id("com.android.library") }
-android {
-    namespace = "dev.impasto.generated.permissions"
+            &format!(
+                r#"plugins {{ id("com.android.library") }}
+android {{
+    namespace = "{permissions_namespace}"
     compileSdk = 35
-    defaultConfig { minSdk = 26 }
+    defaultConfig {{ minSdk = 26 }}
     sourceSets.getByName("main").res.srcDir("../branding")
-}
-"#,
+}}
+"#
+            ),
         )?;
         let xml = android_app_manifest(app, inputs)?;
         write(&manifest.join("AndroidManifest.xml"), &xml)?;
@@ -490,34 +520,52 @@ android {
     });
     write(&directory.join("plugins.properties"), &props)?;
     if update_local_properties {
-        let local = app.root.join("android/local.properties");
-        if local.parent().is_some_and(Path::is_dir) {
-            let mut lines = match fs::read_to_string(&local) {
-                Ok(text) => text
-                    .lines()
-                    .filter(|line| !line.starts_with("impasto.sdk="))
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error.into()),
-            };
-            if !lines.iter().any(|line| line.starts_with("sdk.dir="))
-                && let Some(sdk) = std::env::var_os("ANDROID_HOME")
-                    .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
-            {
-                lines.push(format!(
-                    "sdk.dir={}",
-                    sdk.to_string_lossy().replace('\\', "\\\\")
-                ));
-            }
-            lines.push(format!(
-                "impasto.sdk={}",
-                framework.display().to_string().replace('\\', "\\\\")
-            ));
-            write(&local, &(lines.join("\n") + "\n"))?;
-        }
+        write_android_local_properties(app, framework)?;
     }
     Ok(())
+}
+
+pub(crate) fn write_android_local_properties(app: &App, framework: &Path) -> Result<()> {
+    let local = app.root.join("android/local.properties");
+    if !local.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    let mut lines = match fs::read_to_string(&local) {
+        Ok(text) => text
+            .lines()
+            .filter(|line| !line.starts_with("impasto.sdk=") && !line.starts_with("impasto.cli="))
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if !lines.iter().any(|line| line.starts_with("sdk.dir="))
+        && let Some(sdk) =
+            std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
+    {
+        lines.push(format!(
+            "sdk.dir={}",
+            escape_properties_value(&sdk.to_string_lossy())
+        ));
+    }
+    lines.push(format!(
+        "impasto.sdk={}",
+        escape_properties_value(&framework.display().to_string())
+    ));
+    if let Ok(cli_exe) = std::env::current_exe() {
+        lines.push(format!(
+            "impasto.cli={}",
+            escape_properties_value(&cli_exe.display().to_string())
+        ));
+    }
+    write(&local, &(lines.join("\n") + "\n"))
+}
+
+fn escape_properties_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn android_permission_manifest(inputs: &Platform) -> Result<String> {

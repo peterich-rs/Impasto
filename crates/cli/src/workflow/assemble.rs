@@ -416,7 +416,7 @@ fn assemble_inner(
     let (native_libs, linker_flags) = if skip_native {
         (Vec::new(), Vec::new())
     } else {
-        build_native_hook(invocation, &lease, &asm_ref, &sdk)?
+        build_native_hook(invocation, &lease, &asm_ref, &sdk, &app, &plan)?
     };
     let native_ms = elapsed_ms(step_start);
 
@@ -682,12 +682,39 @@ fn build_native_hook(
     lease: &PlanLease,
     asm_ref: &AssemblyRef,
     sdk: &ResolvedSdk,
+    app: &App,
+    plan: &ConfigurationPlan,
 ) -> Result<(Vec<ProducedFile>, Vec<String>)> {
     match &invocation.target {
-        NativeTarget::Android(_) => {
-            bail!(
-                "Android native compilation inside `impasto assemble` is wired in PR 6 (use --skip-native for script/assets assembly)"
-            );
+        NativeTarget::Android(android) => {
+            let jni_libs_dir = invocation
+                .output
+                .jni_libs_dir
+                .as_deref()
+                .context("Missing jniLibs output directory for Android assemble")?;
+            let abis = if !android.abis.is_empty() {
+                android.abis.clone()
+            } else if !app.android.abis.is_empty() {
+                app.android.abis.clone()
+            } else {
+                vec!["arm64-v8a".to_owned(), "x86_64".to_owned()]
+            };
+            let target_dir = toolchain::target_dir(&app.build_dir().join("target"))?;
+            let spec = crate::platforms::android::cargo::AndroidCargoSpec {
+                manifest_path: lease.plan_dir().join("cargo/Cargo.toml"),
+                package_name: "impasto-app-android".to_owned(),
+                target_dir,
+                release: android.build_type == "release" || plan.mode == BuildMode::Release,
+                min_sdk: android.min_sdk,
+                abis,
+                ndk_dir: android.ndk_dir.clone(),
+                exports_json_path: asm_ref.exports_json_path.clone(),
+                native_exports_env: asm_ref.native_exports_env.clone(),
+                verbose: invocation.verbose,
+            };
+            let produced =
+                crate::platforms::android::cargo::compile_android_jni_libs(&spec, jni_libs_dir)?;
+            Ok((produced, Vec::new()))
         }
         NativeTarget::Macos(macos) => {
             let target_dir = toolchain::target_dir(&sdk.framework.join("target"))?;

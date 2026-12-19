@@ -314,24 +314,26 @@ pub fn build_configuration_plan(
                 })
                 .collect::<Vec<_>>();
             let platform_inputs = selection_to_platform_inputs(app, graph, &selection);
-            let permissions_module =
-                crate::project::sync::android_has_generated_manifest(app, &platform_inputs).then(
-                    || {
-                        let spec = IncludedModuleSpec {
-                            package_id: "impasto:generated-permissions".to_owned(),
-                            name: crate::project::sync::ANDROID_PERMISSIONS_MODULE.to_owned(),
-                            path: plan_dir.join("android/permissions"),
-                            gradle_module: Some(
-                                crate::project::sync::ANDROID_PERMISSIONS_MODULE.to_owned(),
-                            ),
-                            package: Some("dev.impasto.generated.permissions".to_owned()),
-                            plugin_class: None,
-                            generated: true,
-                        };
-                        modules.push(spec.clone());
-                        spec
-                    },
-                );
+            let permissions_module = crate::project::sync::android_has_generated_manifest(
+                app,
+                &platform_inputs,
+            )
+            .then(|| {
+                let prefix = &configuration_digest[..8];
+                let module_name = crate::project::sync::android_permissions_module_name(prefix);
+                let namespace = crate::project::sync::android_permissions_namespace(prefix);
+                let spec = IncludedModuleSpec {
+                    package_id: format!("impasto:generated-permissions-{prefix}"),
+                    name: module_name.clone(),
+                    path: plan_dir.join("android/permissions"),
+                    gradle_module: Some(module_name),
+                    package: Some(namespace),
+                    plugin_class: None,
+                    generated: true,
+                };
+                modules.push(spec.clone());
+                spec
+            });
             let view = AndroidPlanView {
                 schema_version: CONTRACT_SCHEMA_VERSION,
                 plan_id: plan_id.clone(),
@@ -464,13 +466,17 @@ pub fn publish_plan(
     if plan.platform == TargetPlatform::Android
         && let Some(android_view) = &plan.android_view
     {
+        let merged_modules =
+            collect_android_settings_modules(&impasto_dir, &plan.sdk_fingerprint, android_view)?;
         let settings_manifest = SettingsModulesManifest {
             schema_version: CONTRACT_SCHEMA_VERSION,
             plan_id: plan.plan_id.clone(),
-            modules: android_view.modules.clone(),
+            sdk_fingerprint: Some(plan.sdk_fingerprint.clone()),
+            modules: merged_modules,
         };
         let settings_path = impasto_dir.join("views/android/settings-modules.json");
         write_json_atomic(&settings_path, &settings_manifest)?;
+        crate::project::sync::write_android_local_properties(app, &sdk.framework)?;
     }
 
     let cli_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("impasto"));
@@ -649,6 +655,68 @@ fn resolve_plan_target(impasto_dir: &Path, view_or_plan_path: &Path) -> Result<(
     Ok((plan_id, plan_dir))
 }
 
+fn collect_android_settings_modules(
+    impasto_dir: &Path,
+    sdk_fingerprint: &str,
+    current_view: &AndroidPlanView,
+) -> Result<Vec<IncludedModuleSpec>> {
+    let mut by_gradle_module = BTreeMap::<String, IncludedModuleSpec>::new();
+    let mut insert = |module: &IncludedModuleSpec| {
+        if let Some(name) = module.gradle_module.as_deref()
+            && module.path.is_dir()
+        {
+            by_gradle_module
+                .entry(name.to_owned())
+                .or_insert_with(|| module.clone());
+        }
+    };
+    for module in &current_view.modules {
+        insert(module);
+    }
+    let android_views_dir = impasto_dir.join("views/android");
+    if android_views_dir.is_dir() {
+        let mut stack = vec![android_views_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.file_name().and_then(|n| n.to_str()) == Some("settings-modules.json")
+                    || path.extension().and_then(|e| e.to_str()) != Some("json")
+                {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(pointer) = serde_json::from_slice::<PlanRefPath>(&bytes) else {
+                    continue;
+                };
+                let view_path = impasto_dir
+                    .join("plans")
+                    .join(&pointer.plan_id)
+                    .join("android-view.json");
+                let Ok(view_bytes) = fs::read(&view_path) else {
+                    continue;
+                };
+                let Ok(view) = serde_json::from_slice::<AndroidPlanView>(&view_bytes) else {
+                    continue;
+                };
+                if view.sdk_fingerprint != sdk_fingerprint {
+                    continue;
+                }
+                for module in &view.modules {
+                    insert(module);
+                }
+            }
+        }
+    }
+    Ok(by_gradle_module.into_values().collect())
+}
+
 pub(crate) fn collect_referenced_plan_ids(views_dir: &Path) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     if !views_dir.is_dir() {
@@ -701,11 +769,16 @@ fn stage_plan_contents(
     if let Some(android_view) = &plan.android_view {
         write_json_atomic(&staging_dir.join("android-view.json"), android_view)?;
         let inputs = selection_to_platform_inputs(app, graph, &plan.selection);
-        crate::project::sync::write_android_into(
+        let prefix = &plan.configuration_digest[..8];
+        let perm_name = crate::project::sync::android_permissions_module_name(prefix);
+        let perm_ns = crate::project::sync::android_permissions_namespace(prefix);
+        crate::project::sync::write_android_into_with_permissions(
             app,
             &sdk.framework,
             &inputs,
             &staging_dir.join("android"),
+            &perm_name,
+            &perm_ns,
             false,
         )?;
     }

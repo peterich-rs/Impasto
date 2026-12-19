@@ -224,6 +224,10 @@ android-device-test:
 android-release:
     "{{root}}/crates/embedder/android/apk/gradlew" -p "{{root}}/crates/embedder/android/apk" -PimpastoLocalSigning=true :app:assembleRelease
 
+# Validate and unit-test the SDK Android Gradle dual plugins.
+gradle-plugin-test:
+    "{{root}}/crates/cli/gradle/gradlew" -p "{{root}}/crates/cli/gradle" test validatePlugins
+
 # Compile the plugins used by the acceptance apps on their native hosts.
 media-build-check platform:
     #!/usr/bin/env bash

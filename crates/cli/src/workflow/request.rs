@@ -178,6 +178,8 @@ pub struct IncludedModuleSpec {
 pub struct SettingsModulesManifest {
     pub schema_version: u32,
     pub plan_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_fingerprint: Option<String>,
     pub modules: Vec<IncludedModuleSpec>,
 }
 
