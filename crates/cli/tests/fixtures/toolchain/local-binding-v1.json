@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "sdkRoot": "/opt/impasto/sdk",
+  "cliPath": "/opt/impasto/bin/impasto",
+  "appRoot": "/work/native-camera",
+  "planPath": ".impasto/plans/plan-android-0123456789abcdef/plan.json",
+  "target": "android",
+  "boundAtDigest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}

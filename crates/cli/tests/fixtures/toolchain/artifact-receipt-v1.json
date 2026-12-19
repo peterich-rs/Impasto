@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "planId": "plan-android-0123456789abcdef",
+  "target": "android",
+  "artifact": {
+    "platform": "android",
+    "kind": "apk"
+  },
+  "scriptMode": "release",
+  "applicationId": "dev.impasto.native_camera",
+  "flavor": "prod",
+  "archs": [
+    "arm64-v8a"
+  ],
+  "signed": false,
+  "packagedScript": "assets/app.bin",
+  "installedContract": "assets/plugins-manifest.json",
+  "symbolsPath": "build/android/symbols/app.sym",
+  "outputs": [
+    {
+      "path": "build/android/gradle/app/outputs/apk/prod/release/app-prod-release-unsigned.apk",
+      "role": "apk",
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "sizeBytes": 4194304
+    }
+  ]
+}
