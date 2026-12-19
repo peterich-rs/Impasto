@@ -200,13 +200,7 @@ pub fn install_tarball_bytes(bytes: &[u8], target_dir: &Path) -> Result<Resolved
         .context("Invalid Impasto SDK cache path")?;
     fs::create_dir_all(parent)?;
 
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(parent.join(".install.lock"))?;
-    lock_file.lock()?;
+    let _guard = crate::project::locks::SdkInstallGuard::acquire(parent)?;
 
     let staging = tempfile::tempdir_in(parent)?;
     tar::Archive::new(flate2::read::GzDecoder::new(bytes))

@@ -13,7 +13,7 @@ use crate::{project::app::App, project::toolchain};
 mod cargo;
 pub(crate) mod dependencies;
 pub(crate) mod descriptors;
-mod generated;
+pub(crate) mod generated;
 pub(crate) mod graph;
 pub(crate) mod local_registry;
 pub(crate) mod packages;
@@ -316,13 +316,13 @@ struct InstalledContract {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BuildIdentity {
-    flavor: String,
-    application_id: String,
+pub(crate) struct BuildIdentity {
+    pub flavor: String,
+    pub application_id: String,
 }
 
 impl BuildIdentity {
-    fn for_app(app: &App, platform: &str) -> Option<Self> {
+    pub(crate) fn for_app(app: &App, platform: &str) -> Option<Self> {
         let flavor = app.flavor.clone()?;
         let application_id = match platform {
             "android" => app.android_id(),

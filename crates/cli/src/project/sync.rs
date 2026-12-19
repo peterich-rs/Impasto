@@ -269,8 +269,18 @@ pub(crate) fn platform(app: &App, target: &str, framework: &Path, inputs: &Platf
 
 fn android(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
     let directory = app.generated_dir().join("android");
+    write_android_into(app, framework, inputs, &directory, true)
+}
+
+pub(crate) fn write_android_into(
+    app: &App,
+    framework: &Path,
+    inputs: &Platform,
+    directory: &Path,
+    update_local_properties: bool,
+) -> Result<()> {
     fs::create_dir_all(directory.join("kotlin"))?;
-    crate::project::branding::android(app, &directory)?;
+    crate::project::branding::android(app, directory)?;
     let theme = crate::project::branding::android_theme(app);
     if theme.starts_with("@style/") {
         let gradle = app.root.join("android/app/build.gradle.kts");
@@ -384,31 +394,33 @@ android {
         source
     });
     write(&directory.join("plugins.properties"), &props)?;
-    let local = app.root.join("android/local.properties");
-    if local.parent().is_some_and(Path::is_dir) {
-        let mut lines = match fs::read_to_string(&local) {
-            Ok(text) => text
-                .lines()
-                .filter(|line| !line.starts_with("impasto.sdk="))
-                .map(str::to_owned)
-                .collect::<Vec<_>>(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
-        if !lines.iter().any(|line| line.starts_with("sdk.dir="))
-            && let Some(sdk) =
-                std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
-        {
+    if update_local_properties {
+        let local = app.root.join("android/local.properties");
+        if local.parent().is_some_and(Path::is_dir) {
+            let mut lines = match fs::read_to_string(&local) {
+                Ok(text) => text
+                    .lines()
+                    .filter(|line| !line.starts_with("impasto.sdk="))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error.into()),
+            };
+            if !lines.iter().any(|line| line.starts_with("sdk.dir="))
+                && let Some(sdk) = std::env::var_os("ANDROID_HOME")
+                    .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
+            {
+                lines.push(format!(
+                    "sdk.dir={}",
+                    sdk.to_string_lossy().replace('\\', "\\\\")
+                ));
+            }
             lines.push(format!(
-                "sdk.dir={}",
-                sdk.to_string_lossy().replace('\\', "\\\\")
+                "impasto.sdk={}",
+                framework.display().to_string().replace('\\', "\\\\")
             ));
+            write(&local, &(lines.join("\n") + "\n"))?;
         }
-        lines.push(format!(
-            "impasto.sdk={}",
-            framework.display().to_string().replace('\\', "\\\\")
-        ));
-        write(&local, &(lines.join("\n") + "\n"))?;
     }
     Ok(())
 }
@@ -504,6 +516,16 @@ fn android_app_manifest(app: &App, inputs: &Platform) -> Result<String> {
 
 fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Result<()> {
     let dir = app.generated_dir().join("darwin").join(target);
+    write_darwin_into(app, target, framework, inputs, &dir)
+}
+
+pub(crate) fn write_darwin_into(
+    app: &App,
+    target: &str,
+    framework: &Path,
+    inputs: &Platform,
+    dir: &Path,
+) -> Result<()> {
     let package = dir.join("ImpastoGeneratedPlugins");
     let sources = package.join("Sources/ImpastoGeneratedPlugins");
     fs::create_dir_all(&sources)?;
