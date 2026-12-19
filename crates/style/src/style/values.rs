@@ -1,8 +1,8 @@
 use std::hash::Hash;
 
 use super::{
-    AbsoluteLength, AlignContent, AlignItems, Arc, BlendMode, BoxShadow, ClipRadius, ClipShape,
-    Color, Corners, Cursor, DecorationStyle, DefiniteLength, Dimension, Display, Edges,
+    AbsoluteLength, AlignContent, AlignItems, AppRegion, Arc, BlendMode, BoxShadow, ClipRadius,
+    ClipShape, Color, Corners, Cursor, DecorationStyle, DefiniteLength, Dimension, Display, Edges,
     EllipsizeMode, EnvVar, Filter, FlexDirection, FlexWrap, FontFamily, FontVariant, GlassEffect,
     Gradient, Keyframes, LengthPercentage, LengthPercentageAuto, ObjectPosition, OrderedFloat,
     Percentage, Points, Position, REM_SIZE, Rc, Size, SvgPaint, TextAlign, TextDecoration,
@@ -368,6 +368,8 @@ pub enum PropertyValue {
     BlendMode(BlendMode),
     /// `cursor`.
     Cursor(Cursor),
+    /// `appRegion`.
+    AppRegion(AppRegion),
     /// `transitionProperty`.
     TransitionProps(TransitionProps),
     /// Milliseconds (durations, delays).
@@ -525,6 +527,7 @@ impl Hash for PropertyValue {
             V::GlassEffect(g) => discriminant(g).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
             V::Cursor(c) => discriminant(c).hash(state),
+            V::AppRegion(r) => discriminant(r).hash(state),
             V::TransitionProps(p) => p.0.hash(state),
             V::Easing(e) => e.hash(state),
             V::Spring(s) => [s.stiffness, s.damping, s.mass]

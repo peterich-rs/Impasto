@@ -220,6 +220,7 @@ impl Tree {
                 .is_some_and(|slot| slot.data_contains(key)),
         };
         let safe = self.viewport.safe_area();
+        let titlebar = self.viewport.titlebar_area();
         let (width, height) = self.viewport_size();
         Ok(cache.resolve(
             ResolveInput {
@@ -260,6 +261,7 @@ impl Tree {
                 inherited_color: inherited.color,
                 ch,
                 safe_area: [safe.top, safe.right, safe.bottom, safe.left],
+                titlebar_area: [titlebar.x, titlebar.y, titlebar.w, titlebar.h],
                 keyboard_height: self.style.keyboard_height,
             },
         ))
@@ -453,6 +455,10 @@ impl Tree {
             .map(|view| view.cursor)
             .filter(|&cursor| cursor != style::Cursor::Auto);
         self.interaction.set_cursor(id, cursor);
+        let app_region = view
+            .map(|view| view.app_region)
+            .filter(|&region| region != style::AppRegion::None);
+        self.interaction.set_app_region(id, app_region);
         let is_container = view.is_some_and(|view| view.inline_size_container);
         if is_container != self.style.containers.contains_key(&id) {
             if is_container {

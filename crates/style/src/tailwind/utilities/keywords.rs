@@ -348,6 +348,18 @@ keywords! {
         K::PointerEvents,
         PropertyValue::PointerEvents(Some(PointerEvents::Auto)),
     )),
+    "app-drag" => single(Decl::Set(
+        K::AppRegion,
+        PropertyValue::AppRegion(crate::effects::AppRegion::Drag),
+    )),
+    "app-no-drag" => single(Decl::Set(
+        K::AppRegion,
+        PropertyValue::AppRegion(crate::effects::AppRegion::NoDrag),
+    )),
+    "app-region-none" => single(Decl::Set(
+        K::AppRegion,
+        PropertyValue::AppRegion(crate::effects::AppRegion::None),
+    )),
     // `user-select` of a text that says `auto` is its parent's: the
     // classes of the views around it reach it (`Core::rebuild_text`).
     "select-none" => single(Decl::Set(K::UserSelect, PropertyValue::OptBool(Some(false)))),

@@ -38,3 +38,32 @@ pub struct Rect {
     pub w: f32,
     pub h: f32,
 }
+
+impl Rect {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        !(self.w > 0.0 && self.h > 0.0)
+    }
+
+    #[inline]
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        !self.is_empty() && x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    #[inline]
+    pub fn intersects(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
+}

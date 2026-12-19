@@ -714,6 +714,17 @@ fn window_insets<'js>(ctx: &Ctx<'js>, value: engine::session::Insets) -> js::Res
     Ok(insets)
 }
 
+fn window_rect<'js>(ctx: &Ctx<'js>, rect: engine::Rect) -> js::Result<Object<'js>> {
+    let value = Object::new(ctx.clone())?;
+    value.set("x", rect.x)?;
+    value.set("y", rect.y)?;
+    value.set("width", rect.w)?;
+    value.set("height", rect.h)?;
+    value.set("w", rect.w)?;
+    value.set("h", rect.h)?;
+    Ok(value)
+}
+
 pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Value<'js>> {
     use engine::session::{DisplayFeatureKind, FoldPosture, KeyboardCurve};
 
@@ -777,15 +788,10 @@ pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Val
         features.set(index, value)?;
     }
     snapshot.set("displayFeatures", features)?;
+    snapshot.set("titlebarArea", window_rect(ctx, metrics.titlebar_area)?)?;
+    snapshot.set("isFullscreen", metrics.fullscreen)?;
     if let Some(rect) = metrics.keyboard_occlusion {
-        let value = Object::new(ctx.clone())?;
-        value.set("x", rect.x)?;
-        value.set("y", rect.y)?;
-        value.set("width", rect.w)?;
-        value.set("height", rect.h)?;
-        value.set("w", rect.w)?;
-        value.set("h", rect.h)?;
-        snapshot.set("keyboardOcclusion", value)?;
+        snapshot.set("keyboardOcclusion", window_rect(ctx, rect)?)?;
     }
     for (name, value) in [
         ("padding", metrics.padding),

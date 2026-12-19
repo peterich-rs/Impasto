@@ -156,7 +156,28 @@ impl EventMask {
 
     const POINTER_ALL_BITS: u64 = Self::POINTER_BUBBLE_BITS | (Self::POINTER_BUBBLE_BITS << 32);
 
+    const PRIMARY_DRAG_BLOCKING_BUBBLE_BITS: u64 = EventKind::Click.bit(EventPhase::Bubble)
+        | EventKind::Press.bit(EventPhase::Bubble)
+        | EventKind::Release.bit(EventPhase::Bubble)
+        | EventKind::DragBegin.bit(EventPhase::Bubble)
+        | EventKind::DragBy.bit(EventPhase::Bubble)
+        | EventKind::DragEnd.bit(EventPhase::Bubble)
+        | EventKind::LongPress.bit(EventPhase::Bubble)
+        | EventKind::DoubleTap.bit(EventPhase::Bubble)
+        | EventKind::PointerDown.bit(EventPhase::Bubble)
+        | EventKind::PointerUp.bit(EventPhase::Bubble)
+        | EventKind::Swipe.bit(EventPhase::Bubble)
+        | EventKind::Rotate.bit(EventPhase::Bubble);
+
+    const PRIMARY_DRAG_BLOCKING_ALL_BITS: u64 =
+        Self::PRIMARY_DRAG_BLOCKING_BUBBLE_BITS | (Self::PRIMARY_DRAG_BLOCKING_BUBBLE_BITS << 32);
+
     pub const EMPTY: Self = Self(0);
+
+    #[inline]
+    pub const fn blocks_window_drag(self) -> bool {
+        (self.0 & Self::PRIMARY_DRAG_BLOCKING_ALL_BITS) != 0
+    }
 
     #[inline]
     pub fn set(&mut self, kind: EventKind, phase: EventPhase, enabled: bool) {

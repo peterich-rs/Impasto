@@ -46,6 +46,10 @@ pub struct Metrics {
     /// Local occlusion, for example an undocked keyboard.
     pub keyboard_occlusion: Option<Rect>,
     pub keyboard_animation: Option<KeyboardAnimation>,
+    /// Usable titlebar area excluding system window controls, in scene points.
+    pub titlebar_area: Rect,
+    /// Whether the window is currently in native fullscreen mode.
+    pub fullscreen: bool,
 }
 
 impl Metrics {
@@ -81,7 +85,15 @@ impl Metrics {
             system_gesture_insets: Insets::default(),
             keyboard_occlusion: None,
             keyboard_animation: None,
+            titlebar_area: Rect::ZERO,
+            fullscreen: false,
         }
+    }
+
+    pub fn with_titlebar(mut self, titlebar_area: Rect, fullscreen: bool) -> Self {
+        self.titlebar_area = titlebar_area;
+        self.fullscreen = fullscreen;
+        self
     }
 }
 

@@ -17,6 +17,7 @@ mod paint;
 mod platform_view;
 pub mod shader;
 pub mod text;
+mod window_region;
 
 pub use canvas::{
     CanvasBody, CanvasBrush, CanvasComposite, CanvasImageOp, CanvasImageRef, CanvasIsolation,
@@ -53,3 +54,4 @@ pub use text::{
     DecorationLine, FontFaceId, FontSlant, PositionedGlyph, ShapedParagraph, ShapedRun, SpanPaint,
     TextAlign, TextDecorationStyle, TextOverflow, TextShadow, TextSpan, TextStyle, TextTransform,
 };
+pub use window_region::{DragRegionKind, WindowDragRegion};

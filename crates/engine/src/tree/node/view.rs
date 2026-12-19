@@ -380,6 +380,20 @@ impl<'a> NodeRef<'a> {
                 .is_some_and(|text| text.editor.is_some() || !text.links.is_empty())
     }
 
+    /// True when primary mouse interaction on this node conflicts with desktop window dragging.
+    ///
+    /// Excludes focusable-only / keyboard nodes, hover/wheel/secondary-click listeners, and plain
+    /// scroll containers so edge-to-edge roots and scrolling content do not disable titlebar drag.
+    pub(in crate::tree) fn blocks_window_drag(self) -> bool {
+        self.behavior()
+            .is_some_and(|b| b.pointer || b.event_mask.blocks_window_drag())
+            || self.recognizers() != crate::input::RecognizerSet::default()
+            || self
+                .text()
+                .is_some_and(|text| text.editor.is_some() || !text.links.is_empty())
+            || self.external().is_some()
+    }
+
     pub(in crate::tree) fn is_focusable(self) -> bool {
         self.behavior().is_some_and(|b| b.focusable)
     }

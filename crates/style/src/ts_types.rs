@@ -89,14 +89,15 @@ fn supported_type(entry: &StyleType) -> Option<&str> {
         | "selectionColor"
         | "caretColor"
         | "userSelect" => return None,
-        "minWidth" | "minHeight" | "maxWidth" | "maxHeight" => "DimensionValue",
+        "minWidth" | "minHeight" => "DimensionValue | EnvValue",
+        "maxWidth" | "maxHeight" => "DimensionValue",
         "fontSize" => "number | `${number}em` | `${number}%`",
         "lineHeight" => "number | `${number}px` | `${number}em` | `${number}%`",
         "transitionTimingFunction" => {
             "\"linear\" | \"ease\" | \"ease-in\" | \"ease-out\" | \"ease-in-out\" | `cubic-bezier(${string})` | `spring(${string})`"
         }
         "position" => "\"relative\" | \"absolute\" | \"static\"",
-        "top" | "left" => "DimensionValue",
+        "top" | "left" => "DimensionValue | EnvValue",
         "backgroundColor" | "color" | "borderColor" => "ColorValue",
         "opacity" => "number",
         "boxShadow" => "\"none\" | BoxShadowItem | `${BoxShadowItem}, ${string}`",

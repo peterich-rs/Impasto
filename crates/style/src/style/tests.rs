@@ -265,7 +265,7 @@ fn env_on_padding_and_margin() {
     s.set("margin", k("env(safe-area-inset-top)")).unwrap();
     assert_eq!(s.pending.env.margin, [Some(SafeAreaInsetTop); 4]);
     // An unknown variable is its fallback.
-    s.set("paddingRight", k("env(titlebar-area-x, 12px)"))
+    s.set("paddingRight", k("env(unknown-env-var, 12px)"))
         .unwrap();
     assert_eq!(s.pending.env.padding[1], None);
     assert_eq!(s.layout.padding.right, LengthPercentage::length(12.0));
@@ -274,6 +274,38 @@ fn env_on_padding_and_margin() {
         .unwrap();
     assert_eq!(s.pending.env.padding[1], Some(SafeAreaInsetRight));
     assert_eq!(s.layout.padding.right, LengthPercentage::length(0.0));
+    // Titlebar area variables work on padding, size, min-size, and physical insets.
+    s.set("height", k("env(titlebar-area-height)")).unwrap();
+    s.set("minHeight", k("calc(env(titlebar-area-height) + 4px)"))
+        .unwrap();
+    s.set("width", k("env(titlebar-area-width)")).unwrap();
+    s.set("left", k("env(titlebar-area-x)")).unwrap();
+    s.set("top", k("env(titlebar-area-y)")).unwrap();
+    assert_eq!(
+        s.pending.env.size,
+        [Some(TitlebarAreaWidth), Some(TitlebarAreaHeight)]
+    );
+    assert_eq!(s.pending.env.min_size, [None, Some(TitlebarAreaHeight)]);
+    assert_eq!(s.layout.min_size.height, LengthPercentageAuto::length(4.0));
+    assert_eq!(
+        s.pending.env.inset,
+        [Some(TitlebarAreaY), None, None, Some(TitlebarAreaX)]
+    );
+    // Dynamic override: env(...) -> plain value -> null clears the env slot.
+    s.set("height", StyleValue::Number(44.0)).unwrap();
+    assert_eq!(s.pending.env.size[1], None);
+    assert_eq!(s.layout.size.height, Dimension::length(44.0));
+    s.set("height", StyleValue::Null).unwrap();
+    assert_eq!(s.pending.env.size[1], None);
+    assert_eq!(s.layout.size.height, Dimension::auto());
+    s.set("minHeight", StyleValue::Number(32.0)).unwrap();
+    assert_eq!(s.pending.env.min_size[1], None);
+    s.set("minHeight", StyleValue::Null).unwrap();
+    assert_eq!(s.pending.env.min_size[1], None);
+    s.set("left", StyleValue::Number(10.0)).unwrap();
+    assert_eq!(s.pending.env.inset[3], None);
+    s.set("left", StyleValue::Null).unwrap();
+    assert_eq!(s.pending.env.inset[3], None);
     // A plain value or a reset drops the term.
     s.set("paddingTop", StyleValue::Number(4.0)).unwrap();
     s.set("paddingBottom", StyleValue::Null).unwrap();
@@ -283,7 +315,7 @@ fn env_on_padding_and_margin() {
     assert_eq!(s.pending.env.margin, [None; 4]);
     // Anything else is rejected.
     for v in [
-        "env(titlebar-area-x)",
+        "env(unknown-env-var)",
         "env(safe-area-inset-top) + 8px",
         "calc(env(safe-area-inset-top)+8px)",
         "calc(env(safe-area-inset-top) - 8px)",
@@ -298,13 +330,17 @@ fn env_on_padding_and_margin() {
             "{v}"
         );
     }
-    // Padding is never negative.
+    // Padding and size lengths cannot have negative base offsets.
     assert_eq!(
         s.set("paddingTop", k("calc(env(safe-area-inset-top) + -8px)")),
         Err(StyleError::InvalidValue)
     );
-    // Only padding and margin's physical edges take `env()`.
-    for key in ["paddingStart", "marginEnd", "top", "width", "gap"] {
+    assert_eq!(
+        s.set("height", k("calc(env(titlebar-area-height) + -4px)")),
+        Err(StyleError::InvalidValue)
+    );
+    // Logical edges and gap still reject `env()`.
+    for key in ["paddingStart", "marginEnd", "gap"] {
         assert!(s.set(key, k("env(safe-area-inset-top)")).is_err(), "{key}");
     }
 }

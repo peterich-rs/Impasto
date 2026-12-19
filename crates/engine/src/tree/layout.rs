@@ -129,6 +129,18 @@ impl Tree {
         Ok(())
     }
 
+    /// Usable titlebar area excluding system window controls, in scene points.
+    pub fn set_titlebar_area(&mut self, area: Rect) -> Result<(), Error> {
+        finite_number(area.x)?;
+        finite_number(area.y)?;
+        finite_number(area.w)?;
+        finite_number(area.h)?;
+        if self.viewport.set_titlebar_area(area) {
+            self.invalidate_style_insets();
+        }
+        Ok(())
+    }
+
     /// True when the next `layout` must run Taffy.
     pub fn is_dirty(&self) -> bool {
         self.layout.needs_layout

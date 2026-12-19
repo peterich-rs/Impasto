@@ -2264,6 +2264,17 @@ fn env_in_arbitrary_spacing() {
         s.layout.margin.left,
         taffy::LengthPercentageAuto::length(4.0)
     );
+    // Titlebar area variables work on sizing and physical inset utilities too.
+    let bar = styled(
+        "h-[env(titlebar-area-height)] min-h-[calc(env(titlebar-area-height)+4px)] \
+         left-[env(titlebar-area-x)] top-[env(titlebar-area-y)]",
+    );
+    assert_eq!(bar.pending.env.size, [None, Some(TitlebarAreaHeight)]);
+    assert_eq!(bar.pending.env.min_size, [None, Some(TitlebarAreaHeight)]);
+    assert_eq!(
+        bar.pending.env.inset,
+        [Some(TitlebarAreaY), None, None, Some(TitlebarAreaX)]
+    );
     // A later utility wins, as in CSS.
     assert_eq!(
         styled("pb-[env(keyboard-inset-height)] pb-2")
@@ -2272,11 +2283,18 @@ fn env_in_arbitrary_spacing() {
             .padding[2],
         None
     );
+    assert_eq!(
+        styled("h-[env(titlebar-area-height)] h-10")
+            .pending
+            .env
+            .size[1],
+        None
+    );
     // Unsupported: unknown classes.
     let list = parse(
         &themed(),
         "ps-[env(safe-area-inset-left)] -mb-[env(keyboard-inset-height)] pb-[env(nope)] \
-         pb-[calc(env(safe-area-inset-top)*2)] w-[env(safe-area-inset-top)]",
+         pb-[calc(env(safe-area-inset-top)*2)] gap-[env(safe-area-inset-top)]",
     );
     assert_eq!(list.unknown().len(), 5, "{:?}", list.unknown());
 }

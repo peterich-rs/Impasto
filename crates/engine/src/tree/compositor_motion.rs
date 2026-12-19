@@ -612,6 +612,66 @@ impl Tree {
         None
     }
 
+    pub(super) fn drag_region_conflict(&self) -> Option<NodeId> {
+        if !self.interaction.window_drag_regions_enabled || self.motion.motions.is_empty() {
+            return None;
+        }
+        let envelopes = self.drag_region_envelopes();
+        if envelopes.is_empty() {
+            return None;
+        }
+        let targets: Vec<_> = self
+            .motion
+            .motions
+            .iter()
+            .flat_map(|motion| {
+                self.motion_targets(motion)
+                    .map(|(target, scroll)| (target, scroll, motion.node))
+            })
+            .collect();
+        for &(target, scroll, source) in &targets {
+            if self
+                .interaction
+                .app_regions
+                .keys()
+                .any(|&node| self.contains(target, node))
+            {
+                return Some(source);
+            }
+            let envelope = self.conservative_motion_bounds(target, scroll, &targets);
+            if envelope.is_none_or(|bounds| envelopes.iter().any(|drag| bounds.intersects(*drag)))
+                && self.subtree_blocks_window_drag(target)
+            {
+                return Some(source);
+            }
+        }
+        None
+    }
+
+    fn subtree_blocks_window_drag(&self, root: NodeId) -> bool {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.get(id) else {
+                continue;
+            };
+            if node.hidden_from_paint() || node.pointer_events() == super::PointerEvents::None {
+                continue;
+            }
+            if node.pointer_events() != super::PointerEvents::BoxNone && node.blocks_window_drag() {
+                return true;
+            }
+            if node.pointer_events() == super::PointerEvents::BoxOnly {
+                continue;
+            }
+            let mut child = node.first_child();
+            while let Some(child_id) = child {
+                stack.push(child_id);
+                child = self.get(child_id).and_then(|node| node.next());
+            }
+        }
+        false
+    }
+
     fn conservative_motion_bounds(
         &self,
         target: NodeId,
@@ -692,6 +752,11 @@ impl Tree {
         if let Some((view, motion)) = self.platform_view_conflict() {
             return Err(CompositorBlockReason::PlatformViewPresent {
                 node: view.to_raw(),
+                motion_node: motion.to_raw(),
+            });
+        }
+        if let Some(motion) = self.drag_region_conflict() {
+            return Err(CompositorBlockReason::WindowDragRegionConflict {
                 motion_node: motion.to_raw(),
             });
         }
@@ -1177,6 +1242,56 @@ mod platform_conflicts {
 
         tree.unbind_motion(binding);
         tree.record_layers()?;
+        Ok(())
+    }
+
+    #[test]
+    fn drag_region_conflict_blocks_only_overlapping_interactive_scroll() -> Result<(), Error> {
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_window_drag_regions_enabled(true);
+        tree.set_viewport(0.0, 0.0, 800.0, 600.0)?;
+        tree.set_titlebar_area(crate::Rect {
+            x: 70.0,
+            y: 0.0,
+            w: 730.0,
+            h: 32.0,
+        })?;
+        let root = tree.column(0.0)?;
+        let header = tree.sized(800.0, 44.0)?;
+        let scroll = tree.scroll()?;
+        tree.set_size(scroll, 800.0, 500.0)?;
+        let content = tree.column(0.0)?;
+        let btn = tree.sized(120.0, 40.0)?;
+        tree.set_event_listener(
+            btn,
+            crate::input::EventKind::Click,
+            crate::input::EventPhase::Bubble,
+            true,
+        )?;
+        let filler = tree.sized(800.0, 900.0)?;
+        tree.add_child(root, header)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, content)?;
+        tree.add_child(content, btn)?;
+        tree.add_child(content, filler)?;
+        tree.layout()?;
+
+        // Scroll container starts at y=44 (below titlebar y=0..32): compositor-only stays eligible.
+        animate(&mut tree, scroll, AnimProp::ScrollY, 120.0);
+        tree.record_layers()?;
+        tree.clear_paint();
+        let scene = tree.layer_tree();
+        assert_eq!(
+            tree.compositor_eligibility(&scene.tracks, |_| false),
+            Ok(())
+        );
+        tree.motion.motions.clear();
+
+        // Remove header so scroll starts at y=0 and overlaps the titlebar with an interactive button.
+        tree.remove(root, header)?;
+        tree.layout()?;
+        animate(&mut tree, scroll, AnimProp::ScrollY, 120.0);
+        assert_eq!(tree.drag_region_conflict(), Some(scroll));
         Ok(())
     }
 }

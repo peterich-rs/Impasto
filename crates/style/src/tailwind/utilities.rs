@@ -1297,6 +1297,11 @@ fn size(theme: &Theme, v: &str, key: StyleKey, width: bool) -> Option<Vec<Decl>>
     {
         return one(Decl::Ch(key, ch));
     }
+    if matches!(key, K::Width | K::Height | K::MinWidth | K::MinHeight)
+        && let Some(env) = env_value(v)
+    {
+        return one(arb(key, &env?)?);
+    }
     let auto = matches!(key, K::Width | K::Height | K::MinWidth | K::MinHeight);
     one(set(key, length_value(theme, v, false, auto)?))
 }

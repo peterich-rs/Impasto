@@ -16,7 +16,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, available, define_cl
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
     NSCursor, NSScreen, NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
-    NSWorkspace,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -46,7 +46,7 @@ use content_view::ContentView;
 use main_thread::{AppExit, LoopState, dispatch_main_after, stop_main, wake_main};
 pub(crate) use main_thread::{dispatch_main, on_main};
 use settings::current_settings;
-use window_surface::{metal_layer, point_scale, window_metrics};
+use window_surface::{metal_layer, point_scale};
 
 pub(crate) fn nonempty_url(text: &str) -> Option<String> {
     let text = text.trim();
@@ -65,6 +65,7 @@ fn skip_launch_duplicate(launched: bool, initial: Option<&str>, url: &str) -> bo
 struct HostState {
     exit: Arc<AppExit>,
     window: Retained<NSWindow>,
+    content_view: Retained<ContentView>,
     ime_view: Arc<AtomicPtr<c_void>>,
     layer: Retained<CAMetalLayer>,
     surface: Cell<Option<embedder::SurfaceId>>,
@@ -190,8 +191,21 @@ define_class!(
             self.post_metrics();
         }
 
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn window_will_enter_full_screen(&self, _notification: &NSNotification) {
+            self.ivars()
+                .content_view
+                .set_default_titlebar_rect(engine::Rect::ZERO);
+            self.post_metrics();
+        }
+
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
+            self.post_metrics();
+        }
+
+        #[unsafe(method(windowWillExitFullScreen:))]
+        fn window_will_exit_full_screen(&self, _notification: &NSNotification) {
             self.post_metrics();
         }
 
@@ -301,8 +315,7 @@ impl Host {
         }
         let scale = point_scale(window, self.mtm());
         let layer = Retained::as_ptr(&self.ivars().layer) as *mut c_void;
-        let size = self.update_drawable(scale);
-        let metrics = window_metrics(window, size, scale);
+        let metrics = self.measure_and_update_metrics(scale);
         let surface_id = embedder::SurfaceId::fresh();
         self.ivars().surface.set(Some(surface_id));
         self.ivars()
@@ -437,6 +450,28 @@ impl Services for MacServices {
                 return;
             };
             view.apply_semantics(&nodes);
+        }));
+    }
+
+    fn supports_window_drag_regions(&self) -> bool {
+        true
+    }
+
+    fn window_drag_regions(
+        &self,
+        _surface: embedder::SurfaceId,
+        regions: &[engine::scene::WindowDragRegion],
+    ) {
+        let view = Arc::clone(&self.ime_view);
+        let regions = regions.to_vec();
+        on_main(Box::new(move || {
+            // SAFETY: the main thread clears the address before dropping the view.
+            let Some(view) =
+                (unsafe { view.load(Ordering::Acquire).cast::<ContentView>().as_ref() })
+            else {
+                return;
+            };
+            view.apply_drag_regions(regions);
         }));
     }
 
@@ -762,7 +797,7 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
         CGPoint::new(0.0, 0.0),
         CGSize::new(options.width, options.height),
     );
-    // SAFETY: the style is titled, closable, miniaturizable, and resizable, with buffered backing.
+    // SAFETY: the style is titled, closable, miniaturizable, resizable, and full-size content view, with buffered backing.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -770,12 +805,16 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable,
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
             NSBackingStoreType::Buffered,
             false,
         )
     };
     window.setTitle(&NSString::from_str(&options.title));
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setMovableByWindowBackground(false);
     window.setContentMinSize(CGSize::new(
         options.min_width.unwrap_or(0.0),
         options.min_height.unwrap_or(0.0),
@@ -808,11 +847,13 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
     crate::native::attach_window(link.poster());
     native.window_ready(Retained::as_ptr(&view).cast_mut().cast());
 
+    let accessibility = view.accessibility();
     let host = Host::new(
         mtm,
         HostState {
             exit: Arc::clone(&exit),
             window,
+            content_view: view,
             ime_view,
             layer,
             surface: Cell::new(None),
@@ -821,7 +862,7 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
             initial_url,
             native: RefCell::new(Some(native)),
             compositor,
-            accessibility: view.accessibility(),
+            accessibility,
             power_source: Cell::new(None),
             detached: Cell::new(false),
             launched: Cell::new(false),

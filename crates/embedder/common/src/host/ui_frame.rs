@@ -87,6 +87,7 @@ pub(super) fn on_frame(
         layers_changed,
         scene_delta,
         placements_changed,
+        drag_regions_changed,
         phases,
         runtime_sample,
         layout_report,
@@ -151,6 +152,8 @@ pub(super) fn on_frame(
         },
         platform_views: Arc::clone(&runtime.accessibility.platform_views),
         placements_changed,
+        window_drag_regions: Arc::clone(&runtime.accessibility.window_drag_regions),
+        drag_regions_changed,
         layers_changed,
         reloads,
         census,
@@ -171,7 +174,12 @@ pub(super) fn on_frame(
     );
     if let Some(generation) = prefetch_generation {
         note_prefetch(&submission);
-        if prefetch_wait && !leave && !placements_changed && submission.reloads.is_empty() {
+        if prefetch_wait
+            && !leave
+            && !placements_changed
+            && !drag_regions_changed
+            && submission.reloads.is_empty()
+        {
             compositor_animation::defer_window(runtime, generation);
             return Ok(false);
         }
@@ -238,6 +246,7 @@ fn note_prefetch(submission: &FrameSubmission) {
 fn raster_needed(runtime: &UiHost, submission: &FrameSubmission) -> bool {
     submission.layers_changed
         || submission.placements_changed
+        || submission.drag_regions_changed
         || !submission.reloads.is_empty()
         || submission.census.is_some()
         || submission.again
@@ -505,6 +514,18 @@ fn finish_raster_frame(
                 runtime.services.platform_views(surface, &views);
                 runtime.accessibility.published_views = Some((surface, views));
             }
+            if runtime.services.supports_window_drag_regions() {
+                let regions = submission.window_drag_regions;
+                let drag_changed = runtime
+                    .accessibility
+                    .published_drag_regions
+                    .as_ref()
+                    .is_none_or(|(id, prior)| *id != surface || !Arc::ptr_eq(prior, &regions));
+                if drag_changed {
+                    runtime.services.window_drag_regions(surface, &regions);
+                    runtime.accessibility.published_drag_regions = Some((surface, regions));
+                }
+            }
         }
     }
     if activated {
@@ -617,6 +638,7 @@ struct SessionFrame {
     layers_changed: bool,
     scene_delta: Option<SceneDelta>,
     placements_changed: bool,
+    drag_regions_changed: bool,
     phases: Option<FramePhases>,
     runtime_sample: Option<RuntimeSample>,
     layout_report: Option<String>,
@@ -636,6 +658,7 @@ fn aborted_session_frame() -> SessionFrame {
         layers_changed: false,
         scene_delta: None,
         placements_changed: false,
+        drag_regions_changed: false,
         phases: None,
         runtime_sample: None,
         layout_report: None,
@@ -908,7 +931,7 @@ fn process_session_output(
     if plan.arm_extra {
         arm(runtime);
     }
-    let placements_changed = apply_session_updates(runtime, &mut output);
+    let (placements_changed, drag_regions_changed) = apply_session_updates(runtime, &mut output);
     let reloads = std::mem::take(&mut output.reloads);
     let census = output.images.take();
     let phases = output.phases.take();
@@ -929,6 +952,7 @@ fn process_session_output(
         layers_changed,
         scene_delta,
         placements_changed,
+        drag_regions_changed,
         phases,
         runtime_sample,
         layout_report,
@@ -966,7 +990,7 @@ fn input_kind(event: &engine::session::InputEvent) -> &'static str {
     }
 }
 
-fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool {
+fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> (bool, bool) {
     if let Some(text) = output.clipboard.take()
         && let Err(message) = runtime.registry.call(
             "Clipboard",
@@ -995,11 +1019,17 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> bool
             phases.accessibility_ms += elapsed_ms(started);
         }
     }
+    let mut placements_changed = false;
     if let Some(placements) = output.platform_views.take() {
         runtime.accessibility.platform_views = placements;
-        return true;
+        placements_changed = true;
     }
-    false
+    let mut drag_regions_changed = false;
+    if let Some(regions) = output.window_drag_regions.take() {
+        runtime.accessibility.window_drag_regions = regions;
+        drag_regions_changed = true;
+    }
+    (placements_changed, drag_regions_changed)
 }
 
 fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheScope) {

@@ -1,11 +1,11 @@
 use super::{
-    AlignContent, AlignItems, Arc, BlendMode, BorderStyle, Color, Cursor, DecorationStyle,
-    DefiniteLength, Dimension, Display, EllipsizeMode, EnvVar, FlexDirection, FlexWrap, FontFamily,
-    FontVariant, GlassEffect, Keyframes, LengthPercentage, LengthPercentageAuto, LineHeight,
-    ObjectPosition, OrderedFloat, Points, Position, PropertyValue, REM_SIZE, Rc, StyleKey,
-    StyleValue, SvgPaint, TextAlign, TextDecoration, TextTransform, TransformKind, TransformOrigin,
-    Transition, TransitionProps, VerticalAlign, css, current_bits, env_length, grid, percentage,
-    px,
+    AlignContent, AlignItems, AppRegion, Arc, BlendMode, BorderStyle, Color, Cursor,
+    DecorationStyle, DefiniteLength, Dimension, Display, EllipsizeMode, EnvVar, FlexDirection,
+    FlexWrap, FontFamily, FontVariant, GlassEffect, Keyframes, LengthPercentage,
+    LengthPercentageAuto, LineHeight, ObjectPosition, OrderedFloat, Points, Position,
+    PropertyValue, REM_SIZE, Rc, StyleKey, StyleValue, SvgPaint, TextAlign, TextDecoration,
+    TextTransform, TransformKind, TransformOrigin, Transition, TransitionProps, VerticalAlign, css,
+    current_bits, env_length, grid, percentage, px,
 };
 
 /// Why a style property was rejected.
@@ -110,6 +110,45 @@ fn margin_edge(v: StyleValue<'_>) -> Result<(LengthPercentageAuto, Option<EnvVar
         return Ok((LengthPercentageAuto::length(length), var));
     }
     Ok((lpa_or_zero(v)?, None))
+}
+
+/// A dimension (`width` / `height`): its value and its `env()` term.
+fn dimension_edge(v: StyleValue<'_>) -> Result<(Dimension, Option<EnvVar>), StyleError> {
+    if let StyleValue::Str(s) = v
+        && let Some(env) = env_length(s)
+    {
+        let (length, var) = env?;
+        if length < 0.0 {
+            return Err(StyleError::InvalidValue);
+        }
+        return Ok((Dimension::length(length), var));
+    }
+    Ok((dimension(v)?, None))
+}
+
+/// A minimum dimension (`minWidth` / `minHeight`): its value and its `env()` term.
+fn min_len_edge(v: StyleValue<'_>) -> Result<(LengthPercentageAuto, Option<EnvVar>), StyleError> {
+    if let StyleValue::Str(s) = v
+        && let Some(env) = env_length(s)
+    {
+        let (length, var) = env?;
+        if length < 0.0 {
+            return Err(StyleError::InvalidValue);
+        }
+        return Ok((LengthPercentageAuto::length(length), var));
+    }
+    Ok((min_len(v)?, None))
+}
+
+/// A physical inset (`top` / `right` / `bottom` / `left`): its value and its `env()` term.
+fn inset_edge(v: StyleValue<'_>) -> Result<(LengthPercentageAuto, Option<EnvVar>), StyleError> {
+    if let StyleValue::Str(s) = v
+        && let Some(env) = env_length(s)
+    {
+        let (length, var) = env?;
+        return Ok((LengthPercentageAuto::length(length), var));
+    }
+    Ok((Len::parse(v)?.lpa(), None))
 }
 
 fn lp_or_zero(v: StyleValue<'_>) -> Result<LengthPercentage, StyleError> {
@@ -698,7 +737,11 @@ impl StyleKey {
             K::FlexGrow | K::FlexShrink | K::ZIndex => {
                 PropertyValue::Number(of(number(value, 0.0)?))
             }
-            K::FlexBasis | K::Width | K::Height => PropertyValue::Dimension(dimension(value)?),
+            K::FlexBasis => PropertyValue::Dimension(dimension(value)?),
+            K::Width | K::Height => match dimension_edge(value)? {
+                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
+                (v, None) => PropertyValue::Dimension(v),
+            },
             K::JustifyContent | K::AlignContent => {
                 PropertyValue::AlignContent(align_content(value)?)
             }
@@ -707,10 +750,15 @@ impl StyleKey {
                 StyleValue::Str("auto") => None,
                 v => align_items(v)?,
             }),
-            K::MinWidth | K::MinHeight => PropertyValue::Lpa(min_len(value)?),
-            K::MaxWidth | K::MaxHeight | K::Top | K::Right | K::Bottom | K::Left => {
-                PropertyValue::Lpa(Len::parse(value)?.lpa())
-            }
+            K::MinWidth | K::MinHeight => match min_len_edge(value)? {
+                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
+                (v, None) => PropertyValue::Lpa(v),
+            },
+            K::MaxWidth | K::MaxHeight => PropertyValue::Lpa(Len::parse(value)?.lpa()),
+            K::Top | K::Right | K::Bottom | K::Left => match inset_edge(value)? {
+                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
+                (v, None) => PropertyValue::Lpa(v),
+            },
             K::AspectRatio => PropertyValue::OptNumber(match value {
                 StyleValue::Str(s) => aspect_ratio(s)?.map(of),
                 v => opt_number(v)?.map(of),
@@ -1095,6 +1143,10 @@ impl StyleKey {
             K::Cursor => PropertyValue::Cursor(match keyword(value)? {
                 None => Cursor::Auto,
                 Some(s) => Cursor::parse(s).ok_or(StyleError::InvalidValue)?,
+            }),
+            K::AppRegion => PropertyValue::AppRegion(match keyword(value)? {
+                None => AppRegion::None,
+                Some(s) => AppRegion::parse(s).ok_or(StyleError::InvalidValue)?,
             }),
             K::TransitionProperty => PropertyValue::TransitionProps(match keyword(value)? {
                 None => TransitionProps(TransitionProps::ALL),

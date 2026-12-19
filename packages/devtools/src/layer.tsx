@@ -16,14 +16,20 @@ type ButtonSpot = {
 function viewport(): {
   width: number;
   height: number;
+  safeTop: number;
+  safeBottom: number;
 } {
   let width = 360;
   let height = 640;
+  let safeTop = 0;
+  let safeBottom = 0;
   try {
     const metrics = windowMetrics();
     if (metrics && metrics.width > 0 && metrics.height > 0) {
       width = metrics.width;
       height = metrics.height;
+      safeTop = metrics.safeAreaInsets?.top ?? 0;
+      safeBottom = metrics.safeAreaInsets?.bottom ?? 0;
     }
   } catch {
     /* scene without metrics keeps the phone default */
@@ -31,15 +37,18 @@ function viewport(): {
   return {
     width,
     height,
+    safeTop,
+    safeBottom,
   };
 }
 function clampSpot(spot: ButtonSpot): ButtonSpot {
-  const { width, height } = viewport();
+  const { width, height, safeTop, safeBottom } = viewport();
+  const minY = Math.max(BUTTON_MARGIN, safeTop + BUTTON_MARGIN);
   const maxX = Math.max(BUTTON_MARGIN, width - BUTTON_SIZE - BUTTON_MARGIN);
-  const maxY = Math.max(BUTTON_MARGIN, height - BUTTON_SIZE - BUTTON_MARGIN);
+  const maxY = Math.max(minY, height - BUTTON_SIZE - BUTTON_MARGIN - safeBottom);
   return {
     x: Math.min(Math.max(spot.x, BUTTON_MARGIN), maxX),
-    y: Math.min(Math.max(spot.y, BUTTON_MARGIN), maxY),
+    y: Math.min(Math.max(spot.y, minY), maxY),
   };
 }
 
@@ -160,6 +169,7 @@ function ErrorBanner(props: { open(): void }) {
         <View
           style={{
             backgroundColor: "#c0392b",
+            paddingTop: "env(safe-area-inset-top)",
           }}
         >
           <View
@@ -199,7 +209,7 @@ function Panel(props: { close(): void; page: () => string; selectPage(page: stri
     return page ? [page] : [];
   });
   cleanup(onBack(() => { props.close(); return true; }));
-  return <View class="absolute inset-0 p-4" style={{ backgroundColor: theme().color.scrim }}>
+  return <View class="absolute inset-0 p-4" style={{ backgroundColor: theme().color.scrim, paddingTop: "calc(env(safe-area-inset-top) + 16px)" }}>
     <View class="min-h-0 min-w-0 flex-1 gap-2 rounded-xl p-2" style={{ backgroundColor: theme().color.background }}>
       <Row class="shrink-0 items-start gap-1">
         <Row class="min-w-0 flex-1 flex-wrap gap-1" role="tablist" focusGroup={{ orientation: "horizontal", loop: true }}>

@@ -3,7 +3,7 @@ use super::{
     StyleError, StyleKey, ViewStyle, css,
 };
 
-/// A CSS environment variable (`env()`) a padding or margin may use.
+/// A CSS environment variable (`env()`) a layout edge or dimension may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvVar {
     /// `safe-area-inset-top`: the top inset of the root view the node
@@ -18,6 +18,15 @@ pub enum EnvVar {
     /// `keyboard-inset-height` (the VirtualKeyboard API's): the software
     /// keyboard's height over the surface, 0 while it is hidden.
     KeyboardInsetHeight,
+    /// `titlebar-area-x`: x-origin of the usable titlebar area excluding
+    /// system window controls (WICG Window Controls Overlay semantics).
+    TitlebarAreaX,
+    /// `titlebar-area-y`: y-origin of the usable titlebar area.
+    TitlebarAreaY,
+    /// `titlebar-area-width`: width of the usable titlebar area.
+    TitlebarAreaWidth,
+    /// `titlebar-area-height`: height of the usable titlebar area.
+    TitlebarAreaHeight,
 }
 
 impl EnvVar {
@@ -29,19 +38,28 @@ impl EnvVar {
             "safe-area-inset-bottom" => Self::SafeAreaInsetBottom,
             "safe-area-inset-left" => Self::SafeAreaInsetLeft,
             "keyboard-inset-height" => Self::KeyboardInsetHeight,
+            "titlebar-area-x" => Self::TitlebarAreaX,
+            "titlebar-area-y" => Self::TitlebarAreaY,
+            "titlebar-area-width" => Self::TitlebarAreaWidth,
+            "titlebar-area-height" => Self::TitlebarAreaHeight,
             _ => return None,
         })
     }
 }
 
-/// The `env()` terms of a node's padding and margin by physical edge (top,
-/// right, bottom, left).
+/// The `env()` terms of a node's padding, margin, inset, size, and min-size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EnvEdges {
-    /// The padding's.
+    /// The padding's (top, right, bottom, left).
     pub(crate) padding: [Option<EnvVar>; 4],
-    /// The margin's.
+    /// The margin's (top, right, bottom, left).
     pub(crate) margin: [Option<EnvVar>; 4],
+    /// The physical insets' (top, right, bottom, left).
+    pub(crate) inset: [Option<EnvVar>; 4],
+    /// The explicit dimensions' (width, height).
+    pub(crate) size: [Option<EnvVar>; 2],
+    /// The minimum dimensions' (minWidth, minHeight).
+    pub(crate) min_size: [Option<EnvVar>; 2],
 }
 
 impl EnvEdges {

@@ -182,6 +182,17 @@ pub trait Services: Send {
     /// Placement from the most recently submitted frame for a specific surface.
     fn platform_views(&self, _surface: SurfaceId, _views: &[engine::scene::PlatformViewPlacement]) {
     }
+    /// Whether this host consumes desktop window drag regions.
+    fn supports_window_drag_regions(&self) -> bool {
+        false
+    }
+    /// Paint-ordered window drag/no-drag regions for the most recently presented frame.
+    fn window_drag_regions(
+        &self,
+        _surface: SurfaceId,
+        _regions: &[engine::scene::WindowDragRegion],
+    ) {
+    }
     /// Optional capability query for dynamic native composition views.
     fn platform_view_capabilities_fn(&self) -> Option<engine::session::PlatformViewCapabilitiesFn> {
         None

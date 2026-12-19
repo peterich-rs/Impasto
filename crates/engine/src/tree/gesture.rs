@@ -81,6 +81,8 @@ pub(super) struct InteractionState {
     pub(super) scopes: Vec<NodeId>,
     pub(super) focus_groups: HashMap<NodeId, FocusGroup>,
     pub(super) cursors: HashMap<NodeId, style::Cursor>,
+    pub(super) app_regions: HashMap<NodeId, style::AppRegion>,
+    pub(super) window_drag_regions_enabled: bool,
     pub(super) cursor_pointer: Option<(f32, f32)>,
     pub(super) cursor_hit: crate::input::HitPath,
     pub(super) cursor_sent: style::Cursor,
@@ -96,6 +98,8 @@ impl InteractionState {
             scopes: Vec::new(),
             focus_groups: HashMap::new(),
             cursors: HashMap::new(),
+            app_regions: HashMap::new(),
+            window_drag_regions_enabled: false,
             cursor_pointer: None,
             cursor_hit: crate::input::HitPath::default(),
             cursor_sent: style::Cursor::Default,
@@ -126,6 +130,17 @@ impl InteractionState {
         self.pointers.hit_dirty |= previous != cursor;
     }
 
+    pub(super) fn set_app_region(&mut self, id: NodeId, region: Option<style::AppRegion>) {
+        match region {
+            Some(region) => {
+                self.app_regions.insert(id, region);
+            }
+            None => {
+                self.app_regions.remove(&id);
+            }
+        }
+    }
+
     pub(super) fn remove_discarded_node(&mut self, id: &NodeId) {
         self.focus_groups.remove(id);
         self.hit_slop.remove(id);
@@ -133,6 +148,7 @@ impl InteractionState {
 
     pub(super) fn retire_slot(&mut self, id: NodeId, index: u32) {
         self.cursors.remove(&id);
+        self.app_regions.remove(&id);
         self.pointers.clear_index(index);
         if self.focused.is_some_and(|focused| focused.index == index) {
             self.focused = None;

@@ -9,9 +9,9 @@ use taffy::{
 use crate::{
     css,
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipRadius, ClipShape, Cursor, Effects,
-        Filter, GlassEffect, Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline,
-        Transition, TransitionProps,
+        AppRegion, BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipRadius, ClipShape,
+        Cursor, Effects, Filter, GlassEffect, Gradient, KeyframeAnimation, Keyframes,
+        MacOsBackdrop, Outline, Transition, TransitionProps,
     },
     geometry::{
         AbsoluteLength, Corners, DefiniteLength, Edges, Percentage, Point, Points, REM_SIZE, Size,
@@ -140,6 +140,8 @@ pub struct ViewStyle {
     pub hidden: bool,
     /// `cursor`.
     pub cursor: Cursor,
+    /// `appRegion`.
+    pub app_region: AppRegion,
     /// `transition*`: style changes animate.
     pub transition: Option<Transition>,
     /// `animation*`: a keyframe animation runs.
@@ -450,6 +452,7 @@ impl ViewStyle {
         outline: Outline::NONE,
         hidden: false,
         cursor: Cursor::Auto,
+        app_region: AppRegion::None,
         transition: None,
         animation: None,
         shows_label: false,
@@ -1014,17 +1017,52 @@ impl Style {
             (K::AlignItems, V::AlignItems(v)) => l.align_items = v.unwrap_or(AlignItems::STRETCH),
             (K::AlignSelf, V::AlignItems(v)) => l.align_self = *v,
             (K::AlignContent, V::AlignContent(v)) => l.align_content = *v,
-            (K::Width, V::Dimension(v)) => l.size.width = *v,
-            (K::Height, V::Dimension(v)) => l.size.height = *v,
-            (K::MinWidth, V::Lpa(v)) => l.min_size.width = *v,
-            (K::MinHeight, V::Lpa(v)) => l.min_size.height = *v,
+            (K::Width | K::Height, v) => {
+                let (dim, var) = match v {
+                    V::Dimension(v) => (*v, None),
+                    V::EnvLength(p, var) => (Dimension::length(p.0), Some(*var)),
+                    _ => return Err(StyleError::InvalidValue),
+                };
+                if key == K::Width {
+                    l.size.width = dim;
+                    self.pending.env.size[0] = var;
+                } else {
+                    l.size.height = dim;
+                    self.pending.env.size[1] = var;
+                }
+            }
+            (K::MinWidth | K::MinHeight, v) => {
+                let (len, var) = match v {
+                    V::Lpa(v) => (*v, None),
+                    V::EnvLength(p, var) => (LengthPercentageAuto::length(p.0), Some(*var)),
+                    _ => return Err(StyleError::InvalidValue),
+                };
+                if key == K::MinWidth {
+                    l.min_size.width = len;
+                    self.pending.env.min_size[0] = var;
+                } else {
+                    l.min_size.height = len;
+                    self.pending.env.min_size[1] = var;
+                }
+            }
             (K::MaxWidth, V::Lpa(v)) => l.max_size.width = *v,
             (K::MaxHeight, V::Lpa(v)) => l.max_size.height = *v,
             (K::AspectRatio, V::OptNumber(v)) => l.aspect_ratio = v.map(|n| n.0),
-            (K::Top, V::Lpa(v)) => l.inset.top = *v,
-            (K::Right, V::Lpa(v)) => l.inset.right = *v,
-            (K::Bottom, V::Lpa(v)) => l.inset.bottom = *v,
-            (K::Left, V::Lpa(v)) => l.inset.left = *v,
+            (K::Top | K::Right | K::Bottom | K::Left, v) => {
+                let (length, var) = match v {
+                    V::Lpa(v) => (*v, None),
+                    V::EnvLength(p, var) => (LengthPercentageAuto::length(p.0), Some(*var)),
+                    _ => return Err(StyleError::InvalidValue),
+                };
+                let (side, slot) = match key {
+                    K::Top => (0, &mut l.inset.top),
+                    K::Right => (1, &mut l.inset.right),
+                    K::Bottom => (2, &mut l.inset.bottom),
+                    _ => (3, &mut l.inset.left),
+                };
+                *slot = length;
+                self.pending.env.inset[side] = var;
+            }
             (
                 K::Margin
                 | K::MarginHorizontal
@@ -1285,6 +1323,7 @@ impl Style {
             }
             (K::Visibility, V::Bool(v)) => self.view.hidden = *v,
             (K::Cursor, V::Cursor(v)) => self.view.cursor = *v,
+            (K::AppRegion, V::AppRegion(v)) => self.view.app_region = *v,
             (K::TransitionProperty, V::TransitionProps(v)) => self.transition_mut().properties = *v,
             (K::TransitionDuration, V::Ms(ms)) => self.transition_mut().duration = ms.0,
             (K::TransitionDelay, V::Ms(ms)) => self.transition_mut().delay = ms.0,
