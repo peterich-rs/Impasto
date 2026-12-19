@@ -39,8 +39,16 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
             "android"
         });
     let watch = !options.release && !options.no_watch;
+    let script_mode = if options.release {
+        crate::workflow::request::ScriptMode::Release
+    } else if watch {
+        crate::workflow::request::ScriptMode::Development
+    } else {
+        crate::workflow::request::ScriptMode::Debug
+    };
     let settings = BuildOptions {
         debug: !options.release,
+        script_mode,
         hot: watch.then(Default::default),
         verbose: options.verbose,
         trace: options.trace,
@@ -323,9 +331,13 @@ impl Target for Android {
                 events.clone(),
             )?)
         };
+        let script_path = artifact
+            .packaged_script
+            .clone()
+            .unwrap_or_else(|| app.build_dir().join("android/bundle/debug/app.js"));
         Ok(Running {
             manifest: artifact.plugin_manifest,
-            source: fs::read_to_string(app.build_dir().join("android/bundle/debug/app.js")).ok(),
+            source: fs::read_to_string(script_path).ok(),
             channel,
             child: None,
         })

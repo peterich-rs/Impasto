@@ -76,8 +76,10 @@ fn build_artifact(
         verify_signature(&application)?;
     }
     Ok(PlatformArtifact {
-        path: application,
+        path: application.clone(),
         plugin_manifest: prepared.plugin_manifest,
+        script_mode: options.script_mode,
+        packaged_script: Some(application.join(if options.debug { "app.js" } else { "app.bin" })),
     })
 }
 
@@ -348,6 +350,32 @@ pub(crate) fn build_rust(
     minimum: &str,
     native_exports: &str,
 ) -> Result<String> {
+    build_rust_with_exports(
+        framework,
+        target_dir,
+        target,
+        options,
+        package,
+        minimum,
+        native_exports,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep Darwin Rust host invocation auditable"
+)]
+pub(crate) fn build_rust_with_exports(
+    framework: &Path,
+    target_dir: &Path,
+    target: &str,
+    options: &BuildOptions,
+    package: &str,
+    minimum: &str,
+    native_exports: &str,
+    exports_json_path: Option<&Path>,
+) -> Result<String> {
     // rustc bundles the native static archives into libembedder_ios.a. The
     // Swift application's link step still needs the system frameworks/libraries.
     // Read plain diagnostics even when the caller forces Cargo colors in CI.
@@ -367,6 +395,9 @@ pub(crate) fn build_rust(
             },
             minimum,
         );
+    if let Some(exports_path) = exports_json_path {
+        command.env("IMPASTO_EXPORTS_JSON_PATH", exports_path);
+    }
     if !target.ends_with("apple-darwin") {
         command.args(["--target", target]);
     }

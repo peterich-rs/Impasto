@@ -26,24 +26,119 @@ pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bo
 }
 
 pub fn run(platform: Option<&str>, flavor: Option<&str>) -> Result<()> {
+    run_with_policy(
+        platform,
+        flavor,
+        crate::workflow::plan::BuildMode::Debug,
+        crate::workflow::request::ResolutionPolicy {
+            lockfile: crate::workflow::request::LockfilePolicy::Update,
+            network: crate::workflow::request::NetworkPolicy::Online,
+        },
+    )
+}
+
+pub fn run_with_policy(
+    platform: Option<&str>,
+    flavor: Option<&str>,
+    mode: crate::workflow::plan::BuildMode,
+    policy: crate::workflow::request::ResolutionPolicy,
+) -> Result<()> {
+    crate::workflow::assemble::ensure_not_in_assemble("sync")?;
     let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
         anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
-        return sync(&App::for_plugin(root)?, platform);
+        return sync_with_options(&App::for_plugin(root)?, platform, mode, policy);
     }
     let app = App::current_flavor(flavor)?;
     crate::project::create::scaffold(&app)?;
-    sync(&app, platform)
+    sync_with_options(&app, platform, mode, policy)
 }
 
 pub(crate) fn sync(app: &App, target: Option<&str>) -> Result<()> {
-    if let Some(target) = target {
+    sync_with_options(
+        app,
+        target,
+        crate::workflow::plan::BuildMode::Debug,
+        crate::workflow::request::ResolutionPolicy {
+            lockfile: crate::workflow::request::LockfilePolicy::Update,
+            network: crate::workflow::request::NetworkPolicy::Online,
+        },
+    )
+}
+
+pub(crate) fn sync_with_options(
+    app: &App,
+    target: Option<&str>,
+    mode: crate::workflow::plan::BuildMode,
+    _policy: crate::workflow::request::ResolutionPolicy,
+) -> Result<()> {
+    let targets: Vec<String> = if let Some(target) = target {
         app.require(target)?;
-        plugins::prepare(app, target, false)?;
+        vec![target.to_owned()]
     } else {
-        for target in &app.targets {
-            plugins::prepare(app, target, false)?;
+        app.targets.clone()
+    };
+    let sdk = crate::project::sdk::locate_existing().unwrap_or_else(|| {
+        crate::project::sdk::ResolvedSdk {
+            framework: crate::project::toolchain::framework().unwrap_or_else(|_| app.root.clone()),
+            tools: None,
+            origin: crate::project::sdk::SdkOrigin::Checkout,
         }
+    });
+    let fingerprint = crate::workflow::plan::sdk_fingerprint(&sdk);
+    let is_app = app.root.join("app.toml").is_file();
+
+    for target in &targets {
+        let native = plugins::prepare(app, target, false)?;
+        if !is_app {
+            continue;
+        }
+        let target_platform = plugins::graph::TargetPlatform::parse(target)?;
+        let graph = plugins::graph::resolve_graph(app, &fingerprint, target_platform)?;
+        let descriptors = native.descriptor_snapshot(&graph, graph.graph_digest.clone())?;
+        let selection = match mode {
+            crate::workflow::plan::BuildMode::Debug => plugins::select::select(
+                &graph,
+                &descriptors,
+                &app.android.permissions,
+                plugins::select::SelectionInput::Debug,
+            )?,
+            crate::workflow::plan::BuildMode::Release => {
+                let entry = app.entry_for(Some(target));
+                let bundle_options = bundler::BundleOptions {
+                    root: app.root.clone(),
+                    assets_dir: Some(app.assets().to_path_buf()),
+                    entry,
+                    framework: sdk.framework.clone(),
+                    release: true,
+                    split: true,
+                    hot: false,
+                    plugins: Some(native.linker_manifest()),
+                    defines: app.defines(&BTreeMap::new()),
+                    declared_packages: app.enforce_dependencies.then(|| app.dependencies.clone()),
+                    ..Default::default()
+                };
+                let linked = bundler::bundle(bundle_options)?;
+                let usage = plugins::select::NativeUsage::from_bundle(&linked);
+                plugins::select::select(
+                    &graph,
+                    &descriptors,
+                    &app.android.permissions,
+                    plugins::select::SelectionInput::Release(&usage),
+                )?
+            }
+        };
+        let plan = crate::workflow::plan::build_configuration_plan(
+            app,
+            &sdk,
+            &graph,
+            &descriptors,
+            selection,
+            app.flavor.as_deref(),
+            mode,
+            &BTreeMap::new(),
+        )?;
+        crate::workflow::plan::publish_plan(app, &sdk, &graph, &descriptors, &plan)?;
     }
     Ok(())
 }

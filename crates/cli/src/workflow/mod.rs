@@ -1,3 +1,4 @@
+pub(crate) mod assemble;
 pub(crate) mod assembly;
 pub(crate) mod build;
 pub(crate) mod dev;

@@ -12,7 +12,7 @@ use platforms::devices;
 use plugins::packages;
 use project::{app, clean, create, sdk, sync};
 use quality::{analyze, doctor, size, test};
-use workflow::{build, distribute, run};
+use workflow::{assemble, build, distribute, plan, request, run};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -131,7 +131,19 @@ enum Command {
     Sync {
         #[arg(long)]
         platform: Option<String>,
+        /// Select the release native closure and publish a pruned ConfigurationPlan.
+        #[arg(long)]
+        release: bool,
+        /// Refuse to modify impasto.lock during dependency resolution.
+        #[arg(long)]
+        frozen: bool,
+        /// Disallow network access during dependency resolution.
+        #[arg(long)]
+        offline: bool,
     },
+    /// Internal command executed by Gradle and Xcode builds to assemble script, assets, and native outputs.
+    #[command(hide = true)]
+    Assemble(Box<assemble::AssembleArgs>),
     /// Type-check the app.
     Analyze {
         /// Select the plugin platform for type checking.
@@ -348,11 +360,17 @@ pub fn main_entry() -> ExitCode {
             defines,
         } => finish(build::pack_defines(&defines).and_then(|defines| {
             let app = app::App::current_flavor(cli.flavor.as_deref())?;
+            let script_mode = if debug {
+                request::ScriptMode::Debug
+            } else {
+                request::ScriptMode::Release
+            };
             build::build(
                 &app,
                 build::BuildOptions {
                     hot: None,
                     debug,
+                    script_mode,
                     verbose,
                     trace: false,
                     defines,
@@ -376,12 +394,18 @@ pub fn main_entry() -> ExitCode {
             release,
             defines,
         } => finish(build::pack_defines(&defines).and_then(|defines| {
+            let script_mode = if release {
+                request::ScriptMode::Release
+            } else {
+                request::ScriptMode::Debug
+            };
             build::pack(
                 &entry,
                 &output,
                 &build::BuildOptions {
                     hot: None,
                     debug: !release,
+                    script_mode,
                     verbose: false,
                     trace: false,
                     defines,
@@ -389,7 +413,37 @@ pub fn main_entry() -> ExitCode {
                 cli.flavor.as_deref(),
             )
         })),
-        Command::Sync { platform } => finish(sync::run(platform.as_deref(), cli.flavor.as_deref())),
+        Command::Sync {
+            platform,
+            release,
+            frozen,
+            offline,
+        } => {
+            let mode = if release {
+                plan::BuildMode::Release
+            } else {
+                plan::BuildMode::Debug
+            };
+            let policy = request::ResolutionPolicy {
+                lockfile: if frozen {
+                    request::LockfilePolicy::Frozen
+                } else {
+                    request::LockfilePolicy::Update
+                },
+                network: if offline {
+                    request::NetworkPolicy::Offline
+                } else {
+                    request::NetworkPolicy::Online
+                },
+            };
+            finish(sync::run_with_policy(
+                platform.as_deref(),
+                cli.flavor.as_deref(),
+                mode,
+                policy,
+            ))
+        }
+        Command::Assemble(args) => finish(assemble::run_cli(*args).map(|_| ())),
         Command::Analyze {
             platform,
             tsc,

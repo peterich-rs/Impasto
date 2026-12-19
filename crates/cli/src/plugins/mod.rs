@@ -337,7 +337,7 @@ impl BuildIdentity {
 }
 
 // Increment when generated JavaScript requires a new scene or runtime binding.
-const SCRIPT_ABI: u32 = 4;
+pub(crate) const SCRIPT_ABI: u32 = 4;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -537,6 +537,19 @@ impl NativeBuild {
         }
         let framework = toolchain::framework()?;
         crate::project::sync::platform(app, platform, &framework, &self.data.platform_inputs)
+    }
+
+    pub(crate) fn descriptor_snapshot(
+        &self,
+        graph: &graph::ResolvedGraph,
+        inputs_digest: String,
+    ) -> Result<descriptors::DescriptorSnapshot> {
+        descriptors::build_descriptor_snapshot_from_descriptors(
+            graph,
+            &self.data.modules,
+            inputs_digest,
+            self.data.watch_roots.clone(),
+        )
     }
 
     pub(crate) fn validate_update(&self, installed: &[u8], linked: &bundler::Bundle) -> Result<()> {

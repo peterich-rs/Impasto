@@ -12,6 +12,7 @@ use std::{
 
 pub struct BuildOptions {
     pub debug: bool,
+    pub script_mode: crate::workflow::request::ScriptMode,
     pub hot: Option<std::cell::RefCell<bundler::WatchLinker>>,
     pub verbose: bool,
     pub trace: bool,
@@ -21,6 +22,45 @@ pub struct BuildOptions {
 pub(crate) struct PlatformArtifact {
     pub path: PathBuf,
     pub plugin_manifest: Option<Vec<u8>>,
+    #[allow(dead_code, reason = "recorded in ArtifactReceipt in PR 6/8")]
+    pub script_mode: crate::workflow::request::ScriptMode,
+    pub packaged_script: Option<PathBuf>,
+}
+
+/// Maximum automatic replan retries when `assemble` reports `PlanStaleError`.
+#[allow(
+    dead_code,
+    reason = "wired into Android/Darwin callers in PR 6 and PR 8"
+)]
+pub(crate) const MAX_REPLAN_ATTEMPTS: usize = 1;
+
+/// Execute `operation`, retrying up to `MAX_REPLAN_ATTEMPTS` times after running
+/// `replan` whenever `PlanStaleError` is returned.
+#[allow(
+    dead_code,
+    reason = "wired into Android/Darwin callers in PR 6 and PR 8"
+)]
+pub(crate) fn with_auto_replan<T>(
+    mut operation: impl FnMut() -> Result<T>,
+    mut replan: impl FnMut(&crate::workflow::assemble::PlanStaleError) -> Result<()>,
+) -> Result<T> {
+    let mut attempts = 0;
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if attempts < MAX_REPLAN_ATTEMPTS
+                    && let Some(stale) =
+                        error.downcast_ref::<crate::workflow::assemble::PlanStaleError>()
+                {
+                    attempts += 1;
+                    replan(stale)?;
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
 }
 
 pub(crate) struct BuildTarget<'a> {
@@ -36,6 +76,7 @@ fn profile(options: &BuildOptions) -> &'static str {
     if options.debug { "debug" } else { "release" }
 }
 pub fn build(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Result<()> {
+    crate::workflow::assemble::ensure_not_in_assemble("build")?;
     let BuildTarget {
         name: target,
         platform,
@@ -563,6 +604,8 @@ fn android(
     Ok(PlatformArtifact {
         path: artifact,
         plugin_manifest: manifest_snapshot(Some(&native))?,
+        script_mode: options.script_mode,
+        packaged_script: Some(bundle),
     })
 }
 
@@ -785,6 +828,8 @@ pub fn macos(app: &App, options: &BuildOptions) -> Result<PlatformArtifact> {
     Ok(PlatformArtifact {
         path: application,
         plugin_manifest: manifest_snapshot(Some(&native))?,
+        script_mode: options.script_mode,
+        packaged_script: Some(bundle),
     })
 }
 
