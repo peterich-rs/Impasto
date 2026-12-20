@@ -32,9 +32,9 @@ pub(super) unsafe extern "C" fn exotic_has_property(
     track_prop(cx, &node, atom);
     // SAFETY: `node.raw` is a live object on `cx`.
     unsafe {
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let res = qjs::JS_HasProperty(cx, raw, atom);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         res
     }
 }
@@ -52,9 +52,9 @@ pub(super) unsafe extern "C" fn exotic_get_own_property(
     track_prop(cx, &node, prop);
     // SAFETY: `node.raw` is live on `cx` and `desc` is supplied by QuickJS.
     unsafe {
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let res = qjs::JS_GetOwnProperty(cx, desc, raw, prop);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if res == 1 && !desc.is_null() && ((*desc).flags & qjs::JS_PROP_GETSET as c_int) == 0 {
             (*desc).value = wrap_child(cx, &node, prop, (*desc).value);
             if qjs::JS_IsException((*desc).value) {
@@ -78,11 +78,11 @@ pub(super) unsafe extern "C" fn exotic_get_own_property_names(
     track_own_keys(cx, &node);
     // SAFETY: `node.raw` is live on `cx` and out-pointers come from QuickJS.
     unsafe {
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let flags =
             (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK | qjs::JS_GPN_SET_ENUM) as c_int;
         let res = qjs::JS_GetOwnPropertyNames(cx, ptab, plen, raw, flags);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         res
     }
 }
@@ -157,16 +157,16 @@ pub(super) unsafe extern "C" fn array_trap_get(
     let prop = reactive::arg(argc, argv, 1);
     // SAFETY: converts borrowed property key to an owned atom on `cx` and frees it before return.
     unsafe {
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
         if atom == sc.handler_symbol {
-            qjs::JS_FreeAtom(cx, atom);
-            return qjs::JS_DupValue(cx, this);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
+            return crate::runtime::quickjs::ffi_counters::dup_value(cx, this);
         }
         let val = read_prop(cx, &node, atom);
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         val
     }
 }
@@ -185,12 +185,12 @@ pub(super) unsafe extern "C" fn array_trap_has(
     let prop = reactive::arg(argc, argv, 1);
     // SAFETY: converts borrowed property key to atom and checks `node.raw` on `cx`.
     unsafe {
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
         if atom == sc.raw_symbol || atom == sc.handler_symbol {
-            qjs::JS_FreeAtom(cx, atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return qjs::JS_TRUE;
         }
         if atom == sc.length_atom {
@@ -198,10 +198,10 @@ pub(super) unsafe extern "C" fn array_trap_has(
         } else {
             track_prop(cx, &node, atom);
         }
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let res = qjs::JS_HasProperty(cx, raw, atom);
-        qjs::JS_FreeValue(cx, raw);
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         if res < 0 {
             qjs::JS_EXCEPTION
         } else {
@@ -227,12 +227,12 @@ pub(super) unsafe extern "C" fn array_trap_own_keys(
             return qjs::JS_NewArray(cx);
         };
         track_own_keys(cx, &node);
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
         let mut len: u32 = 0;
         let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK) as c_int;
         let rc = qjs::JS_GetOwnPropertyNames(cx, &mut tab, &mut len, raw, flags);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if rc < 0 {
             return qjs::JS_EXCEPTION;
         }
@@ -249,7 +249,7 @@ pub(super) unsafe extern "C" fn array_trap_own_keys(
                     < 0
             {
                 qjs::JS_FreePropertyEnum(cx, tab, len);
-                qjs::JS_FreeValue(cx, arr);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, arr);
                 return qjs::JS_EXCEPTION;
             }
         }
@@ -275,7 +275,7 @@ pub(super) unsafe extern "C" fn array_trap_get_own_prop_desc(
     let prop = reactive::arg(argc, argv, 1);
     // SAFETY: reads own property descriptor from `node.raw` and constructs a JS descriptor object.
     unsafe {
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
@@ -284,7 +284,7 @@ pub(super) unsafe extern "C" fn array_trap_get_own_prop_desc(
         } else {
             track_prop(cx, &node, atom);
         }
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let mut desc = qjs::JSPropertyDescriptor {
             flags: 0,
             value: UNDEFINED,
@@ -292,9 +292,9 @@ pub(super) unsafe extern "C" fn array_trap_get_own_prop_desc(
             setter: UNDEFINED,
         };
         let res = qjs::JS_GetOwnProperty(cx, &mut desc, raw, atom);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if res <= 0 {
-            qjs::JS_FreeAtom(cx, atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return if res < 0 {
                 qjs::JS_EXCEPTION
             } else {
@@ -303,10 +303,10 @@ pub(super) unsafe extern "C" fn array_trap_get_own_prop_desc(
         }
         let out = qjs::JS_NewObject(cx);
         if qjs::JS_IsException(out) {
-            qjs::JS_FreeAtom(cx, atom);
-            qjs::JS_FreeValue(cx, desc.value);
-            qjs::JS_FreeValue(cx, desc.getter);
-            qjs::JS_FreeValue(cx, desc.setter);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.value);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.getter);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.setter);
             return out;
         }
         let is_getset = (desc.flags & qjs::JS_PROP_GETSET as c_int) != 0;
@@ -337,11 +337,11 @@ pub(super) unsafe extern "C" fn array_trap_get_own_prop_desc(
                 c"configurable".as_ptr(),
                 js_bool((desc.flags & qjs::JS_PROP_CONFIGURABLE as c_int) != 0),
             ) >= 0;
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         if ok {
             out
         } else {
-            qjs::JS_FreeValue(cx, out);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, out);
             qjs::JS_EXCEPTION
         }
     }

@@ -61,13 +61,13 @@ pub(super) fn release_store_node_parts(
     )]
     // SAFETY: releases all owned JS values and atoms on `rt`.
     unsafe {
-        qjs::JS_FreeValueRT(rt, raw);
+        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, raw);
         for (atom, _) in props {
-            qjs::JS_FreeAtomRT(rt, atom);
+            crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, atom);
         }
         for (atom, child) in children {
-            qjs::JS_FreeAtomRT(rt, atom);
-            qjs::JS_FreeValueRT(rt, child);
+            crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, atom);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(rt, child);
         }
     }
 }
@@ -179,12 +179,14 @@ pub(super) unsafe extern "C" fn modifier_finalize(rt: *mut qjs::JSRuntime, obj: 
         let modifier = *Box::from_raw(ptr);
         match modifier {
             Modifier::Reconcile { target, key, .. } => {
-                qjs::JS_FreeValueRT(rt, target);
+                crate::runtime::quickjs::ffi_counters::free_value_rt(rt, target);
                 if let Some(a) = key {
-                    qjs::JS_FreeAtomRT(rt, a);
+                    crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, a);
                 }
             }
-            Modifier::Produce { func } => qjs::JS_FreeValueRT(rt, func),
+            Modifier::Produce { func } => {
+                crate::runtime::quickjs::ffi_counters::free_value_rt(rt, func)
+            }
         }
     }
 }

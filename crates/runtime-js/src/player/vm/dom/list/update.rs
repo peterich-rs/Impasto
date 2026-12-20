@@ -1,7 +1,9 @@
-//! Reactive update effect for `<List>`.
+//! Three-stage transactional reactive update effect for `<List>`.
 
-use engine::tree::list::ListDiff;
-use rustc_hash::FxHashSet;
+use engine::tree::list::{
+    DriverId, ListAnimationConfig, ListDiff, ListLayout, ListViewabilityConfig,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::js;
 use super::super::*;
@@ -10,10 +12,83 @@ use super::parse::{
     ParsedKey, parse_item_animation, parse_key, parse_max_pool_per_type, parse_pool_type_key,
     parse_span_value, parse_sticky_indices, parse_viewability, read_layout,
 };
-use super::pool;
+use super::pool::{self, PoolTypeKey};
 use super::range::diff_window_keys;
-use super::state::{KeyId, StagedKey};
+use super::state::{ItemKey, KeyId, StagedKey};
 use super::store;
+
+#[cfg(test)]
+use std::cell::Cell;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_KEY_EDGE_AT: Cell<Option<usize>> = const { Cell::new(None) };
+    static TEST_LAST_RECLAIMED_KEY_SLOTS: Cell<usize> = const { Cell::new(0) };
+    static TEST_FAIL_STAGE3_DIFF: Cell<bool> = const { Cell::new(false) };
+    static TEST_STAGE3_PUBLISH_LOG: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_fail_key_edge_at(index: Option<usize>) {
+    TEST_FAIL_KEY_EDGE_AT.with(|c| c.set(index));
+    TEST_LAST_RECLAIMED_KEY_SLOTS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_last_reclaimed_key_slots() -> usize {
+    TEST_LAST_RECLAIMED_KEY_SLOTS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_fail_stage3_diff(fail: bool) {
+    TEST_FAIL_STAGE3_DIFF.with(|c| c.set(fail));
+}
+
+#[cfg(test)]
+pub(crate) fn test_take_stage3_publish_log() -> Vec<&'static str> {
+    TEST_STAGE3_PUBLISH_LOG.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+struct StagedType<'js> {
+    kid: KeyId,
+    pkey: PoolTypeKey,
+    value: Value<'js>,
+}
+
+struct ScannedDescriptors<'js> {
+    keys: Vec<StagedKey<'js>>,
+    types: Vec<StagedType<'js>>,
+    spans: Vec<u16>,
+}
+
+struct DecodedConfig<'js> {
+    props: Object<'js>,
+    layout: ListLayout,
+    estimate: f32,
+    overscan: i32,
+    blocked: bool,
+    pull: bool,
+    max_pool_per_type: u16,
+    observe_range: bool,
+    viewability: Option<ListViewabilityConfig>,
+    item_animation: ListAnimationConfig,
+    count: Option<u32>,
+    store_arr: Option<Array<'js>>,
+    items: Option<Array<'js>>,
+    key: Option<Function<'js>>,
+    item_type_fn: Option<Function<'js>>,
+    span_fn: Option<Function<'js>>,
+}
+
+struct PreparedUpdate {
+    driver: DriverId,
+    viewport_node: engine::NodeId,
+    layout_changed: bool,
+    next_item_types: Option<Vec<u16>>,
+    next_spans: Option<Vec<u16>>,
+    diff: Option<ListDiff>,
+    is_store_mode: bool,
+}
 
 fn ensure_pin(host: &Host, ctx: &Ctx<'_>, viewport: &Value<'_>) -> js::Result<()> {
     let needed = node::with_list(ctx, viewport, |list, _| {
@@ -43,11 +118,11 @@ fn ensure_pin(host: &Host, ctx: &Ctx<'_>, viewport: &Value<'_>) -> js::Result<()
     Ok(())
 }
 
-pub(super) fn update<'js>(
-    host: &Host,
+// Stage 1: decode config while preserving exact JSX getter tracking order.
+fn decode_update_config<'js>(
     ctx: &Ctx<'js>,
     viewport: &Value<'js>,
-) -> js::Result<Value<'js>> {
+) -> js::Result<DecodedConfig<'js>> {
     let props_val = node::with_list(ctx, viewport, |list, edges| edges.get(ctx, list.props))?
         .ok_or_else(|| type_error(ctx, "expected a List viewport"))?;
     let props = Object::from_value(props_val)?;
@@ -96,271 +171,437 @@ pub(super) fn update<'js>(
     let key: Option<Function> = props.get("key")?;
     let item_type_fn: Option<Function> = props.get("itemType")?;
     let span_fn: Option<Function> = props.get("span")?;
-    let mut range_window_keys: Option<(u32, Vec<KeyId>)> = None;
-    if count.is_some()
-        && let Some(key_fn) = &key
-    {
-        let page_val = node::with_list(ctx, viewport, |list, edges| {
-            list.source
-                .as_ref()
-                .map(|source| edges.get(ctx, source.page))
-                .transpose()
-        })?
-        .flatten();
-        if let Some(page_val) = page_val {
-            let page_obj: Object = Function::from_value(page_val)?.call(())?;
-            let page_offset: u32 = page_obj.get("offset")?;
-            let rows: Array = page_obj.get("rows")?;
-            let mut wkeys = Vec::with_capacity(rows.len());
-            reactive::untracked(ctx, || -> js::Result<()> {
-                for i in 0..rows.len() {
-                    let row: Value = rows.get(i)?;
-                    let kval: Value =
-                        key_fn.call((row, page_offset + engine::cast::u32_from_usize(i)))?;
-                    let parsed = parse_key(ctx, &kval)?;
-                    let kid = match parsed {
-                        ParsedKey::Atom(a) | ParsedKey::BigInt(a) => KeyId::Atom(a.id()),
-                        ParsedKey::Number(bits) => KeyId::Number(bits),
-                        ParsedKey::Value(ident) => KeyId::Value(ident),
-                    };
-                    wkeys.push(kid);
-                }
-                Ok(())
-            })??;
-            range_window_keys = Some((page_offset, wkeys));
-        }
+    Ok(DecodedConfig {
+        props,
+        layout,
+        estimate,
+        overscan,
+        blocked,
+        pull,
+        max_pool_per_type,
+        observe_range,
+        viewability,
+        item_animation,
+        count,
+        store_arr,
+        items,
+        key,
+        item_type_fn,
+        span_fn,
+    })
+}
+
+fn scan_range_window_keys<'js>(
+    ctx: &Ctx<'js>,
+    viewport: &Value<'js>,
+    count: Option<u32>,
+    key_fn: Option<&Function<'js>>,
+) -> js::Result<Option<(u32, Vec<KeyId>)>> {
+    if count.is_none() {
+        return Ok(None);
     }
-    let sticky = parse_sticky_indices(ctx, &props)?;
-    let mut staged_keys = Vec::new();
-    let mut staged_types: Vec<Value<'js>> = Vec::new();
-    let mut staged_spans: Vec<u16> = Vec::new();
-    let initial_store_items = node::with_list(ctx, viewport, |list, _| {
-        Ok(list.store.is_some() && !list.store_initialized)
-    })?
-    .unwrap_or(false);
-    let scan_source = items
-        .as_ref()
-        .or_else(|| initial_store_items.then_some(store_arr.as_ref()).flatten());
-    if let Some(source_arr) = scan_source {
-        let len = array_len(ctx, source_arr, MAX_VALUES, "<List> exceeds the item limit")?;
-        if items.is_some() {
-            staged_keys.reserve(len);
-        }
-        if item_type_fn.is_some() {
-            staged_types.reserve(len);
-        }
-        if span_fn.is_some() {
-            staged_spans.reserve(len);
-        }
-        let mut seen = FxHashSet::default();
-        reactive::untracked(ctx, || -> js::Result<()> {
-            for index in 0..len {
-                if index.is_multiple_of(64) && host.past_deadline() {
-                    return Err(host.runtime.extension().throw_interrupted(ctx));
-                }
-                let item: Value = source_arr.get(index)?;
-                if let Some(item_type) = &item_type_fn {
-                    let tval: Value = item_type.call((item.clone(), index))?;
-                    staged_types.push(tval);
-                }
-                if let Some(span_cb) = &span_fn {
-                    let sval: Value = span_cb.call((item.clone(), index))?;
-                    staged_spans.push(parse_span_value(ctx, &sval)?);
-                }
-                if items.is_some() {
-                    let value = if let Some(key) = &key {
-                        key.call((item, index))?
-                    } else {
-                        item
-                    };
-                    let parsed = parse_key(ctx, &value)?;
-                    let staged = match parsed {
-                        ParsedKey::Atom(atom) => StagedKey::Atom(atom),
-                        ParsedKey::BigInt(atom) => StagedKey::BigInt(atom),
-                        ParsedKey::Number(bits) => StagedKey::Number(bits),
-                        ParsedKey::Value(ident) => StagedKey::Value(ident, value),
-                    };
-                    if key.is_some() {
-                        if matches!(staged, StagedKey::Value(..)) {
-                            return Err(type_error(
-                                ctx,
-                                "<List> key must return a string, number, or bigint",
-                            ));
-                        }
-                        if !seen.insert(staged.id()) {
-                            return Err(type_error(ctx, "duplicate <List> key"));
-                        }
-                    }
-                    staged_keys.push(staged);
-                }
-            }
-            Ok(())
-        })??;
-    }
-    if !sticky.is_empty() {
-        ensure_pin(host, ctx, viewport)?;
-    }
-    let empty = if let Some(n) = count {
-        n == 0
-    } else if let Some(arr) = &store_arr {
-        arr.is_empty()
-    } else {
-        staged_keys.is_empty()
+    let Some(key_fn) = key_fn else {
+        return Ok(None);
     };
-    let (driver, diff, layout_changed, next_item_types, next_spans, is_store_mode) =
-        node::with_list_mut(ctx, viewport, |list, edges| {
-            let layout_changed = list.last_layout.replace(layout) != Some(layout);
-            let next_types = if item_type_fn.is_some()
-                && (!staged_types.is_empty() || items.is_some() || initial_store_items)
-            {
-                let mut out = Vec::with_capacity(staged_types.len());
-                for tval in staged_types {
-                    let (kid, pkey) = parse_pool_type_key(ctx, &tval)?;
-                    let tid = if let Some(&tid) = list.type_interner.get(&kid) {
-                        tid
-                    } else {
-                        let tid = u16::try_from(list.type_values.len()).map_err(|_| {
-                            type_error(ctx, "<List> itemType exceeds maximum distinct types")
-                        })?;
-                        let slot = edges.push(ctx, &tval)?;
-                        list.type_interner.insert(kid, tid);
-                        list.type_values.push(slot);
-                        list.type_pool_keys.push(pkey);
-                        tid
-                    };
+    let page_val = node::with_list(ctx, viewport, |list, edges| {
+        list.source
+            .as_ref()
+            .map(|source| edges.get(ctx, source.page))
+            .transpose()
+    })?
+    .flatten();
+    let Some(page_val) = page_val else {
+        return Ok(None);
+    };
+    let page_obj: Object = Function::from_value(page_val)?.call(())?;
+    let page_offset: u32 = page_obj.get("offset")?;
+    let rows: Array = page_obj.get("rows")?;
+    let mut wkeys = Vec::with_capacity(rows.len());
+    reactive::untracked(ctx, || -> js::Result<()> {
+        for i in 0..rows.len() {
+            let row: Value = rows.get(i)?;
+            let kval: Value = key_fn.call((row, page_offset + engine::cast::u32_from_usize(i)))?;
+            let parsed = parse_key(ctx, &kval)?;
+            let kid = match parsed {
+                ParsedKey::Atom(a) | ParsedKey::BigInt(a) => KeyId::Atom(a.id()),
+                ParsedKey::Number(bits) => KeyId::Number(bits),
+                ParsedKey::Value(ident) => KeyId::Value(ident),
+            };
+            wkeys.push(kid);
+        }
+        Ok(())
+    })??;
+    Ok(Some((page_offset, wkeys)))
+}
+
+fn scan_single_item_key<'js>(
+    ctx: &Ctx<'js>,
+    item: Value<'js>,
+    index: usize,
+    key_fn: Option<&Function<'js>>,
+    seen: &mut FxHashSet<KeyId>,
+) -> js::Result<StagedKey<'js>> {
+    let value = if let Some(key) = key_fn {
+        key.call((item, index))?
+    } else {
+        item
+    };
+    let parsed = parse_key(ctx, &value)?;
+    let staged = match parsed {
+        ParsedKey::Atom(atom) => StagedKey::Atom(atom),
+        ParsedKey::BigInt(atom) => StagedKey::BigInt(atom),
+        ParsedKey::Number(bits) => StagedKey::Number(bits),
+        ParsedKey::Value(ident) => StagedKey::Value(ident, value),
+    };
+    if key_fn.is_some() {
+        if matches!(staged, StagedKey::Value(..)) {
+            return Err(type_error(
+                ctx,
+                "<List> key must return a string, number, or bigint",
+            ));
+        }
+        if !seen.insert(staged.id()) {
+            return Err(type_error(ctx, "duplicate <List> key"));
+        }
+    }
+    Ok(staged)
+}
+
+fn scan_item_descriptors<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    config: &DecodedConfig<'js>,
+    initial_store_items: bool,
+) -> js::Result<ScannedDescriptors<'js>> {
+    let mut keys = Vec::new();
+    let mut types: Vec<StagedType<'js>> = Vec::new();
+    let mut spans: Vec<u16> = Vec::new();
+    let scan_source = config.items.as_ref().or_else(|| {
+        initial_store_items
+            .then_some(config.store_arr.as_ref())
+            .flatten()
+    });
+    let Some(source_arr) = scan_source else {
+        return Ok(ScannedDescriptors { keys, types, spans });
+    };
+    let len = array_len(ctx, source_arr, MAX_VALUES, "<List> exceeds the item limit")?;
+    if config.items.is_some() {
+        keys.reserve(len);
+    }
+    if config.item_type_fn.is_some() {
+        types.reserve(len);
+    }
+    if config.span_fn.is_some() {
+        spans.reserve(len);
+    }
+    let mut seen = FxHashSet::default();
+    reactive::untracked(ctx, || -> js::Result<()> {
+        for index in 0..len {
+            if index.is_multiple_of(64) && host.past_deadline() {
+                return Err(host.runtime.extension().throw_interrupted(ctx));
+            }
+            let item: Value = source_arr.get(index)?;
+            if let Some(item_type) = &config.item_type_fn {
+                let tval: Value = item_type.call((item.clone(), index))?;
+                // Parse immediately outside `with_list_mut` so BigInt String() re-entrancy cannot borrow-panic.
+                let (kid, pkey) = parse_pool_type_key(ctx, &tval)?;
+                types.push(StagedType {
+                    kid,
+                    pkey,
+                    value: tval,
+                });
+            }
+            if let Some(span_cb) = &config.span_fn {
+                let sval: Value = span_cb.call((item.clone(), index))?;
+                spans.push(parse_span_value(ctx, &sval)?);
+            }
+            if config.items.is_some() {
+                let staged =
+                    scan_single_item_key(ctx, item, index, config.key.as_ref(), &mut seen)?;
+                keys.push(staged);
+            }
+        }
+        Ok(())
+    })??;
+    Ok(ScannedDescriptors { keys, types, spans })
+}
+
+// Stage 2: fallible resource staging and atomic state commit (zero user JS inside `with_list_mut`).
+fn stage_and_commit_data<'js>(
+    ctx: &Ctx<'js>,
+    viewport: &Value<'js>,
+    config: &DecodedConfig<'js>,
+    scanned: ScannedDescriptors<'js>,
+    range_window_keys: Option<(u32, Vec<KeyId>)>,
+    initial_store_items: bool,
+) -> js::Result<PreparedUpdate> {
+    node::with_list_mut(ctx, viewport, |list, edges| {
+        let has_types_update = config.item_type_fn.is_some()
+            && (!scanned.types.is_empty() || config.items.is_some() || initial_store_items);
+        let mut new_type_indices = FxHashMap::<KeyId, usize>::default();
+        let mut new_types = Vec::<StagedType<'js>>::new();
+        let next_types = if has_types_update {
+            let base = list.type_values.len();
+            let mut out = Vec::with_capacity(scanned.types.len());
+            for entry in scanned.types {
+                if let Some(&tid) = list.type_interner.get(&entry.kid) {
+                    out.push(tid);
+                } else if let Some(&offset) = new_type_indices.get(&entry.kid) {
+                    let tid = u16::try_from(base.saturating_add(offset)).map_err(|_| {
+                        type_error(ctx, "<List> itemType exceeds maximum distinct types")
+                    })?;
+                    out.push(tid);
+                } else {
+                    let offset = new_types.len();
+                    let next_len = base.saturating_add(offset.saturating_add(1));
+                    u16::try_from(next_len).map_err(|_| {
+                        type_error(ctx, "<List> itemType exceeds maximum distinct types")
+                    })?;
+                    let tid = u16::try_from(base.saturating_add(offset)).map_err(|_| {
+                        type_error(ctx, "<List> itemType exceeds maximum distinct types")
+                    })?;
+                    new_type_indices.insert(entry.kid, offset);
+                    new_types.push(entry);
                     out.push(tid);
                 }
-                Some(out)
-            } else if item_type_fn.is_none() && !list.last_item_types.is_empty() {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            let item_types_changed = if let Some(next_types) = next_types
-                && list.last_item_types != next_types
-            {
-                list.last_item_types.clone_from(&next_types);
-                Some(next_types)
-            } else {
-                None
-            };
-            let next_spans = if span_fn.is_some()
-                && (!staged_spans.is_empty() || items.is_some() || initial_store_items)
-            {
-                Some(staged_spans)
-            } else if span_fn.is_none() && !list.last_spans.is_empty() {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            let spans_changed = if let Some(next_s) = next_spans
-                && list.last_spans != next_s
-            {
-                list.last_spans.clone_from(&next_s);
-                Some(next_s)
-            } else {
-                None
-            };
-            if let Some(arr) = &store_arr {
-                let diff = if !list.store_initialized {
-                    list.store_initialized = true;
-                    let new_len = engine::cast::u32_from_usize(arr.len());
-                    let old_len = std::mem::replace(&mut list.store_len, new_len);
-                    (new_len != old_len).then_some(ListDiff::Splice {
-                        at: 0,
-                        removed: old_len,
-                        added: new_len,
-                        new_len,
-                    })
-                } else {
-                    None
-                };
-                return Ok((
-                    list.id,
-                    diff,
-                    layout_changed,
-                    item_types_changed,
-                    spans_changed,
-                    true,
-                ));
             }
-            if let (Some(source), Some(length)) = (&mut list.source, count) {
-                let old = std::mem::replace(&mut source.length, length);
-                let prev_w = std::mem::replace(&mut source.window_keys, range_window_keys);
-                let diff = if length != old {
-                    if let (Some((po, pkeys)), Some((no, nkeys))) = (&prev_w, &source.window_keys) {
-                        diff_window_keys(*po, pkeys, *no, nkeys, old, length)
-                    } else {
-                        Some(ListDiff::Splice {
-                            at: length.min(old),
-                            removed: old.saturating_sub(length),
-                            added: length.saturating_sub(old),
-                            new_len: length,
-                        })
+            Some(out)
+        } else if config.item_type_fn.is_none() && !list.last_item_types.is_empty() {
+            Some(Vec::new())
+        } else {
+            None
+        };
+
+        let next_spans = if config.span_fn.is_some()
+            && (!scanned.spans.is_empty() || config.items.is_some() || initial_store_items)
+        {
+            Some(scanned.spans)
+        } else if config.span_fn.is_none() && !list.last_spans.is_empty() {
+            Some(Vec::new())
+        } else {
+            None
+        };
+
+        let is_items_mode =
+            config.store_arr.is_none() && !(list.source.is_some() && config.count.is_some());
+        let mut pushed_key_slots = Vec::<EdgeSlot>::new();
+        let mut new_keys = Vec::<ItemKey>::new();
+        if is_items_mode {
+            new_keys.reserve(scanned.keys.len());
+            for (index, staged) in scanned.keys.into_iter().enumerate() {
+                #[cfg(test)]
+                if TEST_FAIL_KEY_EDGE_AT.with(Cell::get) == Some(index) {
+                    let reclaimed = pushed_key_slots.len();
+                    for slot in pushed_key_slots {
+                        let _ = edges.remove(ctx, slot);
                     }
-                } else {
-                    None
-                };
-                return Ok((
-                    list.id,
-                    diff,
-                    layout_changed,
-                    item_types_changed,
-                    spans_changed,
-                    false,
-                ));
+                    TEST_LAST_RECLAIMED_KEY_SLOTS.with(|c| c.set(reclaimed));
+                    return Err(type_error(ctx, "injected key edge allocation failure"));
+                }
+                #[cfg(not(test))]
+                let _ = index;
+                match staged.into_item_key(ctx, edges) {
+                    Ok(item_key) => {
+                        if let ItemKey::Value(_, slot) = item_key {
+                            pushed_key_slots.push(slot);
+                        }
+                        new_keys.push(item_key);
+                    }
+                    Err(err) => {
+                        for slot in pushed_key_slots {
+                            let _ = edges.remove(ctx, slot);
+                        }
+                        return Err(err);
+                    }
+                }
             }
-            let mut keys = Vec::with_capacity(staged_keys.len());
-            for staged in staged_keys {
-                keys.push(staged.into_item_key(ctx, edges)?);
+        }
+
+        let mut pushed_type_slots = Vec::<EdgeSlot>::with_capacity(new_types.len());
+        for entry in &new_types {
+            match edges.push(ctx, &entry.value) {
+                Ok(slot) => pushed_type_slots.push(slot),
+                Err(err) => {
+                    for slot in pushed_type_slots {
+                        let _ = edges.remove(ctx, slot);
+                    }
+                    for slot in pushed_key_slots {
+                        let _ = edges.remove(ctx, slot);
+                    }
+                    return Err(err);
+                }
             }
-            let diff = diff_keys(&list.keys, &keys);
-            let previous_keys = std::mem::replace(&mut list.keys, keys);
-            for old in previous_keys {
-                old.release(edges, ctx)?;
-            }
-            Ok((
-                list.id,
-                diff,
+        }
+
+        // All fallible steps succeeded: commit mutations atomically.
+        let base_tid = list.type_values.len();
+        for (offset, (entry, slot)) in new_types.into_iter().zip(pushed_type_slots).enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "validated against u16::try_from before pushing EdgeSlot"
+            )]
+            let tid = (base_tid + offset) as u16;
+            list.type_interner.insert(entry.kid, tid);
+            list.type_values.push(slot);
+            list.type_pool_keys.push(entry.pkey);
+        }
+
+        let layout_changed = list.last_layout.replace(config.layout) != Some(config.layout);
+        let item_types_changed = if let Some(next_types) = next_types
+            && list.last_item_types != next_types
+        {
+            list.last_item_types.clone_from(&next_types);
+            Some(next_types)
+        } else {
+            None
+        };
+        let spans_changed = if let Some(next_s) = next_spans
+            && list.last_spans != next_s
+        {
+            list.last_spans.clone_from(&next_s);
+            Some(next_s)
+        } else {
+            None
+        };
+
+        if let Some(arr) = &config.store_arr {
+            let diff = if !list.store_initialized {
+                list.store_initialized = true;
+                let new_len = engine::cast::u32_from_usize(arr.len());
+                let old_len = std::mem::replace(&mut list.store_len, new_len);
+                (new_len != old_len).then_some(ListDiff::Splice {
+                    at: 0,
+                    removed: old_len,
+                    added: new_len,
+                    new_len,
+                })
+            } else {
+                None
+            };
+            return Ok(PreparedUpdate {
+                driver: list.id,
+                viewport_node: list.viewport_id,
                 layout_changed,
-                item_types_changed,
-                spans_changed,
-                false,
-            ))
-        })?
-        .ok_or_else(|| type_error(ctx, "expected a List viewport"))?;
-    host.enqueue(Op::ListSetPull(id(host, ctx, viewport)?, pull));
-    if layout_changed {
+                next_item_types: item_types_changed,
+                next_spans: spans_changed,
+                diff,
+                is_store_mode: true,
+            });
+        }
+        if let (Some(source), Some(length)) = (&mut list.source, config.count) {
+            let old = std::mem::replace(&mut source.length, length);
+            let prev_w = std::mem::replace(&mut source.window_keys, range_window_keys);
+            let diff = if length != old {
+                if let (Some((po, pkeys)), Some((no, nkeys))) = (&prev_w, &source.window_keys) {
+                    diff_window_keys(*po, pkeys, *no, nkeys, old, length)
+                } else {
+                    Some(ListDiff::Splice {
+                        at: length.min(old),
+                        removed: old.saturating_sub(length),
+                        added: length.saturating_sub(old),
+                        new_len: length,
+                    })
+                }
+            } else {
+                None
+            };
+            return Ok(PreparedUpdate {
+                driver: list.id,
+                viewport_node: list.viewport_id,
+                layout_changed,
+                next_item_types: item_types_changed,
+                next_spans: spans_changed,
+                diff,
+                is_store_mode: false,
+            });
+        }
+        let diff = diff_keys(&list.keys, &new_keys);
+        let previous_keys = std::mem::replace(&mut list.keys, new_keys);
+        for old in previous_keys {
+            old.release(edges, ctx)?;
+        }
+        Ok(PreparedUpdate {
+            driver: list.id,
+            viewport_node: list.viewport_id,
+            layout_changed,
+            next_item_types: item_types_changed,
+            next_spans: spans_changed,
+            diff,
+            is_store_mode: false,
+        })
+    })?
+    .ok_or_else(|| type_error(ctx, "expected a List viewport"))
+}
+
+fn invalidate_cached_config(ctx: &Ctx<'_>, viewport: &Value<'_>) {
+    let _ = node::with_list_mut(ctx, viewport, |list, _| {
+        list.invalidate_cached_config();
+        Ok(())
+    });
+}
+
+// Stage 3: publish driver ops with cached-config invalidation fallback on error.
+fn publish_list_update<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    viewport: &Value<'js>,
+    config: DecodedConfig<'js>,
+    sticky: Vec<u32>,
+    empty: bool,
+    prepared: PreparedUpdate,
+) -> js::Result<()> {
+    let driver = prepared.driver;
+    host.enqueue(Op::ListSetPull(prepared.viewport_node, config.pull));
+    if prepared.layout_changed {
+        #[cfg(test)]
+        TEST_STAGE3_PUBLISH_LOG.with(|c| c.borrow_mut().push("layout"));
         host.enqueue(Op::ListConfigureLayout {
             id: driver,
-            layout: Box::new(layout),
+            layout: Box::new(config.layout),
         });
     }
     host.enqueue(Op::ListConfigure {
         id: driver,
         config: Box::new(engine::tree::ops::ListConfiguration {
-            estimate,
-            overscan,
-            blocked,
-            max_pool_per_type,
+            estimate: config.estimate,
+            overscan: config.overscan,
+            blocked: config.blocked,
+            max_pool_per_type: config.max_pool_per_type,
         }),
     });
     host.enqueue(Op::ListSetSticky(driver, sticky));
-    host.enqueue(Op::ListObserveRange(driver, observe_range));
-    host.enqueue(Op::ListSetViewability(driver, Box::new(viewability)));
-    host.enqueue(Op::ListSetAnimation(driver, Box::new(item_animation)));
+    host.enqueue(Op::ListObserveRange(driver, config.observe_range));
+    host.enqueue(Op::ListSetViewability(driver, Box::new(config.viewability)));
+    host.enqueue(Op::ListSetAnimation(
+        driver,
+        Box::new(config.item_animation),
+    ));
     reactive::untracked(ctx, || -> js::Result<()> {
-        if let Some(diff) = diff {
-            apply_driver_diff(host, ctx, viewport, driver, diff)?;
+        if let Some(diff) = prepared.diff {
+            #[cfg(test)]
+            if TEST_FAIL_STAGE3_DIFF.with(|c| c.replace(false)) {
+                invalidate_cached_config(ctx, viewport);
+                return Err(type_error(ctx, "injected stage3 diff failure"));
+            }
+            if let Err(err) = apply_driver_diff(host, ctx, viewport, driver, diff) {
+                invalidate_cached_config(ctx, viewport);
+                return Err(err);
+            }
         }
-        if let Some(types) = next_item_types {
+        if let Some(types) = prepared.next_item_types {
+            #[cfg(test)]
+            TEST_STAGE3_PUBLISH_LOG.with(|c| c.borrow_mut().push("types"));
             host.enqueue(Op::ListSetItemTypes(driver, types));
         }
-        if let Some(spans) = next_spans {
+        if let Some(spans) = prepared.next_spans {
+            #[cfg(test)]
+            TEST_STAGE3_PUBLISH_LOG.with(|c| c.borrow_mut().push("spans"));
             host.enqueue(Op::ListSetSpans(driver, spans));
         }
-        if !is_store_mode {
-            let items = items.map_or_else(|| Value::new_undefined(ctx.clone()), Array::into_value);
+        if !prepared.is_store_mode {
+            let items = config
+                .items
+                .map_or_else(|| Value::new_undefined(ctx.clone()), Array::into_value);
             let (signal, generation, empty_signal) =
                 node::with_list_mut(ctx, viewport, |list, edges| {
                     edges.set(ctx, list.items_value, &items)?;
@@ -384,5 +625,49 @@ pub(super) fn update<'js>(
         Ok(())
     })??;
     host.wants_frame.set(true);
+    Ok(())
+}
+
+pub(super) fn update<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    viewport: &Value<'js>,
+) -> js::Result<Value<'js>> {
+    // Stage 1: read & scan without holding any ListData borrow.
+    let config = decode_update_config(ctx, viewport)?;
+    let range_window_keys =
+        scan_range_window_keys(ctx, viewport, config.count, config.key.as_ref())?;
+    let sticky = parse_sticky_indices(ctx, &config.props)?;
+    let initial_store_items = node::with_list(ctx, viewport, |list, _| {
+        Ok(list.store.is_some() && !list.store_initialized)
+    })?
+    .unwrap_or(false);
+    let scanned = scan_item_descriptors(host, ctx, &config, initial_store_items)?;
+    let empty = if let Some(n) = config.count {
+        n == 0
+    } else if let Some(arr) = &config.store_arr {
+        arr.is_empty()
+    } else {
+        scanned.keys.is_empty()
+    };
+
+    // Stage 2: guard halted session, prepare pin, and atomically commit state.
+    if host.is_halted() {
+        return Err(type_error(ctx, "session is halted"));
+    }
+    if !sticky.is_empty() {
+        ensure_pin(host, ctx, viewport)?;
+    }
+    let prepared = stage_and_commit_data(
+        ctx,
+        viewport,
+        &config,
+        scanned,
+        range_window_keys,
+        initial_store_items,
+    )?;
+
+    // Stage 3: publish to engine driver with invalidation fallback on error.
+    publish_list_update(host, ctx, viewport, config, sticky, empty, prepared)?;
     ().into_js(ctx)
 }

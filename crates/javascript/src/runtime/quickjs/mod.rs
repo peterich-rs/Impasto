@@ -8,6 +8,7 @@ pub(crate) mod buffer;
 pub mod codec;
 mod entry;
 mod extension;
+pub mod ffi_counters;
 pub(crate) use entry::TrustedArchive;
 pub use entry::TrustedBytecode;
 pub mod kernel;

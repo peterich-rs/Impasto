@@ -138,6 +138,12 @@ impl ListData {
             &mut self.cells[slot]
         }
     }
+
+    pub(super) fn invalidate_cached_config(&mut self) {
+        self.last_layout = None;
+        self.last_item_types.clear();
+        self.last_spans.clear();
+    }
 }
 
 impl Drop for ListData {

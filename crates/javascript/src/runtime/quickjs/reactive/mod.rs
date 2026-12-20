@@ -131,8 +131,8 @@ impl Drop for JsFrame {
         // SAFETY: frames only live in a graph, which is torn down before
         // its context.
         unsafe {
-            qjs::JS_FreeValueRT(self.rt, self.key);
-            qjs::JS_FreeValueRT(self.rt, self.value);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(self.rt, self.key);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(self.rt, self.value);
         }
     }
 }
@@ -173,14 +173,14 @@ unsafe impl r::Host for JsHost {
     #[expect(unsafe_code, reason = "a live value")]
     fn dup(self, v: &JsValue) -> JsValue {
         // SAFETY: a live value.
-        unsafe { qjs::JS_DupValue(self.0, *v) }
+        unsafe { crate::runtime::quickjs::ffi_counters::dup_value(self.0, *v) }
     }
 
     #[inline]
     #[expect(unsafe_code, reason = "an owned value")]
     fn free(self, v: JsValue) {
         // SAFETY: an owned value.
-        unsafe { qjs::JS_FreeValue(self.0, v) }
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(self.0, v) }
     }
 
     #[inline]
@@ -192,7 +192,9 @@ unsafe impl r::Host for JsHost {
                 target: self.dup(&binding.target),
                 getter: self.dup(&binding.getter),
                 // SAFETY: the binding holds a live atom on this context.
-                name: unsafe { qjs::JS_DupAtom(self.0, binding.name) },
+                name: unsafe {
+                    crate::runtime::quickjs::ffi_counters::dup_atom(self.0, binding.name)
+                },
                 apply: binding.apply,
             }),
             JsFunc::SelectorDriver(weak) => JsFunc::SelectorDriver(std::rc::Weak::clone(weak)),
@@ -206,7 +208,7 @@ unsafe impl r::Host for JsHost {
             JsFunc::Script(script) => self.free(script),
             JsFunc::Binding(binding) => {
                 // SAFETY: the binding owns its atom reference on this context.
-                unsafe { qjs::JS_FreeAtom(self.0, binding.name) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_atom(self.0, binding.name) };
                 self.free(binding.target);
                 self.free(binding.getter);
             }
@@ -245,7 +247,7 @@ unsafe impl r::Host for JsHost {
             .remove(&(token.id, token.generation))
         {
             // SAFETY: `old_err` was owned by `async_errors` on `cx`.
-            unsafe { qjs::JS_FreeValue(cx, old_err) };
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, old_err) };
         }
         if self.should_abort() {
             self.free(prev);
@@ -283,7 +285,7 @@ unsafe impl r::Host for JsHost {
                 JsFunc::SelectorDriver(_) => unreachable!("handled above"),
             };
             graph(cx).data.running -= 1;
-            qjs::JS_FreeValue(cx, prev);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, prev);
             result
         };
         // SAFETY: the result belongs to the live context. An exception is pending on failure.
@@ -294,7 +296,7 @@ unsafe impl r::Host for JsHost {
                     std::mem::replace(&mut graph(cx).data.propagating_async_error, false);
                 let sentinel = graph(cx).data.suspended_sentinel;
                 if qjs::JS_IsStrictEqual(cx, exception, sentinel) {
-                    qjs::JS_FreeValue(cx, exception);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, exception);
                     return r::CallOutcome::Suspended;
                 }
                 route_exception_for_owner(
@@ -306,7 +308,7 @@ unsafe impl r::Host for JsHost {
                 return r::CallOutcome::Failed;
             }
             if self.should_abort() {
-                qjs::JS_FreeValue(cx, result);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, result);
                 return r::CallOutcome::Failed;
             }
             // Only Memo nodes treat returned Promises / thenables as async graph values.
@@ -317,13 +319,13 @@ unsafe impl r::Host for JsHost {
                     match qjs::JS_PromiseState(cx, result) {
                         qjs::JSPromiseStateEnum_JS_PROMISE_FULFILLED => {
                             let settled = qjs::JS_PromiseResult(cx, result);
-                            qjs::JS_FreeValue(cx, result);
+                            crate::runtime::quickjs::ffi_counters::free_value(cx, result);
                             return r::CallOutcome::Value(settled);
                         }
                         qjs::JSPromiseStateEnum_JS_PROMISE_REJECTED => {
                             qjs::JS_PromiseMarkAsHandled(cx, result);
                             let err = qjs::JS_PromiseResult(cx, result);
-                            qjs::JS_FreeValue(cx, result);
+                            crate::runtime::quickjs::ffi_counters::free_value(cx, result);
                             route_exception_for_owner(cx, owner, err, None);
                             return r::CallOutcome::Failed;
                         }
@@ -338,7 +340,7 @@ unsafe impl r::Host for JsHost {
                         qjs::JS_GetPropertyStr(cx, result, c"then".as_ptr())
                     });
                     if qjs::JS_IsException(then) {
-                        qjs::JS_FreeValue(cx, result);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, result);
                         let exception = qjs::JS_GetException(cx);
                         route_exception_for_owner(cx, owner, exception, None);
                         return r::CallOutcome::Failed;
@@ -346,7 +348,7 @@ unsafe impl r::Host for JsHost {
                     if qjs::JS_IsFunction(cx, then) {
                         return attach_async_thenable(cx, result, then, token, owner);
                     }
-                    qjs::JS_FreeValue(cx, then);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, then);
                 }
             }
             r::CallOutcome::Value(result)

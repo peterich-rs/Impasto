@@ -16,10 +16,10 @@ pub(super) fn wrap_draft(
     let sc = classes(cx);
     // SAFETY: constructs a QuickJS Proxy with a native `DraftData` handler on `cx`.
     unsafe {
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let handler = qjs::JS_NewObjectClass(cx, sc.draft_handler);
         if qjs::JS_IsException(handler) {
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return Err(handler);
         }
         let data = Box::new(DraftData {
@@ -29,8 +29,8 @@ pub(super) fn wrap_draft(
         let ptr = Box::into_raw(data).cast();
         if qjs::JS_SetOpaque(handler, ptr) != 0 {
             let _ = Box::from_raw(ptr.cast::<DraftData>());
-            qjs::JS_FreeValue(cx, handler);
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return Err(qjs::JS_ThrowInternalError(
                 cx,
                 c"draft handler init failed".as_ptr(),
@@ -38,8 +38,8 @@ pub(super) fn wrap_draft(
         }
         node.borrow_mut().draft_owners.push(ptr.addr());
         let proxy = qjs::JS_NewProxy(cx, raw, handler);
-        qjs::JS_FreeValue(cx, handler);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if qjs::JS_IsException(proxy) {
             Err(proxy)
         } else {
@@ -66,11 +66,11 @@ pub(super) fn produce_node(
             qjs::JS_Call(cx, func, UNDEFINED, 1, args.as_mut_ptr())
         });
         revoked.set(true);
-        qjs::JS_FreeValue(cx, draft);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, draft);
         if qjs::JS_IsException(res) {
             Err(res)
         } else {
-            qjs::JS_FreeValue(cx, res);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, res);
             Ok(())
         }
     }
@@ -95,21 +95,24 @@ pub(super) unsafe extern "C" fn draft_trap_get(
             return qjs::JS_ThrowTypeError(cx, c"cannot read a revoked store draft".as_ptr());
         }
         let prop = reactive::arg(argc, argv, 1);
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
         let child = r::untracked(JsHost(cx), || read_prop(cx, &data.node, atom));
         if qjs::JS_IsException(child) {
-            qjs::JS_FreeAtom(cx, atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return child;
         }
         let frozen = is_frozen_data_prop(cx, &data.node, atom);
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         if let Some(child_node) = node_of_proxy(cx, child) {
-            qjs::JS_FreeValue(cx, child);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, child);
             if frozen {
-                return qjs::JS_DupValue(cx, child_node.borrow().raw);
+                return crate::runtime::quickjs::ffi_counters::dup_value(
+                    cx,
+                    child_node.borrow().raw,
+                );
             }
             match wrap_draft(cx, &child_node, &data.revoked) {
                 Ok(d) => d,
@@ -141,12 +144,12 @@ pub(super) unsafe extern "C" fn draft_trap_set(
         }
         let prop = reactive::arg(argc, argv, 1);
         let val = reactive::arg(argc, argv, 2);
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
         let res = set_prop_value(cx, &data.node, atom, val);
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         match res {
             Ok(()) => qjs::JS_TRUE,
             Err(exc) => exc,
@@ -173,12 +176,12 @@ pub(super) unsafe extern "C" fn draft_trap_delete(
             return qjs::JS_ThrowTypeError(cx, c"cannot mutate a revoked store draft".as_ptr());
         }
         let prop = reactive::arg(argc, argv, 1);
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
         let res = delete_prop(cx, &data.node, atom);
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         match res {
             Ok(()) => qjs::JS_TRUE,
             Err(exc) => exc,
@@ -209,7 +212,7 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
         if !qjs::JS_IsObject(desc) {
             return qjs::JS_ThrowTypeError(cx, c"property descriptor must be an object".as_ptr());
         }
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
@@ -222,7 +225,7 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
         let has_prop_str = |name: &std::ffi::CStr| -> c_int {
             let key = qjs::JS_NewAtom(cx, name.as_ptr());
             let has = qjs::JS_HasProperty(cx, desc, key);
-            qjs::JS_FreeAtom(cx, key);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, key);
             has
         };
 
@@ -239,7 +242,7 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
                 return Err(v);
             }
             let b = qjs::JS_ToBool(cx, v);
-            qjs::JS_FreeValue(cx, v);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, v);
             if b < 0 {
                 return Err(qjs::JS_EXCEPTION);
             }
@@ -247,10 +250,10 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
         };
 
         let cleanup = |cx, v, g, s, a| {
-            qjs::JS_FreeValue(cx, v);
-            qjs::JS_FreeValue(cx, g);
-            qjs::JS_FreeValue(cx, s);
-            qjs::JS_FreeAtom(cx, a);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, v);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, g);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, s);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
         };
 
         for (name, has_flag, val_flag) in [
@@ -274,7 +277,7 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
                 Ok(Some(bit)) => flags |= (has_flag as c_int) | bit,
                 Ok(None) => {}
                 Err(exc) => {
-                    qjs::JS_FreeAtom(cx, atom);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                     return exc;
                 }
             }
@@ -282,17 +285,17 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
 
         let has_value = has_prop_str(c"value");
         if has_value < 0 {
-            qjs::JS_FreeAtom(cx, atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return qjs::JS_EXCEPTION;
         }
         if has_value > 0 {
             let v = qjs::JS_GetPropertyStr(cx, desc, c"value".as_ptr());
             if qjs::JS_IsException(v) {
-                qjs::JS_FreeAtom(cx, atom);
+                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                 return v;
             }
             value = unwrap_raw_owned(cx, v);
-            qjs::JS_FreeValue(cx, v);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, v);
             flags |= qjs::JS_PROP_HAS_VALUE as c_int;
         }
 
@@ -304,8 +307,8 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
         if has_get > 0 {
             getter = qjs::JS_GetPropertyStr(cx, desc, c"get".as_ptr());
             if qjs::JS_IsException(getter) {
-                qjs::JS_FreeValue(cx, value);
-                qjs::JS_FreeAtom(cx, atom);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, value);
+                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                 return getter;
             }
             flags |= qjs::JS_PROP_HAS_GET as c_int;
@@ -319,17 +322,17 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
         if has_set > 0 {
             setter = qjs::JS_GetPropertyStr(cx, desc, c"set".as_ptr());
             if qjs::JS_IsException(setter) {
-                qjs::JS_FreeValue(cx, value);
-                qjs::JS_FreeValue(cx, getter);
-                qjs::JS_FreeAtom(cx, atom);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, value);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, getter);
+                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                 return setter;
             }
             flags |= qjs::JS_PROP_HAS_SET as c_int;
         }
 
-        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, data.node.borrow().raw);
         let rc = qjs::JS_DefineProperty(cx, raw, atom, value, getter, setter, flags);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         cleanup(cx, value, getter, setter, atom);
         if rc < 0 {
             return qjs::JS_EXCEPTION;
@@ -364,14 +367,14 @@ pub(super) unsafe extern "C" fn draft_trap_has(
             return qjs::JS_ThrowTypeError(cx, c"cannot inspect a revoked store draft".as_ptr());
         }
         let prop = reactive::arg(argc, argv, 1);
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
-        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, data.node.borrow().raw);
         let res = qjs::JS_HasProperty(cx, raw, atom);
-        qjs::JS_FreeValue(cx, raw);
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         if res < 0 {
             qjs::JS_EXCEPTION
         } else {
@@ -398,12 +401,12 @@ pub(super) unsafe extern "C" fn draft_trap_own_keys(
         if data.revoked.get() {
             return qjs::JS_ThrowTypeError(cx, c"cannot inspect a revoked store draft".as_ptr());
         }
-        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, data.node.borrow().raw);
         let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
         let mut len: u32 = 0;
         let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK) as c_int;
         let rc = qjs::JS_GetOwnPropertyNames(cx, &mut tab, &mut len, raw, flags);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if rc < 0 {
             return qjs::JS_EXCEPTION;
         }
@@ -420,7 +423,7 @@ pub(super) unsafe extern "C" fn draft_trap_own_keys(
                     < 0
             {
                 qjs::JS_FreePropertyEnum(cx, tab, len);
-                qjs::JS_FreeValue(cx, arr);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, arr);
                 return qjs::JS_EXCEPTION;
             }
         }
@@ -451,11 +454,11 @@ pub(super) unsafe extern "C" fn draft_trap_get_own_prop_desc(
             return qjs::JS_ThrowTypeError(cx, c"cannot inspect a revoked store draft".as_ptr());
         }
         let prop = reactive::arg(argc, argv, 1);
-        let atom = qjs::JS_ValueToAtom(cx, prop);
+        let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, prop);
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
-        let raw = qjs::JS_DupValue(cx, data.node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, data.node.borrow().raw);
         let mut desc = qjs::JSPropertyDescriptor {
             flags: 0,
             value: UNDEFINED,
@@ -463,9 +466,9 @@ pub(super) unsafe extern "C" fn draft_trap_get_own_prop_desc(
             setter: UNDEFINED,
         };
         let res = qjs::JS_GetOwnProperty(cx, &mut desc, raw, atom);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if res <= 0 {
-            qjs::JS_FreeAtom(cx, atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return if res < 0 {
                 qjs::JS_EXCEPTION
             } else {
@@ -474,10 +477,10 @@ pub(super) unsafe extern "C" fn draft_trap_get_own_prop_desc(
         }
         let out = qjs::JS_NewObject(cx);
         if qjs::JS_IsException(out) {
-            qjs::JS_FreeAtom(cx, atom);
-            qjs::JS_FreeValue(cx, desc.value);
-            qjs::JS_FreeValue(cx, desc.getter);
-            qjs::JS_FreeValue(cx, desc.setter);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.value);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.getter);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.setter);
             return out;
         }
         let is_getset = (desc.flags & qjs::JS_PROP_GETSET as c_int) != 0;
@@ -494,7 +497,7 @@ pub(super) unsafe extern "C" fn draft_trap_get_own_prop_desc(
                 if qjs::JS_IsException(wrapped) {
                     wrapped
                 } else if let Some(child_node) = node_of_proxy(cx, wrapped) {
-                    qjs::JS_FreeValue(cx, wrapped);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, wrapped);
                     match wrap_draft(cx, &child_node, &data.revoked) {
                         Ok(d) => d,
                         Err(exc) => exc,
@@ -516,11 +519,11 @@ pub(super) unsafe extern "C" fn draft_trap_get_own_prop_desc(
             ) >= 0
             && qjs::JS_SetPropertyStr(cx, out, c"configurable".as_ptr(), js_bool(is_configurable))
                 >= 0;
-        qjs::JS_FreeAtom(cx, atom);
+        crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         if ok {
             out
         } else {
-            qjs::JS_FreeValue(cx, out);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, out);
             qjs::JS_EXCEPTION
         }
     }
@@ -551,7 +554,7 @@ pub(in crate::runtime::quickjs) unsafe extern "C" fn create_store(
     // SAFETY: constructs the `[proxy, setter]` tuple on live `cx`.
     unsafe {
         if !is_wrappable(cx, raw) {
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return qjs::JS_ThrowTypeError(cx, c"store expects a plain object or array".as_ptr());
         }
         let proxy = match wrap_raw(cx, raw) {
@@ -562,7 +565,7 @@ pub(in crate::runtime::quickjs) unsafe extern "C" fn create_store(
         let setter =
             qjs::JS_NewCFunctionData(cx, Some(set_store_call), 1, 0, 1, bound.as_mut_ptr());
         if qjs::JS_IsException(setter) {
-            qjs::JS_FreeValue(cx, proxy);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, proxy);
             return setter;
         }
         let mut pair = [proxy, setter];
@@ -619,50 +622,52 @@ pub(in crate::runtime::quickjs) unsafe extern "C" fn reconcile_fn(
 
     // SAFETY: parses optional `{ key, merge }` options and allocates `StoreModifier` on `cx`.
     unsafe {
-        let mut key = Some(qjs::JS_DupAtom(cx, sc.id_atom));
+        let mut key = Some(crate::runtime::quickjs::ffi_counters::dup_atom(
+            cx, sc.id_atom,
+        ));
         let mut merge = false;
         if qjs::JS_IsObject(opts) {
             let key_prop = qjs::JS_GetPropertyStr(cx, opts, c"key".as_ptr());
             if qjs::JS_IsException(key_prop) {
                 if let Some(a) = key {
-                    qjs::JS_FreeAtom(cx, a);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                 }
                 return key_prop;
             }
             if qjs::JS_IsNull(key_prop) {
                 if let Some(a) = key.take() {
-                    qjs::JS_FreeAtom(cx, a);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                 }
             } else if !qjs::JS_IsUndefined(key_prop) {
-                let atom = qjs::JS_ValueToAtom(cx, key_prop);
-                qjs::JS_FreeValue(cx, key_prop);
+                let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, key_prop);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, key_prop);
                 if atom == qjs::JS_ATOM_NULL {
                     if let Some(a) = key {
-                        qjs::JS_FreeAtom(cx, a);
+                        crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                     }
                     return qjs::JS_EXCEPTION;
                 }
                 if let Some(a) = key.replace(atom) {
-                    qjs::JS_FreeAtom(cx, a);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                 }
             } else {
-                qjs::JS_FreeValue(cx, key_prop);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, key_prop);
             }
             let merge_prop = qjs::JS_GetPropertyStr(cx, opts, c"merge".as_ptr());
             if qjs::JS_IsException(merge_prop) {
                 if let Some(a) = key {
-                    qjs::JS_FreeAtom(cx, a);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                 }
                 return merge_prop;
             }
             merge = qjs::JS_ToBool(cx, merge_prop) == 1;
-            qjs::JS_FreeValue(cx, merge_prop);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, merge_prop);
         }
 
         make_modifier(
             cx,
             Modifier::Reconcile {
-                target: qjs::JS_DupValue(cx, target),
+                target: crate::runtime::quickjs::ffi_counters::dup_value(cx, target),
                 key,
                 merge,
             },
@@ -697,7 +702,7 @@ pub(in crate::runtime::quickjs) unsafe extern "C" fn produce_fn(
         make_modifier(
             cx,
             Modifier::Produce {
-                func: qjs::JS_DupValue(cx, func),
+                func: crate::runtime::quickjs::ffi_counters::dup_value(cx, func),
             },
         )
     }
@@ -735,7 +740,7 @@ pub(super) fn make_modifier(cx: *mut JsContext, modifier: Modifier) -> JsValue {
         if qjs::JS_SetOpaque(obj, ptr) != 0 {
             let m = *Box::from_raw(ptr.cast::<Modifier>());
             free_modifier_ctx(cx, m);
-            qjs::JS_FreeValue(cx, obj);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, obj);
             return qjs::JS_ThrowInternalError(cx, c"store modifier init failed".as_ptr());
         }
         obj
@@ -751,12 +756,14 @@ pub(super) fn free_modifier_ctx(cx: *mut JsContext, modifier: Modifier) {
     unsafe {
         match modifier {
             Modifier::Reconcile { target, key, .. } => {
-                qjs::JS_FreeValue(cx, target);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, target);
                 if let Some(a) = key {
-                    qjs::JS_FreeAtom(cx, a);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                 }
             }
-            Modifier::Produce { func } => qjs::JS_FreeValue(cx, func),
+            Modifier::Produce { func } => {
+                crate::runtime::quickjs::ffi_counters::free_value(cx, func)
+            }
         }
     }
 }

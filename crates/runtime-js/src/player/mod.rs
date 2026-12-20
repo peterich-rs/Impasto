@@ -34,6 +34,11 @@ use keys::*;
 use nodes::*;
 use session::display_fault;
 use vm::*;
+#[cfg(test)]
+pub(crate) use vm::{
+    test_last_reclaimed_key_slots, test_set_fail_key_edge_at, test_set_fail_stage3_diff,
+    test_take_stage3_publish_log,
+};
 
 macro_rules! vm_entry {
     ($fallback:expr, $body:block) => {{
@@ -361,6 +366,30 @@ impl JsSession {
         self.vm
             .host
             .with(|ctx| javascript::runtime::extension::reactive::slots(&ctx).unwrap_or_default())
+    }
+
+    #[cfg(feature = "ffi-counters")]
+    pub fn ffi_reactive_slots(&self) -> (usize, usize) {
+        self.vm
+            .host
+            .with(|ctx| javascript::runtime::extension::reactive::slots(&ctx).unwrap_or_default())
+    }
+
+    #[cfg(feature = "ffi-counters")]
+    pub fn ffi_eval(&mut self, source: &str) -> Result<String, String> {
+        self.vm.host.devtools_eval(source)
+    }
+
+    #[cfg(feature = "ffi-counters")]
+    pub fn ffi_collect_garbage(&mut self) -> Result<(), String> {
+        self.vm.host.commit_pending().map_err(|e| e.to_string())?;
+        self.inner.nodes_changed_since_gc.set(false);
+        self.vm.host.with_turn(|ctx| {
+            let result = javascript::runtime::extension::reactive::collect_and_compact(&ctx);
+            self.vm.host.finish(&ctx, "GC", result)
+        })?;
+        sweep_detached(&self.vm.host);
+        Ok(())
     }
 
     #[cfg(test)]

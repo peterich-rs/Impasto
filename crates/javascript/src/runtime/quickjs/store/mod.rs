@@ -76,15 +76,15 @@ impl StoreClasses {
     pub(super) fn free_all(self, cx: *mut JsContext) {
         // SAFETY: these intrinsics belong to `cx` and are freed once at teardown.
         unsafe {
-            qjs::JS_FreeValue(cx, self.object_proto);
-            qjs::JS_FreeValue(cx, self.array_handler_proto);
-            qjs::JS_FreeValue(cx, self.draft_handler_proto);
-            qjs::JS_FreeAtom(cx, self.raw_symbol);
-            qjs::JS_FreeAtom(cx, self.handler_symbol);
-            qjs::JS_FreeAtom(cx, self.length_atom);
-            qjs::JS_FreeAtom(cx, self.iterator_atom);
-            qjs::JS_FreeAtom(cx, self.id_atom);
-            qjs::JS_FreeAtom(cx, self.proto_atom);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, self.object_proto);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, self.array_handler_proto);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, self.draft_handler_proto);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, self.raw_symbol);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, self.handler_symbol);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, self.length_atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, self.iterator_atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, self.id_atom);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, self.proto_atom);
         }
     }
 }
@@ -190,7 +190,7 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
         }
         let plain_object_class_id = qjs::JS_GetClassID(sample);
         let object_proto = qjs::JS_GetPrototype(cx, sample);
-        qjs::JS_FreeValue(cx, sample);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, sample);
         if qjs::JS_IsException(object_proto) {
             return Err(rquickjs::Error::Exception);
         }
@@ -211,7 +211,7 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
                 exotic,
             };
             if qjs::JS_NewClass(rt, id, &def) < 0 {
-                qjs::JS_FreeValue(cx, proto);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, proto);
                 return Err(rquickjs::Error::Allocation);
             }
             qjs::JS_SetClassProto(cx, id, proto);
@@ -223,7 +223,7 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             Some(store_node_finalize),
             Some(store_node_mark),
             ptr::from_ref(&STORE_OBJECT_EXOTIC).cast_mut(),
-            qjs::JS_DupValue(cx, object_proto),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, object_proto),
         )?;
 
         let array_handler_proto = build_handler_proto(
@@ -243,7 +243,7 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             Some(store_node_finalize),
             Some(store_node_mark),
             ptr::null_mut(),
-            qjs::JS_DupValue(cx, array_handler_proto),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, array_handler_proto),
         )?;
 
         let draft_handler_proto = build_handler_proto(
@@ -263,7 +263,7 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             Some(draft_finalize),
             Some(draft_mark),
             ptr::null_mut(),
-            qjs::JS_DupValue(cx, draft_handler_proto),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, draft_handler_proto),
         )?;
 
         let modifier = reg_class(
@@ -271,16 +271,17 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             Some(modifier_finalize),
             Some(modifier_mark),
             ptr::null_mut(),
-            qjs::JS_DupValue(cx, object_proto),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, object_proto),
         )?;
 
         let raw_sym_val = qjs::JS_NewSymbol(cx, c"impasto.store.raw".as_ptr(), false);
-        let raw_symbol = qjs::JS_ValueToAtom(cx, raw_sym_val);
-        qjs::JS_FreeValue(cx, raw_sym_val);
+        let raw_symbol = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, raw_sym_val);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw_sym_val);
 
         let handler_sym_val = qjs::JS_NewSymbol(cx, c"impasto.store.handler".as_ptr(), false);
-        let handler_symbol = qjs::JS_ValueToAtom(cx, handler_sym_val);
-        qjs::JS_FreeValue(cx, handler_sym_val);
+        let handler_symbol =
+            crate::runtime::quickjs::ffi_counters::value_to_atom(cx, handler_sym_val);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, handler_sym_val);
 
         let length_atom = qjs::JS_NewAtom(cx, c"length".as_ptr());
         let id_atom = qjs::JS_NewAtom(cx, c"id".as_ptr());
@@ -289,10 +290,10 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
         let global = qjs::JS_GetGlobalObject(cx);
         let sym_ctor = qjs::JS_GetPropertyStr(cx, global, c"Symbol".as_ptr());
         let iter_sym = qjs::JS_GetPropertyStr(cx, sym_ctor, c"iterator".as_ptr());
-        let iterator_atom = qjs::JS_ValueToAtom(cx, iter_sym);
-        qjs::JS_FreeValue(cx, iter_sym);
-        qjs::JS_FreeValue(cx, sym_ctor);
-        qjs::JS_FreeValue(cx, global);
+        let iterator_atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, iter_sym);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, iter_sym);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, sym_ctor);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, global);
 
         Ok(StoreClasses {
             object,
@@ -330,7 +331,7 @@ fn build_handler_proto(
         for &(name, func, length) in methods {
             let f = new_function(cx, name, func, length);
             if qjs::JS_IsException(f) || qjs::JS_SetPropertyStr(cx, proto, name.as_ptr(), f) < 0 {
-                qjs::JS_FreeValue(cx, proto);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, proto);
                 return Err(rquickjs::Error::Exception);
             }
         }
@@ -385,11 +386,11 @@ pub(super) fn is_store_proxy(cx: *mut JsContext, val: JsValue) -> bool {
         if qjs::JS_IsProxy(val) {
             let handler = qjs::JS_GetProxyHandler(cx, val);
             if qjs::JS_IsException(handler) {
-                qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
                 return false;
             }
             let matched = !qjs::JS_GetOpaque(handler, sc.array_handler).is_null();
-            qjs::JS_FreeValue(cx, handler);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
             return matched;
         }
         false
@@ -424,11 +425,11 @@ fn is_wrappable(cx: *mut JsContext, val: JsValue) -> bool {
         }
         let proto = qjs::JS_GetPrototype(cx, val);
         if qjs::JS_IsException(proto) {
-            qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+            crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
             return false;
         }
         let plain = qjs::JS_IsNull(proto) || qjs::JS_IsStrictEqual(cx, proto, sc.object_proto);
-        qjs::JS_FreeValue(cx, proto);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, proto);
         plain
     }
 }
@@ -442,34 +443,34 @@ fn unwrap_raw_owned(cx: *mut JsContext, val: JsValue) -> JsValue {
     // SAFETY: `val` is live on `cx`.
     unsafe {
         let Some(sc) = classes_opt(cx) else {
-            return qjs::JS_DupValue(cx, val);
+            return crate::runtime::quickjs::ffi_counters::dup_value(cx, val);
         };
         if !qjs::JS_IsObject(val) {
-            return qjs::JS_DupValue(cx, val);
+            return crate::runtime::quickjs::ffi_counters::dup_value(cx, val);
         }
         let obj_ptr = qjs::JS_GetOpaque(val, sc.object).cast::<RefCell<StoreNode>>();
         if !obj_ptr.is_null() {
-            return qjs::JS_DupValue(cx, (*obj_ptr).borrow().raw);
+            return crate::runtime::quickjs::ffi_counters::dup_value(cx, (*obj_ptr).borrow().raw);
         }
         if qjs::JS_IsProxy(val) {
             let handler = qjs::JS_GetProxyHandler(cx, val);
             if qjs::JS_IsException(handler) {
-                qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
-                return qjs::JS_DupValue(cx, val);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
+                return crate::runtime::quickjs::ffi_counters::dup_value(cx, val);
             }
             let is_store_arr = !qjs::JS_GetOpaque(handler, sc.array_handler).is_null();
             let is_draft = !qjs::JS_GetOpaque(handler, sc.draft_handler).is_null();
-            qjs::JS_FreeValue(cx, handler);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
             if is_store_arr || is_draft {
                 let target = qjs::JS_GetProxyTarget(cx, val);
                 if qjs::JS_IsException(target) {
-                    qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
-                    return qjs::JS_DupValue(cx, val);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
+                    return crate::runtime::quickjs::ffi_counters::dup_value(cx, val);
                 }
                 return target;
             }
         }
-        qjs::JS_DupValue(cx, val)
+        crate::runtime::quickjs::ffi_counters::dup_value(cx, val)
     }
 }
 
@@ -490,11 +491,11 @@ fn node_of_proxy(cx: *mut JsContext, val: JsValue) -> Option<Rc<RefCell<StoreNod
         if qjs::JS_IsProxy(val) {
             let handler = qjs::JS_GetProxyHandler(cx, val);
             if qjs::JS_IsException(handler) {
-                qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
                 return None;
             }
             let out = rc_from_opaque(handler, sc.array_handler);
-            qjs::JS_FreeValue(cx, handler);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
             return out;
         }
         None
@@ -538,14 +539,14 @@ fn wrap_raw(cx: *mut JsContext, raw: JsValue) -> Result<JsValue, JsValue> {
             let ptr = Rc::into_raw(Rc::clone(&node)).cast_mut().cast();
             if qjs::JS_SetOpaque(handler, ptr) != 0 {
                 let _ = Rc::from_raw(ptr.cast::<RefCell<StoreNode>>());
-                qjs::JS_FreeValue(cx, handler);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
                 return Err(qjs::JS_ThrowInternalError(
                     cx,
                     c"store array handler init failed".as_ptr(),
                 ));
             }
             let proxy = qjs::JS_NewProxy(cx, raw, handler);
-            qjs::JS_FreeValue(cx, handler);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
             if qjs::JS_IsException(proxy) {
                 return Err(proxy);
             }
@@ -558,7 +559,7 @@ fn wrap_raw(cx: *mut JsContext, raw: JsValue) -> Result<JsValue, JsValue> {
             let ptr = Rc::into_raw(Rc::clone(&node)).cast_mut().cast();
             if qjs::JS_SetOpaque(obj, ptr) != 0 {
                 let _ = Rc::from_raw(ptr.cast::<RefCell<StoreNode>>());
-                qjs::JS_FreeValue(cx, obj);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, obj);
                 return Err(qjs::JS_ThrowInternalError(
                     cx,
                     c"store object init failed".as_ptr(),
@@ -588,7 +589,7 @@ fn track_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAt
             let g = graph(cx);
             let id = g.signal(js_i32(0), Equals::Default);
             let generation = g.generation(id);
-            let owned_atom = qjs::JS_DupAtom(cx, atom);
+            let owned_atom = crate::runtime::quickjs::ffi_counters::dup_atom(cx, atom);
             state.props.insert(
                 owned_atom,
                 VersionSignal {
@@ -602,7 +603,7 @@ fn track_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAt
     };
     let v = r::read(JsHost(cx), sig_id);
     // SAFETY: `v` is the owned inline version value returned by `r::read`.
-    unsafe { qjs::JS_FreeValue(cx, v) };
+    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, v) };
 }
 
 /// Tracks the structural / ownKeys / length version signal if a reactive listener is active.
@@ -631,7 +632,7 @@ fn track_own_keys(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>) {
     };
     let v = r::read(JsHost(cx), sig_id);
     // SAFETY: `v` is the owned inline version value returned by `r::read`.
-    unsafe { qjs::JS_FreeValue(cx, v) };
+    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, v) };
 }
 
 /// Increments a property's version signal (if anyone ever subscribed to it).
@@ -683,8 +684,8 @@ fn evict_child(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSA
     if let Some((owned_atom, proxy)) = evicted {
         // SAFETY: `owned_atom` and `proxy` were owned by `children`.
         unsafe {
-            qjs::JS_FreeAtom(cx, owned_atom);
-            qjs::JS_FreeValue(cx, proxy);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, owned_atom);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, proxy);
         }
     }
 }
@@ -700,7 +701,7 @@ fn is_frozen_data_prop(
 ) -> bool {
     // SAFETY: inspects own property descriptor flags on live `node.raw`.
     unsafe {
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let mut desc = qjs::JSPropertyDescriptor {
             flags: 0,
             value: UNDEFINED,
@@ -708,18 +709,18 @@ fn is_frozen_data_prop(
             setter: UNDEFINED,
         };
         let res = qjs::JS_GetOwnProperty(cx, &mut desc, raw, atom);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if res == 1 {
-            qjs::JS_FreeValue(cx, desc.value);
-            qjs::JS_FreeValue(cx, desc.getter);
-            qjs::JS_FreeValue(cx, desc.setter);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.value);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.getter);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.setter);
             let is_getset = (desc.flags & qjs::JS_PROP_GETSET as c_int) != 0;
             let is_configurable = (desc.flags & qjs::JS_PROP_CONFIGURABLE as c_int) != 0;
             let is_writable = (desc.flags & qjs::JS_PROP_WRITABLE as c_int) != 0;
             !is_getset && !is_configurable && !is_writable
         } else {
             if res < 0 && qjs::JS_HasException(cx) {
-                qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
             }
             false
         }
@@ -746,25 +747,25 @@ fn wrap_child(
             .borrow()
             .children
             .get(&atom)
-            .map(|&proxy| qjs::JS_DupValue(cx, proxy));
+            .map(|&proxy| crate::runtime::quickjs::ffi_counters::dup_value(cx, proxy));
         if let Some(proxy) = cached {
             let cached_raw = unwrap_raw_owned(cx, proxy);
             let same = qjs::JS_IsStrictEqual(cx, cached_raw, val);
-            qjs::JS_FreeValue(cx, cached_raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, cached_raw);
             if same {
-                qjs::JS_FreeValue(cx, val);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, val);
                 return proxy;
             }
-            qjs::JS_FreeValue(cx, proxy);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, proxy);
             evict_child(cx, node, atom);
         }
         match wrap_raw(cx, val) {
             Ok(proxy) => {
-                let owned_atom = qjs::JS_DupAtom(cx, atom);
-                let cache_dup = qjs::JS_DupValue(cx, proxy);
+                let owned_atom = crate::runtime::quickjs::ffi_counters::dup_atom(cx, atom);
+                let cache_dup = crate::runtime::quickjs::ffi_counters::dup_value(cx, proxy);
                 if let Some(prev_proxy) = node.borrow_mut().children.insert(owned_atom, cache_dup) {
-                    qjs::JS_FreeAtom(cx, owned_atom);
-                    qjs::JS_FreeValue(cx, prev_proxy);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, owned_atom);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, prev_proxy);
                 }
                 proxy
             }
@@ -784,7 +785,10 @@ fn read_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAto
     unsafe {
         let (raw, is_array) = {
             let state = node.borrow();
-            (qjs::JS_DupValue(cx, state.raw), state.is_array)
+            (
+                crate::runtime::quickjs::ffi_counters::dup_value(cx, state.raw),
+                state.is_array,
+            )
         };
         if atom == sc.raw_symbol {
             return raw;
@@ -792,12 +796,12 @@ fn read_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAto
         if is_array && (atom == sc.length_atom || atom == sc.iterator_atom) {
             track_own_keys(cx, node);
             let val = qjs::JS_GetProperty(cx, raw, atom);
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return val;
         }
         let is_own = qjs::JS_GetOwnProperty(cx, ptr::null_mut(), raw, atom);
         if is_own < 0 {
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return qjs::JS_EXCEPTION;
         }
         if is_own == 0 {
@@ -806,23 +810,23 @@ fn read_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAto
                 let on_proto = qjs::JS_HasProperty(cx, proto, atom);
                 if on_proto > 0 {
                     let val = qjs::JS_GetProperty(cx, proto, atom);
-                    qjs::JS_FreeValue(cx, proto);
-                    qjs::JS_FreeValue(cx, raw);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, proto);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
                     return val;
                 }
             }
             if qjs::JS_IsException(proto) {
-                qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
             } else {
-                qjs::JS_FreeValue(cx, proto);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, proto);
             }
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             track_prop(cx, node, atom);
             return UNDEFINED;
         }
         track_prop(cx, node, atom);
         let val = qjs::JS_GetProperty(cx, raw, atom);
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if qjs::JS_IsException(val) {
             return val;
         }

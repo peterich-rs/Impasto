@@ -15,6 +15,11 @@ use state::{KeyId, intern_type_value};
 
 pub(in crate::player::vm) use bind::{bind_lists, events};
 pub(super) use state::{ListData, ListIndex};
+#[cfg(test)]
+pub(crate) use update::{
+    test_last_reclaimed_key_slots, test_set_fail_key_edge_at, test_set_fail_stage3_diff,
+    test_take_stage3_publish_log,
+};
 
 use engine::tree::list::{ListAxis, ListNodes};
 use rustc_hash::FxHashMap;

@@ -121,10 +121,10 @@ impl HandleRegistry {
         // slabs before invoking QuickJS so re-entrant finalizers cannot alias the borrows.
         unsafe {
             for val in roots {
-                qjs::JS_FreeValueRT(rt, val);
+                crate::runtime::quickjs::ffi_counters::free_value_rt(rt, val);
             }
             for atom in atoms {
-                qjs::JS_FreeAtomRT(rt, atom);
+                crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, atom);
             }
         }
     }
@@ -144,7 +144,7 @@ impl HandleRegistry {
         let val = self.roots.borrow_mut().take(slot);
         if let Some(val) = val {
             // SAFETY: `rt` is live on its owning thread and `val` owns one refcount.
-            unsafe { qjs::JS_FreeValueRT(rt, val) };
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value_rt(rt, val) };
         }
     }
 
@@ -163,7 +163,7 @@ impl HandleRegistry {
         let atom = self.atoms.borrow_mut().take(slot);
         if let Some(atom) = atom {
             // SAFETY: `rt` is live on its owning thread and `atom` owns one atom ref.
-            unsafe { qjs::JS_FreeAtomRT(rt, atom) };
+            unsafe { crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, atom) };
         }
     }
 }
@@ -231,12 +231,12 @@ impl GcRoot {
         let registry = registry_for_ctx(ctx)?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `value` is live on `cx`, so `JS_DupValue` acquires an owned reference.
-        let duped = unsafe { qjs::JS_DupValue(cx, value.as_raw()) };
+        let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, value.as_raw()) };
         let slot = match registry.roots.borrow_mut().insert(duped) {
             Ok(slot) => slot,
             Err(error) => {
                 // SAFETY: `duped` was just acquired on `cx` and must be released on failure.
-                unsafe { qjs::JS_FreeValue(cx, duped) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, duped) };
                 return Err(error);
             }
         };
@@ -259,7 +259,7 @@ impl GcRoot {
             .ok_or_else(|| Exception::throw_type(ctx, "handle has been revoked"))?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `raw` is live in this same runtime and `cx` is active on its owning thread.
-        let duped = unsafe { qjs::JS_DupValue(cx, raw) };
+        let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, raw) };
         // SAFETY: `duped` is an owned JSValue bound to `ctx`.
         Ok(unsafe { Value::from_raw(ctx.clone(), duped) })
     }
@@ -361,7 +361,8 @@ impl GcAtom {
         let registry = registry_for_ctx(ctx)?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `cx` and `value` are live on the owning thread.
-        let atom = unsafe { qjs::JS_ValueToAtom(cx, value.as_raw()) };
+        let atom =
+            unsafe { crate::runtime::quickjs::ffi_counters::value_to_atom(cx, value.as_raw()) };
         if atom == qjs::JS_ATOM_NULL {
             return Err(rquickjs::Error::Exception);
         }
@@ -381,7 +382,7 @@ impl GcAtom {
             Ok(slot) => slot,
             Err(error) => {
                 // SAFETY: `atom` is an owned reference just acquired on `cx`.
-                unsafe { qjs::JS_FreeAtom(cx, atom) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_atom(cx, atom) };
                 return Err(error);
             }
         };

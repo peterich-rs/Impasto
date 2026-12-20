@@ -10,6 +10,7 @@ description = "Internal JavaScript UI runtime adapter for Impasto."
 [features]
 default = []
 gallery-tests = []
+ffi-counters = ["javascript/ffi-counters"]
 
 [dependencies]
 bitflags = "2"

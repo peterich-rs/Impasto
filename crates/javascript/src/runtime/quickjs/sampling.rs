@@ -135,8 +135,8 @@ impl Sampler {
                 } else {
                     None
                 };
-                qjs::JS_FreeValue(ctx, frames);
-                qjs::JS_FreeValue(ctx, error);
+                crate::runtime::quickjs::ffi_counters::free_value(ctx, frames);
+                crate::runtime::quickjs::ffi_counters::free_value(ctx, error);
                 stack
             };
             qjs::JS_Throw(ctx, previous);
