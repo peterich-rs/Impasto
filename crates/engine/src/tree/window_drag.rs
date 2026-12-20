@@ -71,7 +71,7 @@ impl Tree {
             if node.hidden_from_paint() {
                 return false;
             }
-            match self.node_hit_policy(node_id) {
+            match self.hit_ctx().node_hit_policy(node_id) {
                 SubtreeHitPolicy::SkipSubtree => return false,
                 SubtreeHitPolicy::SelfOnly if !is_self => return false,
                 _ => {}
@@ -101,7 +101,7 @@ impl Tree {
         if node.hidden_from_paint() {
             return;
         }
-        let (self_allows_hit, children_interactive) = match self.node_hit_policy(id) {
+        let (self_allows_hit, children_interactive) = match self.hit_ctx().node_hit_policy(id) {
             SubtreeHitPolicy::SkipSubtree => return,
             SubtreeHitPolicy::SelfOnly => (true, false),
             SubtreeHitPolicy::SelfAndChildren(_) => {
@@ -118,8 +118,12 @@ impl Tree {
         }
 
         if self_allows_hit {
-            let hit_bounds = self
-                .platform_hit_bounds(id)
+            let pv_ctx = super::platform_view::PlatformViewCtx::new(
+                &self.store,
+                &self.layout,
+                self.hit_ctx(),
+            );
+            let hit_bounds = super::platform_view::platform_hit_bounds(pv_ctx, id)
                 .or(bounds)
                 .filter(|rect| !rect.is_empty());
             match self.interaction.app_regions.get(&id).copied() {

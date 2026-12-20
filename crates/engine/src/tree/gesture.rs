@@ -605,7 +605,8 @@ impl Tree {
             (0., dy)
         };
         let scroll = first_scroll.and_then(|id| {
-            self.scroll_for(id, axis_delta.0, axis_delta.1, Some(event.pointer), true)
+            self.hit_ctx()
+                .scroll_for(id, axis_delta.0, axis_delta.1, Some(event.pointer), true)
         });
         let can_lock_now = |member: &ArenaMember| -> bool {
             let mref = member.as_ref();
@@ -654,7 +655,10 @@ impl Tree {
             })
             .or_else(|| {
                 first_scroll
-                    .and_then(|id| self.scroll_for(id, dx, dy, Some(event.pointer), true))
+                    .and_then(|id| {
+                        self.hit_ctx()
+                            .scroll_for(id, dx, dy, Some(event.pointer), true)
+                    })
                     .filter(|&id| {
                         let m = ArenaMember {
                             node: id,
@@ -752,7 +756,9 @@ impl Tree {
         }
         if route.drag.as_ref().is_some_and(|drag| !drag.miss_noted) {
             let reason = self.claim_miss_reason(hit, event.pointer);
-            let scroll = hit.and_then(|id| self.drag_of(id)).map(NodeId::to_raw);
+            let scroll = hit
+                .and_then(|id| self.hit_ctx().drag_of(id))
+                .map(NodeId::to_raw);
             if let Some(drag) = route.drag.as_mut() {
                 drag.miss_noted = true;
             }
@@ -775,7 +781,7 @@ impl Tree {
         let Some(hit) = hit else {
             return "no-hit";
         };
-        let Some(scroll) = self.drag_of(hit) else {
+        let Some(scroll) = self.hit_ctx().drag_of(hit) else {
             return "no-scroll";
         };
         if crate::input::gesture::scroll_locked_by_other(
@@ -933,7 +939,7 @@ impl Tree {
         let Some(target) = route.pressed else {
             return Vec::new();
         };
-        let still = self.point_hits_node(target, event.x, event.y);
+        let still = self.hit_ctx().point_hits_node(target, event.x, event.y);
         if still {
             return Vec::new();
         }
@@ -944,12 +950,13 @@ impl Tree {
             .as_ref()
             .filter(|drag| !drag.locked)
             .and_then(|drag| drag.scroll);
-        let keep = tracked.is_some_and(|scroll| self.point_hits_node(scroll, event.x, event.y));
+        let keep =
+            tracked.is_some_and(|scroll| self.hit_ctx().point_hits_node(scroll, event.x, event.y));
         if let Some(drag) = route.drag.as_ref().filter(|drag| !drag.locked) {
             let dx = event.x - drag.origin_x;
             let dy = event.y - drag.origin_y;
             let dist = (dx * dx + dy * dy).sqrt();
-            let scroll = tracked.or_else(|| self.drag_of(target));
+            let scroll = tracked.or_else(|| self.hit_ctx().drag_of(target));
             let phase = scroll
                 .and_then(|id| self.scroll_phase(id).ok())
                 .map(|phase| phase.name())
@@ -1056,7 +1063,7 @@ impl Tree {
             .pointers
             .wheel_scroll
             .target()
-            .is_some_and(|id| self.contains(root, id))
+            .is_some_and(|id| self.store.nodes.contains(root, id))
         {
             self.finish_wheel_scroll();
         }
@@ -1066,19 +1073,23 @@ impl Tree {
             .pending_tap
             .as_ref()
             .is_some_and(|tap| {
-                self.contains(root, tap.node)
-                    || tap.double_tap_node.is_some_and(|n| self.contains(root, n))
-                    || tap.focus.is_some_and(|n| self.contains(root, n))
+                self.store.nodes.contains(root, tap.node)
+                    || tap
+                        .double_tap_node
+                        .is_some_and(|n| self.store.nodes.contains(root, n))
+                    || tap
+                        .focus
+                        .is_some_and(|n| self.store.nodes.contains(root, n))
             })
         {
             self.interaction.pointers.pending_tap = None;
         }
         let mut touches = std::mem::take(&mut self.interaction.pointers.touches);
-        touches.retain(|_, t| t.target.is_none_or(|n| !self.contains(root, n)));
+        touches.retain(|_, t| t.target.is_none_or(|n| !self.store.nodes.contains(root, n)));
         self.interaction.pointers.touches = touches;
         let mut active_rotations = std::mem::take(&mut self.interaction.pointers.active_rotations);
         active_rotations.retain(|&target, session| {
-            if self.contains(root, target) {
+            if self.store.nodes.contains(root, target) {
                 let mut sample =
                     PointerEvent::new(Phase::Cancel, session.last_x, session.last_y, 0.0);
                 sample.kind = PointerKind::Touch;
@@ -1101,21 +1112,21 @@ impl Tree {
         self.interaction.pointers.active_rotations = active_rotations;
 
         let mut captures = std::mem::take(&mut self.interaction.pointers.captures);
-        captures.retain(|_, id| !self.contains(root, *id));
+        captures.retain(|_, id| !self.store.nodes.contains(root, *id));
         self.interaction.pointers.captures = captures;
         let mut routes = std::mem::take(&mut self.interaction.pointers.routes);
         let mut released = Vec::new();
         routes.retain(|&pointer, route| {
             route
                 .contenders
-                .retain(|member| !self.contains(root, member.node));
+                .retain(|member| !self.store.nodes.contains(root, member.node));
             let drag_target = route
                 .drag
                 .as_ref()
                 .and_then(|drag| drag.scroll.or(drag.hit));
-            let drop_drag = drag_target.is_some_and(|id| self.contains(root, id));
+            let drop_drag = drag_target.is_some_and(|id| self.store.nodes.contains(root, id));
             if let Some(pressed) = route.pressed
-                && (drop_drag || self.contains(root, pressed))
+                && (drop_drag || self.store.nodes.contains(root, pressed))
             {
                 route.pressed = None;
                 route.first_tap_ms = None;
@@ -1125,7 +1136,7 @@ impl Tree {
             if route
                 .secondary
                 .as_ref()
-                .is_some_and(|press| self.contains(root, press.target))
+                .is_some_and(|press| self.store.nodes.contains(root, press.target))
             {
                 route.secondary = None;
             }
@@ -1133,7 +1144,7 @@ impl Tree {
                 || route
                     .long_press
                     .as_ref()
-                    .is_some_and(|watch| self.contains(root, watch.target))
+                    .is_some_and(|watch| self.store.nodes.contains(root, watch.target))
             {
                 route.long_press = None;
             }
@@ -1158,13 +1169,15 @@ impl Tree {
                 }
             } else {
                 if let Some(drag) = route.drag.as_mut()
-                    && drag.hit.is_some_and(|hit| self.contains(root, hit))
+                    && drag
+                        .hit
+                        .is_some_and(|hit| self.store.nodes.contains(root, hit))
                 {
                     drag.hit = None;
                 }
                 let mut kept_sims = Vec::with_capacity(route.simultaneous_drags.len());
                 for sim in std::mem::take(&mut route.simultaneous_drags) {
-                    if self.contains(root, sim) {
+                    if self.store.nodes.contains(root, sim) {
                         gestures.push(Gesture::DragEnd(sim, 0.0, 0.0));
                     } else {
                         kept_sims.push(sim);
@@ -1173,7 +1186,7 @@ impl Tree {
                 route.simultaneous_drags = kept_sims;
                 route
                     .swipe_candidates
-                    .retain(|(node, _)| !self.contains(root, *node));
+                    .retain(|(node, _)| !self.store.nodes.contains(root, *node));
             }
             !route.is_empty()
         });
@@ -1190,7 +1203,7 @@ impl Tree {
             let active = self.interaction.pointers.routes.values().any(|route| {
                 route
                     .pressed
-                    .is_some_and(|pressed| self.contains(node, pressed))
+                    .is_some_and(|pressed| self.store.nodes.contains(node, pressed))
             });
             self.set_state_bit(node, NodeState::ACTIVE, active);
             current = self.get(node).and_then(|n| n.parent());

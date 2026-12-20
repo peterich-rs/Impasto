@@ -176,8 +176,11 @@ fn fixed_boxes_relayout_with_their_parent_input_and_match_a_root_pass() -> Resul
             assert_eq!(local_layout, reference_layout);
         }
         assert_eq!(local.record()?, reference.record()?);
-        assert_eq!(local.hit_root(38.0, 15.0), Some(ids[3]));
-        assert_eq!(local.hit_root(38.0, 15.0), reference.hit_root(38.0, 15.0));
+        assert_eq!(local.hit_ctx().hit_root(38.0, 15.0), Some(ids[3]));
+        assert_eq!(
+            local.hit_ctx().hit_root(38.0, 15.0),
+            reference.hit_ctx().hit_root(38.0, 15.0)
+        );
 
         for tree in [&mut local, &mut reference] {
             tree.set_size(ids[3], 233.0, 24.0)?;

@@ -24,7 +24,7 @@ impl Tree {
         route.simultaneous_drags.clear();
         route.swipe_candidates.clear();
         route.excluded.clear();
-        let hit = self.hit_root(event.x, event.y);
+        let hit = self.hit_ctx().hit_root(event.x, event.y);
         route.contenders.clear();
         let mut ancestor = hit;
         let mut scroll = None;
@@ -192,7 +192,9 @@ impl Tree {
             && !watch.fired
             && !watch.cancelled
             && (watch.past_slop(event.x, event.y, event.kind)
-                || !self.point_hits_node(watch.target, event.x, event.y))
+                || !self
+                    .hit_ctx()
+                    .point_hits_node(watch.target, event.x, event.y))
         {
             watch.cancelled = true;
         }
@@ -448,7 +450,7 @@ impl Tree {
                     .captures
                     .contains_key(&event.pointer)
                 && self.interaction.pointers.routes.is_empty()
-                && self.hit_root(event.x, event.y) == hit
+                && self.hit_ctx().hit_root(event.x, event.y) == hit
                 && self.outside_editor_at(focused, hit, event)
                 && route.drag.as_ref().is_some_and(|drag| {
                     !beyond(
@@ -493,7 +495,7 @@ impl Tree {
                 return gestures;
             }
         }
-        let inside = self.point_hits_node(target, event.x, event.y);
+        let inside = self.hit_ctx().point_hits_node(target, event.x, event.y);
         if !inside {
             return gestures;
         }
@@ -547,7 +549,7 @@ impl Tree {
                 time_ms: event.time_ms,
                 kind: event.kind,
                 deadline_ms: waits.then_some(event.time_ms + config.window_ms),
-                focus: self.focusable_of(target),
+                focus: self.hit_ctx().focusable_of(target),
                 window_ms: config.window_ms,
                 slop: config.slop,
             });
@@ -559,7 +561,7 @@ impl Tree {
         {
             gestures.push(Gesture::ActivateLink { id, link });
         }
-        let next = self.focusable_of(target);
+        let next = self.hit_ctx().focusable_of(target);
         gestures.extend(self.move_focus(next));
         gestures
     }
@@ -571,9 +573,9 @@ impl Tree {
         event: PointerEvent,
     ) -> bool {
         let scope = self.active_focus_scope().or(self.store.root);
-        scope.is_some_and(|scope| self.point_hits_node(scope, event.x, event.y))
-            && !self.point_hits_node(focused, event.x, event.y)
-            && hit.is_none_or(|node| self.inside_scope(node))
+        scope.is_some_and(|scope| self.hit_ctx().point_hits_node(scope, event.x, event.y))
+            && !self.hit_ctx().point_hits_node(focused, event.x, event.y)
+            && hit.is_none_or(|node| self.hit_ctx().inside_scope(node))
     }
 
     pub(super) fn link_at(&mut self, id: NodeId, x: f32, y: f32) -> Option<u32> {
@@ -599,8 +601,9 @@ impl Tree {
         match event.phase {
             Phase::Down => {
                 let target = self
+                    .hit_ctx()
                     .hit_root(event.x, event.y)
-                    .and_then(|id| self.region_of(id));
+                    .and_then(|id| self.hit_ctx().region_of(id));
                 route.secondary = target.map(|target| SecondaryPress {
                     target,
                     origin_x: event.x,
@@ -631,7 +634,10 @@ impl Tree {
                 if press.cancelled {
                     return Vec::new();
                 }
-                if self.point_hits_node(press.target, event.x, event.y) {
+                if self
+                    .hit_ctx()
+                    .point_hits_node(press.target, event.x, event.y)
+                {
                     vec![Gesture::SecondaryClick(press.target)]
                 } else {
                     Vec::new()

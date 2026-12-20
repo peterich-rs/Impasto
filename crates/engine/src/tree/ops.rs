@@ -600,7 +600,7 @@ impl Tree {
             Op::StopScroll(id) => self.stop_scroll(id)?,
             Op::ZoomTarget { id, enabled } => self.set_zoom_target(id, enabled)?,
             Op::SetPlatformView { id, spec } => {
-                self.install_platform_view(id, spec.map(|spec| *spec))?
+                super::platform_view::install_platform_view(self, id, spec.map(|spec| *spec))?
             }
             Op::SetShaderEffect { id, effect } => {
                 self.set_shader_effect(id, effect.map(|effect| *effect))?

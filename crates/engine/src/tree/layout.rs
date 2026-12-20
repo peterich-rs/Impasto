@@ -31,6 +31,7 @@ mod tests;
 mod text_measure;
 
 pub(super) use metrics::LayoutMetrics;
+pub(in crate::tree) use panel::layout_point;
 
 use text_measure::{MeasureEnv, leaf_output, measure_leaf};
 
@@ -202,7 +203,7 @@ impl Tree {
     pub(super) fn prepare_list_layout(&mut self) -> Result<(), Error> {
         if !self.layout.changed_text.is_empty() {
             self.open_measure();
-            self.check_changed_text()?;
+            text_measure::check_changed_text(self)?;
         }
         Ok(())
     }
@@ -391,7 +392,7 @@ impl Tree {
         {
             let _span =
                 tracing::trace_span!(target: "impasto::layout", "check_changed_text").entered();
-            self.check_changed_text()?;
+            text_measure::check_changed_text(self)?;
         }
         self.layout.arena.begin_layout();
         let taffy_started = Instant::now();
@@ -754,6 +755,365 @@ impl Tree {
         }
         self.scene.bump_layer_epoch();
         Ok(())
+    }
+
+    // --- invalidation delegates ---
+
+    pub(in crate::tree) fn mark_layout(&mut self) {
+        invalidation::mark_layout(self);
+    }
+
+    pub(in crate::tree) fn mark_paint(&mut self) {
+        invalidation::mark_paint(self);
+    }
+
+    pub(in crate::tree) fn mark_repaint(&mut self, id: NodeId) {
+        invalidation::mark_repaint(self, id);
+    }
+
+    pub(in crate::tree) fn paint_layer_value(&mut self) {
+        invalidation::paint_layer_value(self);
+    }
+
+    pub(in crate::tree) fn repaint_ancestors(&mut self, id: NodeId) {
+        invalidation::repaint_ancestors(self, id);
+    }
+
+    pub(in crate::tree) fn dirty_picture(&mut self, id: NodeId) -> Option<NodeId> {
+        invalidation::dirty_picture(self, id)
+    }
+
+    pub(in crate::tree) fn is_picture_owner(&self, id: NodeId) -> bool {
+        invalidation::is_picture_owner(self, id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
+        invalidation::set_picture_owner(self, id, on)
+    }
+
+    pub fn set_repaint_boundary(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
+        invalidation::set_repaint_boundary(self, id, on)
+    }
+
+    pub fn set_transition_snapshot(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
+        invalidation::set_transition_snapshot(self, id, on)
+    }
+
+    pub fn set_canvas(
+        &mut self,
+        id: NodeId,
+        list: Option<crate::scene::CanvasList>,
+    ) -> Result<(), Error> {
+        invalidation::set_canvas(self, id, list)
+    }
+
+    pub(in crate::tree) fn repaint_picture_owner(&mut self, id: NodeId, was_owner: bool) {
+        invalidation::repaint_picture_owner(self, id, was_owner);
+    }
+
+    pub(in crate::tree) fn has_compositor_motion_layer(&self, id: NodeId) -> bool {
+        invalidation::has_compositor_motion_layer(self, id)
+    }
+
+    pub(in crate::tree) fn renders_layer_node(&self, id: NodeId) -> bool {
+        invalidation::renders_layer_node(self, id)
+    }
+
+    pub(in crate::tree) fn is_repaint_dirty(&self, id: NodeId) -> bool {
+        invalidation::is_repaint_dirty(self, id)
+    }
+
+    pub fn take_repaint_boundaries_dirtied(&mut self) -> u32 {
+        invalidation::take_repaint_boundaries_dirtied(self)
+    }
+
+    pub(in crate::tree) fn dirty_every_picture(&mut self) {
+        invalidation::dirty_every_picture(self);
+    }
+
+    pub fn clear_paint(&mut self) {
+        invalidation::clear_paint(self);
+    }
+
+    pub(in crate::tree) fn mark_layout_from(&mut self, id: NodeId) {
+        invalidation::mark_layout_from(self, id);
+    }
+
+    pub(in crate::tree) fn clear_layout_flags(&mut self, id: NodeId) {
+        invalidation::clear_layout_flags(self, id);
+    }
+
+    // --- panel delegates ---
+
+    pub fn set_drag_claim(&mut self, id: NodeId, claim: super::DragClaim) -> Result<(), Error> {
+        panel::set_drag_claim(self, id, claim)
+    }
+
+    pub fn set_drag_claim_for(
+        &mut self,
+        id: NodeId,
+        claim: super::DragClaim,
+        pointers: crate::input::PointerMask,
+    ) -> Result<(), Error> {
+        panel::set_drag_claim_for(self, id, claim, pointers)
+    }
+
+    pub fn set_panel(&mut self, id: NodeId) -> Result<(), Error> {
+        panel::set_panel(self, id)
+    }
+
+    pub(in crate::tree) fn open_measure(&mut self) {
+        panel::open_measure(self);
+    }
+
+    pub(in crate::tree) fn finish_measure(&mut self) {
+        panel::finish_measure(self);
+    }
+
+    pub fn measure_panel(&mut self, id: NodeId, space: SubtreeSpace) -> Result<(f32, f32), Error> {
+        panel::measure_panel(self, id, space)
+    }
+
+    pub fn rect(&self, id: NodeId) -> Result<Rect, Error> {
+        panel::rect(self, id)
+    }
+
+    pub fn place_panel(
+        &mut self,
+        panel_id: NodeId,
+        anchor: NodeId,
+        align: super::PanelAlign,
+    ) -> Result<(), Error> {
+        panel::place_panel(self, panel_id, anchor, align)
+    }
+
+    pub(in crate::tree) fn layout_point(&self, id: NodeId) -> Result<(f32, f32), Error> {
+        layout_point(&self.store, &self.viewport, id)
+    }
+
+    // --- style_writes delegates ---
+
+    pub fn color(&self, id: NodeId) -> Result<Option<[u8; 4]>, Error> {
+        style_writes::color(self, id)
+    }
+
+    pub fn set_color(&mut self, id: NodeId, color: [u8; 4]) -> Result<(), Error> {
+        style_writes::set_color(self, id, color)
+    }
+
+    pub fn set_gap(&mut self, id: NodeId, gap: f32) -> Result<(), Error> {
+        style_writes::set_gap(self, id, gap)
+    }
+
+    pub fn set_layout_spec(
+        &mut self,
+        id: NodeId,
+        spec: Option<super::LayoutSpec>,
+    ) -> Result<(), Error> {
+        style_writes::set_layout_spec(self, id, spec)
+    }
+
+    pub fn set_grow(&mut self, id: NodeId, grow: f32) -> Result<(), Error> {
+        style_writes::set_grow(self, id, grow)
+    }
+
+    pub fn set_padding(&mut self, id: NodeId, edges: f32) -> Result<(), Error> {
+        style_writes::set_padding(self, id, edges)
+    }
+
+    pub fn set_padding_edges(&mut self, id: NodeId, edges: Edges) -> Result<(), Error> {
+        style_writes::set_padding_edges(self, id, edges)
+    }
+
+    pub fn set_padding_edge(
+        &mut self,
+        id: NodeId,
+        edge: super::BoxEdge,
+        value: f32,
+    ) -> Result<(), Error> {
+        style_writes::set_padding_edge(self, id, edge, value)
+    }
+
+    pub fn set_inset_edge(
+        &mut self,
+        id: NodeId,
+        edge: super::BoxEdge,
+        value: Option<f32>,
+    ) -> Result<(), Error> {
+        style_writes::set_inset_edge(self, id, edge, value)
+    }
+
+    pub fn set_transform_component(
+        &mut self,
+        id: NodeId,
+        component: u8,
+        value: f32,
+    ) -> Result<(), Error> {
+        style_writes::set_transform_component(self, id, component, value)
+    }
+
+    pub fn set_margin(&mut self, id: NodeId, edges: Edges) -> Result<(), Error> {
+        style_writes::set_margin(self, id, edges)
+    }
+
+    pub fn set_min_size(&mut self, id: NodeId, width: f32, height: f32) -> Result<(), Error> {
+        style_writes::set_min_size(self, id, width, height)
+    }
+
+    pub fn set_min_axis(
+        &mut self,
+        id: NodeId,
+        width: AxisSize,
+        height: AxisSize,
+    ) -> Result<(), Error> {
+        style_writes::set_min_axis(self, id, width, height)
+    }
+
+    pub fn set_max_axis(
+        &mut self,
+        id: NodeId,
+        width: AxisSize,
+        height: AxisSize,
+    ) -> Result<(), Error> {
+        style_writes::set_max_axis(self, id, width, height)
+    }
+
+    pub fn set_max_size(&mut self, id: NodeId, width: f32, height: f32) -> Result<(), Error> {
+        style_writes::set_max_size(self, id, width, height)
+    }
+
+    pub fn set_shrink(&mut self, id: NodeId, shrink: f32) -> Result<(), Error> {
+        style_writes::set_shrink(self, id, shrink)
+    }
+
+    pub fn set_basis(&mut self, id: NodeId, basis: f32) -> Result<(), Error> {
+        style_writes::set_basis(self, id, basis)
+    }
+
+    pub fn set_align_self(&mut self, id: NodeId, alignment: Alignment) -> Result<(), Error> {
+        style_writes::set_align_self(self, id, alignment)
+    }
+
+    pub fn set_radius(&mut self, id: NodeId, radius: f32) -> Result<(), Error> {
+        style_writes::set_radius(self, id, radius)
+    }
+
+    pub fn set_cull_paint(&mut self, id: NodeId, cull: bool) -> Result<(), Error> {
+        style_writes::set_cull_paint(self, id, cull)
+    }
+
+    pub fn set_alpha(&mut self, id: NodeId, alpha: u8) -> Result<(), Error> {
+        style_writes::set_alpha(self, id, alpha)
+    }
+
+    pub(in crate::tree) fn write_alpha(&mut self, id: NodeId, alpha: u8) -> Result<(), Error> {
+        style_writes::write_alpha(self, id, alpha)
+    }
+
+    pub fn set_align(&mut self, id: NodeId, alignment: Alignment) -> Result<(), Error> {
+        style_writes::set_align(self, id, alignment)
+    }
+
+    pub fn set_reverse(&mut self, id: NodeId, reverse: bool) -> Result<(), Error> {
+        style_writes::set_reverse(self, id, reverse)
+    }
+
+    pub fn viewport_size(&self) -> (f32, f32) {
+        style_writes::viewport_size(self)
+    }
+
+    pub fn set_row_cross(&mut self, id: NodeId, align: super::RowCrossAlign) -> Result<(), Error> {
+        style_writes::set_row_cross(self, id, align)
+    }
+
+    pub fn set_justify(&mut self, id: NodeId, justify: Justify) -> Result<(), Error> {
+        style_writes::set_justify(self, id, justify)
+    }
+
+    pub fn set_wrap(&mut self, id: NodeId, wrap: bool) -> Result<(), Error> {
+        style_writes::set_wrap(self, id, wrap)
+    }
+
+    pub fn set_fill(&mut self, id: NodeId) -> Result<(), Error> {
+        style_writes::set_fill(self, id)
+    }
+
+    pub fn set_size(&mut self, id: NodeId, width: f32, height: f32) -> Result<(), Error> {
+        style_writes::set_size(self, id, width, height)
+    }
+
+    pub fn set_axis_size(
+        &mut self,
+        id: NodeId,
+        width: AxisSize,
+        height: AxisSize,
+    ) -> Result<(), Error> {
+        style_writes::set_axis_size(self, id, width, height)
+    }
+
+    pub fn set_size_axis(&mut self, id: NodeId, axis: u8, size: AxisSize) -> Result<(), Error> {
+        style_writes::set_size_axis(self, id, axis, size)
+    }
+
+    pub fn set_aspect_ratio(&mut self, id: NodeId, ratio: Option<f32>) -> Result<(), Error> {
+        style_writes::set_aspect_ratio(self, id, ratio)
+    }
+
+    pub fn set_position(&mut self, id: NodeId, absolute: bool) -> Result<(), Error> {
+        style_writes::set_position(self, id, absolute)
+    }
+
+    pub fn set_inset(&mut self, id: NodeId, inset: Inset) -> Result<(), Error> {
+        style_writes::set_inset(self, id, inset)
+    }
+
+    pub fn set_grid_placement(
+        &mut self,
+        id: NodeId,
+        column_start: GridLine,
+        column_end: GridLine,
+        row_start: GridLine,
+        row_end: GridLine,
+    ) -> Result<(), Error> {
+        style_writes::set_grid_placement(self, id, column_start, column_end, row_start, row_end)
+    }
+
+    pub fn set_grid_line(&mut self, id: NodeId, edge: u8, line: GridLine) -> Result<(), Error> {
+        style_writes::set_grid_line(self, id, edge, line)
+    }
+
+    pub fn set_image(
+        &mut self,
+        id: NodeId,
+        source: &str,
+        intrinsic: Option<(f32, f32)>,
+    ) -> Result<(), Error> {
+        style_writes::set_image(self, id, source, intrinsic)
+    }
+
+    pub(in crate::tree) fn set_shared_image(
+        &mut self,
+        id: NodeId,
+        source: Arc<str>,
+        intrinsic: Option<(f32, f32)>,
+    ) -> Result<(), Error> {
+        style_writes::set_shared_image(self, id, source, intrinsic)
+    }
+
+    pub fn set_image_mode(
+        &mut self,
+        id: NodeId,
+        mode: crate::scene::ContentMode,
+        required: bool,
+    ) -> Result<(), Error> {
+        style_writes::set_image_mode(self, id, mode, required)
+    }
+
+    // --- text_measure delegates ---
+
+    pub(in crate::tree) fn queue_text_measure(&mut self, id: NodeId) {
+        text_measure::queue_text_measure(self, id);
     }
 }
 

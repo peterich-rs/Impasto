@@ -385,7 +385,7 @@ impl ListDriver {
                 || slot
                     .node
                     .zip(tree.focused())
-                    .is_some_and(|(node, focused)| tree.contains(node, focused))
+                    .is_some_and(|(node, focused)| tree.store.nodes.contains(node, focused))
             {
                 continue;
             }

@@ -164,21 +164,25 @@ pub(super) fn note_image(tree: &mut Tree, source: &Arc<str>, delta: i32) {
 
 /// Siblings with a non-zero `z_index`, in paint order. `hit` reverses that
 /// order. `None` means every sibling is zero and the default order is enough.
-pub(super) fn ordered_children(tree: &Tree, id: NodeId, hit: bool) -> Option<Vec<NodeId>> {
+pub(in crate::tree) fn ordered_children(
+    store: &super::NodeStore,
+    id: NodeId,
+    hit: bool,
+) -> Option<Vec<NodeId>> {
     let mut rows = Vec::new();
-    if let Some(order) = tree.store.list_child_order.get(&id) {
+    if let Some(order) = store.list_child_order.get(&id) {
         let children = order
             .iter()
-            .filter_map(|&id| tree.get(id).map(|node| (node.z_index(), id)));
+            .filter_map(|&id| store.nodes.get(id).map(|node| (node.z_index(), id)));
         if !children.clone().any(|(z, _)| z != 0) {
             return None;
         }
         rows.extend(children);
     } else {
-        let first = tree.get(id).and_then(|node| node.first_child());
+        let first = store.nodes.get(id).and_then(|node| node.first_child());
         let mut cursor = first;
         loop {
-            let current = tree.get(cursor?)?;
+            let current = store.nodes.get(cursor?)?;
             if current.z_index() != 0 {
                 break;
             }
@@ -186,7 +190,7 @@ pub(super) fn ordered_children(tree: &Tree, id: NodeId, hit: bool) -> Option<Vec
         }
         let mut child = first;
         while let Some(current) = child {
-            let Some(node) = tree.get(current) else {
+            let Some(node) = store.nodes.get(current) else {
                 break;
             };
             rows.push((node.z_index(), current));

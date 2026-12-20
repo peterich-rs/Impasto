@@ -58,7 +58,7 @@ impl WheelVelocity {
 
 impl Tree {
     pub(super) fn pointer_zoom(&mut self, event: PointerEvent) -> Vec<Gesture> {
-        let Some(hit) = self.hit_root(event.x, event.y) else {
+        let Some(hit) = self.hit_ctx().hit_root(event.x, event.y) else {
             return Vec::new();
         };
         let Some(id) = self.zoom_target(hit) else {
@@ -94,7 +94,7 @@ impl Tree {
     }
 
     fn rotate_target(&self, x: f32, y: f32) -> Option<NodeId> {
-        let mut current = self.hit_root(x, y);
+        let mut current = self.hit_ctx().hit_root(x, y);
         while let Some(id) = current {
             let node = self.get(id)?;
             if node.recognizers().rotate
@@ -286,8 +286,10 @@ impl Tree {
     fn drag_wheel(&mut self, event: PointerEvent) -> Option<Gesture> {
         let id = match self.interaction.pointers.wheel_scroll {
             WheelScroll::Idle => {
-                let hit = self.hit_root(event.x, event.y)?;
-                let id = self.scroll_for(hit, -event.dx, -event.dy, None, true)?;
+                let hit = self.hit_ctx().hit_root(event.x, event.y)?;
+                let id = self
+                    .hit_ctx()
+                    .scroll_for(hit, -event.dx, -event.dy, None, true)?;
                 self.interaction.pointers.wheel_scroll = WheelScroll::Dragging(id);
                 self.interaction.pointers.wheel_velocity = WheelVelocity::default();
                 self.cancel_chained_scroll_motion(id);
@@ -416,8 +418,10 @@ impl Tree {
     }
 
     fn step_wheel(&mut self, event: PointerEvent) -> Option<Gesture> {
-        let hit = self.hit_root(event.x, event.y)?;
-        let id = self.scroll_for(hit, -event.dx, -event.dy, None, false)?;
+        let hit = self.hit_ctx().hit_root(event.x, event.y)?;
+        let id = self
+            .hit_ctx()
+            .scroll_for(hit, -event.dx, -event.dy, None, false)?;
         let (dx, dy) = self.axis_of(id).filter(event.dx, event.dy);
         let (x, y) = self.scroll_offset(id).ok()?;
         if self.has_pre_scroll_ancestor(id) {

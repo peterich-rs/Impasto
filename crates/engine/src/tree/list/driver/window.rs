@@ -287,7 +287,7 @@ impl ListDriver {
             && tree
                 .store
                 .root
-                .is_some_and(|root| tree.contains(root, viewport)))
+                .is_some_and(|root| tree.store.nodes.contains(root, viewport)))
         .then_some((viewport, main, cross, self.axis.dimensions(x, y).0))
     }
 

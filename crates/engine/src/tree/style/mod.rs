@@ -173,6 +173,16 @@ impl StyleEngine {
         self.containers.remove(id);
     }
 
+    pub(in crate::tree) fn has_pointer_style(&self, id: NodeId, states: NodeState) -> bool {
+        self.nodes.get(id.index).is_some_and(|slot| {
+            slot.tracked_states() & states.bits() != 0
+                || slot
+                    .class_list
+                    .as_ref()
+                    .is_some_and(|list| !list.groups().is_empty())
+        }) || self.groups.contains_key(&id)
+    }
+
     pub(super) fn remove_group(&mut self, id: &NodeId) {
         self.groups.remove(id);
     }
@@ -528,13 +538,7 @@ impl Tree {
     }
 
     pub(super) fn has_pointer_style(&self, id: NodeId, states: NodeState) -> bool {
-        self.style.nodes.get(id.index).is_some_and(|slot| {
-            slot.tracked_states() & states.bits() != 0
-                || slot
-                    .class_list
-                    .as_ref()
-                    .is_some_and(|list| !list.groups().is_empty())
-        }) || self.style.groups.contains_key(&id)
+        self.style.has_pointer_style(id, states)
     }
 
     pub(super) fn set_state_bit(&mut self, id: NodeId, bit: NodeState, value: bool) {

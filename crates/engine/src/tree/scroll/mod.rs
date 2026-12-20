@@ -10,6 +10,8 @@ mod tick;
 
 pub use motion_list::ScrollSample;
 pub(in crate::tree) use motion_list::{ActiveMotion, BindingSource, MotionScrollEngine};
+pub(in crate::tree) use physics::scroll_limits;
+pub(in crate::tree) use rules::effective_transform;
 
 use super::node::TransformGeom;
 use super::{Gesture, NodeId, Tree};
@@ -332,11 +334,11 @@ impl Tree {
 
     /// Maximum logical scroll offsets on each axis.
     pub fn scroll_limits(&self, id: NodeId) -> (f32, f32) {
-        physics::scroll_limits(self, id)
+        scroll_limits(&self.store, &self.layout, id)
     }
 
     pub(super) fn axis_of(&self, id: NodeId) -> crate::motion::ScrollAxis {
-        physics::axis_of(self, id)
+        physics::axis_of(&self.store, id)
     }
 
     pub fn scroll_offset(&self, id: NodeId) -> Result<(f32, f32), Error> {
@@ -456,7 +458,7 @@ impl Tree {
     }
 
     pub(super) fn effective_transform(&self, id: NodeId) -> Option<TransformGeom> {
-        rules::effective_transform(self, id)
+        effective_transform(&self.store, &self.layout, &self.motion, id)
     }
 
     /// Reconcile linked offsets before list measurement or input sees the tree.

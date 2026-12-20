@@ -459,7 +459,9 @@ pub(super) fn adopt_picture(tree: &mut Tree, picture: Arc<crate::scene::Picture>
 }
 
 pub(super) fn emit_platform_view(tree: &mut Tree, id: NodeId, abs: (f32, f32)) {
-    if tree.records_platform_view(id)
+    let pv_ctx =
+        crate::tree::platform_view::PlatformViewCtx::new(&tree.store, &tree.layout, tree.hit_ctx());
+    if crate::tree::platform_view::records_platform_view(pv_ctx, id)
         && let Some((w, h)) = tree.get(id).map(|node| (node.w(), node.h()))
     {
         close_run(tree);

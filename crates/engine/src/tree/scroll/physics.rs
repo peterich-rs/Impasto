@@ -1,8 +1,9 @@
 use super::ScrollSample;
 use crate::Error;
 use crate::motion::Band;
-use crate::tree::layout::{finite_number, rubber_band};
+use crate::tree::layout::{LayoutEngine, finite_number, rubber_band};
 use crate::tree::node::Kind;
+use crate::tree::store::NodeStore;
 use crate::tree::{Gesture, NodeId, Tree};
 
 pub(super) fn overscroll(tree: &Tree, id: NodeId) -> Result<(f32, f32), Error> {
@@ -335,8 +336,12 @@ pub(super) fn set_scroll_chain_mode(
 }
 
 /// Maximum logical scroll offsets on each axis.
-pub(super) fn scroll_limits(tree: &Tree, id: NodeId) -> (f32, f32) {
-    let Ok(node) = tree.node(id) else {
+pub(in crate::tree) fn scroll_limits(
+    store: &NodeStore,
+    layout: &LayoutEngine,
+    id: NodeId,
+) -> (f32, f32) {
+    let Ok(node) = store.nodes.node(id) else {
         return (0.0, 0.0);
     };
     let (width, height) = (node.w(), node.h());
@@ -347,17 +352,19 @@ pub(super) fn scroll_limits(tree: &Tree, id: NodeId) -> (f32, f32) {
         .map_or((0.0, 0.0), |geom| (geom.content_min_x, geom.content_min_y));
     let (scroll_x, scroll_y) = has_layout
         .then_some(idx)
-        .and_then(|idx| tree.layout.arena.layout(idx).ok())
+        .and_then(|idx| layout.arena.layout(idx).ok())
         .map(|layout| (layout.scroll_width(), layout.scroll_height()))
         .unwrap_or((0.0, 0.0));
     // `scroll_width` / `scroll_height` are already the maximum offsets.
     let limit_x = scroll_x.max((min_x - width).max(0.0));
     let limit_y = scroll_y.max((min_y - height).max(0.0));
-    tree.axis_of(id).filter(limit_x, limit_y)
+    axis_of(store, id).filter(limit_x, limit_y)
 }
 
-pub(super) fn axis_of(tree: &Tree, id: NodeId) -> crate::motion::ScrollAxis {
-    tree.node(id)
+pub(in crate::tree) fn axis_of(store: &NodeStore, id: NodeId) -> crate::motion::ScrollAxis {
+    store
+        .nodes
+        .node(id)
         .ok()
         .and_then(|node| node.scroll_geom())
         .map(|geom| geom.axis)

@@ -7,8 +7,8 @@ use super::math::{
 use crate::tree::{NodeId, PointerEvents};
 
 impl HitCtx<'_> {
-    pub(super) fn node_hit_policy(&self, id: NodeId) -> SubtreeHitPolicy {
-        let Some(node) = self.tree.get(id) else {
+    pub(in crate::tree) fn node_hit_policy(&self, id: NodeId) -> SubtreeHitPolicy {
+        let Some(node) = self.get(id) else {
             return SubtreeHitPolicy::SkipSubtree;
         };
         let policy = node.pointer_events();
@@ -21,7 +21,7 @@ impl HitCtx<'_> {
                     | crate::tree::node::LayoutFlags::INLINE_HIDDEN
                     | crate::tree::node::LayoutFlags::LIST_SPARE,
             )
-            || self.tree.effective_transform(id).is_some_and(|geom| {
+            || self.effective_transform(id).is_some_and(|geom| {
                 geom.matrix4.is_none()
                     && (geom.scale_x.abs() < SCALE_EPSILON || geom.scale_y.abs() < SCALE_EPSILON)
             })
@@ -37,8 +37,8 @@ impl HitCtx<'_> {
                     || node.accepts_press()
                     || node.is_scroll()
                     || node.external().is_some()
-                    || self.tree.interaction.cursors.contains_key(&id)
-                    || self.tree.has_pointer_style(
+                    || self.interaction.cursors.contains_key(&id)
+                    || self.style.has_pointer_style(
                         id,
                         crate::tree::NodeState::HOVERED | crate::tree::NodeState::ACTIVE,
                     )),
@@ -47,16 +47,15 @@ impl HitCtx<'_> {
 
     /// True when the scene point lies in `id`'s own box, including a transform's
     /// scene bounds. Does not walk the rest of the tree.
-    pub(super) fn point_hits_node(&self, id: NodeId, scene_x: f32, scene_y: f32) -> bool {
-        if self.tree.interaction.hit_slop.contains_key(&id) {
+    pub(in crate::tree) fn point_hits_node(&self, id: NodeId, scene_x: f32, scene_y: f32) -> bool {
+        if self.interaction.hit_slop.contains_key(&id) {
             let mut path = crate::input::HitPath::default();
             self.hit_path(scene_x, scene_y, &mut path);
             return path.contains(id);
         }
         let Some((transformed, shaped, w, h, radius, corners, scale_x, scale_y, parent)) =
-            self.tree.get(id).map(|node| {
+            self.get(id).map(|node| {
                 let geom = self
-                    .tree
                     .effective_transform(id)
                     .unwrap_or_else(|| node.transform());
                 (
@@ -83,10 +82,10 @@ impl HitCtx<'_> {
         else {
             return false;
         };
-        let Ok((bx, by)) = self.tree.layout_point(id) else {
+        let Ok((bx, by)) = self.layout_point(id) else {
             return false;
         };
-        if let Some(shape) = self.tree.get(id).and_then(|node| node.clip_shape())
+        if let Some(shape) = self.get(id).and_then(|node| node.clip_shape())
             && !point_in_clip_shape(shape, bx, by, w, h, x, y)
         {
             return false;
@@ -104,7 +103,7 @@ impl HitCtx<'_> {
         }
         let mut cursor = parent;
         while let Some(ancestor_id) = cursor {
-            let Some(ancestor) = self.tree.get(ancestor_id) else {
+            let Some(ancestor) = self.get(ancestor_id) else {
                 return false;
             };
             let clips = ancestor.is_scroll()
@@ -114,7 +113,6 @@ impl HitCtx<'_> {
             let has_shape = ancestor.clip_shape().is_some();
             if clips || has_shape {
                 let anc_transformed = self
-                    .tree
                     .effective_transform(ancestor_id)
                     .is_some_and(|g| !g.is_identity());
                 let Some((ax, ay)) = self
@@ -123,7 +121,7 @@ impl HitCtx<'_> {
                 else {
                     return false;
                 };
-                let Ok((abx, aby)) = self.tree.layout_point(ancestor_id) else {
+                let Ok((abx, aby)) = self.layout_point(ancestor_id) else {
                     return false;
                 };
                 let (aw, ah) = (ancestor.w(), ancestor.h());
@@ -164,16 +162,15 @@ impl HitCtx<'_> {
         out: &mut crate::input::HitPath,
     ) {
         out.clear();
-        let (origin_x, origin_y) = self.tree.viewport.origin();
-        if let Some(root) = self.tree.store.root {
+        let (origin_x, origin_y) = self.viewport.origin();
+        if let Some(root) = self.store.root {
             let query = HitQuery { x, y };
             let direct = self.hit::<PRUNE>(root, query, origin_x, origin_y, false, out);
             let try_slop = if PRUNE {
-                self.tree
-                    .get(root)
+                self.get(root)
                     .is_some_and(|node| node.topo().subtree_hit_slop > 0)
             } else {
-                !self.tree.interaction.hit_slop.is_empty()
+                !self.interaction.hit_slop.is_empty()
             };
             if try_slop {
                 let mut expanded = crate::input::HitPath::default();
@@ -187,7 +184,7 @@ impl HitCtx<'_> {
         }
     }
 
-    pub(super) fn hit_root(&self, x: f32, y: f32) -> Option<NodeId> {
+    pub(in crate::tree) fn hit_root(&self, x: f32, y: f32) -> Option<NodeId> {
         let mut path = crate::input::HitPath::default();
         self.hit_path(x, y, &mut path);
         path.leaf()
@@ -219,7 +216,7 @@ impl HitCtx<'_> {
         flipped: bool,
         path: &mut crate::input::HitPath,
     ) -> Option<NodeId> {
-        let node = self.tree.get(id)?;
+        let node = self.get(id)?;
         if PRUNE && allow_slop && node.topo().subtree_hit_slop == 0 {
             return None;
         }
@@ -232,12 +229,11 @@ impl HitCtx<'_> {
         let mut child_query = query;
         let mut node_flipped = flipped;
         if let Some(geom) = self
-            .tree
             .effective_transform(id)
             .filter(|geom| !geom.is_identity())
         {
             let parent_perspective = node.parent().and_then(|pid| {
-                let parent = self.tree.get(pid)?;
+                let parent = self.get(pid)?;
                 let d = parent.transform_geom()?.child_perspective?;
                 Some((d, parent_x + parent.w() * 0.5, parent_y + parent.h() * 0.5))
             });
@@ -300,18 +296,19 @@ impl HitCtx<'_> {
                     },
                     |shape| shape.contains([node.w(), node.h()], [x - abs_x, y - abs_y]),
                 ));
-        let expanded =
-            allow_slop
-                && node.w() > 0.0
-                && node.h() > 0.0
-                && self.tree.interaction.hit_slop.get(&id).is_some_and(
-                    |[top, right, bottom, left]| {
-                        x >= abs_x - left
-                            && y >= abs_y - top
-                            && x < abs_x + node.w() + right
-                            && y < abs_y + node.h() + bottom
-                    },
-                );
+        let expanded = allow_slop
+            && node.w() > 0.0
+            && node.h() > 0.0
+            && self
+                .interaction
+                .hit_slop
+                .get(&id)
+                .is_some_and(|[top, right, bottom, left]| {
+                    x >= abs_x - left
+                        && y >= abs_y - top
+                        && x < abs_x + node.w() + right
+                        && y < abs_y + node.h() + bottom
+                });
         let clipped = node.is_scroll()
             || node
                 .paint_flags()
@@ -349,7 +346,7 @@ impl HitCtx<'_> {
             path.pop();
             return None;
         }
-        if let Some(list) = self.tree.ordered_children(id, true) {
+        if let Some(list) = crate::tree::store::ordered_children(self.store, id, true) {
             for current in list {
                 if let Some(hit) = self.hit_with_orientation::<PRUNE>(
                     current,
@@ -363,7 +360,7 @@ impl HitCtx<'_> {
                     return Some(hit);
                 }
             }
-        } else if let Some(order) = self.tree.store.list_child_order.get(&id) {
+        } else if let Some(order) = self.store.list_child_order.get(&id) {
             for &child in order.iter().rev() {
                 if let Some(hit) = self.hit_with_orientation::<PRUNE>(
                     child,
@@ -380,7 +377,7 @@ impl HitCtx<'_> {
         } else {
             let mut child = node.last_child();
             while let Some(current) = child {
-                let prev = self.tree.get(current)?.prev();
+                let prev = self.get(current)?.prev();
                 if let Some(hit) = self.hit_with_orientation::<PRUNE>(
                     current,
                     child_query,
@@ -408,12 +405,22 @@ impl HitCtx<'_> {
     }
 
     /// Layout-space point for a scene point, undoing the ancestor paint steps.
-    pub(super) fn scene_to_layout(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+    pub(in crate::tree) fn scene_to_layout(
+        &self,
+        id: NodeId,
+        x: f32,
+        y: f32,
+    ) -> Option<(f32, f32)> {
         self.ancestor_paint(id, false)?.scene_to_layout(x, y)
     }
 
     /// Scene point for a layout point on `id`, including `id`'s own transform.
-    pub(super) fn layout_to_scene(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+    pub(in crate::tree) fn layout_to_scene(
+        &self,
+        id: NodeId,
+        x: f32,
+        y: f32,
+    ) -> Option<(f32, f32)> {
         Some(self.ancestor_paint(id, true)?.layout_to_scene(x, y))
     }
 
@@ -424,7 +431,7 @@ impl HitCtx<'_> {
         scene_x: f32,
         scene_y: f32,
     ) -> Option<(f32, f32)> {
-        let node = self.tree.get(id)?;
+        let node = self.get(id)?;
         if node.layout_flags().intersects(
             crate::tree::node::LayoutFlags::HIDDEN
                 | crate::tree::node::LayoutFlags::INLINE_HIDDEN
@@ -434,7 +441,7 @@ impl HitCtx<'_> {
         }
         let mut ancestor = Some(id);
         while let Some(id) = ancestor {
-            let node = self.tree.get(id)?;
+            let node = self.get(id)?;
             if node
                 .layout_flags()
                 .contains(crate::tree::node::LayoutFlags::LIST_SPARE)
@@ -449,7 +456,7 @@ impl HitCtx<'_> {
         let (x, y) = self
             .ancestor_paint(id, true)?
             .scene_to_layout(scene_x, scene_y)?;
-        let (origin_x, origin_y) = self.tree.layout_point(id).ok()?;
+        let (origin_x, origin_y) = self.layout_point(id).ok()?;
         Some((
             x - origin_x - node.content_x(),
             y - origin_y - node.content_y(),
@@ -457,7 +464,7 @@ impl HitCtx<'_> {
     }
 
     pub(super) fn pointer_local(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
-        let node = self.tree.get(id)?;
+        let node = self.get(id)?;
         let (cx, cy) = self.canvas_local(id, x, y)?;
         Some((cx + node.content_x(), cy + node.content_y()))
     }
@@ -466,7 +473,7 @@ impl HitCtx<'_> {
         let mut steps = Vec::new();
         let mut current = Some(id);
         while let Some(node_id) = current {
-            let node = self.tree.get(node_id)?;
+            let node = self.get(node_id)?;
             if node_id != id && node.is_scroll() {
                 let (x, y) = node.scroll_paint();
                 if x != 0.0 || y != 0.0 {
@@ -475,15 +482,14 @@ impl HitCtx<'_> {
             }
             if (node_id != id || include_self)
                 && let Some(geom) = self
-                    .tree
                     .effective_transform(node_id)
                     .filter(|geom| !geom.is_identity())
             {
-                let (x, y) = self.tree.layout_point(node_id).ok()?;
+                let (x, y) = self.layout_point(node_id).ok()?;
                 let parent_perspective = node.parent().and_then(|pid| {
-                    let parent = self.tree.get(pid)?;
+                    let parent = self.get(pid)?;
                     let d = parent.transform_geom()?.child_perspective?;
-                    let (px, py) = self.tree.layout_point(pid).ok()?;
+                    let (px, py) = self.layout_point(pid).ok()?;
                     Some((d, px + parent.w() * 0.5, py + parent.h() * 0.5))
                 });
                 if let Some(matrix) =
@@ -503,17 +509,19 @@ impl HitCtx<'_> {
     ///
     /// [`Tree::rect`] is the layout box and must not be used to place a panel
     /// or a caret. A rotated node returns the axis-aligned bounds of its corners.
-    pub(super) fn scene_rect(&self, id: NodeId) -> Result<crate::tree::Rect, crate::Error> {
-        let node = self.tree.node(id)?;
-        let (bx, by) = self.tree.layout_point(id)?;
+    pub(in crate::tree) fn scene_rect(
+        &self,
+        id: NodeId,
+    ) -> Result<crate::tree::Rect, crate::Error> {
+        let node = self.node(id)?;
+        let (bx, by) = self.layout_point(id)?;
         let (w, h) = (node.w(), node.h());
         let mut scroll_x = 0.0;
         let mut scroll_y = 0.0;
         let mut current = Some(id);
         while let Some(ancestor) = current {
-            let node = self.tree.node(ancestor)?;
+            let node = self.node(ancestor)?;
             if self
-                .tree
                 .effective_transform(ancestor)
                 .is_some_and(|transform| !transform.is_identity())
             {
@@ -540,7 +548,7 @@ impl HitCtx<'_> {
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
         let Some(paint) = self.ancestor_paint(id, true) else {
-            return self.tree.rect(id);
+            return self.rect(id);
         };
         for (x, y) in corners {
             let (sx, sy) = paint.layout_to_scene(x, y);
@@ -558,11 +566,14 @@ impl HitCtx<'_> {
     }
 
     /// The visible part of a projected scene box after ancestor viewport clips.
-    pub(super) fn visible_scene_rect(&self, id: NodeId) -> Result<crate::tree::Rect, crate::Error> {
+    pub(in crate::tree) fn visible_scene_rect(
+        &self,
+        id: NodeId,
+    ) -> Result<crate::tree::Rect, crate::Error> {
         let mut rect = self.scene_rect(id)?;
         let mut current = Some(id);
         while let Some(ancestor) = current {
-            let node = self.tree.node(ancestor)?;
+            let node = self.node(ancestor)?;
             if node
                 .layout_flags()
                 .contains(crate::tree::node::LayoutFlags::LIST_SPARE)

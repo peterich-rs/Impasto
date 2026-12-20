@@ -545,7 +545,7 @@ impl Tree {
         let Ok(node) = self.node(id) else {
             return false;
         };
-        if !self.point_hits_node(id, x, y) {
+        if !self.hit_ctx().point_hits_node(id, x, y) {
             return false;
         }
         chain.push(id);

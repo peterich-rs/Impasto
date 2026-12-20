@@ -47,7 +47,7 @@ impl Tree {
         if !self.node(id)?.is_focusable() {
             return Err(Error::NotFocusable);
         }
-        if !self.inside_scope(id) {
+        if !self.hit_ctx().inside_scope(id) {
             return Ok(Vec::new());
         }
         Ok(self.move_focus(Some(id)))
@@ -58,7 +58,7 @@ impl Tree {
     }
 
     pub(in crate::tree) fn move_focus(&mut self, next: Option<NodeId>) -> Vec<Gesture> {
-        if next.is_some_and(|id| !self.inside_scope(id)) {
+        if next.is_some_and(|id| !self.hit_ctx().inside_scope(id)) {
             return Vec::new();
         }
         let visible = self.interaction.pointers.keyboard_modality
@@ -79,7 +79,7 @@ impl Tree {
             self.set_state_bit(old, NodeState::FOCUS_VISIBLE, false);
             let mut current = Some(old);
             while let Some(node) = current {
-                if next.is_some_and(|id| self.contains(node, id)) {
+                if next.is_some_and(|id| self.store.nodes.contains(node, id)) {
                     break;
                 }
                 self.set_state_bit(node, NodeState::FOCUS_WITHIN, false);
@@ -122,7 +122,7 @@ impl Tree {
         if self
             .interaction
             .focused
-            .is_some_and(|focused| !self.inside_scope(focused))
+            .is_some_and(|focused| !self.hit_ctx().inside_scope(focused))
         {
             Ok(self.move_focus(None))
         } else {
@@ -186,7 +186,7 @@ impl Tree {
         }
         let mut parent = self.get(id)?.parent();
         while let Some(id) = parent {
-            if !self.inside_scope(id) {
+            if !self.hit_ctx().inside_scope(id) {
                 return None;
             }
             if self.interaction.focus_groups.contains_key(&id) {
@@ -321,7 +321,7 @@ impl Tree {
     }
 
     fn collect_focusable(&self, id: NodeId, out: &mut Vec<NodeId>) {
-        if !self.inside_scope(id) {
+        if !self.hit_ctx().inside_scope(id) {
             return;
         }
         let Some(node) = self.get(id) else {

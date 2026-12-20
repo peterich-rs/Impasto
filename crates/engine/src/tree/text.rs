@@ -893,7 +893,10 @@ impl Tree {
     /// Caret for a scene point over a text node. The returned `x` and `y` are
     /// relative to the paragraph origin.
     pub fn caret_at(&mut self, id: NodeId, x: f32, y: f32) -> Result<crate::text::Caret, Error> {
-        let (local_x, local_y) = self.scene_to_layout(id, x, y).ok_or(Error::BadNumber)?;
+        let (local_x, local_y) = self
+            .hit_ctx()
+            .scene_to_layout(id, x, y)
+            .ok_or(Error::BadNumber)?;
         let (abs_x, abs_y) = self.text_origin(id)?;
         self.caret_at_local(id, local_x - abs_x, local_y - abs_y)
     }
@@ -919,24 +922,15 @@ impl Tree {
         };
         let caret = self.caret_for(id, unit, affinity)?;
         let (x, y) = self.text_origin(id)?;
-        let (x, y) = (x + caret.x, y + caret.y);
-        let (mut left, mut top, mut right, mut bottom) = (
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        );
-        for (x, y) in [
-            (x, y),
-            (x + caret.w, y),
-            (x, y + caret.h),
-            (x + caret.w, y + caret.h),
-        ] {
-            let (sx, sy) = self.layout_to_scene(id, x, y).ok_or(Error::BadNumber)?;
-            left = left.min(sx);
-            top = top.min(sy);
-            right = right.max(sx);
-            bottom = bottom.max(sy);
+        let hit = self.hit_ctx();
+        let [x0, y0] = [x + caret.x, y + caret.y];
+        let [x1, y1] = [x0 + caret.w, y0 + caret.h];
+        let (mut left, mut top) = (f32::INFINITY, f32::INFINITY);
+        let (mut right, mut bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            let (sx, sy) = hit.layout_to_scene(id, cx, cy).ok_or(Error::BadNumber)?;
+            (left, top) = (left.min(sx), top.min(sy));
+            (right, bottom) = (right.max(sx), bottom.max(sy));
         }
         Ok(Rect {
             x: left,

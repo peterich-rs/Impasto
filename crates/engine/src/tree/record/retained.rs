@@ -384,7 +384,7 @@ pub(super) fn subtree_has_platform_view(tree: &Tree, id: NodeId) -> bool {
             .store
             .platform_views
             .iter()
-            .any(|&pv| pv == id || tree.contains(id, pv))
+            .any(|&pv| pv == id || tree.store.nodes.contains(id, pv))
 }
 
 pub(super) fn can_patch_scene(tree: &Tree) -> bool {

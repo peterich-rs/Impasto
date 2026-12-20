@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
-use super::motion_list::{BindingSource, NodeScrollBinding};
+use super::motion_list::{BindingSource, MotionScrollEngine, NodeScrollBinding};
 use crate::Error;
 use crate::motion::AnimProp;
 use crate::scene::{
     CompositorProp, ScrollCurve, ScrollSource, ScrollTargetProp, ScrollThreshold, ScrollValue,
 };
+use crate::tree::layout::LayoutEngine;
 use crate::tree::node::TransformGeom;
+use crate::tree::store::NodeStore;
 use crate::tree::{NodeId, Tree};
 
 pub(super) fn add_scroll_threshold(
@@ -29,19 +31,28 @@ pub(super) fn remove_scroll_threshold(tree: &mut Tree, id: u32) {
     }
 }
 
-pub(super) fn scroll_channel(
-    tree: &Tree,
+fn scroll_channel_from(
+    store: &NodeStore,
+    layout: &LayoutEngine,
     node: NodeId,
     source: ScrollSource,
 ) -> Option<(f32, f32)> {
-    let geom = tree.get(node)?.scroll_geom()?;
-    let limits = tree.scroll_limits(node);
+    let geom = store.nodes.get(node)?.scroll_geom()?;
+    let limits = super::physics::scroll_limits(store, layout, node);
     Some(match source {
         ScrollSource::X => (geom.offset_x, limits.0),
         ScrollSource::Y => (geom.offset_y, limits.1),
         ScrollSource::OverscrollX => (geom.overscroll_x, 0.0),
         ScrollSource::OverscrollY => (geom.overscroll_y, 0.0),
     })
+}
+
+pub(super) fn scroll_channel(
+    tree: &Tree,
+    node: NodeId,
+    source: ScrollSource,
+) -> Option<(f32, f32)> {
+    scroll_channel_from(&tree.store, &tree.layout, node, source)
 }
 
 /// Initializes rules after layout and returns each edge once.
@@ -236,31 +247,47 @@ pub(super) fn forget_scroll_rules(tree: &mut Tree, node: NodeId) {
     }
 }
 
-pub(super) fn binding_values(
-    tree: &Tree,
+fn binding_values_from<'a>(
+    store: &'a NodeStore,
+    layout: &'a LayoutEngine,
+    motion: &'a MotionScrollEngine,
     target: NodeId,
-) -> impl Iterator<Item = (ScrollTargetProp, ScrollValue)> + '_ {
-    tree.motion
+) -> impl Iterator<Item = (ScrollTargetProp, ScrollValue)> + 'a {
+    motion
         .scroll_bindings
         .get(&target)
         .into_iter()
         .flat_map(|rules| rules.values())
-        .filter_map(|rule| {
+        .filter_map(move |rule| {
             let value = match rule.source {
-                BindingSource::Scroll { node, channel } => tree.scroll_channel(node, channel)?.0,
-                BindingSource::BackProgress => tree.motion.back_progress,
+                BindingSource::Scroll { node, channel } => {
+                    scroll_channel_from(store, layout, node, channel)?.0
+                }
+                BindingSource::BackProgress => motion.back_progress,
             };
             Some((rule.prop, rule.prop.evaluate(&rule.curve, value)))
         })
 }
 
-pub(super) fn effective_transform(tree: &Tree, id: NodeId) -> Option<TransformGeom> {
-    let geometry = tree.get(id)?.transform();
-    if !tree.motion.scroll_bindings.contains_key(&id) {
+pub(super) fn binding_values(
+    tree: &Tree,
+    target: NodeId,
+) -> impl Iterator<Item = (ScrollTargetProp, ScrollValue)> + '_ {
+    binding_values_from(&tree.store, &tree.layout, &tree.motion, target)
+}
+
+pub(in crate::tree) fn effective_transform(
+    store: &NodeStore,
+    layout: &LayoutEngine,
+    motion: &MotionScrollEngine,
+    id: NodeId,
+) -> Option<TransformGeom> {
+    let geometry = store.nodes.get(id)?.transform();
+    if !motion.scroll_bindings.contains_key(&id) {
         return Some(geometry);
     }
     let mut transform = geometry.compositor_transform(0.0, 0.0, 0.0, 0.0);
-    for (prop, value) in tree.binding_values(id) {
+    for (prop, value) in binding_values_from(store, layout, motion, id) {
         if let ScrollValue::Scalar(value) = value {
             prop.apply_transform(&mut transform, value);
         }

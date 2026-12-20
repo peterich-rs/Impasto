@@ -551,7 +551,7 @@ impl Tree {
     pub fn observes_compositor_motion(&self, node: NodeId) -> bool {
         self.motion.motions.iter().any(|motion| {
             self.motion_targets(motion)
-                .any(|(target, _)| self.contains(target, node))
+                .any(|(target, _)| self.store.nodes.contains(target, node))
         })
     }
 
@@ -599,7 +599,7 @@ impl Tree {
                 let Some(&rank) = order.get(&target) else {
                     continue;
                 };
-                if self.contains(target, view) {
+                if self.store.nodes.contains(target, view) {
                     return Some((view, source));
                 }
                 if rank <= order[&view] || clip.is_some_and(|rect| rect.w <= 0.0 || rect.h <= 0.0) {
@@ -638,7 +638,7 @@ impl Tree {
                 .interaction
                 .app_regions
                 .keys()
-                .any(|&node| self.contains(target, node))
+                .any(|&node| self.store.nodes.contains(target, node))
             {
                 return Some(source);
             }
@@ -695,7 +695,7 @@ impl Tree {
             let node = self.get(id)?;
             if (node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP))
                 && targets.iter().all(|&(moving, scroll, _)| {
-                    !self.contains(moving, id) || moving == id && scroll
+                    !self.store.nodes.contains(moving, id) || moving == id && scroll
                 })
             {
                 return self.scene_rect(id).ok().filter(|rect| {
