@@ -42,7 +42,7 @@ pub(crate) struct Parts {
     scale: [Option<f32>; 2],
     skew: [Option<f32>; 2],
     /// `perspective-none` is `Some(None)`.
-    perspective: Option<Option<f32>>,
+    pub(crate) perspective: Option<Option<f32>>,
     transform_set: bool,
     shadow: Option<Arc<[BoxShadow]>>,
     shadow_color: Option<Color>,
@@ -252,7 +252,9 @@ impl Parts {
             // its own).
             // `perspective-*` is CSS's `perspective` property: depth for the
             // children, not a step of the view's own transform.
-            style.perspective = self.perspective.flatten().map(px);
+            if let Some(value) = self.perspective {
+                style.set_perspective(value.map(px));
+            }
             let step = |kind, v| (kind, v);
             if self.transform_parts & transform_part::TRANSLATE != 0 {
                 let mut steps = Vec::new();

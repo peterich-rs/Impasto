@@ -51,6 +51,8 @@ pub struct ResolvedClassStyle {
     pub z_index: i32,
     pub perspective: Option<crate::geometry::Points>,
     pub uses_environment: bool,
+    border_hidden: bool,
+    outline_hidden: bool,
     authored: AuthoredProperties,
 }
 
@@ -58,6 +60,90 @@ impl ResolvedClassStyle {
     /// Whether the cascade supplied this property, including an explicit initial value.
     pub fn was_set(&self, key: StyleKey) -> bool {
         self.authored.contains(key)
+    }
+
+    /// Whether the cascade supplied CSS's `perspective` property (including `perspective-none`).
+    pub fn was_perspective_set(&self) -> bool {
+        self.authored.perspective()
+    }
+
+    /// Whether `borderStyle` is `none` or `hidden` (collapsing all border widths to 0).
+    pub fn is_border_hidden(&self) -> bool {
+        self.border_hidden
+    }
+
+    /// Whether `outlineStyle` is `none` or `hidden` (collapsing outline width to 0).
+    pub fn is_outline_hidden(&self) -> bool {
+        self.outline_hidden
+    }
+
+    /// Physical corner mask `[top_left, top_right, bottom_right, bottom_left]`
+    /// resolved using this style's layout direction.
+    pub fn authored_corners(&self) -> [bool; 4] {
+        use StyleKey as K;
+        if self.was_set(K::BorderRadius) {
+            return [true; 4];
+        }
+        let rtl = self.layout.direction == taffy::Direction::Rtl;
+        let (ts, te, be, bs) = (
+            self.was_set(K::BorderTopStartRadius),
+            self.was_set(K::BorderTopEndRadius),
+            self.was_set(K::BorderBottomEndRadius),
+            self.was_set(K::BorderBottomStartRadius),
+        );
+        let (log_tl, log_tr, log_br, log_bl) = if rtl {
+            (te, ts, bs, be)
+        } else {
+            (ts, te, be, bs)
+        };
+        [
+            self.was_set(K::BorderTopLeftRadius) || log_tl,
+            self.was_set(K::BorderTopRightRadius) || log_tr,
+            self.was_set(K::BorderBottomRightRadius) || log_br,
+            self.was_set(K::BorderBottomLeftRadius) || log_bl,
+        ]
+    }
+
+    /// Physical border-width mask `[top, right, bottom, left]`
+    /// resolved using this style's layout direction.
+    pub fn authored_border_widths(&self) -> [bool; 4] {
+        use StyleKey as K;
+        if self.was_set(K::BorderWidth) {
+            return [true; 4];
+        }
+        let rtl = self.layout.direction == taffy::Direction::Rtl;
+        let (start, end) = (
+            self.was_set(K::BorderStartWidth),
+            self.was_set(K::BorderEndWidth),
+        );
+        let (log_right, log_left) = if rtl { (start, end) } else { (end, start) };
+        [
+            self.was_set(K::BorderTopWidth),
+            self.was_set(K::BorderRightWidth) || log_right,
+            self.was_set(K::BorderBottomWidth),
+            self.was_set(K::BorderLeftWidth) || log_left,
+        ]
+    }
+
+    /// Physical border-color mask `[top, right, bottom, left]`
+    /// resolved using this style's layout direction.
+    pub fn authored_border_colors(&self) -> [bool; 4] {
+        use StyleKey as K;
+        if self.was_set(K::BorderColor) {
+            return [true; 4];
+        }
+        let rtl = self.layout.direction == taffy::Direction::Rtl;
+        let (start, end) = (
+            self.was_set(K::BorderStartColor),
+            self.was_set(K::BorderEndColor),
+        );
+        let (log_right, log_left) = if rtl { (start, end) } else { (end, start) };
+        [
+            self.was_set(K::BorderTopColor),
+            self.was_set(K::BorderRightColor) || log_right,
+            self.was_set(K::BorderBottomColor),
+            self.was_set(K::BorderLeftColor) || log_left,
+        ]
     }
 }
 
@@ -169,6 +255,8 @@ impl ResolvedStyleCache {
             z_index: style.z_index,
             perspective: style.perspective,
             uses_environment: !style.pending.env.is_empty(),
+            border_hidden: style.pending.border_hidden,
+            outline_hidden: style.pending.outline_hidden,
             authored: style.pending.authored,
         });
         if reusable && let (Some(key), Some(list)) = (key, entry) {
@@ -537,5 +625,279 @@ mod tests {
         );
         assert_eq!(overridden.layout.size.height, Dimension::length(52.0));
         assert_eq!(overridden.layout.inset.left, LengthPercentageAuto::auto());
+    }
+
+    fn resolve_classes(text: &str, rtl: bool, states: u16) -> Rc<ResolvedClassStyle> {
+        let mut cache = ResolvedStyleCache::default();
+        let theme = Theme::default();
+        let preset = Rc::new(Style::default().layout);
+        let classes = Rc::new(tailwind::parse(&theme, text));
+        assert!(
+            classes.unknown().is_empty(),
+            "unknown classes in {text:?}: {:?}",
+            classes.unknown()
+        );
+        let mut cx = context();
+        cx.classes.rtl = rtl;
+        cx.classes.states = states;
+        cache.resolve(
+            ResolveInput {
+                preset: &preset,
+                preset_tag: 1,
+                classes: Some(&classes),
+                theme: &theme,
+                theme_rev: 0,
+                patches: &[],
+                spacing: None,
+                bypass_cache: false,
+            },
+            &cx,
+        )
+    }
+
+    #[test]
+    fn authored_corner_and_border_masks_respect_direction() {
+        // Shorthands set all 4 physical entries.
+        let all = resolve_classes("rounded-lg border-2 border-red-500", false, 0);
+        assert_eq!(all.authored_corners(), [true; 4]);
+        assert_eq!(all.authored_border_widths(), [true; 4]);
+        assert_eq!(all.authored_border_colors(), [true; 4]);
+
+        // Physical corners.
+        for (cls, expected) in [
+            ("rounded-tl-md", [true, false, false, false]),
+            ("rounded-tr-md", [false, true, false, false]),
+            ("rounded-br-md", [false, false, true, false]),
+            ("rounded-bl-md", [false, false, false, true]),
+        ] {
+            let r = resolve_classes(cls, false, 0);
+            assert_eq!(r.authored_corners(), expected, "LTR {cls}");
+            let r = resolve_classes(cls, true, 0);
+            assert_eq!(r.authored_corners(), expected, "RTL {cls}");
+        }
+
+        // Logical corners flip between LTR and RTL.
+        for (cls, ltr, rtl) in [
+            (
+                "rounded-ss-md",
+                [true, false, false, false],
+                [false, true, false, false],
+            ),
+            (
+                "rounded-se-md",
+                [false, true, false, false],
+                [true, false, false, false],
+            ),
+            (
+                "rounded-ee-md",
+                [false, false, true, false],
+                [false, false, false, true],
+            ),
+            (
+                "rounded-es-md",
+                [false, false, false, true],
+                [false, false, true, false],
+            ),
+            (
+                "rounded-s-md",
+                [true, false, false, true],
+                [false, true, true, false],
+            ),
+            (
+                "rounded-e-md",
+                [false, true, true, false],
+                [true, false, false, true],
+            ),
+        ] {
+            assert_eq!(
+                resolve_classes(cls, false, 0).authored_corners(),
+                ltr,
+                "LTR {cls}"
+            );
+            assert_eq!(
+                resolve_classes(cls, true, 0).authored_corners(),
+                rtl,
+                "RTL {cls}"
+            );
+        }
+
+        // Physical border widths and colors.
+        for (cls, expected) in [
+            ("border-t-2", [true, false, false, false]),
+            ("border-r-2", [false, true, false, false]),
+            ("border-b-2", [false, false, true, false]),
+            ("border-l-2", [false, false, false, true]),
+            ("border-x-2", [false, true, false, true]),
+            ("border-y-2", [true, false, true, false]),
+        ] {
+            assert_eq!(
+                resolve_classes(cls, false, 0).authored_border_widths(),
+                expected,
+                "LTR {cls}"
+            );
+            assert_eq!(
+                resolve_classes(cls, true, 0).authored_border_widths(),
+                expected,
+                "RTL {cls}"
+            );
+        }
+        for (cls, expected) in [
+            ("border-t-red-500", [true, false, false, false]),
+            ("border-r-red-500", [false, true, false, false]),
+            ("border-b-red-500", [false, false, true, false]),
+            ("border-l-red-500", [false, false, false, true]),
+            ("border-x-red-500", [false, true, false, true]),
+            ("border-y-red-500", [true, false, true, false]),
+        ] {
+            assert_eq!(
+                resolve_classes(cls, false, 0).authored_border_colors(),
+                expected,
+                "LTR {cls}"
+            );
+            assert_eq!(
+                resolve_classes(cls, true, 0).authored_border_colors(),
+                expected,
+                "RTL {cls}"
+            );
+        }
+
+        // Logical border widths and colors flip between LTR and RTL.
+        for (cls, ltr, rtl) in [
+            (
+                "border-s-2",
+                [false, false, false, true],
+                [false, true, false, false],
+            ),
+            (
+                "border-e-2",
+                [false, true, false, false],
+                [false, false, false, true],
+            ),
+        ] {
+            assert_eq!(
+                resolve_classes(cls, false, 0).authored_border_widths(),
+                ltr,
+                "LTR {cls}"
+            );
+            assert_eq!(
+                resolve_classes(cls, true, 0).authored_border_widths(),
+                rtl,
+                "RTL {cls}"
+            );
+        }
+        for (cls, ltr, rtl) in [
+            (
+                "border-s-red-500",
+                [false, false, false, true],
+                [false, true, false, false],
+            ),
+            (
+                "border-e-red-500",
+                [false, true, false, false],
+                [false, false, false, true],
+            ),
+        ] {
+            assert_eq!(
+                resolve_classes(cls, false, 0).authored_border_colors(),
+                ltr,
+                "LTR {cls}"
+            );
+            assert_eq!(
+                resolve_classes(cls, true, 0).authored_border_colors(),
+                rtl,
+                "RTL {cls}"
+            );
+        }
+
+        // Unset style reports all false masks.
+        let empty = resolve_classes("p-2", false, 0);
+        assert_eq!(empty.authored_corners(), [false; 4]);
+        assert_eq!(empty.authored_border_widths(), [false; 4]);
+        assert_eq!(empty.authored_border_colors(), [false; 4]);
+    }
+
+    #[test]
+    fn hidden_borders_outlines_and_special_authored_paths() {
+        let b_none = resolve_classes("border-none", false, 0);
+        assert!(b_none.is_border_hidden());
+        assert!(!b_none.is_outline_hidden());
+        assert!(b_none.was_set(StyleKey::BorderStyle));
+
+        let o_none = resolve_classes("outline-none", false, 0);
+        assert!(o_none.is_outline_hidden());
+        assert!(!o_none.is_border_hidden());
+        assert!(o_none.was_set(StyleKey::OutlineStyle));
+
+        let bg_none = resolve_classes("bg-none", false, 0);
+        assert!(bg_none.was_set(StyleKey::BackgroundImage));
+
+        let active_bg = resolve_classes("active:bg-red-500", false, state::PRESSED);
+        assert!(active_bg.was_set(StyleKey::BackgroundImage));
+
+        // Identity StyleDecl::Transform marks StyleKey::Transform authored.
+        let mut patch = StylePatch::default();
+        let mut style = Style::default();
+        patch
+            .push(
+                &mut style,
+                crate::StyleDecl::Transform(crate::transform::TransformKind::TranslateX, 0.0),
+            )
+            .unwrap();
+        let mut cache = ResolvedStyleCache::default();
+        let theme = Theme::default();
+        let preset = Rc::new(Style::default().layout);
+        let resolved = cache.resolve(
+            ResolveInput {
+                preset: &preset,
+                preset_tag: 1,
+                classes: None,
+                theme: &theme,
+                theme_rev: 0,
+                patches: &[&patch],
+                spacing: None,
+                bypass_cache: false,
+            },
+            &context(),
+        );
+        assert!(resolved.was_set(StyleKey::Transform));
+
+        // `color: currentColor` early return still marks StyleKey::Color authored.
+        let color_patch = StylePatch::parse([("color", StyleValue::Str("currentColor"))]).unwrap();
+        let resolved_color = cache.resolve(
+            ResolveInput {
+                preset: &preset,
+                preset_tag: 1,
+                classes: None,
+                theme: &theme,
+                theme_rev: 0,
+                patches: &[&color_patch],
+                spacing: None,
+                bypass_cache: false,
+            },
+            &context(),
+        );
+        assert!(resolved_color.was_set(StyleKey::Color));
+    }
+
+    #[test]
+    fn perspective_authored_survives_important_transform_pass() {
+        use crate::geometry::px;
+
+        let plain = resolve_classes("translate-x-4", false, 0);
+        assert!(!plain.was_perspective_set());
+        assert_eq!(plain.perspective, None);
+
+        let none = resolve_classes("perspective-none", false, 0);
+        assert!(none.was_perspective_set());
+        assert_eq!(none.perspective, None);
+
+        let combined = resolve_classes("perspective-[500px] !translate-x-4", false, 0);
+        assert!(combined.was_perspective_set());
+        assert_eq!(combined.perspective, Some(px(500.0)));
+        assert!(combined.was_set(StyleKey::Translate));
+
+        let overridden = resolve_classes("perspective-normal !perspective-none", false, 0);
+        assert!(overridden.was_perspective_set());
+        assert_eq!(overridden.perspective, None);
     }
 }
