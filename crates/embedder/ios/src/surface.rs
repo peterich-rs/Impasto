@@ -13,8 +13,8 @@ use objc2_metal::{MTLDrawable, MTLTexture};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use raster::{PixelSize, Rasterizer, RawSurfaceHandle, RenderSurface, Status};
 
-use crate::bridge::compositor::Compositor;
-use crate::bridge::{Event, Events};
+use crate::compositor::Compositor;
+use crate::events::{Event, Events};
 
 /// A retain acquired on the UIKit thread. Only the render thread dereferences
 /// the address, and the final release is dispatched back to UIKit.

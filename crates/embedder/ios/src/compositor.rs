@@ -1,19 +1,18 @@
-use std::ffi::c_void;
 use std::ptr::with_exposed_provenance_mut;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use dispatch2::DispatchQueue;
-use embedder::Command;
+use embedder::{Command, Link};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_quartz_core::CAMetalDrawable;
 use raster::Status;
 
-use super::{Event, Events, ImpastoIOSHost, with_host};
+use crate::events::{Event, Events};
 use crate::surface::LayerLease;
 
-const MAX_OVERLAYS: usize = 12;
+pub(crate) const MAX_OVERLAYS: usize = 12;
 
 type Drawable = ProtocolObject<dyn CAMetalDrawable>;
 
@@ -161,56 +160,35 @@ impl Compositor {
         drop(state);
         Ok(())
     }
-}
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn impasto_ios_compositor_layers(
-    host: *mut ImpastoIOSHost,
-    surface: u64,
-    layers: *const *const c_void,
-    count: usize,
-) -> bool {
-    let work = |host: &ImpastoIOSHost| {
-        if !host.current_surface(surface) || count == 0 || count > MAX_OVERLAYS || layers.is_null()
-        {
-            return false;
-        }
-        let mut state = host.compositor.lock();
+    pub(crate) fn install_layers(
+        &self,
+        surface: u64,
+        count: usize,
+        retain: impl FnOnce() -> Option<Vec<Arc<LayerLease>>>,
+    ) -> bool {
+        let mut state = self.lock();
         if state.surface != surface || state.requested != Some(count) {
             return false;
         }
-        // SAFETY: the platform owns the array and its CAMetalLayers during this call.
-        let layers = unsafe { std::slice::from_raw_parts(layers, count) };
-        let retained = layers
-            .iter()
-            .map(|layer| {
-                // SAFETY: the platform passes live layer references.
-                unsafe { LayerLease::retain(layer.cast_mut()) }.map(Arc::new)
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(retained) = retained else {
+        let Some(retained) = retain() else {
             return false;
         };
         state.layers = retained;
         state.configured = true;
         state.requested = None;
-        drop(state);
-        host.link.post(Command::Invalidate);
         true
-    };
-    // SAFETY: the foreign caller supplies a live host or null.
-    unsafe { with_host(host, work) }
-}
+    }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn impasto_ios_compositor_finish(
-    host: *mut ImpastoIOSHost,
-    surface: u64,
-    serial: u64,
-    submitted: bool,
-) {
-    let work = |host: &ImpastoIOSHost| {
-        let mut state = host.compositor.lock();
+    pub(crate) fn finish_frame(
+        &self,
+        surface: u64,
+        serial: u64,
+        submitted: bool,
+        events: &Events,
+        link: &Link,
+    ) {
+        let mut state = self.lock();
         if state.surface != surface
             || state
                 .frame
@@ -234,12 +212,10 @@ pub unsafe extern "C" fn impasto_ios_compositor_finish(
         trace_event = true, surface, serial, ack_us, submitted);
         drop(frame);
         if first {
-            host.clock.events.send(Event::FrameSubmitted, surface, None);
+            events.send(Event::FrameSubmitted, surface, None);
         }
         if !submitted {
-            host.link.post(Command::Invalidate);
+            link.post(Command::Invalidate);
         }
-    };
-    // SAFETY: the foreign caller supplies a live host or null.
-    unsafe { with_host(host, work) };
+    }
 }

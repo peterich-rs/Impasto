@@ -916,7 +916,7 @@ PostBindRequestRetire ==
 
 \* ---------------------------------------------------------------------------
 \* 20. Async host vsync dispatch channel & surface-nil / clock-rebind preservation
-\*     (iOS bridge.rs DisplayLink + ImpastoHost.swift FrameClock,
+\*     (iOS vsync.rs DisplayLink + ImpastoHost.swift FrameClock,
 \*      Android vsync.rs FrameClock + FrameScheduler.kt)
 \*
 \* Exact bisimulation of monotonic order tags (C-01):
