@@ -20,7 +20,7 @@ Each invariant states one promise and the user harm prevented when it breaks:
 
 ## Coverage record & sync commit
 
-- **`sync_commit`**: `7bee59dbec58f6ea275d71b9cce832ef784aa2c3`
+- **`sync_commit`**: `3237109783dabac1eabb396caa1a332b43bd22f8`
 
 Covered files and symbols:
 
@@ -43,7 +43,7 @@ Covered files and symbols:
 Run:
 
 ```sh
-git diff 7bee59dbec58f6ea275d71b9cce832ef784aa2c3..HEAD -- \
+git diff 3237109783dabac1eabb396caa1a332b43bd22f8..HEAD -- \
   crates/embedder/common/src/scheduler.rs \
   crates/embedder/common/src/host/compositor_animation.rs \
   crates/embedder/common/src/host.rs \
@@ -85,7 +85,7 @@ When TLC fails:
 ## Scope, bounds & exclusions
 
 - **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
-- **Baseline status at `7bee59dbec58f6ea275d71b9cce832ef784aa2c3`**: Passing (`2,889,609` states generated, `377,484` distinct states, search depth `39`).
+- **Baseline status at `3237109783dabac1eabb396caa1a332b43bd22f8`**: Passing (`2,889,609` states generated, `377,484` distinct states, search depth `39`).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).

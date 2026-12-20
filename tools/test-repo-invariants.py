@@ -428,6 +428,183 @@ class RepoInvariantChecksTest(unittest.TestCase):
                 verify_cross.parse_version_tuple("2.39"),
             )
 
+    def test_cfg_all_test_stripped(self):
+        src = (
+            '#[cfg(all(test, target_os = "macos"))]\n'
+            "mod mac_tests {\n"
+            '    fn t() { let _ = std::env::var("IMPASTO_TEST"); }\n'
+            "}\n"
+            "pub fn keep() {}\n"
+        )
+        stripped = boundaries._strip_cfg_test_blocks(src)
+        self.assertNotIn("mac_tests", stripped)
+        self.assertNotIn("IMPASTO_TEST", stripped)
+        self.assertIn("pub fn keep() {}", stripped)
+
+    def test_rust_lexer_masks_strings_chars_and_nested_comments(self):
+        src = (
+            'fn tricky<\'a, \'static>(s: &\'a str) {\n'
+            '    let a = "{";\n'
+            '    let b = r#"{"#;\n'
+            '    let c = br#"}"#;\n'
+            '    let d = cr#"{"#;\n'
+            "    let e = '{';\n"
+            "    let f = '\\'';\n"
+            "    let g = b'}';\n"
+            "    // {\n"
+            "    /* outer /* { */ still comment } */\n"
+            '    let h = "https://example.com/{}";\n'
+            "    let r#type = 1;\n"
+            "    let _ = (s, a, b, c, d, e, f, g, h, r#type);\n"
+            "}\n"
+            "pub fn after() {}\n"
+        )
+        masked = boundaries._mask_non_code(src)
+        # 1:1 line count preservation.
+        self.assertEqual(len(masked.splitlines()), len(src.splitlines()))
+        self.assertEqual(len(masked), len(src))
+        # Balanced braces on masked stream (only fn tricky{} and pub fn after(){}).
+        self.assertEqual(masked.count("{"), 2)
+        self.assertEqual(masked.count("}"), 2)
+        # Lifetimes and raw identifiers remain code.
+        self.assertIn("'a", masked)
+        self.assertIn("'static", masked)
+        self.assertIn("r#type", masked)
+        self.assertIn("pub fn after() {}", masked)
+
+    def test_cfg_test_with_brace_in_string_preserves_impl_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine_dir = root / "crates/engine/src/tree"
+            engine_dir.mkdir(parents=True)
+            sample = (
+                "#[cfg(test)]\n"
+                "fn test() {\n"
+                '    let s = "{";\n'
+                "}\n\n"
+                "impl Tree {}\n"
+                "impl Default for Tree {}\n"
+            )
+            stripped = boundaries._strip_cfg_test_blocks(sample)
+            self.assertNotIn("fn test()", stripped)
+            self.assertIn("impl Tree {}", stripped)
+
+            (engine_dir / "mod.rs").write_text(sample)
+            self.assertEqual(boundaries.check_impl_tree_budget(root, max_blocks=12), 1)
+
+            # Reject > 1 inherent impl Tree block in a single file.
+            (engine_dir / "mod.rs").write_text(sample + "impl Tree {}\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_impl_tree_budget(root, max_blocks=12)
+            self.assertIn("max 1 per file", str(ctx.exception))
+
+            # Reject total exceeding max_blocks across files.
+            (engine_dir / "mod.rs").write_text("impl Tree {}\n")
+            (engine_dir / "extra.rs").write_text("impl Tree {}\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_impl_tree_budget(root, max_blocks=1)
+            self.assertIn("budget max 1", str(ctx.exception))
+
+    def test_cfg_any_test_or_feature_not_stripped(self):
+        src = (
+            '#[cfg(any(test, feature = "devtools-server"))]\n'
+            "pub fn shared() {}\n"
+            "#[cfg(not(test))]\n"
+            "pub fn prod_only() {}\n"
+        )
+        stripped = boundaries._strip_cfg_test_blocks(src)
+        self.assertIn("pub fn shared() {}", stripped)
+        self.assertIn("pub fn prod_only() {}", stripped)
+        self.assertFalse(boundaries._is_test_only_cfg('any(test, feature = "devtools-server")'))
+        self.assertFalse(boundaries._is_test_only_cfg("not(test)"))
+        self.assertTrue(boundaries._is_test_only_cfg('all(test, target_os = "macos")'))
+
+    def test_embedder_images_boundary_catches_grouped_use(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images_dir = root / "crates/embedder/common/src/images"
+            images_dir.mkdir(parents=True)
+
+            # Allowed import.
+            (images_dir / "ok.rs").write_text(
+                "use crate::diagnostics::{TelemetryHub, TraceSpan};\n"
+                "use crate::images::{self, types::AssetId as Id};\n"
+            )
+            boundaries.check_embedder_images_boundary(root)
+
+            # Verify flattener directly on nested group, self, and alias.
+            expanded = boundaries._expand_use_paths(
+                "use crate::{a, host::{self, UiHost as H, Poster}};\n"
+                "use super::{types, host};\n"
+            )
+            self.assertEqual(
+                expanded,
+                ["crate::a", "crate::host", "crate::host::UiHost", "crate::host::Poster", "super::types", "super::host"],
+            )
+
+            # Grouped import crossing into crate::host must fail.
+            (images_dir / "bad_group.rs").write_text(
+                "use crate::{diagnostics::TelemetryHub, host::UiHost};\n"
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_embedder_images_boundary(root)
+            self.assertIn("crate::host::UiHost", str(ctx.exception))
+
+            # Direct inline path reference must also fail.
+            (images_dir / "bad_group.rs").unlink()
+            (images_dir / "bad_inline.rs").write_text("fn f() { let _ = super::surface::Id; }\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_embedder_images_boundary(root)
+            self.assertIn("super::surface", str(ctx.exception))
+
+    def test_non_test_file_line_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_rel = "crates/bundler/src/jsx.rs"
+            legacy_path = root / legacy_rel
+            legacy_path.parent.mkdir(parents=True)
+            legacy_path.write_text("fn x() {}\n" * 1653)
+
+            # Exact allowlist baseline passes.
+            top = boundaries.check_non_test_file_line_budget(
+                root, [legacy_rel], ceiling=1500, baseline={legacy_rel: 1653}
+            )
+            self.assertEqual(top, [(1653, legacy_rel)])
+
+            # Allowlisted file growing by +1 line fails.
+            legacy_path.write_text("fn x() {}\n" * 1654)
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_non_test_file_line_budget(
+                    root, [legacy_rel], ceiling=1500, baseline={legacy_rel: 1653}
+                )
+            self.assertIn("1654", str(ctx.exception))
+
+            # Stale allowlist entry (deleted file) fails.
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_non_test_file_line_budget(
+                    root, [legacy_rel], ceiling=1500, baseline={"crates/gone/src/lib.rs": 1600}
+                )
+            self.assertIn("stale MONOLITH_BASELINE_ALLOWLIST", str(ctx.exception))
+
+            # Stale allowlist entry (file shrunk <= ceiling) fails.
+            legacy_path.write_text("fn x() {}\n" * 1500)
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_non_test_file_line_budget(
+                    root, [legacy_rel], ceiling=1500, baseline={legacy_rel: 1653}
+                )
+            self.assertIn("stale MONOLITH_BASELINE_ALLOWLIST", str(ctx.exception))
+
+            # New non-allowlisted file at 1,501 lines fails.
+            new_rel = "crates/engine/src/huge.rs"
+            new_path = root / new_rel
+            new_path.parent.mkdir(parents=True)
+            new_path.write_text("fn y() {}\n" * 1501)
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_non_test_file_line_budget(
+                    root, [legacy_rel, new_rel], ceiling=1500, baseline={}
+                )
+            self.assertIn("1501", str(ctx.exception))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(RepoInvariantChecksTest)

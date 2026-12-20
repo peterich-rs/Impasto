@@ -75,7 +75,21 @@ NO_ENV_LIBRARY_ROOTS = (
     "crates/embedder/common/src",
 )
 ENV_VAR_READ = re.compile(r"\b(?:std::)?env::var(?:_os)?\s*\(")
-CFG_TEST_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+CFG_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(")
+IMPL_TREE_BLOCK = re.compile(r"\bimpl(?:\s*<[^>]*>)?\s+Tree\s*\{")
+FORBIDDEN_IMAGES_USE = re.compile(
+    r"^(?:crate|super)::(?:host|shell|plugins|watchdog|surface)(?:::|$)"
+)
+FORBIDDEN_IMAGES_REF = re.compile(
+    r"\b(?:crate|super)::(?:host|shell|plugins|watchdog|surface)(?:::|\b)"
+)
+USE_STMT = re.compile(r"\buse\s+")
+MONOLITH_BASELINE_ALLOWLIST: dict[str, int] = {
+    "crates/bundler/src/jsx.rs": 1653,
+}
+_CFG_FALSE_ONLY = 0
+_CFG_TRUE_ONLY = 1
+_CFG_EITHER = 2
 FENCED_CODE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
 INLINE_CODE = re.compile(r"`[^`\n]+`")
 MD_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -104,33 +118,307 @@ def check_raster_single_path(root: Path) -> None:
             )
 
 
+def _is_ident_continue(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _scan_raw_string_end(text: str, start: int) -> int | None:
+    """If `text[start:]` begins a raw string literal (`r#*"..."#*`), return its end index."""
+    n = len(text)
+    if start > 0 and _is_ident_continue(text[start - 1]):
+        return None
+    if text[start] == "r":
+        idx = start + 1
+    elif text[start] in ("b", "c") and start + 1 < n and text[start + 1] == "r":
+        idx = start + 2
+    else:
+        return None
+    hashes = 0
+    while idx < n and text[idx] == "#":
+        hashes += 1
+        idx += 1
+    if idx >= n or text[idx] != '"':
+        return None
+    idx += 1
+    closing = '"' + "#" * hashes
+    end = text.find(closing, idx)
+    return n if end == -1 else end + len(closing)
+
+
+def _scan_quoted_end(text: str, start: int, quote: str, stop_at_newline: bool) -> int:
+    """Scan a normal or escaped quoted literal starting at `start` (the opening quote)."""
+    n = len(text)
+    idx = start + 1
+    while idx < n:
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == quote:
+            return idx + 1
+        if stop_at_newline and ch == "\n":
+            return idx
+        idx += 1
+    return n
+
+
+def _scan_rust_segments(text: str) -> list[tuple[bool, int, int]]:
+    """Single-pass Rust lexer returning contiguous `(is_code, start, end)` segments."""
+    segments: list[tuple[bool, int, int]] = []
+    n = len(text)
+    idx = 0
+    code_start = 0
+
+    def emit_non_code(start: int, end: int) -> None:
+        nonlocal code_start
+        if start > code_start:
+            segments.append((True, code_start, start))
+        if end > start:
+            segments.append((False, start, end))
+        code_start = end
+
+    while idx < n:
+        ch = text[idx]
+        if ch == "/" and idx + 1 < n and text[idx + 1] == "/":
+            nl = text.find("\n", idx + 2)
+            end = n if nl == -1 else nl
+            emit_non_code(idx, end)
+            idx = end
+            continue
+        if ch == "/" and idx + 1 < n and text[idx + 1] == "*":
+            depth = 1
+            j = idx + 2
+            while j < n and depth > 0:
+                if j + 1 < n and text[j] == "/" and text[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif j + 1 < n and text[j] == "*" and text[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            emit_non_code(idx, j)
+            idx = j
+            continue
+        if ch in ("r", "b", "c"):
+            raw_end = _scan_raw_string_end(text, idx)
+            if raw_end is not None:
+                emit_non_code(idx, raw_end)
+                idx = raw_end
+                continue
+            prev_is_ident = idx > 0 and _is_ident_continue(text[idx - 1])
+            if not prev_is_ident and ch in ("b", "c") and idx + 1 < n and text[idx + 1] == '"':
+                end = _scan_quoted_end(text, idx + 1, '"', stop_at_newline=False)
+                emit_non_code(idx, end)
+                idx = end
+                continue
+            if not prev_is_ident and ch == "b" and idx + 1 < n and text[idx + 1] == "'":
+                end = _scan_quoted_end(text, idx + 1, "'", stop_at_newline=True)
+                emit_non_code(idx, end)
+                idx = end
+                continue
+        if ch == '"':
+            end = _scan_quoted_end(text, idx, '"', stop_at_newline=False)
+            emit_non_code(idx, end)
+            idx = end
+            continue
+        if ch == "'":
+            if idx + 1 < n and text[idx + 1] == "\\":
+                end = _scan_quoted_end(text, idx, "'", stop_at_newline=True)
+                emit_non_code(idx, end)
+                idx = end
+                continue
+            if idx + 2 < n and text[idx + 2] == "'" and text[idx + 1] != "\n":
+                emit_non_code(idx, idx + 3)
+                idx += 3
+                continue
+        idx += 1
+
+    if n > code_start:
+        segments.append((True, code_start, n))
+    return segments
+
+
+def _mask_non_code(text: str) -> str:
+    """Replace non-code Rust segments (comments, strings, chars) with spaces, preserving newlines."""
+    parts: list[str] = []
+    for is_code, start, end in _scan_rust_segments(text):
+        chunk = text[start:end]
+        if is_code:
+            parts.append(chunk)
+        else:
+            parts.append("\n".join(" " * len(line) for line in chunk.split("\n")))
+    return "".join(parts)
+
+
+class _CfgParser:
+    """Recursive-descent parser evaluating Rust `#[cfg(...)]` in 3-valued logic."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.n = len(text)
+        self.pos = 0
+
+    def _skip_ws(self) -> None:
+        while self.pos < self.n and self.text[self.pos].isspace():
+            self.pos += 1
+
+    def _read_ident(self) -> str | None:
+        self._skip_ws()
+        start = self.pos
+        if start < self.n and (self.text[start].isalpha() or self.text[start] == "_"):
+            self.pos += 1
+            while self.pos < self.n and _is_ident_continue(self.text[self.pos]):
+                self.pos += 1
+            return self.text[start : self.pos]
+        return None
+
+    def _skip_value(self) -> bool:
+        self._skip_ws()
+        if self.pos >= self.n:
+            return False
+        ch = self.text[self.pos]
+        if ch == '"':
+            self.pos = _scan_quoted_end(self.text, self.pos, '"', stop_at_newline=False)
+            return True
+        if ch in ("r", "b", "c"):
+            raw_end = _scan_raw_string_end(self.text, self.pos)
+            if raw_end is not None:
+                self.pos = raw_end
+                return True
+        return self._read_ident() is not None
+
+    def _parse_list(self) -> list[int] | None:
+        items: list[int] = []
+        while True:
+            self._skip_ws()
+            if self.pos >= self.n:
+                return None
+            if self.text[self.pos] == ")":
+                self.pos += 1
+                return items
+            val = self._parse_expr()
+            if val is None:
+                return None
+            items.append(val)
+            self._skip_ws()
+            if self.pos < self.n and self.text[self.pos] == ",":
+                self.pos += 1
+                continue
+            if self.pos < self.n and self.text[self.pos] == ")":
+                self.pos += 1
+                return items
+            return None
+
+    def _parse_expr(self) -> int | None:
+        ident = self._read_ident()
+        if ident is None:
+            return None
+        self._skip_ws()
+        if self.pos < self.n and self.text[self.pos] == "(":
+            self.pos += 1
+            args = self._parse_list()
+            if args is None:
+                return None
+            if ident == "not":
+                if len(args) != 1:
+                    return _CFG_EITHER
+                arg = args[0]
+                if arg == _CFG_FALSE_ONLY:
+                    return _CFG_TRUE_ONLY
+                if arg == _CFG_TRUE_ONLY:
+                    return _CFG_FALSE_ONLY
+                return _CFG_EITHER
+            if ident == "all":
+                if any(a == _CFG_FALSE_ONLY for a in args):
+                    return _CFG_FALSE_ONLY
+                if all(a == _CFG_TRUE_ONLY for a in args):
+                    return _CFG_TRUE_ONLY
+                return _CFG_EITHER
+            if ident == "any":
+                if any(a == _CFG_TRUE_ONLY for a in args):
+                    return _CFG_TRUE_ONLY
+                if all(a == _CFG_FALSE_ONLY for a in args):
+                    return _CFG_FALSE_ONLY
+                return _CFG_EITHER
+            return _CFG_EITHER
+        if self.pos < self.n and self.text[self.pos] == "=":
+            self.pos += 1
+            if not self._skip_value():
+                return None
+            return _CFG_EITHER
+        return _CFG_FALSE_ONLY if ident == "test" else _CFG_EITHER
+
+    def parse(self) -> int:
+        val = self._parse_expr()
+        if val is None:
+            return _CFG_EITHER
+        self._skip_ws()
+        return val if self.pos == self.n else _CFG_EITHER
+
+
+def _is_test_only_cfg(expr: str) -> bool:
+    """Return True only when `cfg(expr)` is provably false under non-test compilation."""
+    return _CfgParser(expr).parse() == _CFG_FALSE_ONLY
+
+
+def _find_matching(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching `close_ch` for `open_ch` at `open_idx`, or `-1`."""
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
 def _strip_cfg_test_blocks(text: str) -> str:
-    """Remove `#[cfg(test)]` items (brace-delimited or semicolon-terminated) from Rust source."""
+    """Remove provably test-only `#[cfg(...)]` items using a masked Rust code stream."""
+    masked = _mask_non_code(text)
     out: list[str] = []
     pos = 0
-    n = len(text)
-    for match in CFG_TEST_ATTR.finditer(text):
+    n = len(masked)
+    for match in CFG_ATTR.finditer(masked):
         if match.start() < pos:
             continue
+        open_paren = match.end() - 1
+        close_paren = _find_matching(masked, open_paren, "(", ")")
+        if close_paren == -1:
+            continue
+        expr = text[match.end() : close_paren]
+        if not _is_test_only_cfg(expr):
+            continue
+        open_bracket = masked.find("[", match.start())
+        close_bracket = _find_matching(masked, open_bracket, "[", "]")
+        if close_bracket == -1:
+            continue
         out.append(text[pos : match.start()])
-        idx = match.end()
-        # Skip whitespace, comments, and stacked attributes until item start.
+        idx = close_bracket + 1
+        # Skip whitespace (including masked comments) and chained outer attributes.
         while idx < n:
-            if text[idx].isspace():
+            if masked[idx].isspace():
                 idx += 1
-            elif text.startswith("//", idx):
-                nl = text.find("\n", idx)
-                idx = n if nl == -1 else nl + 1
-            elif text[idx] == "#":
-                bracket = text.find("]", idx)
-                idx = n if bracket == -1 else bracket + 1
+            elif masked[idx] == "#":
+                attr_open = masked.find("[", idx)
+                if attr_open == -1:
+                    idx = n
+                    break
+                attr_close = _find_matching(masked, attr_open, "[", "]")
+                if attr_close == -1:
+                    idx = n
+                    break
+                idx = attr_close + 1
             else:
                 break
-        # Find the first `{` or `;` ending the item header.
+        # Consume the attached item body on the masked stream (`;` or matching `{ ... }`).
         depth = 0
         seen_brace = False
         while idx < n:
-            ch = text[idx]
+            ch = masked[idx]
             if ch == ";" and depth == 0:
                 idx += 1
                 break
@@ -146,6 +434,180 @@ def _strip_cfg_test_blocks(text: str) -> str:
         pos = idx
     out.append(text[pos:])
     return "".join(out)
+
+
+def _join_use_path(prefix: str, suffix: str) -> str:
+    parts = [p for p in prefix.split("::") if p] if prefix else []
+    suffix_parts = [p for p in suffix.split("::") if p] if suffix else []
+    if suffix_parts and suffix_parts[-1] == "self" and (parts or len(suffix_parts) > 1):
+        suffix_parts.pop()
+    return "::".join([*parts, *suffix_parts])
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(text[start:idx])
+            start = idx + 1
+    items.append(text[start:])
+    return items
+
+
+def _expand_use_tree(prefix: str, tree: str) -> list[str]:
+    tree = tree.strip()
+    if not tree:
+        return []
+    brace_open = tree.find("{")
+    if brace_open != -1:
+        brace_close = _find_matching(tree, brace_open, "{", "}")
+        if brace_close == -1:
+            return []
+        head = tree[:brace_open].strip().rstrip(":").strip()
+        next_prefix = _join_use_path(prefix, head) if head else prefix
+        paths: list[str] = []
+        for item in _split_top_level_commas(tree[brace_open + 1 : brace_close]):
+            paths.extend(_expand_use_tree(next_prefix, item))
+        return paths
+    leaf = re.split(r"\bas\b", tree, maxsplit=1)[0].strip()
+    if not leaf:
+        return []
+    full = _join_use_path(prefix, leaf)
+    return [full] if full else []
+
+
+def _expand_use_paths(masked_code: str) -> list[str]:
+    """Flatten grouped Rust `use` declarations in masked code into full import paths."""
+    paths: list[str] = []
+    n = len(masked_code)
+    for match in USE_STMT.finditer(masked_code):
+        idx = match.end()
+        depth = 0
+        end = -1
+        while idx < n:
+            ch = masked_code[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    break
+            elif ch == ";" and depth == 0:
+                end = idx
+                break
+            idx += 1
+        if end != -1:
+            paths.extend(_expand_use_tree("", masked_code[match.end() : end]))
+    return paths
+
+
+def _is_test_rs(path: Path) -> bool:
+    return (
+        path.name == "tests.rs"
+        or path.name.endswith("_test.rs")
+        or "tests" in path.parts
+        or "benches" in path.parts
+        or any(part.endswith("_test") for part in path.parts)
+    )
+
+
+def check_impl_tree_budget(root: Path, max_blocks: int = 12) -> int:
+    """Enforce at most 1 inherent `impl Tree` block per file and `max_blocks` across engine."""
+    engine_src = root / "crates/engine/src"
+    if not engine_src.exists():
+        return 0
+    total = 0
+    for path in sorted(engine_src.rglob("*.rs")):
+        if _is_test_rs(path):
+            continue
+        masked = _mask_non_code(_strip_cfg_test_blocks(path.read_text()))
+        count = len(IMPL_TREE_BLOCK.findall(masked))
+        if count > 1:
+            raise SystemExit(
+                f"{path.relative_to(root)} has {count} inherent `impl Tree` blocks (max 1 per file)"
+            )
+        total += count
+    if total > max_blocks:
+        raise SystemExit(
+            f"crates/engine/src has {total} inherent `impl Tree` blocks (budget max {max_blocks})"
+        )
+    return total
+
+
+def check_embedder_images_boundary(root: Path) -> None:
+    """Keep `embedder/common/src/images` decoupled from host/shell/plugins/watchdog/surface."""
+    images_src = root / "crates/embedder/common/src/images"
+    if not images_src.exists():
+        return
+    for path in sorted(images_src.rglob("*.rs")):
+        if _is_test_rs(path):
+            continue
+        masked = _mask_non_code(_strip_cfg_test_blocks(path.read_text()))
+        for use_path in _expand_use_paths(masked):
+            if FORBIDDEN_IMAGES_USE.match(use_path):
+                raise SystemExit(
+                    f"{path.relative_to(root)} imports forbidden embedder path `{use_path}`; "
+                    "keep `images/` decoupled via `ImageSink`"
+                )
+        if match := FORBIDDEN_IMAGES_REF.search(masked):
+            raise SystemExit(
+                f"{path.relative_to(root)} references forbidden embedder path `{match[0]}`; "
+                "keep `images/` decoupled via `ImageSink`"
+            )
+
+
+def check_non_test_file_line_budget(
+    root: Path,
+    working_files: list[str],
+    ceiling: int = 1500,
+    baseline: dict[str, int] | None = None,
+) -> list[tuple[int, str]]:
+    """Enforce non-test `.rs` line ceiling with a strict, non-stale ratchet allowlist."""
+    allowlist = MONOLITH_BASELINE_ALLOWLIST if baseline is None else baseline
+    working_set = set(working_files)
+
+    for rel, limit in sorted(allowlist.items()):
+        file_path = root / rel
+        if rel not in working_set or not file_path.is_file():
+            raise SystemExit(
+                f"stale MONOLITH_BASELINE_ALLOWLIST entry `{rel}` (file missing); remove it"
+            )
+        lines = len(_strip_cfg_test_blocks(file_path.read_text()).splitlines())
+        if lines <= ceiling:
+            raise SystemExit(
+                f"stale MONOLITH_BASELINE_ALLOWLIST entry `{rel}` ({lines} <= {ceiling} lines); "
+                "remove it"
+            )
+
+    sizes: list[tuple[int, str]] = []
+    for rel in sorted(working_files):
+        if not rel.endswith(".rs") or not rel.startswith(("crates/", "packages/")):
+            continue
+        rel_path = Path(rel)
+        if _is_test_rs(rel_path):
+            continue
+        file_path = root / rel_path
+        if not file_path.is_file():
+            continue
+        lines = len(_strip_cfg_test_blocks(file_path.read_text()).splitlines())
+        sizes.append((lines, rel))
+        if rel in allowlist:
+            if lines > allowlist[rel]:
+                raise SystemExit(
+                    f"{rel} grew to {lines} non-test lines (allowlist baseline {allowlist[rel]})"
+                )
+        elif lines > ceiling:
+            raise SystemExit(
+                f"{rel} has {lines} non-test lines (exceeds ceiling {ceiling}; split module instead)"
+            )
+    sizes.sort(reverse=True)
+    return sizes[:5]
 
 
 def check_no_library_env_reads(root: Path) -> None:
@@ -749,13 +1211,19 @@ def main():
     check_generated_paths_exist(ROOT)
     check_no_library_env_reads(ROOT)
     check_engine_tree_boundaries(ROOT)
+    impl_tree_count = check_impl_tree_budget(ROOT)
+    check_embedder_images_boundary(ROOT)
+    top_files = check_non_test_file_line_budget(ROOT, working_files)
     check_vsync_token_api(ROOT)
     check_vsync_tla_spec_integrity(ROOT)
     check_markdown_links(ROOT, working_files)
 
+    top_summary = ", ".join(f"{rel} ({lines})" for lines, rel in top_files)
     print(
-        "Impasto API, JavaScript host, standalone runtime, reactive, style, engine, raster, "
-        "embedder, plugin boundaries, workspace lints, Vsync token API, and doc links passed."
+        "Impasto API, JavaScript host, standalone runtime, reactive, style, engine "
+        f"(impl Tree: {impl_tree_count}/12), raster, embedder (images boundary), "
+        "plugin boundaries, workspace lints, file line budgets, Vsync token API, and doc links passed. "
+        f"Largest non-test files: {top_summary}."
     )
 
 
