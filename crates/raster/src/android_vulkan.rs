@@ -228,6 +228,25 @@ impl VulkanContext {
         let _ = unsafe { self.core.device.device_wait_idle() };
     }
 
+    pub(crate) fn try_sync_idle(&mut self) -> bool {
+        if self.lost {
+            return false;
+        }
+        let skia_ok = self.direct_context.flush_submit_and_sync_cpu().is_ok();
+        let _guard = self
+            .core
+            .queue_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[expect(
+            unsafe_code,
+            reason = "draining Vulkan device queue to release hold-until-drain leases"
+        )]
+        // SAFETY: `self.core.device` is live and idle wait is safe under the queue lock.
+        let vk_ok = unsafe { self.core.device.device_wait_idle().is_ok() };
+        skia_ok && vk_ok
+    }
+
     pub(crate) fn is_lost(&mut self) -> bool {
         self.lost || self.direct_context.abandoned()
     }

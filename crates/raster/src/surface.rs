@@ -3,11 +3,12 @@
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 use std::{ffi::c_void, ptr::NonNull};
 
-use skia_safe::{
-    AlphaType, ClipOp, Color, ColorSpace, ColorType, ImageInfo, Surface, image, surfaces,
-};
+use std::time::{Duration, Instant};
 
-use crate::{DamageRect, FullRedrawReason, PixelSize, RasterBackend, Rasterizer, Status};
+use skia_safe::{AlphaType, Color, ColorSpace, ColorType, ImageInfo, Surface, image, surfaces};
+
+use crate::present::{BackingPresentMode, PresentOutcome, RetainedBackingState};
+use crate::{PixelSize, RasterBackend, Rasterizer, Status};
 
 /// A native surface handle retained by the host for the life of the surface.
 #[derive(Clone, Copy, Debug)]
@@ -50,7 +51,6 @@ pub struct RenderSurface {
 }
 
 impl RenderSurface {
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pub(crate) fn device_id(&self) -> u64 {
         self.device
     }
@@ -71,8 +71,7 @@ pub struct HeadlessTarget {
     surface: Surface,
     pixels: PixelSize,
     generation: u64,
-    pub(crate) revision: Option<u64>,
-    valid_texture_epoch: u64,
+    backing: RetainedBackingState,
 }
 
 impl HeadlessTarget {
@@ -83,8 +82,7 @@ impl HeadlessTarget {
             surface,
             pixels,
             generation,
-            revision: None,
-            valid_texture_epoch: 0,
+            backing: RetainedBackingState::default(),
         })
     }
 }
@@ -516,177 +514,32 @@ impl Rasterizer {
             *slot = Some(HeadlessTarget::new(pixels, generation)?);
         }
         let target = slot.as_mut().ok_or(Status::NotReady)?;
-        self.render_gpu_views_for_frame(pixels);
-        self.prepare_offscreen_canvases();
+        self.prepare_frame_textures(pixels);
 
-        let elapsed_secs = self.elapsed_shader_time_secs();
-        let started = std::time::Instant::now();
-        let mut clear_only = true;
-        let tex_epoch = self.texture_mutation_epoch;
-        if let (Some(device), Some(frame)) = (self.device.as_ref(), self.frame.as_ref()) {
-            let backing_usable = !recreate
-                && target.valid_texture_epoch == tex_epoch
-                && !frame.has_animated_shaders
-                && !frame.has_gpu_views;
-            let same_revision = backing_usable && target.revision == Some(frame.revision);
-            let contiguous_revision =
-                backing_usable && target.revision == Some(frame.previous_revision);
-
-            let (resolved_damage, full_reason) = if same_revision {
-                (DamageRect::Empty, FullRedrawReason::None)
-            } else if contiguous_revision {
-                frame
-                    .logical_damage
-                    .to_physical(frame.scale, pixels, frame.full_redraw_reason)
-            } else {
-                let reason = if recreate {
-                    if frame.previous_revision == 0 {
-                        FullRedrawReason::FirstFrame
-                    } else {
-                        FullRedrawReason::ResizeOrDeviceChange
-                    }
-                } else if target.valid_texture_epoch != tex_epoch
-                    || frame.has_animated_shaders
-                    || frame.has_gpu_views
-                {
-                    FullRedrawReason::DynamicContent
-                } else {
-                    FullRedrawReason::RevisionMismatch
-                };
-                (DamageRect::Full, reason)
-            };
-
-            let mut pic_cache = device.picture_cache.borrow_mut();
-            let mut render_stats = match resolved_damage {
-                DamageRect::Empty => {
-                    let mut stats = crate::RenderStats {
-                        partial_redraw: true,
-                        damage_area_pct: 0.0,
-                        full_redraw_reason: FullRedrawReason::None,
-                        picture_cache_bytes: pic_cache.bytes() as u64,
-                        picture_cache_peak_bytes: pic_cache.peak_bytes() as u64,
-                        shadow_cache_bytes: device.shadow_cache.borrow().bytes() as u64,
-                        ..Default::default()
-                    };
-                    stats.pooled_texture_bytes = stats.picture_cache_bytes;
-                    self.effect_failures.clear();
-                    stats
-                }
-                DamageRect::Rect(_) => {
-                    if let Some(sk_clip) = resolved_damage.to_physical_sk_rect() {
-                        pic_cache.begin_frame();
-                        let saved = target.surface.canvas().save();
-                        target
-                            .surface
-                            .canvas()
-                            .clip_rect(sk_clip, ClipOp::Intersect, false);
-                        target.surface.canvas().clear(Color::TRANSPARENT);
-                        let out = crate::playback::render_tree(
-                            &mut target.surface,
-                            &frame.tree,
-                            Some(&frame.picture_index),
-                            &self.fonts,
-                            &device.textures.entries,
-                            &mut self.effects,
-                            &mut self.path_cache,
-                            &mut self.text_cache,
-                            &mut device.shadow_cache.borrow_mut(),
-                            Some(&mut pic_cache),
-                            &frame.compositor_overrides,
-                            &frame.shader_uniform_overrides,
-                            resolved_damage.to_logical_rect(frame.scale),
-                            Some(&frame.bounds),
-                            frame.scale,
-                            pixels,
-                            elapsed_secs,
-                        );
-                        target.surface.canvas().restore_to_count(saved);
-                        self.effect_failures = out.effect_failures;
-                        let mut stats = out.stats;
-                        stats.partial_redraw = true;
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "percentage in 0.0..=100.0 fits cleanly in f32"
-                        )]
-                        {
-                            stats.damage_area_pct =
-                                (resolved_damage.fraction(pixels) * 100.0) as f32;
-                        }
-                        stats.full_redraw_reason = FullRedrawReason::None;
-                        stats
-                    } else {
-                        pic_cache.begin_frame();
-                        target.surface.canvas().clear(Color::TRANSPARENT);
-                        let out = crate::playback::render_tree(
-                            &mut target.surface,
-                            &frame.tree,
-                            Some(&frame.picture_index),
-                            &self.fonts,
-                            &device.textures.entries,
-                            &mut self.effects,
-                            &mut self.path_cache,
-                            &mut self.text_cache,
-                            &mut device.shadow_cache.borrow_mut(),
-                            Some(&mut pic_cache),
-                            &frame.compositor_overrides,
-                            &frame.shader_uniform_overrides,
-                            crate::damage::viewport_logical_rect(pixels, frame.scale),
-                            Some(&frame.bounds),
-                            frame.scale,
-                            pixels,
-                            elapsed_secs,
-                        );
-                        self.effect_failures = out.effect_failures;
-                        let mut stats = out.stats;
-                        stats.partial_redraw = false;
-                        stats.damage_area_pct = 100.0;
-                        stats.full_redraw_reason = full_reason;
-                        stats
-                    }
-                }
-                DamageRect::Full => {
-                    pic_cache.begin_frame();
-                    target.surface.canvas().clear(Color::TRANSPARENT);
-                    let out = crate::playback::render_tree(
-                        &mut target.surface,
-                        &frame.tree,
-                        Some(&frame.picture_index),
-                        &self.fonts,
-                        &device.textures.entries,
-                        &mut self.effects,
-                        &mut self.path_cache,
-                        &mut self.text_cache,
-                        &mut device.shadow_cache.borrow_mut(),
-                        Some(&mut pic_cache),
-                        &frame.compositor_overrides,
-                        &frame.shader_uniform_overrides,
-                        crate::damage::viewport_logical_rect(pixels, frame.scale),
-                        Some(&frame.bounds),
-                        frame.scale,
-                        pixels,
-                        elapsed_secs,
-                    );
-                    self.effect_failures = out.effect_failures;
-                    let mut stats = out.stats;
-                    stats.partial_redraw = false;
-                    stats.damage_area_pct = 100.0;
-                    stats.full_redraw_reason = full_reason;
-                    stats
-                }
-            };
-            render_stats.backing_texture_bytes =
-                u64::from(pixels.width) * u64::from(pixels.height) * 4;
-            target.revision = Some(frame.revision);
-            target.valid_texture_epoch = tex_epoch;
-            self.stats.damage = resolved_damage;
-            self.stats.render = render_stats;
-            clear_only = false;
-        }
-        if clear_only {
+        if let Some(plan) = self.resolve_retained_damage(target.backing, recreate, pixels) {
+            let (out, encode_elapsed) = self.encode_retained_surface(
+                &mut target.surface,
+                pixels,
+                plan,
+                BackingPresentMode::Retained,
+            );
+            self.mark_backing_valid(&mut target.backing);
+            self.record_present_outcome(PresentOutcome {
+                damage: Some(plan.damage),
+                render: out.stats,
+                encode: encode_elapsed,
+                flush: Duration::ZERO,
+                queue_submit: Duration::ZERO,
+                submit_done: None,
+                surface_present: Duration::ZERO,
+                effect_failures: out.effect_failures,
+            });
+        } else {
+            let started = Instant::now();
             target.surface.canvas().clear(Color::TRANSPARENT);
             self.stats.render = crate::RenderStats::default();
+            self.stats.encode = started.elapsed();
         }
-        self.stats.encode = started.elapsed();
         Ok(())
     }
 

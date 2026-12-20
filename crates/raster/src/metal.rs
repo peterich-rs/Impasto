@@ -471,6 +471,13 @@ impl MetalContext {
         let _ = self.direct_context.flush_submit_and_sync_cpu();
     }
 
+    pub(crate) fn try_sync_idle(&mut self) -> bool {
+        if self.is_lost() {
+            return false;
+        }
+        self.direct_context.flush_submit_and_sync_cpu().is_ok()
+    }
+
     pub(crate) fn is_lost(&mut self) -> bool {
         self.direct_context.abandoned()
     }

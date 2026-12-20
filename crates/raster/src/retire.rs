@@ -29,6 +29,18 @@ pub(crate) enum FrameCompletion {
         )
     )]
     Async(Arc<AtomicBool>),
+    /// GPU commands referencing external leases were submitted, but fence
+    /// creation failed and synchronous draining could not complete. Leases
+    /// remain held until [`RetirementQueue::note_device_drained`] or
+    /// [`RetirementQueue::mark_all_completed`] runs.
+    #[cfg_attr(
+        not(any(target_os = "android", test)),
+        expect(
+            dead_code,
+            reason = "drain-blocked frame completion is used when GPU fence creation or sync fails"
+        )
+    )]
+    HoldUntilDeviceDrain,
 }
 
 /// Single lazy-started background thread waiting on GPU frame completion
@@ -95,6 +107,7 @@ pub(crate) struct RetirementQueue {
     submitted_seq: u64,
     completed_seq: u64,
     pending_fences: VecDeque<(u64, Arc<AtomicBool>)>,
+    drain_blocked: Vec<Arc<AtomicBool>>,
     pending_leases: VecDeque<(u64, Lease)>,
     wakeup: Option<Wakeup>,
     waiter: CompletionWaiter,
@@ -170,8 +183,21 @@ impl RetirementQueue {
             FrameCompletion::Async(done) => {
                 self.pending_fences.push_back((seq, done));
             }
+            FrameCompletion::HoldUntilDeviceDrain => {
+                let done = Arc::new(AtomicBool::new(false));
+                self.drain_blocked.push(Arc::clone(&done));
+                self.pending_fences.push_back((seq, done));
+            }
         }
         self.poll()
+    }
+
+    /// Marks every drain-blocked frame complete after a successful synchronous
+    /// device drain so held leases can be reclaimed on the next poll/sweep.
+    pub(crate) fn note_device_drained(&mut self) {
+        for flag in self.drain_blocked.drain(..) {
+            flag.store(true, Ordering::Release);
+        }
     }
 
     /// Retires an evicted lease that was installed after `installed_after_seq`.
@@ -212,6 +238,7 @@ impl RetirementQueue {
     /// remaining leases so they drop before the graphics device tears down.
     pub(crate) fn mark_all_completed(&mut self) -> Vec<Lease> {
         self.waiter.shutdown();
+        self.note_device_drained();
         self.pending_fences.clear();
         self.completed_seq = self.submitted_seq;
         self.pending_leases
@@ -448,6 +475,74 @@ mod tests {
         let installed_after = queue.current_submitted_seq();
         let frame_done = Arc::new(AtomicBool::new(false));
         drop(queue.on_frame_submitted(FrameCompletion::Async(frame_done)));
+        drop(queue.retire_lease(installed_after, lease));
+        assert_eq!(free_mask.load(Ordering::Acquire), 0);
+
+        drop(queue.mark_all_completed());
+        assert_eq!(free_mask.load(Ordering::Acquire), 0b1);
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
+    fn hold_until_device_drain_blocks_leases_until_note_device_drained() {
+        let mut queue = RetirementQueue::default();
+        let free_mask = Arc::new(AtomicUsize::new(0b1));
+
+        let (_, lease) = acquire_slot(&free_mask, 1).unwrap_or_else(|| panic!("slot 0"));
+        let installed_after = queue.current_submitted_seq();
+
+        drop(queue.on_frame_submitted(FrameCompletion::HoldUntilDeviceDrain));
+        drop(queue.retire_lease(installed_after, lease));
+        assert_eq!(free_mask.load(Ordering::Acquire), 0);
+
+        // Even subsequent immediate frames and polls must not release the held lease.
+        drop(queue.on_frame_submitted(FrameCompletion::Immediate));
+        drop(queue.poll());
+        assert_eq!(
+            free_mask.load(Ordering::Acquire),
+            0,
+            "lease must stay held across poll() until device drain succeeds"
+        );
+        assert!(queue.has_pending());
+
+        // Once a synchronous device drain succeeds, the next poll releases it.
+        queue.note_device_drained();
+        drop(queue.poll());
+        assert_eq!(free_mask.load(Ordering::Acquire), 0b1);
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
+    fn successful_sync_drain_releases_held_and_current_leases_immediately() {
+        let mut queue = RetirementQueue::default();
+        let free_mask = Arc::new(AtomicUsize::new(0b11));
+
+        let (_, lease_a) = acquire_slot(&free_mask, 2).unwrap_or_else(|| panic!("slot 0"));
+        let seq_a = queue.current_submitted_seq();
+        drop(queue.on_frame_submitted(FrameCompletion::HoldUntilDeviceDrain));
+        drop(queue.retire_lease(seq_a, lease_a));
+        assert_eq!(free_mask.load(Ordering::Acquire), 0b10);
+
+        let (_, lease_b) = acquire_slot(&free_mask, 2).unwrap_or_else(|| panic!("slot 1"));
+        let seq_b = queue.current_submitted_seq();
+
+        // Simulate CompletionPlan::RequiresGpuDrain when try_sync_idle() returns true:
+        // note_device_drained() followed by FrameCompletion::Immediate.
+        queue.note_device_drained();
+        drop(queue.on_frame_submitted(FrameCompletion::Immediate));
+        drop(queue.retire_lease(seq_b, lease_b));
+        assert_eq!(free_mask.load(Ordering::Acquire), 0b11);
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
+    fn mark_all_completed_releases_drain_blocked_leases_on_teardown() {
+        let mut queue = RetirementQueue::default();
+        let free_mask = Arc::new(AtomicUsize::new(0b1));
+
+        let (_, lease) = acquire_slot(&free_mask, 1).unwrap_or_else(|| panic!("slot 0"));
+        let installed_after = queue.current_submitted_seq();
+        drop(queue.on_frame_submitted(FrameCompletion::HoldUntilDeviceDrain));
         drop(queue.retire_lease(installed_after, lease));
         assert_eq!(free_mask.load(Ordering::Acquire), 0);
 
