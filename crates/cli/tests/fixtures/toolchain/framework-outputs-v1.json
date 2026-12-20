@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "planId": "plan-android-0123456789abcdef",
+  "scriptMode": "release",
+  "target": "android",
+  "packagedScript": "build/android/assemble/assets/app.bin",
+  "installedContract": "build/android/assemble/assets/plugins-manifest.json",
+  "assetsDir": "build/android/assemble/assets",
+  "nativeLibs": [
+    {
+      "path": "build/android/assemble/jniLibs/arm64-v8a/libimpasto.so",
+      "role": "jniLib",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sizeBytes": 1048576
+    }
+  ],
+  "linkerFlags": [],
+  "depfile": "build/android/assemble/assemble.d",
+  "files": [
+    {
+      "path": "build/android/assemble/assets/app.bin",
+      "role": "scriptBytecode",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sizeBytes": 65536
+    },
+    {
+      "path": "build/android/assemble/assets/plugins-manifest.json",
+      "role": "installedContract",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "sizeBytes": 1024
+    }
+  ]
+}

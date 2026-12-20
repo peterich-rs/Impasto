@@ -1,106 +1,19 @@
 //! Update app source and native Cargo dependencies.
 
+use crate::project::transaction::ProjectEditTransaction as Transaction;
+
 use std::fs;
-use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
-struct FileSnapshot {
-    path: PathBuf,
-    previous: Option<Vec<u8>>,
-}
-
-struct Transaction {
-    files: Vec<FileSnapshot>,
-    created_dirs: Vec<PathBuf>,
-    committed: bool,
-    _lock: fs::File,
-}
-
-impl Transaction {
-    fn new(root: &Path) -> Result<Self> {
-        let managed = root.join(".impasto");
-        fs::create_dir_all(&managed)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(managed.join("package-edit.lock"))?;
-        lock.lock()?;
-        let mut transaction = Self {
-            files: Vec::new(),
-            created_dirs: Vec::new(),
-            committed: false,
-            _lock: lock,
-        };
-        transaction.track_file(&root.join("impasto.lock"))?;
-        Ok(transaction)
-    }
-
-    fn track_file(&mut self, path: &Path) -> Result<()> {
-        let previous = match fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        self.files.push(FileSnapshot {
-            path: path.to_owned(),
-            previous,
-        });
-        Ok(())
-    }
-
-    fn track_created_dir(&mut self, path: &Path) {
-        self.created_dirs.push(path.to_owned());
-    }
-
-    fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for Transaction {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        for snapshot in self.files.iter().rev() {
-            if let Err(error) = restore(snapshot) {
-                eprintln!("Could not restore {}: {error:#}", snapshot.path.display());
-            }
-        }
-        for path in self.created_dirs.iter().rev() {
-            if let Err(error) = fs::remove_dir_all(path)
-                && error.kind() != ErrorKind::NotFound
-            {
-                eprintln!("Could not clean {}: {error}", path.display());
-            }
-        }
-    }
-}
-
-fn restore(snapshot: &FileSnapshot) -> Result<()> {
-    let path = &snapshot.path;
-    if let Some(bytes) = &snapshot.previous {
-        if fs::read(path).is_ok_and(|current| &current == bytes) {
-            return Ok(());
-        }
-        let mut temp =
-            tempfile::NamedTempFile::new_in(path.parent().context("Missing snapshot directory")?)?;
-        temp.write_all(bytes)?;
-        temp.persist(path)?;
-    } else if let Err(error) = fs::remove_file(path)
-        && error.kind() != ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
-    Ok(())
-}
-
-pub fn get() -> Result<()> {
-    crate::project::sync::run(None, None)
+pub fn get_with_policy(policy: crate::workflow::request::ResolutionPolicy) -> Result<()> {
+    crate::project::sync::run_with_policy(
+        None,
+        None,
+        crate::workflow::plan::BuildMode::Debug,
+        policy,
+    )
 }
 
 pub(crate) fn remove(package: &str) -> Result<()> {

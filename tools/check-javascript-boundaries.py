@@ -407,8 +407,14 @@ def check_no_directory_shells(root: Path, working_files: list[str]) -> None:
 def check_generated_paths_exist(root: Path) -> None:
     """Find stale package aliases in ignored configs produced by impasto sync."""
     packages = (root / "packages").resolve()
-    for config in sorted(root.glob("examples/*/.impasto/tsconfig.generated.json")):
-        paths = json.loads(config.read_text())["compilerOptions"].get("paths", {})
+    configs = sorted(
+        {
+            *root.glob("examples/*/.impasto/tsconfig.generated.json"),
+            *root.glob("examples/*/.impasto/types/*/tsconfig.target.json"),
+        }
+    )
+    for config in configs:
+        paths = json.loads(config.read_text()).get("compilerOptions", {}).get("paths", {})
         for targets in paths.values():
             for target in targets:
                 path = (config.parent / target).resolve()

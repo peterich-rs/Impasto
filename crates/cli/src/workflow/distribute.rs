@@ -105,6 +105,15 @@ pub(crate) fn write_sdk_archive(output: &Path) -> Result<()> {
 }
 
 fn stage_sdk_tools(framework: &Path, tools_dir: &Path, staging: &Path) -> Result<()> {
+    stage_framework_and_manifest(framework, tools_dir)?;
+    let compiler = tools_dir.join("compiler");
+    package_compiler(framework, &compiler, staging)
+}
+
+fn stage_framework_and_manifest(
+    framework: &Path,
+    tools_dir: &Path,
+) -> Result<crate::project::sdk::SdkManifest> {
     let destination = tools_dir.join("framework");
     fs::create_dir_all(&destination)?;
     for directory in SOURCE_DIRS {
@@ -124,8 +133,31 @@ fn stage_sdk_tools(framework: &Path, tools_dir: &Path, staging: &Path) -> Result
     ] {
         fs::copy(framework.join(file), destination.join(file))?;
     }
-    let compiler = tools_dir.join("compiler");
-    package_compiler(framework, &compiler, staging)
+    let gradle_src = framework.join("crates/cli/gradle");
+    let gradle_dst = destination.join("crates/cli/gradle");
+    if gradle_src.is_dir() && !gradle_dst.is_dir() {
+        copy_sources(framework, &gradle_src, &gradle_dst, &SKIP_ENTRIES)?;
+    }
+    let compat_src = framework.join("crates/cli/compat.json");
+    let compat_dst = destination.join("crates/cli/compat.json");
+    if let Some(parent) = compat_dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&compat_src, &compat_dst).with_context(|| format!("copy {}", compat_src.display()))?;
+    let compat_bytes = fs::read(&compat_dst)?;
+    let gradle_included = gradle_dst.is_dir();
+    if !gradle_included {
+        bail!(
+            "SDK distribution is missing Gradle plugins at {}",
+            gradle_src.display()
+        );
+    }
+    let manifest =
+        crate::project::sdk::SdkManifest::from_compat_bytes(&compat_bytes, gradle_included)?;
+    let manifest_path = tools_dir.join("sdk-manifest.json");
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)
+        .with_context(|| format!("write {}", manifest_path.display()))?;
+    Ok(manifest)
 }
 
 fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<()> {
@@ -251,4 +283,69 @@ fn copy_sources(framework: &Path, source: &Path, destination: &Path, skip: &[&st
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::sdk::{SDK_MANIFEST_SCHEMA_VERSION, SdkManifest, sha256_hex};
+
+    #[test]
+    fn stages_gradle_plugins_compat_and_sdk_manifest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let framework = dir.path().join("framework");
+        for dir_name in SOURCE_DIRS {
+            fs::create_dir_all(framework.join(dir_name))?;
+        }
+        for file in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "LICENSE",
+            "NOTICE",
+        ] {
+            fs::write(framework.join(file), "stub\n")?;
+        }
+        let gradle = framework.join("crates/cli/gradle");
+        fs::create_dir_all(gradle.join("plugin-loader/src"))?;
+        fs::create_dir_all(gradle.join(".gradle"))?;
+        fs::create_dir_all(gradle.join("build"))?;
+        fs::create_dir_all(gradle.join(".kotlin"))?;
+        fs::write(
+            gradle.join("settings.gradle.kts"),
+            "rootProject.name = \"impasto-gradle\"\n",
+        )?;
+        fs::write(gradle.join(".gradle/cache"), "skip")?;
+        fs::write(gradle.join("build/out"), "skip")?;
+        fs::write(gradle.join(".kotlin/meta"), "skip")?;
+
+        let compat_bytes = include_bytes!("../../compat.json");
+        fs::write(framework.join("crates/cli/compat.json"), compat_bytes)?;
+
+        let tools = dir.path().join("impasto-tools");
+        let manifest = stage_framework_and_manifest(&framework, &tools)?;
+
+        assert_eq!(manifest.schema_version, SDK_MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest.sdk_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(manifest.plan_schema_version, 1);
+        assert_eq!(manifest.template_version, 1);
+        assert_eq!(manifest.compat_sha256, sha256_hex(compat_bytes));
+        assert!(manifest.gradle_included);
+
+        let manifest_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(tools.join("sdk-manifest.json"))?)?;
+        let round_trip: SdkManifest = serde_json::from_value(manifest_json.clone())?;
+        assert_eq!(round_trip, manifest);
+        assert_eq!(manifest_json["schemaVersion"], 1);
+        assert_eq!(manifest_json["gradleIncluded"], true);
+        assert_eq!(manifest_json["compatSha256"], sha256_hex(compat_bytes));
+
+        let staged_gradle = tools.join("framework/crates/cli/gradle");
+        assert!(staged_gradle.join("settings.gradle.kts").is_file());
+        assert!(!staged_gradle.join(".gradle").exists());
+        assert!(!staged_gradle.join("build").exists());
+        assert!(!staged_gradle.join(".kotlin").exists());
+        assert!(tools.join("framework/crates/cli/compat.json").is_file());
+        Ok(())
+    }
 }

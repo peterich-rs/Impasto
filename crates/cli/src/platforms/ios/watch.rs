@@ -169,6 +169,7 @@ fn running(artifact: crate::workflow::build::PlatformArtifact, channel: Delivery
     Running {
         manifest: artifact.plugin_manifest,
         source: fs::read_to_string(artifact.path.join("app.js")).ok(),
+        artifact: artifact.path,
         channel,
         child: None,
     }

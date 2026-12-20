@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "planId": "plan-ios-fedcba9876543210",
+  "configDigest": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "sdkFingerprint": "sdk-0.1.0-v1",
+  "target": "ios",
+  "flavor": null,
+  "scriptMode": "debug",
+  "swiftPackageDir": ".impasto/darwin/ios/ImpastoGeneratedPlugins",
+  "modules": [
+    {
+      "packageId": "@impasto/camera",
+      "name": "camera",
+      "path": "packages/camera/ios",
+      "gradleModule": null,
+      "package": "ImpastoCamera",
+      "pluginClass": "CameraPluginRegistrar",
+      "generated": false
+    }
+  ],
+  "usageDescriptionKeys": [
+    "NSCameraUsageDescription"
+  ],
+  "requiredEntitlements": [],
+  "backgroundModes": [],
+  "registrationOrder": [
+    "@impasto/camera"
+  ]
+}

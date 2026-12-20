@@ -1,6 +1,6 @@
 # Platform Targets (macOS, iOS, Android)
 
-Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Android API 24+ (GLES / Vulkan). Each application maintains editable platform shells in `macos/`, `ios/`, and `android/` while `impasto sync` manages generated plugin bindings in `.impasto/`.
+Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Android API 26+ (GLES / Vulkan). Each application maintains editable platform shells in `macos/`, `ios/`, and `android/` while `impasto sync` manages generated plugin bindings in `.impasto/`.
 
 ## macOS
 

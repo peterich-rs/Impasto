@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "planId": "plan-android-0123456789abcdef",
+  "configDigest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "sdkFingerprint": "sdk-0.1.0-v1",
+  "flavor": "prod",
+  "scriptMode": "release",
+  "modules": [
+    {
+      "packageId": "@impasto/camera",
+      "name": "camera",
+      "path": "packages/camera/android",
+      "gradleModule": "impasto_camera",
+      "package": "dev.impasto.camera",
+      "pluginClass": "CameraPlugin",
+      "generated": false
+    }
+  ],
+  "permissions": [
+    "android.permission.CAMERA"
+  ],
+  "permissionsModule": {
+    "packageId": "@impasto/permissions",
+    "name": "permissions",
+    "path": ".impasto/android/permissions",
+    "gradleModule": "impasto_permissions",
+    "package": "dev.impasto.permissions",
+    "pluginClass": null,
+    "generated": true
+  },
+  "brandingModule": null,
+  "registrationOrder": [
+    "@impasto/permissions",
+    "@impasto/camera"
+  ]
+}
