@@ -14,19 +14,21 @@ Each invariant states one promise and the user harm prevented when it breaks:
 - **`SingleVsyncOwner`**: `FrameScheduler` on UI and `CompositorMode` on Raster never hold armed/expected vsync tokens at the same time; breaking this lets both threads overwrite the platform clock's pending callback slot or race on frame production, causing double-paced renders or missed frames.
 - **`NoOrphanedUiToken`**: Whenever `FrameScheduler` considers a UI token armed, that exact token is still pending on the platform clock, in-flight in the vsync router, or queued in `Inbox`; breaking this leaves UI waiting indefinitely for a vsync callback that can never arrive, freezing input and UI updates until pause/resume.
 - **`NoOrphanedCompositorToken`**: Whenever `CompositorMode` expects a Raster token, that exact token is still pending on the platform clock, in-flight in the router, queued on Raster, or actively rendering; breaking this halts compositor-driven scrolling or animations mid-flight without handing ownership back to UI.
-- **`CompositorOwnershipConsistent`**: Whenever `CompositorMode` expects a token, `UiHost.compositor_generation` matches `CompositorMode.active.generation`, and once `CompositorMode` clears `expected` on handoff, a `CommitCompositorState` command for that generation sits in `Inbox`; breaking this leaves UI thinking Raster owns vsync after Raster stopped, permanently blocking UI rendering.
+- **`CompositorOwnershipConsistent`**: Whenever `CompositorMode` expects a token, `UiHost.compositor.generation` matches `CompositorMode.active.generation`, and once `CompositorMode` clears `expected` on handoff, a `CommitCompositorState` command for that generation sits in `Inbox`; breaking this leaves UI thinking Raster owns vsync after Raster stopped, permanently blocking UI rendering.
 - **`NoOrphanedPrefetch`**: A list window stays in `Preparing` only while its UI turn can publish or clear it. An early return clears the window while Raster retains vsync.
 - **`NoDeadlock`**: Except when the finite token budget is exhausted in an idle drained state (`BoundReached`), the protocol never reaches a state where no thread or vsync step can proceed; breaking this catches cross-thread stalls across surface retirement, pause/resume, and compositor handoff.
 
 ## Coverage record & sync commit
 
-- **`sync_commit`**: `f2c6b34a3b7b383e468fc7819867575137c8f1d7`
+- **`sync_commit`**: `7bee59dbec58f6ea275d71b9cce832ef784aa2c3`
 
 Covered files and symbols:
 
 - `crates/embedder/common/src/scheduler.rs`: `FrameScheduler` (`request`, `accept`, `finish`, `cancel`, `armed`, `token_armed`, `busy`)
 - `crates/embedder/common/src/host/compositor_animation.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
-- `crates/embedder/common/src/host.rs`: vsync callback router (`boot.vsync.bind`), `Shell::retire_surface_on_raster`, `on_command`, `dispatch_command` (`Command::CommitCompositorState`), `end_frame`, `arm`, `UiHost::cancel_vsync`
+- `crates/embedder/common/src/host.rs`: `FramePipeline` (`is_busy`, `admit`, `submit`, `complete`), `Link::begin_destroy`, `on_command`, `dispatch_command` (`Command::CommitCompositorState`), `end_frame`, `refresh_wake`, `arm`, `UiHost::cancel_vsync`
+- `crates/embedder/common/src/host/boot.rs`: `bind_vsync_routing`, `Shell::retire_surface_on_raster`, `Inbox::bind` call site
+- `crates/embedder/common/src/host/raster_host.rs`: `RasterHost`, `RasterPort`, `raster_frame`
 - `crates/embedder/common/src/host/frame_cmds.rs`: `wake`, `frame`
 - `crates/embedder/common/src/host/ui_frame.rs`: `on_frame`, `submit_frame`, `finish_raster_frame`
 - `crates/embedder/common/src/host/session_cmds.rs`: `lifecycle` (pause/resume)
@@ -34,26 +36,30 @@ Covered files and symbols:
 - `crates/embedder/common/src/queue.rs`: `Inbox` (`take_work`, `has_pending`, `discard_surface`, `admits_surface`)
 - `crates/embedder/android/src/vsync.rs`: `FrameClock` (`on_vsync`, `publish`, `request_frame_with_rate`, `cancel_if_token`)
 - `crates/embedder/macos/src/vsync.rs`: `WindowClock` / `WindowTarget` (`tick`, `request_frame_with_rate`, `cancel_if_token`)
+- `crates/embedder/ios/src/vsync.rs`: `DisplayLink` (`frame`, `request_frame_with_rate`, `cancel_if_token`)
 
 ### Check whether a change touches covered code
 
 Run:
 
 ```sh
-git diff f2c6b34a3b7b383e468fc7819867575137c8f1d7..HEAD -- \
+git diff 7bee59dbec58f6ea275d71b9cce832ef784aa2c3..HEAD -- \
   crates/embedder/common/src/scheduler.rs \
   crates/embedder/common/src/host/compositor_animation.rs \
   crates/embedder/common/src/host.rs \
+  crates/embedder/common/src/host/boot.rs \
+  crates/embedder/common/src/host/raster_host.rs \
   crates/embedder/common/src/host/frame_cmds.rs \
   crates/embedder/common/src/host/ui_frame.rs \
   crates/embedder/common/src/host/session_cmds.rs \
   crates/embedder/common/src/host/surface_cmds.rs \
   crates/embedder/common/src/queue.rs \
   crates/embedder/android/src/vsync.rs \
-  crates/embedder/macos/src/vsync.rs
+  crates/embedder/macos/src/vsync.rs \
+  crates/embedder/ios/src/vsync.rs
 ```
 
-Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiHost::compositor_generation`.
+Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiHost::compositor.generation`.
 
 ## How to run
 
@@ -78,8 +84,8 @@ When TLC fails:
 
 ## Scope, bounds & exclusions
 
-- **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline::MAX_DEPTH = 2` (up to 2 UI frames in flight to Raster).
-- **Baseline status at `f2c6b34a3b7b383e468fc7819867575137c8f1d7`**: Passing (`365,980` states generated, `61,600` distinct states, search depth `36`).
+- **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
+- **Baseline status at `7bee59dbec58f6ea275d71b9cce832ef784aa2c3`**: Passing (`2,889,609` states generated, `377,484` distinct states, search depth `39`).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).
