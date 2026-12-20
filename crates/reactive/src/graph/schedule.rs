@@ -541,12 +541,29 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
     run_computation(h, id, exec);
 }
 
-pub(super) fn run_computation<H: Host>(h: H, id: u32, time: u64) {
+struct FunctionGuard<H: Host>(H, Option<H::Func>);
+
+impl<H: Host> Drop for FunctionGuard<H> {
+    fn drop(&mut self) {
+        if let Some(func) = self.1.take() {
+            self.0.free_func(func);
+        }
+    }
+}
+
+struct PreparedRun<H: Host> {
+    function: FunctionGuard<H>,
+    scope: Scope<H>,
+    prev: H::Value,
+    generation: u32,
+    run: u64,
+    token: AsyncToken,
+}
+
+fn prepare_computation_run<H: Host>(h: H, id: u32) -> Option<PreparedRun<H>> {
     let (func, prev, generation) = {
         let n = &g(h).nodes[id as usize];
-        let Some(func) = n.func.as_ref() else {
-            return;
-        };
+        let func = n.func.as_ref()?;
         (h.dup_func(func), h.dup(&n.value), n.generation)
     };
     let graph = g(h);
@@ -567,21 +584,43 @@ pub(super) fn run_computation<H: Host>(h: H, id: u32, time: u64) {
         generation,
         epoch: n.async_epoch,
     };
-    struct Function<H: Host>(H, Option<H::Func>);
-    impl<H: Host> Drop for Function<H> {
-        fn drop(&mut self) {
-            if let Some(func) = self.1.take() {
-                self.0.free_func(func);
-            }
-        }
-    }
-
     let scope = Scope {
         host: h,
         owner: Some(owner),
         listener: Some(listener),
     };
-    let function = Function(h, Some(func));
+    let function = FunctionGuard(h, Some(func));
+    Some(PreparedRun {
+        function,
+        scope,
+        prev,
+        generation,
+        run,
+        token,
+    })
+}
+
+fn clear_suspended_if_live<H: Host>(h: H, id: u32, generation: u32) -> bool {
+    let was_suspended = std::mem::replace(&mut g(h).nodes[id as usize].suspended, false);
+    if was_suspended {
+        h.on_suspend_change(id, generation, false);
+    }
+    !g(h).left(id, generation)
+}
+
+pub(super) fn run_computation<H: Host>(h: H, id: u32, time: u64) {
+    let Some(prepared) = prepare_computation_run(h, id) else {
+        return;
+    };
+    // Destructure `scope` before `function` so `function` drops before `scope` even on unwind.
+    let PreparedRun {
+        scope,
+        function,
+        prev,
+        generation,
+        run,
+        token,
+    } = prepared;
     let outcome = match function.1.as_ref() {
         Some(func) => h.call(func, prev, token),
         None => {
@@ -606,14 +645,10 @@ pub(super) fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     }
     match outcome {
         CallOutcome::Failed => {
-            let was_suspended = std::mem::replace(&mut graph.nodes[id as usize].suspended, false);
-            if was_suspended {
-                h.on_suspend_change(id, generation, false);
-            }
-            let graph = g(h);
-            if graph.left(id, generation) {
+            if !clear_suspended_if_live(h, id, generation) {
                 return;
             }
+            let graph = g(h);
             // Keep `state == CLEAN` so dependency writes and `mark_downstream`
             // still propagate through this memo normally; `failed` separately
             // tells direct reads to retry.
@@ -675,15 +710,10 @@ pub(super) fn run_computation<H: Host>(h: H, id: u32, time: u64) {
             }
         }
         CallOutcome::Pending => {
-            let was_suspended = std::mem::replace(&mut graph.nodes[id as usize].suspended, false);
-            if was_suspended {
-                h.on_suspend_change(id, generation, false);
-            }
-            let graph = g(h);
-            if graph.left(id, generation) {
+            if !clear_suspended_if_live(h, id, generation) {
                 return;
             }
-            let n = &mut graph.nodes[id as usize];
+            let n = &mut g(h).nodes[id as usize];
             if n.disposed {
                 return;
             }
@@ -705,16 +735,11 @@ pub(super) fn run_computation<H: Host>(h: H, id: u32, time: u64) {
             }
         }
         CallOutcome::Value(next) => {
-            let was_suspended = std::mem::replace(&mut graph.nodes[id as usize].suspended, false);
-            if was_suspended {
-                h.on_suspend_change(id, generation, false);
-            }
-            let graph = g(h);
-            if graph.left(id, generation) {
+            if !clear_suspended_if_live(h, id, generation) {
                 h.free(next);
                 return;
             }
-            let n = &mut graph.nodes[id as usize];
+            let n = &mut g(h).nodes[id as usize];
             if n.disposed {
                 // Disposed while running (its owner re-ran).
                 h.free(next);

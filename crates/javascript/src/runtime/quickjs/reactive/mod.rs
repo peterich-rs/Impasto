@@ -297,23 +297,12 @@ unsafe impl r::Host for JsHost {
                     qjs::JS_FreeValue(cx, exception);
                     return r::CallOutcome::Suspended;
                 }
-                if qjs::JS_IsUncatchableError(exception) || self.should_abort() {
-                    keep_abort(cx, exception);
-                } else if let Some(boundary) = boundary_of(cx, owner) {
-                    catch(cx, boundary, exception);
-                } else if from_async && graph(cx).is_memo_with_observers(token.id, token.generation)
-                {
-                    let old = graph(cx)
-                        .data
-                        .async_errors
-                        .insert((token.id, token.generation), exception);
-                    if let Some(old) = old {
-                        qjs::JS_FreeValue(cx, old);
-                    }
-                    r::propagate_async_error(self, token.id, token.generation);
-                } else {
-                    keep_error(cx, exception);
-                }
+                route_exception_for_owner(
+                    cx,
+                    owner,
+                    exception,
+                    from_async.then_some((self, token)),
+                );
                 return r::CallOutcome::Failed;
             }
             if self.should_abort() {
@@ -335,11 +324,7 @@ unsafe impl r::Host for JsHost {
                             qjs::JS_PromiseMarkAsHandled(cx, result);
                             let err = qjs::JS_PromiseResult(cx, result);
                             qjs::JS_FreeValue(cx, result);
-                            if let Some(boundary) = boundary_of(cx, owner) {
-                                catch(cx, boundary, err);
-                            } else {
-                                keep_error(cx, err);
-                            }
+                            route_exception_for_owner(cx, owner, err, None);
                             return r::CallOutcome::Failed;
                         }
                         _ => {
@@ -355,13 +340,7 @@ unsafe impl r::Host for JsHost {
                     if qjs::JS_IsException(then) {
                         qjs::JS_FreeValue(cx, result);
                         let exception = qjs::JS_GetException(cx);
-                        if qjs::JS_IsUncatchableError(exception) || self.should_abort() {
-                            keep_abort(cx, exception);
-                        } else if let Some(boundary) = boundary_of(cx, owner) {
-                            catch(cx, boundary, exception);
-                        } else {
-                            keep_error(cx, exception);
-                        }
+                        route_exception_for_owner(cx, owner, exception, None);
                         return r::CallOutcome::Failed;
                     }
                     if qjs::JS_IsFunction(cx, then) {
@@ -490,8 +469,8 @@ use renderer::*;
 
 pub(super) use natives::{EXPORTS, api_object, native_value, new_graph, owned_value};
 pub(crate) use natives::{Native, arg, effect, free_all, lookup, new_function};
-pub(crate) use objects::{boundary_of, graph, owner_handle};
 pub(super) use objects::{finish, release_held, should_abort};
+pub(crate) use objects::{graph, owner_handle};
 pub(crate) use renderer::{
     add_cleanup, bind_safe, dispose_owner, finish_value, flush_now, flush_with, memo, memo_pinned,
     new_signal, peek_number, provide, render_effect, resource_class, set_flush_mode, set_signal,
@@ -539,6 +518,98 @@ mod tests {
             "#,
             )?;
             assert!(result);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "creates an uncatchable QuickJS error and checks execution abort state"
+    )]
+    fn rejected_promise_uncatchable_error_bypasses_error_boundary() -> rquickjs::Result<()> {
+        let runtime = Runtime::builder()
+            .build_unstarted()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            let cx = ctx.as_raw().as_ptr();
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            // Normal rejected Promise returned from a Memo inside an ErrorBoundary is still caught.
+            let caught_normal: String = ctx.eval(
+                r#"
+                let normalView;
+                R.root(() => {
+                    normalView = R.ErrorBoundary({
+                        fallback: (err) => "ERR:" + err.message,
+                        children: () => {
+                            const m = R.computed(() => Promise.reject(new Error("normal boom")));
+                            return m();
+                        },
+                    });
+                });
+                let v = normalView();
+                while (typeof v === "function") v = v();
+                v;
+                "#,
+            )?;
+            assert_eq!(caught_normal, "ERR:normal boom");
+            let initial_interrupted =
+                // SAFETY: live VM context on the owning thread.
+                unsafe { &(*opaque::of_context(cx)).execution }
+                    .interrupted
+                    .get();
+            assert!(!initial_interrupted);
+
+            // Already-rejected Promise carrying an uncatchable error must bypass ErrorBoundary
+            // and propagate as an uncatchable abort error.
+            // SAFETY: `abort_error` returns an owned uncatchable error on `cx`.
+            let uncatchable = unsafe {
+                let err = abort_error(cx, c"abort boom");
+                Value::from_raw(ctx.clone(), err)
+            };
+            ctx.globals().set("__uncatchable", uncatchable)?;
+            let eval_result: rquickjs::Result<()> = ctx.eval(
+                r#"
+                globalThis.fallbackCalled = false;
+                R.root(() => {
+                    R.ErrorBoundary({
+                        fallback: () => {
+                            globalThis.fallbackCalled = true;
+                            return "SWALLOWED";
+                        },
+                        children: () => {
+                            const m = R.computed(() => Promise.reject(globalThis.__uncatchable));
+                            return m();
+                        },
+                    });
+                });
+                "#,
+            );
+            assert!(eval_result.is_err());
+            // SAFETY: live VM context; the pending exception was cleared by rquickjs catch.
+            let interrupted = unsafe { &(*opaque::of_context(cx)).execution }
+                .interrupted
+                .get();
+            assert!(
+                interrupted,
+                "uncatchable promise rejection must set interrupted"
+            );
+            let caught = ctx.catch();
+            assert!(
+                // SAFETY: `caught` belongs to `ctx`.
+                unsafe { qjs::JS_IsUncatchableError(caught.as_raw()) },
+                "propagated exception must remain uncatchable"
+            );
+            // Clear the interrupted flag to verify the boundary fallback was never invoked.
+            // SAFETY: live VM context on the owning thread.
+            unsafe { &(*opaque::of_context(cx)).execution }
+                .interrupted
+                .set(false);
+            let fallback_called: bool = ctx.eval("globalThis.fallbackCalled")?;
+            assert!(
+                !fallback_called,
+                "ErrorBoundary fallback must not swallow uncatchable promise rejections"
+            );
             Ok(())
         })
     }

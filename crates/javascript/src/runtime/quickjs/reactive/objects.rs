@@ -168,6 +168,45 @@ pub(crate) fn owner_handle(cx: *mut JsContext) -> (u32, u32) {
     }
 }
 
+/// Routes an owned `exception` for `owner` to abort state, an enclosing error boundary,
+/// downstream async memo observers (when `async_memo` is supplied), or the round's error slot.
+///
+/// # Safety
+///
+/// `cx` is the live primary context and `exception` is an owned value on it.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on owned exception values on the live context"
+)]
+pub(super) unsafe fn route_exception_for_owner(
+    cx: *mut JsContext,
+    owner: (u32, u32),
+    exception: JsValue,
+    async_memo: Option<(JsHost, r::AsyncToken)>,
+) {
+    // SAFETY: caller guarantees `cx` is live and `exception` is owned on it.
+    unsafe {
+        if qjs::JS_IsUncatchableError(exception) || should_abort(cx) {
+            keep_abort(cx, exception);
+        } else if let Some(boundary) = boundary_of(cx, owner) {
+            catch(cx, boundary, exception);
+        } else if let Some((host, token)) = async_memo
+            && graph(cx).is_memo_with_observers(token.id, token.generation)
+        {
+            let old = graph(cx)
+                .data
+                .async_errors
+                .insert((token.id, token.generation), exception);
+            if let Some(old) = old {
+                qjs::JS_FreeValue(cx, old);
+            }
+            r::propagate_async_error(host, token.id, token.generation);
+        } else {
+            keep_error(cx, exception);
+        }
+    }
+}
+
 /// Hands a pending property getter exception to the active boundary.
 #[expect(unsafe_code, reason = "an exception is pending on this context")]
 pub(super) fn catch_pending_at(cx: *mut JsContext, boundary: JsValue) {

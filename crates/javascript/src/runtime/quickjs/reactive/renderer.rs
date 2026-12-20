@@ -161,13 +161,7 @@ pub(in crate::runtime::quickjs) fn route_current_exception(cx: *mut JsContext) {
     // SAFETY: an exception is pending on `cx`.
     unsafe {
         let exception = qjs::JS_GetException(cx);
-        if qjs::JS_IsUncatchableError(exception) || should_abort(cx) {
-            keep_abort(cx, exception);
-        } else if let Some(boundary) = boundary_of(cx, owner) {
-            catch(cx, boundary, exception);
-        } else {
-            keep_error(cx, exception);
-        }
+        route_exception_for_owner(cx, owner, exception, None);
     }
 }
 

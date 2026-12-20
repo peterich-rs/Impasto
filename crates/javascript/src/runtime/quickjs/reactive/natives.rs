@@ -977,13 +977,7 @@ pub(super) fn attach_async_memo(
         if qjs::JS_IsException(then) {
             qjs::JS_FreeValue(cx, promise);
             let exc = qjs::JS_GetException(cx);
-            if qjs::JS_IsUncatchableError(exc) || should_abort(cx) {
-                keep_abort(cx, exc);
-            } else if let Some(boundary) = boundary_of(cx, owner) {
-                catch(cx, boundary, exc);
-            } else {
-                keep_error(cx, exc);
-            }
+            route_exception_for_owner(cx, owner, exc, None);
             return r::CallOutcome::Failed;
         }
         if !qjs::JS_IsFunction(cx, then) {
@@ -1033,13 +1027,7 @@ pub(super) fn attach_async_thenable(
         }
         if qjs::JS_IsException(call_res) {
             let exc = qjs::JS_GetException(cx);
-            if qjs::JS_IsUncatchableError(exc) || should_abort(cx) {
-                keep_abort(cx, exc);
-            } else if let Some(boundary) = boundary_of(cx, owner) {
-                catch(cx, boundary, exc);
-            } else {
-                keep_error(cx, exc);
-            }
+            route_exception_for_owner(cx, owner, exc, None);
             r::CallOutcome::Failed
         } else {
             qjs::JS_FreeValue(cx, call_res);
