@@ -588,3 +588,133 @@ fn dynamic_reparenting_of_unstyled_subtree_updates_inherited_text_and_rtl() -> R
     assert_eq!(tree.node(text)?.text().unwrap().color, [0, 0, 0, 255]);
     Ok(())
 }
+
+#[test]
+fn border_overrides_merge_per_physical_side_and_restore() -> Result<(), Error> {
+    let red = [255, 0, 0, 255];
+    let blue = [43, 127, 255, 255];
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.view()?;
+    let node = tree.sized(80.0, 40.0)?;
+    tree.add_child(root, node)?;
+    tree.set_stroke(node, 2.0, red)?;
+
+    // Single physical width override preserves the other three sides and restores on removal.
+    // Note: Tailwind's `border-t-0` also emits `Decl::CurrentColor(BorderColor)` per preflight.
+    tree.set_class_str(node, "border-t-0")?;
+    tree.flush_styles()?;
+    assert_eq!(tree.node(node)?.borders().widths, [0.0, 2.0, 2.0, 2.0]);
+    tree.set_class_str(node, "")?;
+    tree.flush_styles()?;
+    assert_eq!(tree.node(node)?.borders().widths, [2.0; 4]);
+    assert_eq!(tree.node(node)?.borders().colors, [red; 4]);
+
+    // Inline `borderTopWidth: 0` implies `currentColor` only on the top side; the other three stay red.
+    tree.set_inline_style(
+        node,
+        Some(StylePatch::parse([("borderTopWidth", Number(0.0))])?),
+    )?;
+    tree.flush_styles()?;
+    assert_eq!(tree.node(node)?.borders().widths, [0.0, 2.0, 2.0, 2.0]);
+    assert_eq!(
+        tree.node(node)?.borders().colors,
+        [[0, 0, 0, 255], red, red, red]
+    );
+    tree.set_inline_style(node, None)?;
+
+    // Logical border width override resolves by direction (LTR: left, RTL: right).
+    tree.set_class_str(node, "border-s-0")?;
+    tree.flush_styles()?;
+    assert_eq!(tree.node(node)?.borders().widths, [2.0, 2.0, 2.0, 0.0]);
+    tree.set_inline_style(root, Some(StylePatch::parse([("direction", Str("rtl"))])?))?;
+    tree.flush_styles()?;
+    assert_eq!(tree.node(node)?.borders().widths, [2.0, 0.0, 2.0, 2.0]);
+    tree.set_inline_style(root, None)?;
+
+    // Single physical color override preserves the other three colors and all widths.
+    tree.set_class_str(node, "border-t-blue-500")?;
+    tree.flush_styles()?;
+    assert_eq!(tree.node(node)?.borders().widths, [2.0; 4]);
+    assert_eq!(tree.node(node)?.borders().colors, [blue, red, red, red]);
+
+    // `border-none` collapses all four widths to zero (dropping empty paint storage).
+    tree.set_class_str(node, "border-t-blue-500 border-none")?;
+    tree.flush_styles()?;
+    assert_eq!(tree.node(node)?.borders().widths, [0.0; 4]);
+    Ok(())
+}
+
+#[test]
+fn corner_overrides_merge_per_physical_corner_and_restore() -> Result<(), Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.view()?;
+    let node = tree.sized(80.0, 40.0)?;
+    tree.add_child(root, node)?;
+    tree.set_radius(node, 12.0)?;
+
+    tree.set_class_str(node, "rounded-tl-none")?;
+    tree.flush_styles()?;
+    let paint = tree.node(node)?.paint_props().unwrap();
+    assert_eq!(paint.corner_radii, Some([0.0, 12.0, 12.0, 12.0]));
+
+    // Logical start-start corner resolves by direction (LTR: top-left, RTL: top-right).
+    tree.set_class_str(node, "rounded-ss-none")?;
+    tree.flush_styles()?;
+    assert_eq!(
+        tree.node(node)?.paint_props().unwrap().corner_radii,
+        Some([0.0, 12.0, 12.0, 12.0])
+    );
+    tree.set_inline_style(root, Some(StylePatch::parse([("direction", Str("rtl"))])?))?;
+    tree.flush_styles()?;
+    assert_eq!(
+        tree.node(node)?.paint_props().unwrap().corner_radii,
+        Some([12.0, 0.0, 12.0, 12.0])
+    );
+
+    // Removing the class restores the uniform initial radius.
+    tree.set_class_str(node, "")?;
+    tree.flush_styles()?;
+    let restored = tree.node(node)?.paint_props().unwrap();
+    assert_eq!(restored.corner_radius, 12.0);
+    assert_eq!(restored.corner_radii, None);
+    Ok(())
+}
+
+#[test]
+fn outline_and_perspective_merge_independently_onto_initial_state() -> Result<(), Error> {
+    let mut tree = Tree::new(MonoShaper::default());
+    let root = tree.view()?;
+    let node = tree.sized(80.0, 40.0)?;
+    tree.add_child(root, node)?;
+    tree.node_mut(node)?.write_paint(|paint| {
+        paint.outline_width = 3.0;
+        paint.outline_color = [255, 0, 0, 255];
+        paint.outline_style = scene::StrokeLineStyle::Dashed;
+        paint.outline_offset = 1.0;
+    });
+    tree.set_transform(node, 20.0, 0.0, 0.0, 1.0)?;
+
+    // Single outline subproperty leaves initial width, color, and style intact.
+    tree.set_class_str(node, "outline-offset-4")?;
+    tree.flush_styles()?;
+    let paint = tree.node(node)?.paint_props().unwrap();
+    assert_eq!(paint.outline_width, 3.0);
+    assert_eq!(paint.outline_color, [255, 0, 0, 255]);
+    assert_eq!(paint.outline_style, scene::StrokeLineStyle::Dashed);
+    assert_eq!(paint.outline_offset, 4.0);
+
+    // `perspective-[500px]` sets only `child_perspective`, keeping initial `translate_x`.
+    tree.set_class_str(node, "perspective-[500px]")?;
+    tree.flush_styles()?;
+    let t = tree.node(node)?.transform();
+    assert_eq!(t.translate_x, 20.0);
+    assert_eq!(t.child_perspective, Some(500.0));
+
+    // Switching to `perspective-none` clears only `child_perspective`.
+    tree.set_class_str(node, "perspective-none")?;
+    tree.flush_styles()?;
+    let t = tree.node(node)?.transform();
+    assert_eq!(t.translate_x, 20.0);
+    assert_eq!(t.child_perspective, None);
+    Ok(())
+}

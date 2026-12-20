@@ -474,53 +474,72 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
     use StyleKey as K;
     let defaults = ViewStyle::default();
     let view = style.view.as_deref().unwrap_or(&defaults);
-    if style.was_set(K::BackgroundColor) || view.background_color != defaults.background_color {
+    if style.was_set(K::BackgroundColor) {
         paint.fill = (!view.background_color.is_transparent())
             .then(|| view.background_color.0.to_be_bytes());
     }
-    if style.was_set(K::TintColor) || view.tint_color.is_some() {
+    if style.was_set(K::TintColor) {
         paint.tint = view.tint_color.map(|color| color.0.to_be_bytes());
     }
-    if style.was_set(K::BorderRadius) || view.radii() != defaults.radii() {
-        let radii = view.radii().to_array().map(|radius| radius.0);
+    let corner_mask = style.authored_corners();
+    if corner_mask != [false; 4] {
+        let mut radii = paint.corner_radii.unwrap_or([paint.corner_radius; 4]);
+        let resolved_radii = view.radii().to_array();
+        for i in 0..4 {
+            if corner_mask[i] {
+                radii[i] = resolved_radii[i].0;
+            }
+        }
         paint.corner_radius = radii[0];
         paint.corner_radii = (!radii.iter().all(|&r| r == radii[0])).then_some(radii);
     }
-    if style.was_set(K::CornerSmoothing)
-        || style.was_set(K::BorderCurve)
-        || view.corner_curve.is_some()
-        || view.continuous_corners
-    {
+    if style.was_set(K::CornerSmoothing) || style.was_set(K::BorderCurve) {
         paint.corner_curve =
             view.corner_curve
                 .unwrap_or(if view.continuous_corners { 5.0 } else { 2.0 });
     }
-    if style.was_set(K::BorderWidth)
-        || style.was_set(K::BorderColor)
-        || style.was_set(K::BorderStyle)
-        || view.borders != defaults.borders
-    {
-        paint.borders = scene::EdgeBorders {
-            widths: view.borders.widths.to_array().map(|width| width.0),
-            colors: view.borders.colors.map(|color| color.0.to_be_bytes()),
-            style: project_border_style(view.borders.style),
-        };
+    if style.is_border_hidden() {
+        paint.borders.widths = [0.0; 4];
+    } else {
+        let width_mask = style.authored_border_widths();
+        if width_mask != [false; 4] {
+            let resolved_widths = view.borders.widths.to_array();
+            for i in 0..4 {
+                if width_mask[i] {
+                    paint.borders.widths[i] = resolved_widths[i].0;
+                }
+            }
+        }
     }
-    if style.was_set(K::OutlineWidth)
-        || style.was_set(K::OutlineColor)
-        || style.was_set(K::OutlineStyle)
-        || style.was_set(K::OutlineOffset)
-        || view.outline != defaults.outline
-    {
+    let color_mask = style.authored_border_colors();
+    if color_mask != [false; 4] {
+        for i in 0..4 {
+            if color_mask[i] {
+                paint.borders.colors[i] = view.borders.colors[i].0.to_be_bytes();
+            }
+        }
+    }
+    if style.was_set(K::BorderStyle) {
+        paint.borders.style = project_border_style(view.borders.style);
+    }
+    if style.is_outline_hidden() {
+        paint.outline_width = 0.0;
+    } else if style.was_set(K::OutlineWidth) {
         paint.outline_width = view.outline.width.0;
+    }
+    if style.was_set(K::OutlineColor) {
         paint.outline_color = view.outline.color.0.to_be_bytes();
+    }
+    if style.was_set(K::OutlineStyle) {
         paint.outline_style = project_border_style(view.outline.style);
+    }
+    if style.was_set(K::OutlineOffset) {
         paint.outline_offset = view.outline.offset.0;
     }
-    if style.was_set(K::Opacity) || view.opacity != 1.0 {
+    if style.was_set(K::Opacity) {
         paint.alpha = (view.opacity < 1.0).then(|| opacity_byte(view.opacity));
     }
-    if style.was_set(K::MixBlendMode) || view.blend_mode != defaults.blend_mode {
+    if style.was_set(K::MixBlendMode) {
         paint.blend = match view.blend_mode {
             effects::BlendMode::Normal | effects::BlendMode::PlusDarker => {
                 scene::BlendMode::SrcOver
@@ -544,7 +563,7 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
         };
     }
     let effects = view.effects.as_deref();
-    if style.was_set(K::BoxShadow) || effects.is_some_and(|value| !value.box_shadows.is_empty()) {
+    if style.was_set(K::BoxShadow) {
         paint.box_shadows = effects
             .into_iter()
             .flat_map(|value| &value.box_shadows)
@@ -559,7 +578,7 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
             .collect();
     }
     let filters = effects.map_or(&[][..], |value| value.filters.as_slice());
-    if style.was_set(K::Filter) || !filters.is_empty() {
+    if style.was_set(K::Filter) {
         paint.blur = effects::blur_radius(filters).0;
         paint.color_filter = effects::compose_color_matrices(filters).map(|matrix| {
             Arc::new(std::array::from_fn(|row| {
@@ -577,11 +596,11 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
             .collect();
     }
     let backdrop = effects.map_or(&[][..], |value| value.backdrop_filters.as_slice());
-    if style.was_set(K::BackdropFilter) || !backdrop.is_empty() {
+    if style.was_set(K::BackdropFilter) {
         paint.backdrop = effects::blur_radius(backdrop).0;
     }
     let clip_path = effects.and_then(|value| value.clip_path.as_ref());
-    if style.was_set(K::ClipPath) || clip_path.is_some() {
+    if style.was_set(K::ClipPath) {
         paint.clip_shape = clip_path.cloned();
     }
 }
@@ -619,33 +638,57 @@ pub(super) fn project_geometry(
         px(node.w().max(f32::EPSILON)),
         px(node.h().max(f32::EPSILON)),
     );
-    if !view.transform.is_identity()
-        || view.backface_hidden
-        || style.perspective.is_some()
-        || [
-            K::Transform,
-            K::Translate,
-            K::Rotate,
-            K::Scale,
-            K::TransformOrigin,
-            K::BackfaceVisibility,
-        ]
+    let matrix_set = [K::Transform, K::Translate, K::Rotate, K::Scale]
         .into_iter()
-        .any(|key| style.was_set(key))
-    {
-        next.transform = project_transform(view, style.perspective, bounds);
+        .any(|key| style.was_set(key));
+    let origin_set = style.was_set(K::TransformOrigin);
+    let backface_set = style.was_set(K::BackfaceVisibility);
+    let perspective_set = style.was_perspective_set();
+    next.transform = if matrix_set || origin_set || backface_set || perspective_set {
+        let initial = slot.initial.transform();
+        let mut transform = initial.unwrap_or_else(TransformGeom::centered);
+        if matrix_set {
+            let (tx, ty, rotate_rad, scale_x, scale_y, matrix4) = decompose_transform(view, bounds);
+            transform.translate_x = tx;
+            transform.translate_y = ty;
+            transform.rotate_rad = rotate_rad;
+            transform.scale_x = scale_x;
+            transform.scale_y = scale_y;
+            transform.matrix4 = matrix4;
+        }
+        if origin_set {
+            let pivot = |len| match len {
+                DefiniteLength::Fraction(fraction) => (0.0, fraction.0),
+                DefiniteLength::Absolute(length) => (length.to_points(REM_SIZE).0, 0.0),
+            };
+            let (x, ratio_x) = pivot(view.transform_origin.x);
+            let (y, ratio_y) = pivot(view.transform_origin.y);
+            transform.pivot = Some((x, y, ratio_x, ratio_y));
+        }
+        if backface_set {
+            transform.backface_hidden = view.backface_hidden;
+        }
+        if perspective_set {
+            transform.child_perspective = style.perspective.map(|p| p.0);
+        }
+        let preserve_custom_pivot = !origin_set
+            && initial
+                .and_then(|t| t.pivot)
+                .is_some_and(|pivot| pivot != (0.0, 0.0, 0.5, 0.5));
+        (!transform.is_identity() || transform.child_perspective.is_some() || preserve_custom_pivot)
+            .then_some(transform)
     } else {
-        next.transform = slot.initial.transform();
-    }
+        slot.initial.transform()
+    };
     apply_translation_inset(next, slot);
     let gradient = first_gradient(view);
-    next.paint.gradient = if style.was_set(K::BackgroundImage) || gradient.is_some() {
+    next.paint.gradient = if style.was_set(K::BackgroundImage) {
         gradient.map(|gradient| project_gradient(gradient, bounds))
     } else {
         slot.initial.gradient()
     };
     let masks = mask_images(view);
-    next.paint.mask_images = if style.was_set(K::MaskImage) || !masks.is_empty() {
+    next.paint.mask_images = if style.was_set(K::MaskImage) {
         masks
             .iter()
             .map(|gradient| project_gradient(gradient, bounds))
@@ -669,13 +712,12 @@ fn apply_translation_inset(next: &mut Presentation, slot: &NodeStyle) {
     }
 }
 
-fn project_transform(
+fn decompose_transform(
     view: &ViewStyle,
-    perspective: Option<Points>,
     bounds: Size<Points>,
-) -> Option<TransformGeom> {
-    if view.transform.is_identity() && !view.backface_hidden && perspective.is_none() {
-        return None;
+) -> (f32, f32, f32, f32, f32, Option<[f32; 16]>) {
+    if view.transform.is_identity() {
+        return (0.0, 0.0, 0.0, 1.0, 1.0, None);
     }
     let transform = view.transform.resolve_fractions(bounds);
     let matrix = transform.matrix(|_| None);
@@ -693,23 +735,14 @@ fn project_transform(
         ),
         None => (0.0, 0.0, 0.0, 1.0, 1.0),
     };
-    let pivot = |len| match len {
-        DefiniteLength::Fraction(fraction) => (0.0, fraction.0),
-        DefiniteLength::Absolute(length) => (length.to_points(REM_SIZE).0, 0.0),
-    };
-    let (x, ratio_x) = pivot(view.transform_origin.x);
-    let (y, ratio_y) = pivot(view.transform_origin.y);
-    Some(TransformGeom {
-        translate_x: tx,
-        translate_y: ty,
+    (
+        tx,
+        ty,
         rotate_rad,
         scale_x,
         scale_y,
-        pivot: Some((x, y, ratio_x, ratio_y)),
-        matrix4: needs_matrix4.then(|| matrix.0.map(f32_from_f64)),
-        backface_hidden: view.backface_hidden,
-        child_perspective: perspective.map(|p| p.0),
-    })
+        needs_matrix4.then(|| matrix.0.map(f32_from_f64)),
+    )
 }
 
 fn project_gradient(gradient: &effects::Gradient, bounds: Size<Points>) -> scene::Gradient {
