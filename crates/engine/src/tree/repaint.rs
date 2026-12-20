@@ -440,7 +440,10 @@ pub(in crate::tree) fn overlay_commands(tree: &mut Tree) -> Vec<Command> {
         .repaint
         .as_ref()
         .and_then(|tracker| tracker.batch.as_ref());
+    #[cfg(debug_assertions)]
     let mut commands = tree.debug.overlay.emit_commands(highlight, batch);
+    #[cfg(not(debug_assertions))]
+    let commands = tree.debug.overlay.emit_commands(highlight, batch);
     #[cfg(debug_assertions)]
     super::dev_error::record_dev_error(tree, &mut commands);
     commands

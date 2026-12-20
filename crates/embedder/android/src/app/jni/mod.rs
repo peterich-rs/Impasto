@@ -26,6 +26,7 @@ mod lifecycle;
 mod surface;
 mod textures;
 
+#[cfg(debug_assertions)]
 #[cfg_attr(
     not(feature = "app-entry"),
     allow(
@@ -33,7 +34,15 @@ mod textures;
         reason = "re-exported for generated app-entry JNI wrappers"
     )
 )]
-pub use {a11y::*, dev::*, ime::*, input::*, lifecycle::*, surface::*, textures::*};
+pub use dev::*;
+#[cfg_attr(
+    not(feature = "app-entry"),
+    allow(
+        unused_imports,
+        reason = "re-exported for generated app-entry JNI wrappers"
+    )
+)]
+pub use {a11y::*, ime::*, input::*, lifecycle::*, surface::*, textures::*};
 
 unsafe extern "C" {
     fn __android_log_write(priority: i32, tag: *const c_char, text: *const c_char) -> i32;

@@ -136,6 +136,7 @@ impl RasterHost {
         self.installed = None;
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn invalidate_pictures(&mut self) {
         self.raster.borrow_mut().invalidate_pictures();
         self.installed = None;
