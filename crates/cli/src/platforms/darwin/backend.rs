@@ -296,6 +296,7 @@ fn run_assemble(platform: DarwinPlatform, ctx: &XcodeBuildContext) -> Result<()>
         write_linker_response_file(&dst_rsp, &outputs.linker_flags)?;
     }
 
+    stage_branding_resources(&ctx.build_out.join("branding"), &ctx.resources_dir)?;
     write_owned_resources_manifest(&ctx.resources_dir)?;
     Ok(())
 }
@@ -326,6 +327,15 @@ fn run_embed(ctx: &XcodeBuildContext) -> Result<()> {
         );
     }
     embed_resources(&ctx.resources_dir, dest_dir)
+}
+
+/// Copy compiled branding assets staged in `branding_dir` into `resources_dir`.
+pub(crate) fn stage_branding_resources(branding_dir: &Path, resources_dir: &Path) -> Result<()> {
+    if !branding_dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(resources_dir)?;
+    crate::workflow::build::copy_tree(branding_dir, resources_dir, &[])
 }
 
 /// Record all relative file paths staged under `resources_dir` into `.impasto-owned-resources.json`.
@@ -547,6 +557,33 @@ mod tests {
             "missing destination path in: {err}"
         );
         assert_eq!(fs::read_to_string(dst.join("UserAsset.txt"))?, "keep-me");
+        Ok(())
+    }
+
+    #[test]
+    fn stage_branding_resources_merges_and_tracks_branding_assets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let branding = dir.path().join("branding");
+        let resources = dir.path().join("resources");
+        let bundle = dir.path().join("App.app");
+        fs::create_dir_all(&branding)?;
+        fs::create_dir_all(&resources)?;
+        fs::create_dir_all(&bundle)?;
+
+        fs::write(branding.join("ImpastoBrand.icns"), "icns-bytes")?;
+        fs::write(branding.join(".impasto-brand-files"), "ImpastoBrand.icns\n")?;
+        fs::write(resources.join("app.bin"), "script-bytes")?;
+
+        stage_branding_resources(&branding, &resources)?;
+        write_owned_resources_manifest(&resources)?;
+        embed_resources(&resources, &bundle)?;
+
+        assert_eq!(fs::read_to_string(bundle.join("app.bin"))?, "script-bytes");
+        assert_eq!(
+            fs::read_to_string(bundle.join("ImpastoBrand.icns"))?,
+            "icns-bytes"
+        );
+        assert!(!bundle.join(".impasto-brand-files").exists());
         Ok(())
     }
 }

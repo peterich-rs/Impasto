@@ -73,17 +73,29 @@ fn default_android_sdk() -> Option<PathBuf> {
 /// Locate the Android NDK matching `compat.android.ndk`, falling back to any valid
 /// NDK found via environment variables or `<sdk>/ndk/`.
 pub fn locate_android_ndk(sdk: &Path, compat: &CompatibilityManifest) -> Option<PathBuf> {
+    let env_candidates = ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"]
+        .into_iter()
+        .filter_map(|var| {
+            env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+    locate_android_ndk_with_env(sdk, compat, env_candidates)
+}
+
+fn locate_android_ndk_with_env(
+    sdk: &Path,
+    compat: &CompatibilityManifest,
+    env_candidates: impl IntoIterator<Item = PathBuf>,
+) -> Option<PathBuf> {
     let pinned = sdk.join("ndk").join(&compat.android.ndk);
     if is_valid_ndk(&pinned) {
         return Some(pinned);
     }
 
-    for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
-        if let Some(raw) = env::var_os(var).filter(|v| !v.is_empty()) {
-            let candidate = PathBuf::from(raw);
-            if is_valid_ndk(&candidate) {
-                return Some(candidate);
-            }
+    for candidate in env_candidates {
+        if is_valid_ndk(&candidate) {
+            return Some(candidate);
         }
     }
 
@@ -510,7 +522,15 @@ mod tests {
         let other = sdk.join("ndk/27.0.0");
         fs::create_dir_all(&other)?;
         fs::write(other.join("source.properties"), "Pkg.Revision = 27.0.0\n")?;
-        assert_eq!(locate_android_ndk(sdk, &compat), Some(other));
+        assert_eq!(locate_android_ndk_with_env(sdk, &compat, []), Some(other));
+
+        let env_ndk = dir.path().join("env-ndk/27.3.0");
+        fs::create_dir_all(&env_ndk)?;
+        fs::write(env_ndk.join("source.properties"), "Pkg.Revision = 27.3.0\n")?;
+        assert_eq!(
+            locate_android_ndk_with_env(sdk, &compat, [env_ndk.clone()]),
+            Some(env_ndk.clone())
+        );
 
         let pinned = sdk.join("ndk").join(&compat.android.ndk);
         fs::create_dir_all(&pinned)?;
@@ -518,6 +538,10 @@ mod tests {
             pinned.join("source.properties"),
             format!("Pkg.Revision = {}\n", compat.android.ndk),
         )?;
+        assert_eq!(
+            locate_android_ndk_with_env(sdk, &compat, [env_ndk]),
+            Some(pinned.clone())
+        );
         assert_eq!(locate_android_ndk(sdk, &compat), Some(pinned));
         Ok(())
     }

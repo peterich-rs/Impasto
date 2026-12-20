@@ -143,6 +143,7 @@ pub(crate) fn android(app: &App, directory: &Path) -> Result<()> {
         }
         return Ok(());
     }
+    fs::create_dir_all(directory)?;
     let stage = tempfile::tempdir_in(directory)?;
     let resources = stage.path().join("res");
     let base = resources.join("values");
@@ -295,6 +296,7 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
         !app.branding.has_launch_color() || app.ios.launch_storyboard.is_none(),
         "branding.launch_background conflicts with ios.launch_storyboard"
     );
+    fs::create_dir_all(resources)?;
     let temp = tempfile::tempdir_in(
         resources
             .parent()
@@ -364,6 +366,7 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
 pub(crate) fn macos(app: &App, resources: &Path) -> Result<Dictionary> {
     let mut plist = Dictionary::new();
     if let Some(icon) = app.branding.load_icon(&app.root)? {
+        fs::create_dir_all(resources)?;
         let temp = tempfile::tempdir_in(
             resources
                 .parent()
@@ -430,11 +433,11 @@ pub(crate) fn write_info(
         }
         info.insert(key, value);
     }
-    let temp = tempfile::NamedTempFile::new_in(
-        output
-            .parent()
-            .context("Missing Info.plist output directory")?,
-    )?;
+    let parent = output
+        .parent()
+        .context("Missing Info.plist output directory")?;
+    fs::create_dir_all(parent)?;
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
     plist::to_writer_xml(temp.as_file(), &info)?;
     temp.persist(output)?;
     Ok(Some(output.to_path_buf()))
@@ -464,6 +467,9 @@ pub(crate) fn clean_product(resources: &Path) -> Result<()> {
 
 pub(crate) fn record_product_files(resources: &Path) -> Result<()> {
     use std::fmt::Write as _;
+    if !resources.is_dir() {
+        return Ok(());
+    }
     let mut owned = String::new();
     for entry in fs::read_dir(resources)? {
         let name = entry?.file_name();
@@ -545,6 +551,32 @@ mod tests {
         fs::write(root.join("app.toml"), base)?;
         android(&App::load(root)?, &output)?;
         assert!(!generated.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn write_info_creates_missing_parent_directory() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path();
+        let source = root.join("Runner/Info.plist");
+        fs::create_dir_all(source.parent().context("missing parent")?)?;
+        fs::write(
+            &source,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleName</key><string>Test</string></dict></plist>
+"#,
+        )?;
+        let out = root.join("build/darwin/macos/default/Release-macosx/Info.plist");
+        let mut updates = Dictionary::new();
+        updates.insert("CFBundleIconFile".into(), Value::String(MAC_ICON.into()));
+        let written = write_info(&source, &out, &App::load(root)?, Dictionary::new(), updates)?;
+        assert_eq!(written.as_deref(), Some(out.as_path()));
+        let parsed: Dictionary = plist::from_file(&out)?;
+        assert_eq!(
+            parsed.get("CFBundleIconFile").and_then(Value::as_string),
+            Some(MAC_ICON)
+        );
         Ok(())
     }
 

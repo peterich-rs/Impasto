@@ -46,12 +46,21 @@ pub(crate) fn build_with_receipt(
         .join(flavor_slug)
         .join(format!("{configuration}-macosx"));
     let resources = build_out.join("resources");
+    let branding_dir = build_out.join("branding");
     let project_dir = darwin_build_project(app, DarwinPlatform::Macos, &build_out)?;
 
     let toolchain = ToolchainPaths::detect()?;
     let pbx_path = project_dir.join("Runner.xcodeproj/project.pbxproj");
     let uses_backend = std::fs::read_to_string(&pbx_path)
         .is_ok_and(|text| text.contains("xcode-backend assemble"));
+
+    let info_plist = prepare_macos_info_plist(
+        app,
+        &branding_dir,
+        &build_out.join("Info.plist"),
+        &plan.selection.usage_description_keys,
+        &plan.selection.required_entitlements,
+    )?;
 
     if !uses_backend {
         let output = crate::workflow::assemble::assemble_darwin_direct(
@@ -66,16 +75,9 @@ pub(crate) fn build_with_receipt(
             options.verbose,
         )?;
         sync_build_out_link_files(&build_out, &output.linker_flags)?;
+        crate::platforms::darwin::backend::stage_branding_resources(&branding_dir, &resources)?;
         crate::platforms::darwin::backend::write_owned_resources_manifest(&resources)?;
     }
-
-    let info_plist = prepare_macos_info_plist(
-        app,
-        &resources,
-        &build_out.join("Info.plist"),
-        &plan.selection.usage_description_keys,
-        &plan.selection.required_entitlements,
-    )?;
 
     let application = build_out
         .join("xcode/Build/Products")

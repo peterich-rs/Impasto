@@ -291,15 +291,18 @@ pub(crate) fn window_plist_entries(
 }
 
 /// Prepare and verify the staged iOS `Info.plist` (branding, usage descriptions,
-/// URL schemes, and background modes).
+/// URL schemes, and background modes), writing compiled branding assets into `branding_dir`.
 pub(crate) fn prepare_ios_info_plist(
     app: &App,
     sdk: &str,
-    resources: &Path,
+    branding_dir: &Path,
     out_plist: &Path,
     background_modes: &BTreeSet<String>,
     usage_description_keys: &BTreeSet<String>,
 ) -> Result<Option<PathBuf>> {
+    if branding_dir.exists() {
+        fs::remove_dir_all(branding_dir)?;
+    }
     let source = app.root.join("ios/Runner/Info.plist");
     let mut updates = plist::Dictionary::new();
     updates.extend(
@@ -343,8 +346,8 @@ pub(crate) fn prepare_ios_info_plist(
             ),
         );
     }
-    let brand = crate::project::branding::ios(app, sdk, resources)?;
-    crate::project::branding::record_product_files(resources)?;
+    let brand = crate::project::branding::ios(app, sdk, branding_dir)?;
+    crate::project::branding::record_product_files(branding_dir)?;
     let info_plist = crate::project::branding::write_info(&source, out_plist, app, brand, updates)?;
     verify_runner_privacy(
         info_plist.as_deref().unwrap_or(&source),
@@ -354,20 +357,23 @@ pub(crate) fn prepare_ios_info_plist(
 }
 
 /// Prepare and verify the staged macOS `Info.plist` (branding, window config,
-/// usage descriptions, and required entitlements).
+/// usage descriptions, and required entitlements), writing compiled branding assets into `branding_dir`.
 pub(crate) fn prepare_macos_info_plist(
     app: &App,
-    resources: &Path,
+    branding_dir: &Path,
     out_plist: &Path,
     usage_description_keys: &BTreeSet<String>,
     required_entitlements: &BTreeSet<String>,
 ) -> Result<Option<PathBuf>> {
+    if branding_dir.exists() {
+        fs::remove_dir_all(branding_dir)?;
+    }
     verify_runner_entitlements(
         &app.root.join("macos/Runner/Runner.entitlements"),
         required_entitlements,
     )?;
-    let brand = crate::project::branding::macos(app, resources)?;
-    crate::project::branding::record_product_files(resources)?;
+    let brand = crate::project::branding::macos(app, branding_dir)?;
+    crate::project::branding::record_product_files(branding_dir)?;
     let source = app.root.join("macos/Runner/Info.plist");
     let descriptions = app
         .macos

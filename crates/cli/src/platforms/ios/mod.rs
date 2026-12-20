@@ -217,11 +217,27 @@ fn prepare_application(
             DarwinSdk::from_ios_platform(platform).as_str()
         ));
     let resources = build_out.join("resources");
+    let branding_dir = build_out.join("branding");
     let glue = app.generated_dir().join("darwin/ios");
     let _entitlements = write_ios_entitlements(&glue, &app.ios)?;
 
     let project_dir = darwin_build_project(app, DarwinPlatform::Ios, &build_out)?;
     let toolchain = ToolchainPaths::detect()?;
+
+    let background_modes = plan
+        .darwin_view
+        .as_ref()
+        .map(|view| &view.background_modes)
+        .cloned()
+        .unwrap_or_default();
+    let info_plist = prepare_ios_info_plist(
+        app,
+        platform.sdk(),
+        &branding_dir,
+        &build_out.join("Info.plist"),
+        &background_modes,
+        &plan.selection.usage_description_keys,
+    )?;
 
     let pbx_path = project_dir.join("Runner.xcodeproj/project.pbxproj");
     let uses_backend = std::fs::read_to_string(&pbx_path)
@@ -239,23 +255,9 @@ fn prepare_application(
             options.verbose,
         )?;
         sync_build_out_link_files(&build_out, &output.linker_flags)?;
+        crate::platforms::darwin::backend::stage_branding_resources(&branding_dir, &resources)?;
         crate::platforms::darwin::backend::write_owned_resources_manifest(&resources)?;
     }
-
-    let background_modes = plan
-        .darwin_view
-        .as_ref()
-        .map(|view| &view.background_modes)
-        .cloned()
-        .unwrap_or_default();
-    let info_plist = prepare_ios_info_plist(
-        app,
-        platform.sdk(),
-        &resources,
-        &build_out.join("Info.plist"),
-        &background_modes,
-        &plan.selection.usage_description_keys,
-    )?;
 
     Ok(PreparedApplication {
         build_out,
