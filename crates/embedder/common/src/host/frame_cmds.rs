@@ -1,8 +1,13 @@
 use std::sync::Arc;
 
-use engine::session::FrameTime;
+use engine::scene::CompositorSnapshot;
+use engine::session::{FrameTime, ScriptInvalidation};
 
-use super::{Acks, UiHost, arm, on_frame};
+use super::ui_frame::{on_frame, skipped_frame};
+use super::{
+    Acks, UiHost, arm, compositor_animation, effective_frame_rate_policy, refresh_wake,
+    session_call_result,
+};
 use crate::command::{Command, FrameToken};
 use crate::error::BootError;
 
@@ -14,8 +19,94 @@ pub(super) fn handle(
     match command {
         Command::Wake => wake(runtime, acks),
         Command::Frame { token, time } => frame(runtime, token, time, acks),
+        Command::Deadline { .. } => Ok(false),
+        Command::PrefetchCompositorWindow { generation, time } => {
+            prefetch_compositor_window(runtime, generation, time, acks)
+        }
+        Command::CommitCompositorState {
+            generation,
+            snapshot,
+            time,
+        } => commit_compositor_state(runtime, generation, snapshot, time, acks),
         _ => Ok(false),
     }
+}
+
+/// Handles a timer deadline without interrupting active compositor ownership.
+///
+/// Returns `None` when the caller should fall through to `Command::Wake`.
+pub(super) fn deadline(
+    runtime: &mut UiHost,
+    ticket: u64,
+    acks: &Arc<Acks>,
+) -> Option<Result<bool, BootError>> {
+    let Some(present_retry) = runtime.wake.accept(ticket) else {
+        return Some(Ok(false));
+    };
+    if !present_retry
+        && let Some(generation) = runtime.compositor.generation
+        && runtime.compositor.mode.running()
+        && let Some(session) = runtime.session.as_mut()
+    {
+        let now = runtime.wake.runner.monotonic_ms();
+        let invalidation =
+            session_call_result(|| session.advance_script_deadline(crate::timing::ms_i64(now)));
+        let policy = effective_frame_rate_policy(runtime);
+        runtime.compositor.mode.set_policy(policy);
+        match invalidation {
+            Some(ScriptInvalidation::Unchanged) => {
+                refresh_wake(runtime);
+                return Some(Ok(false));
+            }
+            Some(ScriptInvalidation::Content)
+                if runtime.compositor.mode.prepare_content(generation) =>
+            {
+                let time = wake_time(now, runtime.last_vsync);
+                return Some(on_frame(runtime, time, false, Some(generation), acks));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn prefetch_compositor_window(
+    runtime: &mut UiHost,
+    generation: u64,
+    time: FrameTime,
+    acks: &Arc<Acks>,
+) -> Result<bool, BootError> {
+    if runtime.compositor.generation == Some(generation)
+        && runtime.compositor.mode.running()
+        && !runtime.input.is_paused()
+    {
+        on_frame(runtime, time, false, Some(generation), acks)
+    } else {
+        Ok(false)
+    }
+}
+
+fn commit_compositor_state(
+    runtime: &mut UiHost,
+    generation: u64,
+    snapshot: Option<Arc<CompositorSnapshot>>,
+    time: Option<FrameTime>,
+    acks: &Arc<Acks>,
+) -> Result<bool, BootError> {
+    if runtime.compositor.generation != Some(generation) {
+        return Ok(false);
+    }
+    compositor_animation::stop(runtime, snapshot);
+    if runtime.input.is_paused() {
+        return Ok(false);
+    }
+    if let Some(time) = time
+        && let Some(token) = runtime.scheduler.request()
+    {
+        return frame(runtime, token, time, acks);
+    }
+    arm(runtime);
+    Ok(false)
 }
 
 fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
@@ -23,7 +114,7 @@ fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
         return Ok(false);
     }
     if runtime.scheduler.busy() {
-        super::skipped_frame("wake_coalesced");
+        skipped_frame("wake_coalesced");
         arm(runtime);
         return Ok(false);
     }
@@ -31,7 +122,7 @@ fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
     // used to cancel that callback and leave the scheduler holding a token the
     // platform can never echo, so later `arm` calls freeze until resume.
     if runtime.scheduler.token_armed() {
-        super::skipped_frame("wake_coalesced");
+        skipped_frame("wake_coalesced");
         return Ok(false);
     }
     let now = runtime.wake.runner.monotonic_ms();
@@ -42,7 +133,7 @@ fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
         if let Some(session) = runtime.session.as_mut() {
             let _ = session.advance_motion_deadline(time);
         }
-        super::refresh_wake(runtime);
+        refresh_wake(runtime);
         return Ok(false);
     }
     if (runtime.interaction.is_some() || runtime.input.has_pointer_activity())
@@ -94,7 +185,7 @@ fn frame(
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
     if !runtime.scheduler.accept(token) {
-        super::skipped_frame("stale_vsync");
+        skipped_frame("stale_vsync");
         return Ok(false);
     }
     runtime

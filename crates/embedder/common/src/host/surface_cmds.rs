@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use engine::session::Metrics;
 
-use super::raster_host::SurfaceOpenResult;
-use super::{Acks, RasterHost, UiHost, arm, mono_ns, note_scale};
+use super::raster_host::{RasterHost, SurfaceOpenResult};
+use super::{Acks, UiHost, arm, note_scale};
 use crate::command::{Command, SurfaceId, SurfaceTarget};
+use crate::diagnostics::telemetry::mono_ns;
 use crate::error::BootError;
 use crate::surface::{Changed, OpenRetry, PendingMetrics};
 

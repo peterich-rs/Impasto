@@ -1,13 +1,28 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use super::cache_cmds::HostImageSink;
+use super::raster_host::{RasterHost, RasterHostConfig, RasterPort};
 use super::{
-    AccessibilityState, Acks, Arc, AtomicBool, Boot, BootError, Command, CompositorCoordinator,
-    DiagnosticsBridge, Duration, ExitGuard, FramePipeline, FrameScheduler, ImageCoordinator,
-    ImageDecoder, ImageLoader, Inbox, Input, Instant, Launch, Link, Mutex, Ordering, Poster,
-    RasterHost, RasterPort, Rc, RefCell, RunnerSlot, StartupTimings, SurfaceCoordinator,
-    SurfaceHost, SurfaceId, SwitchableTaskRunner, TaskRunner, TaskRunners, TelemetryHub,
-    TelemetryProfile, ThreadRole, ThreadTaskRunner, UiHost, WakeTimer, WorkerTaskRunner,
-    compositor_animation, console_log, elapsed_ms, frame_listeners, idle_gc, images, lock, mono_ns,
-    mpsc, on_command, publish_back_ownership, surface_cmds,
+    AccessibilityState, Acks, CompositorCoordinator, DiagnosticsBridge, ExitGuard, FramePipeline,
+    ImageCoordinator, Link, Poster, StartupTimings, SurfaceCoordinator, UiHost, WakeTimer,
+    compositor_animation, console_log, elapsed_ms, frame_listeners, idle_gc, lock, on_command,
+    publish_back_ownership, surface_cmds,
 };
+use crate::command::{Command, SurfaceId};
+use crate::diagnostics::TelemetryHub;
+use crate::diagnostics::telemetry::{TelemetryProfile, mono_ns};
+use crate::error::BootError;
+use crate::images::{self, ImageDecoder, ImageLoader};
+use crate::input::Input;
+use crate::queue::Inbox;
+use crate::scheduler::FrameScheduler;
+use crate::surface::SurfaceHost;
+use crate::task_runner::{RunnerSlot, ThreadRole, WorkerTaskRunner};
+use crate::{Boot, Launch, SwitchableTaskRunner, TaskRunner, TaskRunners, ThreadTaskRunner};
 
 static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
 static PANIC_HUBS: std::sync::LazyLock<
@@ -679,7 +694,7 @@ fn run_boot(
         host_runtime,
         registry.clone(),
         Arc::clone(&boot.decoder),
-        Arc::new(super::cache_cmds::HostImageSink::new(Arc::downgrade(inbox))),
+        Arc::new(HostImageSink::new(Arc::downgrade(inbox))),
         Arc::clone(&upload),
         telemetry.clone(),
         boot.plugin_services.paths.cache_dir().ok(),
@@ -843,7 +858,7 @@ fn spawn_raster_port(
         }
         let open_ms = elapsed_ms(started);
         Ok::<_, BootError>((
-            RasterHost::new(super::raster_host::RasterHostConfig {
+            RasterHost::new(RasterHostConfig {
                 raster: Rc::new(RefCell::new(raster)),
                 surfaces: SurfaceHost::with_gate(surface_gate),
                 open_surface,
@@ -1190,7 +1205,10 @@ fn open_ui(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use super::{BootError, dispatch_panic_to_hubs, install_panic_hook, start_async_with_exit};
 
     #[test]
     fn panic_hook_dispatches_to_multiple_hubs_without_leaking_dropped_ones() {

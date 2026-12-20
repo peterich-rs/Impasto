@@ -1,7 +1,12 @@
+#[cfg(debug_assertions)]
+use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(debug_assertions)]
+use engine::session::FrameTime;
 use engine::session::{Metrics, PlatformSettings};
 
+use super::raster_host::RasterHost;
 use super::{UiHost, arm, flush_gpu, refresh_wake, session_call};
 use crate::command::Command;
 use crate::error::BootError;
@@ -19,6 +24,11 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
             {
                 let _ = reply.send(devtools(runtime, query));
             }
+            Ok(false)
+        }
+        #[cfg(debug_assertions)]
+        Command::Development { action, reply } => {
+            let _ = reply.try_send(development(runtime, action));
             Ok(false)
         }
         command @ (Command::Pointer(_)
@@ -186,9 +196,7 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             if let Some(service) = runtime.images.service.as_ref() {
                 service.pause_animations();
             }
-            runtime
-                .graphics
-                .post(super::RasterHost::persist_pipeline_cache);
+            runtime.graphics.post(RasterHost::persist_pipeline_cache);
             flush_gpu(runtime, "trim");
             runtime.idle_gc.cancel();
             runtime.input.pause()
@@ -215,17 +223,14 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             }
             runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
             runtime.surface.raster_dirty = true;
-            runtime.update_raster(
-                super::RasterHost::resume_and_rearm_surface,
-                |ui, rearmed| {
-                    if rearmed {
-                        ui.surface.try_open = true;
-                        if !ui.input.is_paused() {
-                            arm(ui);
-                        }
+            runtime.update_raster(RasterHost::resume_and_rearm_surface, |ui, rearmed| {
+                if rearmed {
+                    ui.surface.try_open = true;
+                    if !ui.input.is_paused() {
+                        arm(ui);
                     }
-                },
-            );
+                }
+            });
             runtime.surface.present_retry_at = None;
             // A stuck armed token cannot be replaced by `arm`. Drop it so resume
             // can post a fresh vsync even if the surface never went away.
@@ -269,6 +274,123 @@ fn launch_url(runtime: &mut UiHost, url: String) {
         // A navigation listener can queue reactive work that only flushes
         // on the next frame, before the session reports any frame demand.
         arm(runtime);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'static str, String> {
+    let session = runtime
+        .session
+        .as_mut()
+        .ok_or("the UI session is unavailable")?;
+    if patch {
+        if !session.apply_source_patch(source)? {
+            return Err("the running script has no hot module graph".to_owned());
+        }
+        session.set_dev_error(None);
+        arm(runtime);
+        return Ok("patched");
+    }
+    let restoration = runtime.services.restoration();
+    let staged = restoration.as_ref().map(crate::Restoration::stage_update);
+    let now = runtime.wake.runner.monotonic_ms();
+    let result = session.update_source(
+        source,
+        Box::new(Rc::clone(&runtime.shaper)),
+        FrameTime {
+            vsync_ms: now,
+            target_ms: now,
+            interval_ms: 16.0,
+            mono_ms: now,
+        },
+    );
+    if result.is_ok() {
+        if let Some(update) = staged {
+            update.commit();
+        }
+        runtime.input.reset_for_source_update();
+        runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
+        runtime.surface.raster_dirty = true;
+        runtime.graphics.post(RasterHost::invalidate_pictures);
+        runtime.accessibility.semantics = None;
+        runtime.diagnostics.diag_armed = false;
+        let services = &*runtime.services;
+        services.apply_ime(&engine::session::ImeUpdate::Hide);
+        services.semantics(&[]);
+        runtime.accessibility.platform_views = Arc::default();
+        runtime.accessibility.published_views = None;
+        if let Some(surface) = runtime.surface.active {
+            services.platform_views(surface, &[]);
+        }
+        arm(runtime);
+    }
+    result.map(|()| "reloaded")
+}
+
+#[cfg(debug_assertions)]
+fn development(
+    runtime: &mut UiHost,
+    action: crate::dev_channel::Action,
+) -> Result<&'static str, String> {
+    use crate::dev_channel::{Action, runtime_overlay};
+    use engine::session::DevErrorCategory;
+
+    match action {
+        Action::Source { patch, code } => {
+            let result = update_source(runtime, patch, &code);
+            if let Err(error) = &result {
+                let category = if patch {
+                    DevErrorCategory::HmrRejected
+                } else {
+                    DevErrorCategory::Runtime
+                };
+                tracing::error!(target: "impasto::script", "{error}");
+                if let Some(session) = &mut runtime.session {
+                    session.set_dev_error(Some(runtime_overlay(
+                        category,
+                        "Script update failed",
+                        error,
+                        "",
+                    )));
+                }
+                arm(runtime);
+            }
+            result
+        }
+        Action::Image(path) => {
+            let (stem, extension) = path.rsplit_once('.').unwrap_or((&path, ""));
+            let base = stem
+                .strip_suffix("@2x")
+                .or_else(|| stem.strip_suffix("@3x"))
+                .unwrap_or(stem);
+            let _ =
+                super::cache_cmds::handle(runtime, Command::ReloadImage(format!("asset:{base}")));
+            let _ = super::cache_cmds::handle(
+                runtime,
+                Command::ReloadImage(format!("asset:{base}.{extension}")),
+            );
+            if base != stem {
+                let _ = super::cache_cmds::handle(
+                    runtime,
+                    Command::ReloadImage(format!("asset:{path}")),
+                );
+            }
+            Ok("asset")
+        }
+        Action::Font { path, bytes } => {
+            if let Some(session) = &mut runtime.session {
+                session.reload_dev_font(&path, bytes)?;
+            }
+            arm(runtime);
+            Ok("asset")
+        }
+        Action::Overlay(error) => {
+            if let Some(session) = &mut runtime.session {
+                session.set_dev_error(error);
+            }
+            arm(runtime);
+            Ok("overlay")
+        }
     }
 }
 

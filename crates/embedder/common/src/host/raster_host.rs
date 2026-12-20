@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use engine::session::{FrameTime, ImageLoadStatus};
 
-use super::{ImageLoader, Installed, elapsed_ms, lock};
+use super::{Installed, elapsed_ms, lock};
 use crate::TaskRunner;
 use crate::command::{SurfaceId, SurfaceTarget};
 use crate::diagnostics::telemetry::{ScheduleTiming, mono_ns};
 use crate::diagnostics::{CaptureFrame, TelemetryHub};
 use crate::error::BootError;
-use crate::images::{self, ImageCache, ImageHandle, ImageReady};
+use crate::images::{self, ImageCache, ImageHandle, ImageLoader, ImageReady};
 use crate::scheduler::{FrameStep, Gpu};
 use crate::surface::{Changed, Destroyed, OpenRetry, PendingMetrics, Ready, SurfaceHost};
 use crate::task_runner::RunnerSlot;

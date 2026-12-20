@@ -1,7 +1,9 @@
-use super::{Inbox, UiHost, arm, flush_gpu};
+use super::raster_host::RasterHost;
+use super::{UiHost, arm, flush_gpu};
 use crate::command::Command;
 use crate::error::BootError;
 use crate::images::{ImageHandle, ImageReady, ImageSink};
+use crate::queue::Inbox;
 use std::sync::{Arc, Weak};
 
 pub(super) struct HostImageSink(Weak<Inbox>);
@@ -80,9 +82,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
         }
         Command::ExternalTexture { source, frame } => external_texture(runtime, source, frame),
         Command::ExternalTextureRejected => {
-            runtime
-                .graphics
-                .post(super::RasterHost::note_external_rejection);
+            runtime.graphics.post(RasterHost::note_external_rejection);
         }
         Command::ExternalTextureGeometry { source, geometry } => {
             external_geometry(runtime, source, geometry)
@@ -91,9 +91,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
             external_gpu_texture(runtime, source, frame)
         }
         Command::PollRetiredTextures => {
-            runtime
-                .graphics
-                .post(super::RasterHost::poll_retired_leases);
+            runtime.graphics.post(RasterHost::poll_retired_leases);
         }
         Command::ReloadImage(source) => {
             if let Some(service) = runtime.images.service.as_ref() {
@@ -119,7 +117,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
 fn invalidate(runtime: &mut UiHost) {
     tracing::debug!(target: "impasto::render::gpu", "invalidate");
     runtime.surface.raster_dirty = true;
-    runtime.graphics.post(super::RasterHost::invalidate_present);
+    runtime.graphics.post(RasterHost::invalidate_present);
     runtime.surface.present_retry_at = None;
     arm(runtime);
 }
@@ -135,9 +133,7 @@ fn memory_warning(runtime: &mut UiHost) {
     }
     flush_gpu(runtime, "memory");
     runtime.surface.raster_dirty = true;
-    runtime
-        .graphics
-        .post(super::RasterHost::trim_images_and_aliases);
+    runtime.graphics.post(RasterHost::trim_images_and_aliases);
     if !runtime.input.is_paused() {
         arm(runtime);
     }

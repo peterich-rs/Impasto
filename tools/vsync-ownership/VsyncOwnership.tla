@@ -23,7 +23,7 @@ VARIABLES
     schedInFlight,     \* FrameScheduler::in_flight
     schedPending,      \* FrameScheduler::pending
 
-    \* UiHost & FramePipeline (crates/embedder/common/src/host.rs:686-716, 776-805)
+    \* UiHost & FramePipeline (crates/embedder/common/src/host.rs:674-704, 764-793)
     uiCompGen,         \* UiHost::compositor.generation
     uiFramesInFlight,  \* FramePipeline::in_flight (0..1)
     uiPaused,          \* Input::is_paused()
@@ -34,7 +34,7 @@ VARIABLES
     compNext,          \* CompositorMode::next
     compActiveGen,     \* CompositorMode::active.generation
     prefetch,          \* ListWindow and its requested UI turn
-    motionDeadline,    \* "idle" or "armed": occluded finite motion deadline timer (host.rs:1183 refresh_wake)
+    motionDeadline,    \* "idle" or "armed": occluded finite motion deadline timer (host.rs:994 refresh_wake)
 
     \* Raster thread state (compositor_animation.rs:268-384, surface.rs)
     rasterPc,          \* "idle" or "rendering" inside CompositorMode::frame
@@ -230,7 +230,7 @@ StopCompositorStep(curVsync) ==
           activeGen |-> NONE,
           vsync |-> IF compExpected /= NONE /\ curVsync = compExpected THEN NONE ELSE curVsync ]
 
-\* Effect of UiHost::cancel_vsync (host.rs:757-761) + FrameScheduler::cancel (scheduler.rs:183-186).
+\* Effect of UiHost::cancel_vsync (host.rs:745-749) + FrameScheduler::cancel (scheduler.rs:183-186).
 CancelUiVsyncStep(curVsync) ==
     IF schedArmed /= NONE THEN
         [ armed |-> NONE,
@@ -318,14 +318,14 @@ PostWake ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 5. UiHandleFrame: Command::Frame (host.rs:1085, frame_cmds.rs:90-105, ui_frame.rs)
+\* 5. UiHandleFrame: Command::Frame (host.rs:924-929, frame_cmds.rs:181-196, ui_frame.rs)
 \* ---------------------------------------------------------------------------
 
 UiHandleFrame ==
     \E t \in inboxFrames :
         /\ inboxFrames' = inboxFrames \ {t}
         /\ IF schedInFlight \/ schedArmed /= t THEN
-               \* Stale token ignored (frame_cmds.rs:96-99)
+               \* Stale token ignored (frame_cmds.rs:187-190)
                UNCHANGED << vsyncPending, vsyncInFlight,
                             schedNext, schedArmed, schedInFlight, schedPending,
                             uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
@@ -372,7 +372,7 @@ UiHandleFrame ==
                                rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 6. UiHandleWake: Command::Wake (host.rs:1085, frame_cmds.rs:21-70)
+\* 6. UiHandleWake: Command::Wake (host.rs:924-929, frame_cmds.rs:112-161)
 \* ---------------------------------------------------------------------------
 
 UiHandleWake ==
@@ -392,12 +392,12 @@ UiHandleWake ==
               /\ UNCHANGED << schedNext, schedArmed, schedInFlight,
                               uiFramesInFlight, rasterUiFrames >>
           ELSE IF schedArmed /= NONE THEN
-              \* Wake must not steal an already armed platform token (frame_cmds.rs:33-36)
+              \* Wake must not steal an already armed platform token (frame_cmds.rs:124-127)
               /\ vsyncPending' = st.vsync
               /\ UNCHANGED << schedNext, schedArmed, schedInFlight, schedPending,
                               uiFramesInFlight, rasterUiFrames >>
           ELSE
-              \* Allocate & accept local token without posting to vsyncPending (frame_cmds.rs:57-69)
+              \* Allocate & accept local token without posting to vsyncPending (frame_cmds.rs:148-160)
               /\ schedNext < MaxUiTok
               /\ LET nextAfterAccept == schedNext + 1 IN
                  \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
@@ -430,7 +430,7 @@ UiHandleWake ==
                     rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 7. UiHandleInterrupt: Pointer/Input/Invalidate (host.rs:1022-1030)
+\* 7. UiHandleInterrupt: Pointer/Input/Invalidate (host.rs:866-873)
 \* ---------------------------------------------------------------------------
 
 UiHandleInterrupt ==
@@ -459,7 +459,7 @@ UiHandleInterrupt ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 8-9. Lifecycle Pause / Resume (host.rs:1022-1030, session_cmds.rs:174-254)
+\* 8-9. Lifecycle Pause / Resume (host.rs:866-873, session_cmds.rs:184-254)
 \* ---------------------------------------------------------------------------
 
 UiLifecyclePause ==
@@ -717,7 +717,7 @@ RasterCompositorHandoff ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 17. UiHandleCommitCompositorState (host.rs:1098-1117)
+\* 17. UiHandleCommitCompositorState (host.rs:924-929, frame_cmds.rs:89-110)
 \* ---------------------------------------------------------------------------
 
 UiHandleCommitCompositorState ==
@@ -881,7 +881,7 @@ UiSettleMotionDeadline ==
 
 \* ---------------------------------------------------------------------------
 \* 19. Boot-phase SurfaceReady queueing, DropWait fast-ack, and Inbox::bind
-\*     (queue.rs:184-207, host.rs:207-225, boot.rs:317-321)
+\*     (queue.rs:184-207, host.rs:195-213, boot.rs:317-321)
 \* ---------------------------------------------------------------------------
 
 BootQueueSurfaceReady ==

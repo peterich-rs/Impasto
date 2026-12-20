@@ -6,13 +6,16 @@ use std::sync::{Arc, Mutex};
 
 use engine::session::{FrameOutput, FrameTime, IoEvent, Metrics};
 
+use super::raster_host::{RasterHost, RasterPort};
+use super::ui_frame::{fault_followup, on_frame};
 use super::{
     AccessibilityState, Acks, CompositorCoordinator, DiagnosticsBridge, DropWait, ExitGuard,
-    FramePipeline, ImageCoordinator, Inbox, RasterHost, RasterPort, SurfaceCoordinator, UiHost,
-    WakeTimer, fault_followup, lock, on_command, on_frame, start_async,
+    FramePipeline, ImageCoordinator, SurfaceCoordinator, UiHost, WakeTimer, lock, on_command,
+    start_async,
 };
 use crate::command::{Command, FrameToken, SurfaceId, SurfaceTarget};
 use crate::images::{ImageHandle, ImageReady};
+use crate::queue::Inbox;
 use crate::scheduler::FrameScheduler;
 use crate::scheduler::Gpu;
 use crate::surface::{SURFACE_OPEN_ATTEMPTS, SurfaceHost};
@@ -996,7 +999,7 @@ fn closing_during_preparation_reports_cancelled_once() {
 
 #[test]
 fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() {
-    use super::{PlatformHandoff, Shell, new_link};
+    use crate::host::boot::{PlatformHandoff, Shell, new_link};
     use crate::task_runner::{RunnerSlot, SwitchableTaskRunner, TaskRunner, ThreadTaskRunner};
     use std::time::Duration;
 

@@ -6,15 +6,16 @@ use std::time::Instant;
 use engine::scene::SceneDelta;
 use engine::session::{FrameOutput, FramePhases, FrameTime, RuntimeSample};
 
+use super::raster_host::{FrameSubmission, RasterCompletion, RasterHost, RasterPort, raster_frame};
 use super::{
-    Acks, FramePipeline, FrameSubmission, Inbox, RasterCompletion, RasterHost, RasterPort,
-    RunnerSlot, UiHost, arm, compositor_animation, elapsed_ms, end_frame, layer_tree_line,
-    ms_to_ns, next_frame_number, raster_frame, refresh_wake, session_call, surface_cmds,
-    target_present_ns,
+    Acks, FramePipeline, UiHost, arm, compositor_animation, elapsed_ms, end_frame, layer_tree_line,
+    ms_to_ns, next_frame_number, refresh_wake, session_call, surface_cmds, target_present_ns,
 };
 use crate::diagnostics::telemetry::{FrameTrigger, ScheduleTiming, mono_ns, mono_ns_at};
 use crate::error::BootError;
 use crate::input::FrameInput;
+use crate::queue::Inbox;
+use crate::task_runner::RunnerSlot;
 use crate::timing::{FrameListener, FrameTiming};
 
 pub(super) fn on_frame(
@@ -1160,7 +1161,13 @@ pub(super) fn fault_followup(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use engine::session::FrameTime;
+
+    use super::frame_schedule;
+    use crate::diagnostics::telemetry::FrameTrigger;
 
     #[test]
     fn fps_listener_alone_enables_ui_schedule_timing() {

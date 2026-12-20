@@ -7,11 +7,11 @@ use std::time::Instant;
 use engine::scene::{CompositorProp, CompositorSnapshot, CompositorTrack};
 use engine::session::{FrameRatePolicy, FrameTime};
 
+use super::raster_host::{
+    FrameSubmission, RasterCompletion, RasterHost, images_ready, install_scene, raster_frame,
+};
 use super::{
-    FrameSubmission, RasterCompletion, RasterHost, UiHost, end_frame, lock, ms_to_ns,
-    next_frame_number, raster_frame,
-    raster_host::{images_ready, install_scene},
-    refresh_wake, target_present_ns,
+    UiHost, end_frame, lock, ms_to_ns, next_frame_number, refresh_wake, target_present_ns,
 };
 use crate::FrameRateHint;
 use crate::command::{Command, FrameToken, SurfaceId};
@@ -780,7 +780,7 @@ mod tests {
             assert!(mode.prepare_content(raster_token.0));
 
             assert!(
-                !super::super::on_frame(
+                !super::super::ui_frame::on_frame(
                     &mut runtime,
                     engine::session::FrameTime::at(16.0),
                     false,
