@@ -10,7 +10,7 @@ use crate::Presented;
 use crate::diagnostics::telemetry::{ScheduleTiming, mono_ns_at};
 use crate::error::BootError;
 use crate::present::{self, AfterPresent, after_present};
-use crate::scheduler::{self, FrameStep, FrameView, Gpu, VsyncOp};
+use crate::scheduler::{self, FrameStep, FrameView, VsyncOp};
 use crate::timing::FrameTiming;
 
 // The resource callback wakes the host immediately. This deadline also covers
@@ -54,7 +54,7 @@ pub(super) fn render_layers(
             && !reloaded
             && census.is_none()
             && graphics.installed.is_some()
-            && graphics.gpu == Gpu::Live
+            && graphics.is_gpu_live()
             && graphics.surfaces.is_open()
             && !submission.paused
     });
@@ -106,7 +106,7 @@ pub(super) fn render_layers(
         unchanged,
         needs_present: graphics.needs_present,
         again,
-        gpu: graphics.gpu,
+        gpu: graphics.gpu(),
     });
     note_step(graphics, step);
     if again && matches!(step, FrameStep::Submit | FrameStep::PresentCached) {
@@ -135,28 +135,25 @@ pub(super) fn render_layers(
             };
             submit_ms = elapsed;
             let Some(submitted) = submitted else {
-                return Ok(RasterOutput::finish(again || graphics.gpu == Gpu::Flush));
+                return Ok(RasterOutput::finish(again || graphics.is_gpu_flush()));
             };
             renderer_work = submission.animated_effects
                 || (submission.gpu_views
                     && graphics.raster.borrow().has_registered_gpu_views_in_scene());
             again |= renderer_work;
             if submitted.stats.damage == raster::DamageRect::Empty
-                && graphics.gpu == Gpu::Live
+                && graphics.is_gpu_live()
                 && !graphics.needs_present
             {
                 tracing::event!(name: "present_skipped", target: "impasto::render", tracing::Level::DEBUG,
                     trace_event = true, status = "no_damage");
                 return Ok(RasterOutput::finish(again));
             }
-            if graphics.gpu == Gpu::Flush {
-                graphics.gpu = Gpu::Live;
-                tracing::info!(target: "impasto::render::gpu", reason = "resume", "gpu live");
-            }
+            graphics.resume_gpu_after_submit();
         }
         FrameStep::PresentCached => {}
     }
-    if graphics.gpu != Gpu::Live {
+    if !graphics.is_gpu_live() {
         return Ok(RasterOutput::finish(false));
     }
     let started = Instant::now();
@@ -402,7 +399,7 @@ fn finish_present(
     }
     output.stop = follow.vsync == VsyncOp::Stop;
     if output.stop {
-        graphics.gpu = Gpu::Dead;
+        graphics.mark_gpu_dead();
     }
     output.again = again;
     Ok(output)

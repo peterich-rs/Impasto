@@ -6,17 +6,17 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use engine::session::FrameTime;
+use engine::session::{FrameTime, ImageLoadStatus};
 
 use super::{ImageLoader, Installed, elapsed_ms, lock};
 use crate::TaskRunner;
-use crate::command::SurfaceId;
+use crate::command::{SurfaceId, SurfaceTarget};
 use crate::diagnostics::telemetry::{ScheduleTiming, mono_ns};
 use crate::diagnostics::{CaptureFrame, TelemetryHub};
 use crate::error::BootError;
-use crate::images::{self, ImageCache};
+use crate::images::{self, ImageCache, ImageHandle, ImageReady};
 use crate::scheduler::{FrameStep, Gpu};
-use crate::surface::SurfaceHost;
+use crate::surface::{Changed, Destroyed, OpenRetry, PendingMetrics, Ready, SurfaceHost};
 use crate::task_runner::RunnerSlot;
 use crate::timing::FrameTiming;
 
@@ -24,36 +24,519 @@ mod frame;
 
 use frame::render_layers;
 
-pub(super) struct RasterHost {
+pub(super) struct RasterHostConfig {
     pub(super) aliases: Arc<Mutex<images::AliasIndex>>,
-    pub(super) alias_guards: HashMap<Arc<str>, Option<Arc<dyn std::any::Any + Send + Sync>>>,
     pub(super) raster: Rc<RefCell<raster::Rasterizer>>,
-    pub(super) external_gpu: HashMap<String, images::ExternalGpuFrame>,
     pub(super) surfaces: SurfaceHost,
     pub(super) open_surface: crate::OpenSurface,
-    pub(super) installed: Option<Installed>,
-    pub(super) needs_present: bool,
-    pub(super) images: ImageCache,
     pub(super) load_image: ImageLoader,
     pub(super) upload: Arc<Mutex<Option<raster::TextureFactory>>>,
-    pub(super) present_failures: u32,
-    pub(super) device_recoveries: u8,
-    pub(super) gpu: Gpu,
-    pub(super) last_step: Option<(FrameStep, Gpu)>,
-    pub(super) frame_retry_at: Option<i64>,
-    pub(super) resource_retry_delay_ms: Option<i64>,
     pub(super) clock: Arc<dyn TaskRunner>,
     pub(super) busy: Arc<crate::watchdog::Busy>,
     pub(super) performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
 }
 
+pub(super) enum SurfaceOpenResult {
+    Stale,
+    Opened {
+        replaced: Option<SurfaceId>,
+        open_ms: f64,
+    },
+    Retry(OpenRetry),
+    Failed(raster::Status),
+}
+
+pub(super) struct RasterHost {
+    aliases: Arc<Mutex<images::AliasIndex>>,
+    alias_guards: HashMap<Arc<str>, Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    raster: Rc<RefCell<raster::Rasterizer>>,
+    external_gpu: HashMap<String, images::ExternalGpuFrame>,
+    surfaces: SurfaceHost,
+    open_surface: crate::OpenSurface,
+    installed: Option<Installed>,
+    needs_present: bool,
+    images: ImageCache,
+    load_image: ImageLoader,
+    upload: Arc<Mutex<Option<raster::TextureFactory>>>,
+    present_failures: u32,
+    device_recoveries: u8,
+    gpu: Gpu,
+    last_step: Option<(FrameStep, Gpu)>,
+    frame_retry_at: Option<i64>,
+    resource_retry_delay_ms: Option<i64>,
+    clock: Arc<dyn TaskRunner>,
+    busy: Arc<crate::watchdog::Busy>,
+    performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
+}
+
 impl RasterHost {
+    pub(super) fn new(config: RasterHostConfig) -> Self {
+        Self {
+            aliases: config.aliases,
+            alias_guards: HashMap::new(),
+            raster: config.raster,
+            external_gpu: HashMap::new(),
+            surfaces: config.surfaces,
+            open_surface: config.open_surface,
+            installed: None,
+            needs_present: false,
+            images: ImageCache::new(),
+            load_image: config.load_image,
+            upload: config.upload,
+            present_failures: 0,
+            device_recoveries: 0,
+            gpu: Gpu::Live,
+            last_step: None,
+            frame_retry_at: None,
+            resource_retry_delay_ms: None,
+            clock: config.clock,
+            busy: config.busy,
+            performance_hint: config.performance_hint,
+        }
+    }
+
+    pub(super) fn gpu(&self) -> Gpu {
+        self.gpu
+    }
+
+    pub(super) fn is_gpu_live(&self) -> bool {
+        self.gpu == Gpu::Live
+    }
+
+    pub(super) fn is_gpu_flush(&self) -> bool {
+        self.gpu == Gpu::Flush
+    }
+
+    /// Releases GPU caches and refuses acquire until a later submit rebuilds them.
+    pub(super) fn flush_gpu(&mut self) {
+        self.raster.borrow_mut().trim();
+        self.installed = None;
+        self.gpu = Gpu::Flush;
+        self.needs_present = false;
+        self.present_failures = 0;
+        self.frame_retry_at = None;
+    }
+
+    pub(super) fn resume_gpu_after_submit(&mut self) {
+        if self.gpu == Gpu::Flush {
+            self.gpu = Gpu::Live;
+            tracing::info!(target: "impasto::render::gpu", reason = "resume", "gpu live");
+        }
+    }
+
+    pub(super) fn mark_gpu_dead(&mut self) {
+        self.gpu = Gpu::Dead;
+    }
+
+    pub(super) fn can_present_compositor(&self) -> bool {
+        self.gpu == Gpu::Live && self.surfaces.is_open() && self.installed.is_some()
+    }
+
+    pub(super) fn clear_installed_scene(&mut self) {
+        self.installed = None;
+    }
+
+    pub(super) fn invalidate_pictures(&mut self) {
+        self.raster.borrow_mut().invalidate_pictures();
+        self.installed = None;
+    }
+
+    pub(super) fn mark_needs_present(&mut self) {
+        self.needs_present = true;
+    }
+
+    pub(super) fn invalidate_present(&mut self) {
+        self.needs_present = true;
+        self.frame_retry_at = None;
+    }
+
+    pub(super) fn resume_and_rearm_surface(&mut self) -> bool {
+        self.needs_present = true;
+        self.present_failures = 0;
+        self.frame_retry_at = None;
+        self.surfaces.rearm_pending()
+    }
+
+    pub(super) fn persist_pipeline_cache(&mut self) {
+        self.raster.borrow_mut().persist_pipeline_cache();
+    }
+
+    pub(super) fn set_retirement_wakeup(&self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.raster.borrow_mut().set_retirement_wakeup(wakeup);
+    }
+
+    pub(super) fn poll_retired_leases(&mut self) {
+        let _ = self.raster.borrow_mut().poll_retired_leases();
+    }
+
+    pub(super) fn note_external_rejection(&mut self) {
+        self.raster.borrow_mut().note_external_rejection();
+    }
+
+    pub(super) fn sample_compositor_window(
+        &self,
+        epoch: u64,
+        target_ms: f64,
+    ) -> Option<engine::scene::CompositorSnapshot> {
+        self.raster
+            .borrow_mut()
+            .sample_compositor_window(epoch, target_ms)
+    }
+
+    pub(super) fn sample_compositor_tracks(
+        &self,
+        epoch: u64,
+        target_ms: f64,
+    ) -> Option<engine::scene::CompositorSnapshot> {
+        self.raster
+            .borrow_mut()
+            .sample_compositor_tracks(epoch, target_ms)
+    }
+
+    pub(super) fn retire_surface(&mut self, id: SurfaceId) -> bool {
+        self.surfaces.drop_pending(id);
+        if self.surfaces.destroyed(id) == Destroyed::Dropped {
+            self.installed = None;
+            self.needs_present = crate::scheduler::surface_lost().needs_present;
+            self.frame_retry_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn take_prior_surface_attempts(&mut self, id: SurfaceId) -> u32 {
+        self.surfaces.take_prior_attempts(id)
+    }
+
+    pub(super) fn take_pending_surface_attempt(&mut self) -> Option<(SurfaceTarget, u32)> {
+        self.surfaces.take_attempt()
+    }
+
+    pub(super) fn open_surface_target(
+        &mut self,
+        target: SurfaceTarget,
+        attempts: u32,
+    ) -> SurfaceOpenResult {
+        let id = target.id;
+        let kept = SurfaceTarget {
+            id,
+            metrics: target.metrics,
+            pixels: target.pixels,
+            layer: target.layer,
+        };
+        let mut raster = self.raster.borrow_mut();
+        let _span = tracing::info_span!(
+            target: "impasto::render::surface",
+            "surface_open",
+            surface = id.0,
+            attempts
+        )
+        .entered();
+        let open_started = Instant::now();
+        match self
+            .surfaces
+            .ready(target, &mut raster, self.open_surface.as_mut())
+        {
+            Ready::Opened { replaced, .. } => {
+                let open_ms = elapsed_ms(open_started);
+                for frame in self.external_gpu.values_mut() {
+                    if frame.image.is_none() {
+                        frame.import(&mut raster);
+                    }
+                }
+                *lock(&self.upload) = raster.texture_factory();
+                self.needs_present = true;
+                self.installed = None;
+                SurfaceOpenResult::Opened { replaced, open_ms }
+            }
+            Ready::Failed(
+                raster::Status::NotReady
+                | raster::Status::SurfaceLost
+                | raster::Status::AcquireMiss,
+            ) => SurfaceOpenResult::Retry(self.surfaces.fail_attempt(kept, attempts)),
+            Ready::Failed(status) => SurfaceOpenResult::Failed(status),
+            Ready::Stale => SurfaceOpenResult::Stale,
+        }
+    }
+
+    pub(super) fn change_surface(
+        &mut self,
+        id: SurfaceId,
+        metrics: engine::session::Metrics,
+        pixels: raster::PixelSize,
+    ) -> (Changed, PendingMetrics) {
+        let changed = self.surfaces.changed(id, metrics, pixels);
+        let pending = if let Changed::Staged { resized } = changed {
+            self.needs_present |= resized;
+            PendingMetrics::Absent
+        } else {
+            self.surfaces.retarget(id, metrics, pixels)
+        };
+        (changed, pending)
+    }
+
+    pub(super) fn set_image_layout_targets(
+        &mut self,
+        extents: HashMap<Arc<str>, [f32; 2]>,
+        scale: f32,
+    ) {
+        self.images.set_layout_targets(extents, scale);
+    }
+
+    pub(super) fn clear_inactive_memory_images(&mut self) {
+        let sources = self.images.clear_inactive_memory_sources();
+        let mut raster = self.raster.borrow_mut();
+        for source in sources {
+            raster.forget_texture(&source);
+        }
+    }
+
+    pub(super) fn trim_images_and_aliases(&mut self) {
+        self.images.trim();
+        *lock(&self.aliases) = Default::default();
+        self.alias_guards.clear();
+    }
+
+    pub(super) fn reload_image_scheme(&mut self, scheme: &str) {
+        let sources = self.images.reload_scheme(scheme);
+        for source in sources {
+            self.raster.borrow_mut().forget_texture(&source);
+        }
+        self.alias_guards.retain(|uri, _| {
+            if !uri
+                .split_once(':')
+                .is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
+            {
+                return true;
+            }
+            lock(&self.aliases).remove(uri);
+            self.raster.borrow_mut().forget_texture(uri);
+            false
+        });
+        self.installed = None;
+    }
+
+    pub(super) fn bind_image_alias(
+        &mut self,
+        source: Arc<str>,
+        target: Arc<str>,
+        generation: u64,
+        keep_alive: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> bool {
+        if !self.images.retire(&source, generation) {
+            return false;
+        }
+        self.images.reload(&source);
+        self.raster.borrow_mut().forget_texture(&source);
+        lock(&self.aliases).bind(Arc::clone(&source), target);
+        self.alias_guards.insert(source, keep_alive);
+        self.installed = None;
+        true
+    }
+
+    pub(super) fn apply_image_ready(&mut self, ready: ImageReady, decoded: bool) {
+        let request_id = match &ready {
+            ImageReady::Decoded(handle) => handle.generation,
+            ImageReady::Aliased { generation, .. }
+            | ImageReady::Missing { generation, .. }
+            | ImageReady::Failed { generation, .. } => *generation,
+        };
+        tracing::event!(
+            name: "image_cache_apply",
+            target: "impasto::io",
+            tracing::Level::DEBUG,
+            trace_event = true,
+            queue = "raster",
+            request_id
+        );
+        if decoded
+            && let ImageReady::Decoded(handle) = &ready
+            && self.images.accepts(&handle.source, handle.generation)
+        {
+            if handle.gpu.is_none() {
+                self.raster.borrow_mut().forget_texture(&handle.source);
+            }
+            self.installed = None;
+        }
+        if let Some(message) = self.images.apply(ready) {
+            tracing::error!(target: "impasto::render::image", "{message}");
+        }
+    }
+
+    pub(super) fn apply_prefetched_image(&mut self, bucket: u8, handle: ImageHandle) {
+        self.images.apply_prefetched(bucket, handle);
+    }
+
+    pub(super) fn replace_animated_frame(&mut self, bucket: u8, handle: ImageHandle, source: &str) {
+        let forget = handle.gpu.is_none();
+        if self.images.replace_animated_frame(bucket, handle) {
+            if forget {
+                self.raster.borrow_mut().forget_texture(source);
+            }
+            self.installed = None;
+        }
+    }
+
+    pub(super) fn update_external_geometry(
+        &mut self,
+        source: &str,
+        geometry: impasto::FrameGeometry,
+        used: bool,
+    ) {
+        if let Some(frame) = self.external_gpu.get_mut(source) {
+            frame.geometry_override = Some(geometry);
+            if let Some(image) = &mut frame.image {
+                image.set_geometry(geometry);
+            }
+            if used {
+                self.installed = None;
+            }
+        }
+    }
+
+    pub(super) fn set_external_gpu_texture(
+        &mut self,
+        source: String,
+        import: Option<crate::ImportExternalFrame>,
+        used: bool,
+    ) {
+        if let Some(import) = import {
+            let mut frame = images::ExternalGpuFrame {
+                import,
+                image: None,
+                geometry_override: None,
+            };
+            frame.import(&mut self.raster.borrow_mut());
+            if frame.image.is_none() && self.raster.borrow().texture_factory().is_some() {
+                return;
+            }
+            self.external_gpu.insert(source, frame);
+        } else {
+            self.external_gpu.remove(&source);
+            self.raster.borrow_mut().forget_texture(&source);
+            for alias in lock(&self.aliases).sources(&source) {
+                self.raster.borrow_mut().forget_texture(alias);
+            }
+        }
+        if used {
+            self.installed = None;
+        }
+    }
+
     pub(super) fn reload_image(&mut self, source: &str) {
         lock(&self.aliases).remove(source);
         self.alias_guards.remove(source);
         self.images.reload(source);
         self.raster.borrow_mut().forget_texture(source);
         self.installed = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn surface_is_open(&self) -> bool {
+        self.surfaces.is_open()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_installed_scene(&self) -> bool {
+        self.installed.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_installed_scale(&mut self, scale: f32) {
+        self.installed = Some(Installed { scale });
+    }
+
+    #[cfg(test)]
+    pub(super) fn needs_present(&self) -> bool {
+        self.needs_present
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_needs_present(&mut self, needs_present: bool) {
+        self.needs_present = needs_present;
+    }
+
+    #[cfg(test)]
+    pub(super) fn present_failures(&self) -> u32 {
+        self.present_failures
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_present_failures(&mut self, failures: u32) {
+        self.present_failures = failures;
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_retry_at(&self) -> Option<i64> {
+        self.frame_retry_at
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_gpu(&mut self, gpu: Gpu) {
+        self.gpu = gpu;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_open_surface(&mut self, open_surface: crate::OpenSurface) {
+        self.open_surface = open_surface;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_clock(&mut self, clock: Arc<dyn TaskRunner>) {
+        self.clock = clock;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_performance_hint(
+        &mut self,
+        hint: Option<Arc<dyn crate::FramePerformanceHint>>,
+    ) {
+        self.performance_hint = hint;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_surface_attempt(&mut self, target: SurfaceTarget, attempts: u32) {
+        self.surfaces.fail_attempt(target, attempts);
+    }
+
+    #[cfg(test)]
+    pub(super) fn raster_borrow(&self) -> std::cell::Ref<'_, raster::Rasterizer> {
+        self.raster.borrow()
+    }
+
+    #[cfg(test)]
+    pub(super) fn raster_borrow_mut(&self) -> std::cell::RefMut<'_, raster::Rasterizer> {
+        self.raster.borrow_mut()
+    }
+
+    #[cfg(test)]
+    pub(super) fn request_image(
+        &mut self,
+        source: &str,
+        bucket: u8,
+    ) -> Option<images::ImageRequest> {
+        self.images.request(source, bucket)
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_image_for_test(&mut self, ready: ImageReady) -> Option<String> {
+        self.images.apply(ready)
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_image(&self, source: &str, bucket: u8) -> bool {
+        self.images.contains(source, bucket)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_external_gpu(&self, target: &str) -> bool {
+        self.external_gpu.contains_key(target)
+    }
+
+    #[cfg(test)]
+    pub(super) fn alias_target(&self, source: &str) -> Option<Arc<str>> {
+        lock(&self.aliases).target(source).map(Arc::from)
     }
 }
 
@@ -190,10 +673,7 @@ pub(super) struct RasterCompletion {
     pub(super) output: RasterOutput,
     pub(super) surface: Option<SurfaceId>,
     pub(super) retry_at: Option<i64>,
-    pub(super) image_results: Vec<(
-        engine::session::ImageObservation,
-        engine::session::ImageLoadStatus,
-    )>,
+    pub(super) image_results: Vec<(engine::session::ImageObservation, ImageLoadStatus)>,
 }
 
 pub(super) fn raster_frame(
@@ -251,11 +731,7 @@ pub(super) fn image_statuses(
     graphics: &RasterHost,
     observations: Vec<engine::session::ImageObservation>,
     scale: f32,
-) -> Vec<(
-    engine::session::ImageObservation,
-    engine::session::ImageLoadStatus,
-)> {
-    use engine::session::ImageLoadStatus;
+) -> Vec<(engine::session::ImageObservation, ImageLoadStatus)> {
     let bucket = images::scale_bucket(scale);
     let aliases = lock(&graphics.aliases);
     observations

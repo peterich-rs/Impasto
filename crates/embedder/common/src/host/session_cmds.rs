@@ -186,9 +186,9 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             if let Some(service) = runtime.images.service.as_ref() {
                 service.pause_animations();
             }
-            runtime.graphics.post(|graphics| {
-                graphics.raster.borrow_mut().persist_pipeline_cache();
-            });
+            runtime
+                .graphics
+                .post(super::RasterHost::persist_pipeline_cache);
             flush_gpu(runtime, "trim");
             runtime.idle_gc.cancel();
             runtime.input.pause()
@@ -216,12 +216,7 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
             runtime.surface.raster_dirty = true;
             runtime.update_raster(
-                |graphics| {
-                    graphics.needs_present = true;
-                    graphics.present_failures = 0;
-                    graphics.frame_retry_at = None;
-                    graphics.surfaces.rearm_pending()
-                },
+                super::RasterHost::resume_and_rearm_surface,
                 |ui, rearmed| {
                     if rearmed {
                         ui.surface.try_open = true;

@@ -14,10 +14,10 @@ use crate::command::{Command, SurfaceId};
 use crate::diagnostics::TelemetryHub;
 use crate::diagnostics::telemetry::{TelemetryProfile, mono_ns};
 use crate::error::BootError;
-use crate::images::{self, ImageCache, ImageDecoder, ImageLoader, ImageService};
+use crate::images::{self, ImageDecoder, ImageLoader, ImageService};
 use crate::input::Input;
 use crate::queue::Inbox;
-use crate::scheduler::{FrameScheduler, Gpu};
+use crate::scheduler::FrameScheduler;
 
 use crate::surface::SurfaceHost;
 use crate::task_runner::{RunnerSlot, ThreadRole, WorkerTaskRunner};
@@ -838,10 +838,7 @@ fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'st
         runtime.input.reset_for_source_update();
         runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
         runtime.surface.raster_dirty = true;
-        runtime.graphics.post(|graphics| {
-            graphics.raster.borrow_mut().invalidate_pictures();
-            graphics.installed = None;
-        });
+        runtime.graphics.post(RasterHost::invalidate_pictures);
         runtime.accessibility.semantics = None;
         runtime.diagnostics.diag_armed = false;
         let services = &*runtime.services;
@@ -1344,21 +1341,14 @@ fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
 fn flush_gpu(runtime: &mut UiHost, reason: &'static str) {
     tracing::info!(target: "impasto::render::gpu", reason, "gpu flush");
     runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
-    runtime.graphics.post(|graphics| {
-        graphics.raster.borrow_mut().trim();
-        graphics.installed = None;
-        graphics.gpu = Gpu::Flush;
-        graphics.needs_present = false;
-        graphics.present_failures = 0;
-        graphics.frame_retry_at = None;
-    });
+    runtime.graphics.post(RasterHost::flush_gpu);
     runtime.surface.present_retry_at = None;
     runtime.wake.set(None);
 }
 
 fn note_scale(runtime: &mut UiHost, next: f32) {
     if (next - runtime.surface.point_scale).abs() > f32::EPSILON {
-        runtime.graphics.post(|graphics| graphics.installed = None);
+        runtime.graphics.post(RasterHost::clear_installed_scene);
     }
     runtime.surface.point_scale = next;
 }

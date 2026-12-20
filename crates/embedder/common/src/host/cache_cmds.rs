@@ -82,7 +82,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
         Command::ExternalTextureRejected => {
             runtime
                 .graphics
-                .post(|g| g.raster.borrow_mut().note_external_rejection());
+                .post(super::RasterHost::note_external_rejection);
         }
         Command::ExternalTextureGeometry { source, geometry } => {
             external_geometry(runtime, source, geometry)
@@ -91,9 +91,9 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
             external_gpu_texture(runtime, source, frame)
         }
         Command::PollRetiredTextures => {
-            runtime.graphics.post(|g| {
-                let _ = g.raster.borrow_mut().poll_retired_leases();
-            });
+            runtime
+                .graphics
+                .post(super::RasterHost::poll_retired_leases);
         }
         Command::ReloadImage(source) => {
             if let Some(service) = runtime.images.service.as_ref() {
@@ -106,24 +106,9 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
                 service.stop_animation_scheme(&scheme);
             }
             runtime.surface.raster_dirty = true;
-            runtime.graphics.post(move |graphics| {
-                let sources = graphics.images.reload_scheme(&scheme);
-                for source in sources {
-                    graphics.raster.borrow_mut().forget_texture(&source);
-                }
-                graphics.alias_guards.retain(|uri, _| {
-                    if !uri
-                        .split_once(':')
-                        .is_some_and(|(s, _)| s.eq_ignore_ascii_case(&scheme))
-                    {
-                        return true;
-                    }
-                    super::lock(&graphics.aliases).remove(uri);
-                    graphics.raster.borrow_mut().forget_texture(uri);
-                    false
-                });
-                graphics.installed = None;
-            });
+            runtime
+                .graphics
+                .post(move |graphics| graphics.reload_image_scheme(&scheme));
             arm(runtime);
         }
         _ => {}
@@ -134,10 +119,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
 fn invalidate(runtime: &mut UiHost) {
     tracing::debug!(target: "impasto::render::gpu", "invalidate");
     runtime.surface.raster_dirty = true;
-    runtime.graphics.post(|graphics| {
-        graphics.needs_present = true;
-        graphics.frame_retry_at = None;
-    });
+    runtime.graphics.post(super::RasterHost::invalidate_present);
     runtime.surface.present_retry_at = None;
     arm(runtime);
 }
@@ -153,11 +135,9 @@ fn memory_warning(runtime: &mut UiHost) {
     }
     flush_gpu(runtime, "memory");
     runtime.surface.raster_dirty = true;
-    runtime.graphics.post(|graphics| {
-        graphics.images.trim();
-        *super::lock(&graphics.aliases) = Default::default();
-        graphics.alias_guards.clear();
-    });
+    runtime
+        .graphics
+        .post(super::RasterHost::trim_images_and_aliases);
     if !runtime.input.is_paused() {
         arm(runtime);
     }
@@ -174,17 +154,7 @@ fn image_ready(runtime: &mut UiHost, ready: ImageReady) {
     } = ready
     {
         runtime.update_raster(
-            move |graphics| {
-                if !graphics.images.retire(&source, generation) {
-                    return false;
-                }
-                graphics.images.reload(&source);
-                graphics.raster.borrow_mut().forget_texture(&source);
-                super::lock(&graphics.aliases).bind(Arc::clone(&source), target);
-                graphics.alias_guards.insert(source, keep_alive);
-                graphics.installed = None;
-                true
-            },
+            move |graphics| graphics.bind_image_alias(source, target, generation, keep_alive),
             |runtime, accepted| {
                 if accepted {
                     runtime.surface.raster_dirty = true;
@@ -200,28 +170,9 @@ fn image_ready(runtime: &mut UiHost, ready: ImageReady) {
     if decoded {
         runtime.surface.raster_dirty = true;
     }
-    runtime.graphics.post(move |graphics| {
-        let request_id = match &ready {
-            ImageReady::Decoded(handle) => handle.generation,
-            ImageReady::Aliased { generation, .. }
-            | ImageReady::Missing { generation, .. }
-            | ImageReady::Failed { generation, .. } => *generation,
-        };
-        tracing::event!(name: "image_cache_apply", target: "impasto::io", tracing::Level::DEBUG,
-            trace_event = true, queue = "raster", request_id);
-        if decoded
-            && let ImageReady::Decoded(handle) = &ready
-            && graphics.images.accepts(&handle.source, handle.generation)
-        {
-            if handle.gpu.is_none() {
-                graphics.raster.borrow_mut().forget_texture(&handle.source);
-            }
-            graphics.installed = None;
-        }
-        if let Some(message) = graphics.images.apply(ready) {
-            tracing::error!(target: "impasto::render::image", "{message}");
-        }
-    });
+    runtime
+        .graphics
+        .post(move |graphics| graphics.apply_image_ready(ready, decoded));
     arm(runtime);
 }
 
@@ -244,9 +195,9 @@ fn prefetch_ready(runtime: &mut UiHost, source: Arc<str>, bucket: u8, ready: Ima
             service
                 .sync_active_animations(&runtime.images.requirements, runtime.surface.point_scale);
         }
-        runtime.graphics.post(move |graphics| {
-            graphics.images.apply_prefetched(bucket, handle);
-        });
+        runtime
+            .graphics
+            .post(move |graphics| graphics.apply_prefetched_image(bucket, handle));
     }
     if let Some(session) = runtime.session.as_mut() {
         super::session_call(|| session.image_prefetch_done(source, status));
@@ -275,13 +226,7 @@ fn animation_frame(
         if playback.is_cancelled() {
             return;
         }
-        let forget = handle.gpu.is_none();
-        if graphics.images.replace_animated_frame(bucket, handle) {
-            if forget {
-                graphics.raster.borrow_mut().forget_texture(&source);
-            }
-            graphics.installed = None;
-        }
+        graphics.replace_animated_frame(bucket, handle, &source);
     });
     if !runtime.input.is_paused() {
         arm(runtime);
@@ -319,17 +264,9 @@ fn external_geometry(runtime: &mut UiHost, source: String, geometry: impasto::Fr
     }
     let used = uses_texture(runtime, &source);
     runtime.surface.raster_dirty |= used;
-    runtime.graphics.post(move |graphics| {
-        if let Some(frame) = graphics.external_gpu.get_mut(&source) {
-            frame.geometry_override = Some(geometry);
-            if let Some(image) = &mut frame.image {
-                image.set_geometry(geometry);
-            }
-            if used {
-                graphics.installed = None;
-            }
-        }
-    });
+    runtime
+        .graphics
+        .post(move |graphics| graphics.update_external_geometry(&source, geometry, used));
     if used && !runtime.input.is_paused() {
         arm(runtime);
     }
@@ -344,29 +281,9 @@ fn external_gpu_texture(
     if used {
         runtime.surface.raster_dirty = true;
     }
-    runtime.graphics.post(move |graphics| {
-        if let Some(import) = frame {
-            let mut frame = crate::images::ExternalGpuFrame {
-                import,
-                image: None,
-                geometry_override: None,
-            };
-            frame.import(&mut graphics.raster.borrow_mut());
-            if frame.image.is_none() && graphics.raster.borrow().texture_factory().is_some() {
-                return;
-            }
-            graphics.external_gpu.insert(source, frame);
-        } else {
-            graphics.external_gpu.remove(&source);
-            graphics.raster.borrow_mut().forget_texture(&source);
-            for alias in super::lock(&graphics.aliases).sources(&source) {
-                graphics.raster.borrow_mut().forget_texture(alias);
-            }
-        }
-        if used {
-            graphics.installed = None;
-        }
-    });
+    runtime
+        .graphics
+        .post(move |graphics| graphics.set_external_gpu_texture(source, frame, used));
     if used && !runtime.input.is_paused() {
         arm(runtime);
     }

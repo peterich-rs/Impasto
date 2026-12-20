@@ -1051,13 +1051,7 @@ fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheSc
             service.clear_inactive_animations(&runtime.images.requirements);
         }
         runtime.update_raster(
-            |graphics| {
-                let sources = graphics.images.clear_inactive_memory_sources();
-                let mut raster = graphics.raster.borrow_mut();
-                for source in sources {
-                    raster.forget_texture(&source);
-                }
-            },
+            RasterHost::clear_inactive_memory_images,
             move |runtime, ()| complete_cache_clear(runtime, id, true, false),
         );
     }

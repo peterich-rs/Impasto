@@ -18,7 +18,6 @@ use crate::command::{Command, FrameToken, SurfaceId};
 use crate::diagnostics::telemetry::{FrameTrigger, ScheduleTiming, mono_ns_at};
 use crate::error::BootError;
 use crate::queue::Inbox;
-use crate::scheduler::Gpu;
 use crate::task_runner::RunnerSlot;
 use crate::timing::{FpsReporter, FrameListener};
 
@@ -282,21 +281,17 @@ impl CompositorMode {
         else {
             return Ok(());
         };
-        if graphics.gpu != Gpu::Live || !graphics.surfaces.is_open() || graphics.installed.is_none()
-        {
+        if !graphics.can_present_compositor() {
             self.handoff(inbox, token, generation, None);
             return Ok(());
         }
         let raster_started = Instant::now();
         let installed_window = self.install_window(graphics, token, generation, time)?;
-        let snapshot = {
-            let mut raster = graphics.raster.borrow_mut();
-            if let Some(window) = installed_window {
-                plan = window;
-                raster.sample_compositor_window(plan.tree.epoch, time.target_ms)
-            } else {
-                raster.sample_compositor_tracks(plan.tree.epoch, time.target_ms)
-            }
+        let snapshot = if let Some(window) = installed_window {
+            plan = window;
+            graphics.sample_compositor_window(plan.tree.epoch, time.target_ms)
+        } else {
+            graphics.sample_compositor_tracks(plan.tree.epoch, time.target_ms)
         };
         let Some(snapshot) = snapshot else {
             if plan
@@ -335,7 +330,7 @@ impl CompositorMode {
             ui_woken = false, target_ms = time.target_ms, missed_vsync = tracing::field::Empty,
         )
         .entered();
-        graphics.needs_present = true;
+        graphics.mark_needs_present();
         let completion = raster_frame(graphics, submission, true, || {})?;
         let output = completion.output;
         if let Some(timing) = output.timing {
@@ -500,9 +495,7 @@ impl CompositorMode {
         {
             return Ok(None);
         }
-        graphics
-            .images
-            .set_layout_targets(tree.image_decode_extents(), submission.scale);
+        graphics.set_image_layout_targets(tree.image_decode_extents(), submission.scale);
         if !images_ready(
             graphics,
             &submission.requirements,
@@ -724,7 +717,7 @@ pub(super) fn stop(runtime: &mut UiHost, announced: Option<Arc<CompositorSnapsho
         if !active.plan.tree.tracks.is_empty() || !active.plan.tree.programs.is_empty() {
             // The raster queue invalidates its sampled tree before the next UI submission.
             runtime.surface.raster_dirty = true;
-            runtime.graphics.post(|graphics| graphics.installed = None);
+            runtime.graphics.post(RasterHost::clear_installed_scene);
         }
         active.latest
     });

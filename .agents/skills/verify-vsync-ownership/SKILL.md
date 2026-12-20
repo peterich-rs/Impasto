@@ -28,7 +28,7 @@ Covered files and symbols:
 - `crates/embedder/common/src/host/compositor_animation.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
 - `crates/embedder/common/src/host.rs`: `FramePipeline` (`is_busy`, `admit`, `submit`, `complete`), `Link::begin_destroy`, `on_command`, `dispatch_command` (`Command::CommitCompositorState`), `end_frame`, `refresh_wake`, `arm`, `UiHost::cancel_vsync`
 - `crates/embedder/common/src/host/boot.rs`: `bind_vsync_routing`, `Shell::retire_surface_on_raster`, `Inbox::bind` call site
-- `crates/embedder/common/src/host/raster_host.rs`: `RasterHost`, `RasterPort`, `raster_frame`
+- `crates/embedder/common/src/host/raster_host.rs`: `RasterHost` (`can_present_compositor`, `retire_surface`, `open_surface_target`, `flush_gpu`, `resume_gpu_after_submit`, `mark_gpu_dead`, `resume_and_rearm_surface`, `clear_installed_scene`), `RasterPort`, `raster_frame`
 - `crates/embedder/common/src/host/frame_cmds.rs`: `wake`, `frame`
 - `crates/embedder/common/src/host/ui_frame.rs`: `on_frame`, `submit_frame`, `finish_raster_frame`
 - `crates/embedder/common/src/host/session_cmds.rs`: `lifecycle` (pause/resume)
