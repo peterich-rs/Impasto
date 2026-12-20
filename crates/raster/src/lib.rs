@@ -40,11 +40,11 @@ use rustc_hash::FxHashMap;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use rustc_hash::FxHashSet;
 
+pub(crate) use submit::DeviceState;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use submit::build_picture_index;
-pub(crate) use submit::{DeviceState, GpuBackend};
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-pub(crate) use submit::{configure_context_options, configure_direct_context};
+pub(crate) use submit::{GpuBackend, configure_context_options, configure_direct_context};
 
 pub use damage::{DamageRect, PARTIAL_REDRAW_MAX_FRACTION};
 pub use fonts::{FontLibrary, ShapeStats};

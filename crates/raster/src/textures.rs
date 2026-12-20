@@ -133,10 +133,10 @@ impl GpuImage {
     /// Creates an external GPU-backed Skia image that keeps `lease` alive while
     /// cached or in flight on the GPU.
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android")),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
-            reason = "external GPU leases are only constructed on Apple and Android"
+            reason = "external GPU leases are only constructed on Apple, Android, and tests"
         )
     )]
     pub(crate) fn from_external(
