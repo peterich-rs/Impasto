@@ -560,10 +560,18 @@ pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callback
 fn android_entry(framework: &Path, install: &str) -> Result<String> {
     use quote::{ToTokens, quote};
     use std::fmt::Write as _;
-    let entrypoints_path = framework.join("crates/embedder/android/src/app/entrypoints.rs");
-    let entrypoints_src = fs::read_to_string(&entrypoints_path)
-        .with_context(|| format!("Read {}", entrypoints_path.display()))?;
-    let entry = syn::parse_file(&entrypoints_src)?;
+
+    const JNI_MODULES: &[&str] = &[
+        "lifecycle.rs",
+        "surface.rs",
+        "input.rs",
+        "ime.rs",
+        "textures.rs",
+        "dev.rs",
+        "a11y.rs",
+    ];
+
+    let jni_dir = framework.join("crates/embedder/android/src/app/jni");
     let mut source = format!(
         r#"use host::app_jni::*;
 
@@ -576,46 +584,67 @@ pub extern "system" fn JNI_OnLoad(_: *mut std::ffi::c_void, _: *mut std::ffi::c_
 }}
 "#
     );
-    for item in entry.items {
-        let syn::Item::Fn(function) = item else {
-            continue;
-        };
-        let conditions = function
+    for module in JNI_MODULES {
+        let entrypoints_path = jni_dir.join(module);
+        let entrypoints_src = fs::read_to_string(&entrypoints_path)
+            .with_context(|| format!("Read {}", entrypoints_path.display()))?;
+        let entry = syn::parse_file(&entrypoints_src)
+            .with_context(|| format!("Parse {}", entrypoints_path.display()))?;
+        let file_conditions: Vec<_> = entry
             .attrs
             .iter()
-            .filter(|attr| attr.path().is_ident("cfg"));
-        let mut signature = function.sig;
-        let name = &signature.ident;
-        if !name.to_string().starts_with("Java_") {
-            continue;
-        }
-        let name = name.clone();
-        let mut params = Vec::new();
-        for param in &mut signature.inputs {
-            let syn::FnArg::Typed(param) = param else {
-                bail!("JNI receiver is invalid")
+            .filter(|attr| attr.path().is_ident("cfg"))
+            .map(|attr| {
+                let meta = &attr.meta;
+                quote!(#[#meta])
+            })
+            .collect();
+        for item in entry.items {
+            let syn::Item::Fn(function) = item else {
+                continue;
             };
-            let syn::Pat::Ident(pat) = &mut *param.pat else {
-                bail!("JNI parameter is invalid")
-            };
-            pat.mutability = None;
-            params.push(pat.ident.clone());
-        }
-        writeln!(
-            source,
-            "{}",
-            quote! {
-                #(#conditions)*
-                #[unsafe(no_mangle)]
-                pub #signature {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        host::app_jni::#name(#(#params),*)
-                    }))
-                    .unwrap_or_default()
-                }
+            let mut signature = function.sig;
+            let name = &signature.ident;
+            if !name.to_string().starts_with("Java_") {
+                continue;
             }
-            .to_token_stream()
-        )?;
+            let fn_conditions = function
+                .attrs
+                .iter()
+                .filter(|attr| attr.path().is_ident("cfg"))
+                .map(|attr| {
+                    let meta = &attr.meta;
+                    quote!(#[#meta])
+                });
+            let conditions = file_conditions.iter().cloned().chain(fn_conditions);
+            let name = name.clone();
+            let mut params = Vec::new();
+            for param in &mut signature.inputs {
+                let syn::FnArg::Typed(param) = param else {
+                    bail!("JNI receiver is invalid")
+                };
+                let syn::Pat::Ident(pat) = &mut *param.pat else {
+                    bail!("JNI parameter is invalid")
+                };
+                pat.mutability = None;
+                params.push(pat.ident.clone());
+            }
+            writeln!(
+                source,
+                "{}",
+                quote! {
+                    #(#conditions)*
+                    #[unsafe(no_mangle)]
+                    pub #signature {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            host::app_jni::#name(#(#params),*)
+                        }))
+                        .unwrap_or_default()
+                    }
+                }
+                .to_token_stream()
+            )?;
+        }
     }
     Ok(source)
 }
@@ -682,6 +711,83 @@ mod tests {
             fs::read_to_string(workspace.join("framework-lock.sha256"))?.trim(),
             sha256_hex(lock_v2)
         );
+        Ok(())
+    }
+
+    fn has_cfg_debug_assertions(attrs: &[syn::Attribute]) -> bool {
+        use quote::ToTokens;
+        attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr.meta.require_list().ok().is_some_and(|list| {
+                    list.tokens.to_token_stream().to_string() == "debug_assertions"
+                })
+        })
+    }
+
+    #[test]
+    fn android_entry_emits_52_total_and_48_release_jni_wrappers() -> Result<()> {
+        let framework = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let generated = android_entry(&framework, "true")?;
+        let parsed = syn::parse_file(&generated)?;
+        let mut total = 0;
+        let mut debug_only = 0;
+        let mut release = 0;
+        for item in parsed.items {
+            let syn::Item::Fn(function) = item else {
+                continue;
+            };
+            let is_system_abi = function
+                .sig
+                .abi
+                .as_ref()
+                .and_then(|abi| abi.name.as_ref())
+                .is_some_and(|name| name.value() == "system");
+            if !is_system_abi || !function.sig.ident.to_string().starts_with("Java_") {
+                continue;
+            }
+            total += 1;
+            if has_cfg_debug_assertions(&function.attrs) {
+                debug_only += 1;
+            } else {
+                release += 1;
+            }
+        }
+        assert_eq!(total, 52);
+        assert_eq!(release, 48);
+        assert_eq!(debug_only, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn android_entry_propagates_file_level_cfg() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jni_dir = dir.path().join("crates/embedder/android/src/app/jni");
+        fs::create_dir_all(&jni_dir)?;
+        for name in [
+            "lifecycle.rs",
+            "surface.rs",
+            "input.rs",
+            "ime.rs",
+            "textures.rs",
+            "a11y.rs",
+        ] {
+            fs::write(jni_dir.join(name), "")?;
+        }
+        fs::write(
+            jni_dir.join("dev.rs"),
+            "#![cfg(debug_assertions)]\npub extern \"system\" fn Java_example_foo() {}\n",
+        )?;
+        let generated = android_entry(dir.path(), "true")?;
+        let parsed = syn::parse_file(&generated)?;
+        let func = parsed
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Fn(f) if f.sig.ident == "Java_example_foo" => Some(f),
+                _ => None,
+            })
+            .expect("missing generated wrapper");
+        assert!(has_cfg_debug_assertions(&func.attrs));
         Ok(())
     }
 }

@@ -94,7 +94,7 @@ pub(crate) fn installed_plugins() -> Option<PluginBundle> {
 #[cfg(all(target_os = "android", feature = "app-entry"))]
 #[doc(hidden)]
 pub mod app_jni {
-    pub use crate::app::entrypoints::*;
+    pub use crate::app::jni::*;
     pub use jni;
     pub use jni::{
         EnvUnowned,
