@@ -5,7 +5,7 @@ Canonical sources:
 - TS declarations: [`crates/runtime-js/src/declarations.rs`](../../../../crates/runtime-js/src/declarations.rs)
 - Engine list driver: [`crates/engine/src/tree/list/driver.rs`](../../../../crates/engine/src/tree/list/driver.rs)
 - Scroll physics: [`crates/engine/src/motion/mod.rs`](../../../../crates/engine/src/motion/mod.rs)
-- QuickJS list & store bindings: [`crates/runtime-js/src/player/vm/dom/list.rs`](../../../../crates/runtime-js/src/player/vm/dom/list.rs), [`crates/runtime-js/src/player/vm/dom/list/store.rs`](../../../../crates/runtime-js/src/player/vm/dom/list/store.rs)
+- QuickJS list & store bindings: [`crates/runtime-js/src/player/vm/dom/list/`](../../../../crates/runtime-js/src/player/vm/dom/list/), [`crates/runtime-js/src/player/vm/dom/list/store.rs`](../../../../crates/runtime-js/src/player/vm/dom/list/store.rs)
 - Live examples: [`examples/gallery/src/pages/stocks.tsx`](../../../../examples/gallery/src/pages/stocks.tsx), [`examples/showcase/src/demos/lists.tsx`](../../../../examples/showcase/src/demos/lists.tsx)
 
 ---
