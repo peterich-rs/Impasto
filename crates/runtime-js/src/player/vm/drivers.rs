@@ -61,8 +61,11 @@ pub(super) fn install(_host: &Host, ctx: &Ctx<'_>) -> js::Result<()> {
                     host.execute_sync(SyncOp::ScrollTo {
                         id: node,
                         target: [x, y],
-                        stiffness: Some(if animate { 250.0 } else { 0.0 }),
-                        damping: Some(if animate { 30.0 } else { 0.0 }),
+                        motion: if animate {
+                            engine::motion::JS_PROGRAMMATIC_SCROLL_SPRING
+                        } else {
+                            engine::motion::ScrollMotion::Instant
+                        },
                     })
                     .map_err(|error| type_error(ctx, &error.to_string()))?;
                     host.wants_frame.set(true);

@@ -229,10 +229,9 @@ impl Tree {
         id: NodeId,
         x: f32,
         y: f32,
-        stiffness: Option<f32>,
-        damping: Option<f32>,
+        motion: crate::motion::ScrollMotion,
     ) -> Result<(), Error> {
-        program::scroll_to(self, id, x, y, stiffness, damping)
+        program::scroll_to(self, id, x, y, motion)
     }
 
     /// Friction asymptote clamped to the scroll limits. `None` when this scroll

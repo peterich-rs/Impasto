@@ -1304,19 +1304,12 @@ fn method<'js>(
         }
         "scrollTo" => {
             let animate = Option::<bool>::from_js(ctx, arg(2))?.unwrap_or(false);
-            let stiffness = if animate { 250 } else { 0 };
-            let damping = if animate { 30 } else { 0 };
             bindings::dispatch_node(
                 host,
                 ctx,
                 name,
                 id,
-                &[
-                    arg(0),
-                    arg(1),
-                    stiffness.into_js(ctx)?,
-                    damping.into_js(ctx)?,
-                ],
+                &[arg(0), arg(1), animate.into_js(ctx)?],
             )
         }
         "fling" => bindings::dispatch_node(host, ctx, name, id, &[arg(0), arg(1)]),

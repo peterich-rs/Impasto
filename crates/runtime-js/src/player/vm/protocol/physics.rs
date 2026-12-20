@@ -181,7 +181,7 @@ pub(super) fn parse_scroll_physics<'js>(
                 } else {
                     None
                 };
-                physics.band = Band::Curve { c, max_dimension };
+                physics.band = Some(Band::Curve { c, max_dimension });
             }
             (false, true) if !has_max_dim => {
                 let factor = linear
@@ -189,8 +189,7 @@ pub(super) fn parse_scroll_physics<'js>(
                     .map(engine::cast::f32_from_f64)
                     .filter(|factor| factor.is_finite() && *factor >= 0.0)
                     .ok_or_else(|| type_error(ctx, "invalid scroll band linear"))?;
-                physics.band = Band::Linear { factor };
-                physics.overscroll_factor = factor;
+                physics.band = Some(Band::Linear { factor });
             }
             _ => return Err(type_error(ctx, "invalid scroll band")),
         }
@@ -199,8 +198,8 @@ pub(super) fn parse_scroll_physics<'js>(
     let spring: Value = obj.get("spring")?;
     if !spring.is_null() && !spring.is_undefined() {
         let (stiffness, damping) = parse_spring_pair(ctx, &spring, "invalid scroll spring")?;
-        physics.overscroll_stiffness = stiffness;
-        physics.overscroll_damping = damping;
+        physics.overscroll_stiffness = Some(stiffness);
+        physics.overscroll_damping = Some(damping);
     }
 
     let snap: Value = obj.get("snap")?;

@@ -15,7 +15,11 @@ pub(super) fn overscroll(tree: &Tree, id: NodeId) -> Result<(f32, f32), Error> {
 
 /// Unclamped desired offset matching current scroll offset plus unstretched overscroll.
 pub(super) fn unclamped_scroll_offset(tree: &Tree, id: NodeId) -> (f32, f32) {
-    unstretch_scroll(tree, id, scroll_physics(tree, id).unwrap_or_default().band)
+    unstretch_scroll(
+        tree,
+        id,
+        scroll_physics(tree, id).unwrap_or_default().resolved_band(),
+    )
 }
 
 pub(super) fn unstretch_scroll(tree: &Tree, id: NodeId, band: Band) -> (f32, f32) {
@@ -32,7 +36,7 @@ pub(super) fn unstretch_scroll(tree: &Tree, id: NodeId, band: Band) -> (f32, f32
 
 pub(super) fn resolve_wheel_drag(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) {
     let physics = scroll_physics(tree, id).unwrap_or_default().for_trackpad();
-    let (x, y) = unstretch_scroll(tree, id, physics.band);
+    let (x, y) = unstretch_scroll(tree, id, physics.resolved_band());
     let _ = resolve_scroll_with_physics(tree, id, x + dx, y + dy, physics);
 }
 

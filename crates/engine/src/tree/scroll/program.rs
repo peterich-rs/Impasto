@@ -57,11 +57,15 @@ pub(super) fn scroll_to(
     id: NodeId,
     x: f32,
     y: f32,
-    stiffness: Option<f32>,
-    damping: Option<f32>,
+    motion: crate::motion::ScrollMotion,
 ) -> Result<(), Error> {
     finite_number(x)?;
     finite_number(y)?;
+    if let crate::motion::ScrollMotion::Spring { stiffness, damping } = motion
+        && (!stiffness.is_finite() || stiffness <= 0.0 || !damping.is_finite() || damping <= 0.0)
+    {
+        return Err(Error::BadNumber);
+    }
     if tree.node(id)?.kind() != Kind::Scroll {
         return Err(Error::WrongKind);
     }
@@ -78,9 +82,24 @@ pub(super) fn scroll_to(
     } else {
         oy
     };
-    let physics = super::physics::scroll_physics(tree, id).unwrap_or_default();
-    let stiffness = stiffness.unwrap_or(physics.snap_stiffness);
-    let damping = damping.unwrap_or(physics.snap_damping);
+    if (ox - x).abs() < f32::EPSILON && (oy - y).abs() < f32::EPSILON {
+        cancel_scroll_motion(tree, id);
+        tree.sync_scroll_phase(id);
+        return Ok(());
+    }
+    let (stiffness, damping) = match motion {
+        crate::motion::ScrollMotion::Instant => {
+            cancel_scroll_motion(tree, id);
+            tree.set_scroll_offset(id, x, y)?;
+            tree.sync_scroll_phase(id);
+            return Ok(());
+        }
+        crate::motion::ScrollMotion::DefaultSpring => {
+            let physics = super::physics::scroll_physics(tree, id).unwrap_or_default();
+            (physics.snap_stiffness, physics.snap_damping)
+        }
+        crate::motion::ScrollMotion::Spring { stiffness, damping } => (stiffness, damping),
+    };
     let (vx, vy) = {
         let mut vx = 0.0f32;
         let mut vy = 0.0f32;
@@ -97,17 +116,6 @@ pub(super) fn scroll_to(
         }
         (vx, vy)
     };
-    if (ox - x).abs() < f32::EPSILON && (oy - y).abs() < f32::EPSILON {
-        cancel_scroll_motion(tree, id);
-        tree.sync_scroll_phase(id);
-        return Ok(());
-    }
-    if !(stiffness.is_finite() && stiffness > 0.0 && damping.is_finite() && damping > 0.0) {
-        cancel_scroll_motion(tree, id);
-        tree.set_scroll_offset(id, x, y)?;
-        tree.sync_scroll_phase(id);
-        return Ok(());
-    }
     cancel_scroll_motion(tree, id);
     let mut sx = resting_spring(ox, x, stiffness, damping);
     sx.v0 = vx;
@@ -406,7 +414,7 @@ pub(super) fn arm_scroll_return(
             id,
             crate::motion::AnimProp::OverscrollX,
             x,
-            vx * physics.band.slope_at_stretch(x, view_w),
+            vx * physics.resolved_band().slope_at_stretch(x, view_w),
             physics,
         );
     }
@@ -416,7 +424,7 @@ pub(super) fn arm_scroll_return(
             id,
             crate::motion::AnimProp::OverscrollY,
             y,
-            vy * physics.band.slope_at_stretch(y, view_h),
+            vy * physics.resolved_band().slope_at_stretch(y, view_h),
             physics,
         );
     }
@@ -443,8 +451,8 @@ pub(super) fn arm_overscroll_axis(
             x0,
             v0,
             target: 0.0,
-            stiffness: physics.overscroll_stiffness,
-            damping: physics.overscroll_damping,
+            stiffness: physics.resolved_overscroll_stiffness(),
+            damping: physics.resolved_overscroll_damping(),
             threshold: crate::motion::RestThreshold::SCROLL,
         }),
     );
@@ -504,9 +512,9 @@ pub(super) fn bounce_at_edge(
     }
     // From rest position, a critical spring peaks at v0 / (e * ω).
     // Use the undamped energy bound for softer damping.
-    let omega = physics.overscroll_stiffness.sqrt();
+    let omega = physics.resolved_overscroll_stiffness().sqrt();
     let max_peak = (dimension * 0.15).min(72.0);
-    let gain = if physics.overscroll_damping >= 2.0 * omega {
+    let gain = if physics.resolved_overscroll_damping() >= 2.0 * omega {
         std::f32::consts::E
     } else {
         1.0
@@ -515,7 +523,8 @@ pub(super) fn bounce_at_edge(
     if !speed_limit.is_finite() || speed_limit <= 0.0 {
         return false;
     }
-    let v0 = (sim_v * physics.band.slope(0.0, dimension)).clamp(-speed_limit, speed_limit);
+    let v0 =
+        (sim_v * physics.resolved_band().slope(0.0, dimension)).clamp(-speed_limit, speed_limit);
     if !v0.is_finite() || v0.abs() < 0.02 {
         return false;
     }

@@ -191,7 +191,8 @@ impl ListDriver {
             if pending.animated {
                 if changed {
                     let (x, y) = axis.dimensions(next, cross_offset);
-                    let _ = tree.scroll_to(viewport, x, y, None, None);
+                    let _ =
+                        tree.scroll_to(viewport, x, y, crate::motion::ScrollMotion::DefaultSpring);
                 }
             } else {
                 target = next;

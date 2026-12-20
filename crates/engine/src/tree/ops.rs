@@ -297,8 +297,7 @@ pub enum SyncOp {
     ScrollTo {
         id: NodeId,
         target: [f32; 2],
-        stiffness: Option<f32>,
-        damping: Option<f32>,
+        motion: crate::motion::ScrollMotion,
     },
     Fling {
         id: NodeId,
@@ -627,10 +626,9 @@ impl Tree {
             SyncOp::ScrollTo {
                 id,
                 target: [x, y],
-                stiffness,
-                damping,
+                motion,
             } => {
-                self.scroll_to(id, x, y, stiffness, damping)?;
+                self.scroll_to(id, x, y, motion)?;
                 Reply::Done
             }
             SyncOp::Fling {

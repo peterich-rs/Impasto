@@ -619,14 +619,45 @@ impl AnimProp {
     }
 }
 
+/// Default asymptotic rubber band used by touch scrolling.
+pub const DEFAULT_BAND: Band = Band::Curve {
+    c: 0.55,
+    max_dimension: None,
+};
+/// Tighter asymptotic rubber band used by phased trackpad wheel input.
+pub const TRACKPAD_BAND: Band = Band::Curve {
+    c: 0.35,
+    max_dimension: Some(260.0),
+};
 /// Critical damping at ω = 22 retraces 95% of a resting stretch in about 216ms.
 pub const OVERSCROLL_STIFFNESS: f32 = 484.0;
 pub const OVERSCROLL_DAMPING: f32 = 44.0;
+/// Tighter return spring used by phased trackpad wheel input.
+pub const TRACKPAD_OVERSCROLL_STIFFNESS: f32 = 576.0;
+pub const TRACKPAD_OVERSCROLL_DAMPING: f32 = 48.0;
 /// Paging and programmatic scroll spring, per second.
 pub const SNAP_STIFFNESS: f32 = 220.0;
 pub const SNAP_DAMPING: f32 = 30.0;
 /// Fraction of the distance past the scroll edge that becomes overscroll.
 pub const OVERSCROLL_FACTOR: f32 = 0.55;
+
+/// How a programmatic scroll reaches its target offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ScrollMotion {
+    Instant,
+    #[default]
+    DefaultSpring,
+    Spring {
+        stiffness: f32,
+        damping: f32,
+    },
+}
+
+/// Frozen spring used by JS `scrollTo(..., true)` calls.
+pub const JS_PROGRAMMATIC_SCROLL_SPRING: ScrollMotion = ScrollMotion::Spring {
+    stiffness: 250.0,
+    damping: 30.0,
+};
 
 /// How a drag past the edge maps to overscroll.
 ///
@@ -902,13 +933,16 @@ coded_trinary!(PullMode, Off, Overscroll, Edge);
 pub struct ScrollPhysics {
     /// How a coast decelerates. The default is a 500ms time constant.
     pub decay: Decay,
-    /// How a drag past the edge stretches. The default is the asymptotic band.
-    pub band: Band,
+    /// How a drag past the edge stretches. `None` uses [`DEFAULT_BAND`] for
+    /// touch and [`TRACKPAD_BAND`] for phased wheel input.
+    pub band: Option<Band>,
     pub overscroll: OverscrollMode,
-    pub overscroll_stiffness: f32,
-    pub overscroll_damping: f32,
-    /// Only the `Linear` band reads this; `Curve` derives its slope from `c`.
-    pub overscroll_factor: f32,
+    /// `None` uses [`OVERSCROLL_STIFFNESS`] for touch and
+    /// [`TRACKPAD_OVERSCROLL_STIFFNESS`] for phased wheel input.
+    pub overscroll_stiffness: Option<f32>,
+    /// `None` uses [`OVERSCROLL_DAMPING`] for touch and
+    /// [`TRACKPAD_OVERSCROLL_DAMPING`] for phased wheel input.
+    pub overscroll_damping: Option<f32>,
     /// Spring that pulls a snapped or programmatic scroll to rest. Separate
     /// from the overscroll spring so paging can feel firmer than the band.
     pub snap_stiffness: f32,
@@ -929,14 +963,10 @@ impl ScrollPhysics {
     /// A behavior preset, not a platform. `accept` stays [`ScrollAccept::Content`].
     pub const BOUNCING: Self = Self {
         decay: Decay::Tau(500.0),
-        band: Band::Curve {
-            c: 0.55,
-            max_dimension: None,
-        },
+        band: None,
         overscroll: OverscrollMode::RubberBand,
-        overscroll_stiffness: OVERSCROLL_STIFFNESS,
-        overscroll_damping: OVERSCROLL_DAMPING,
-        overscroll_factor: OVERSCROLL_FACTOR,
+        overscroll_stiffness: None,
+        overscroll_damping: None,
         snap_stiffness: SNAP_STIFFNESS,
         snap_damping: SNAP_DAMPING,
         snap_x: None,
@@ -944,20 +974,34 @@ impl ScrollPhysics {
         accept: ScrollAccept::Content,
     };
 
+    pub const fn resolved_band(self) -> Band {
+        match self.band {
+            Some(band) => band,
+            None => DEFAULT_BAND,
+        }
+    }
+
+    pub const fn resolved_overscroll_stiffness(self) -> f32 {
+        match self.overscroll_stiffness {
+            Some(stiffness) => stiffness,
+            None => OVERSCROLL_STIFFNESS,
+        }
+    }
+
+    pub const fn resolved_overscroll_damping(self) -> f32 {
+        match self.overscroll_damping {
+            Some(damping) => damping,
+            None => OVERSCROLL_DAMPING,
+        }
+    }
+
     /// Phased wheel input uses a tighter default band and return spring.
     pub(crate) fn for_trackpad(mut self) -> Self {
-        if self.band == Self::BOUNCING.band {
-            self.band = Band::Curve {
-                c: 0.35,
-                max_dimension: Some(260.0),
-            };
-        }
-        if [self.overscroll_stiffness, self.overscroll_damping]
-            == [OVERSCROLL_STIFFNESS, OVERSCROLL_DAMPING]
-        {
-            self.overscroll_stiffness = 576.0;
-            self.overscroll_damping = 48.0;
-        }
+        self.band.get_or_insert(TRACKPAD_BAND);
+        self.overscroll_stiffness
+            .get_or_insert(TRACKPAD_OVERSCROLL_STIFFNESS);
+        self.overscroll_damping
+            .get_or_insert(TRACKPAD_OVERSCROLL_DAMPING);
         self
     }
 
@@ -976,7 +1020,7 @@ impl ScrollPhysics {
     pub fn stretch(self, over: f32, dimension: f32) -> f32 {
         match self.overscroll {
             OverscrollMode::Clamp => 0.0,
-            OverscrollMode::RubberBand => self.band.stretch(over, dimension),
+            OverscrollMode::RubberBand => self.resolved_band().stretch(over, dimension),
         }
     }
 }
@@ -1087,7 +1131,7 @@ mod tests {
 
     #[test]
     fn release_slope_matches_the_drag_at_its_displayed_stretch() {
-        let band = ScrollPhysics::BOUNCING.band;
+        let band = ScrollPhysics::BOUNCING.resolved_band();
         let dimension = 400.0;
         for overflow in [-600.0, -40.0, 0.0, 40.0, 600.0] {
             let stretch = band.stretch(overflow, dimension);
@@ -1104,7 +1148,7 @@ mod tests {
 
     #[test]
     fn unstretch_inverts_stretch() {
-        let curve = ScrollPhysics::BOUNCING.band;
+        let curve = ScrollPhysics::BOUNCING.resolved_band();
         let dim = 400.0;
         for overflow in [-600.0, -40.0, 0.0, 40.0, 600.0] {
             let stretch = curve.stretch(overflow, dim);
@@ -1126,8 +1170,62 @@ mod tests {
         assert_eq!(ScrollPhysics::default(), ScrollPhysics::BOUNCING);
         assert_eq!(ScrollPhysics::CLAMPING.overscroll, OverscrollMode::Clamp);
         assert_eq!(ScrollPhysics::CLAMPING.stretch(40.0, 80.0), 0.0);
-        let band = ScrollPhysics::BOUNCING.band;
+        let band = ScrollPhysics::BOUNCING.resolved_band();
         assert!((band.slope(0.0, 80.0) - 0.55).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn for_trackpad_fills_none_and_preserves_explicit_touch_defaults() {
+        let default_trackpad = ScrollPhysics::BOUNCING.for_trackpad();
+        assert_eq!(default_trackpad.band, Some(TRACKPAD_BAND));
+        assert_eq!(
+            default_trackpad.overscroll_stiffness,
+            Some(TRACKPAD_OVERSCROLL_STIFFNESS)
+        );
+        assert_eq!(
+            default_trackpad.overscroll_damping,
+            Some(TRACKPAD_OVERSCROLL_DAMPING)
+        );
+        assert_eq!(default_trackpad.resolved_band(), TRACKPAD_BAND);
+        assert_eq!(
+            default_trackpad.resolved_overscroll_stiffness(),
+            TRACKPAD_OVERSCROLL_STIFFNESS
+        );
+        assert_eq!(
+            default_trackpad.resolved_overscroll_damping(),
+            TRACKPAD_OVERSCROLL_DAMPING
+        );
+        assert_eq!(
+            default_trackpad.stretch(40.0, 400.0),
+            TRACKPAD_BAND.stretch(40.0, 400.0)
+        );
+
+        let explicit_touch = ScrollPhysics {
+            band: Some(DEFAULT_BAND),
+            overscroll_stiffness: Some(OVERSCROLL_STIFFNESS),
+            overscroll_damping: Some(OVERSCROLL_DAMPING),
+            ..ScrollPhysics::BOUNCING
+        }
+        .for_trackpad();
+        assert_eq!(explicit_touch.band, Some(DEFAULT_BAND));
+        assert_eq!(
+            explicit_touch.overscroll_stiffness,
+            Some(OVERSCROLL_STIFFNESS)
+        );
+        assert_eq!(explicit_touch.overscroll_damping, Some(OVERSCROLL_DAMPING));
+        assert_eq!(explicit_touch.resolved_band(), DEFAULT_BAND);
+        assert_eq!(
+            explicit_touch.resolved_overscroll_stiffness(),
+            OVERSCROLL_STIFFNESS
+        );
+        assert_eq!(
+            explicit_touch.resolved_overscroll_damping(),
+            OVERSCROLL_DAMPING
+        );
+        assert_eq!(
+            explicit_touch.stretch(40.0, 400.0),
+            DEFAULT_BAND.stretch(40.0, 400.0)
+        );
     }
 
     #[test]

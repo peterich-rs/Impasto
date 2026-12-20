@@ -262,7 +262,7 @@ impl ListDriver {
         let (_, cross) = self.axis.dimensions(offset.0, offset.1);
         let (x, y) = self.axis.dimensions(target, cross);
         let accepted = if animated {
-            tree.scroll_to(viewport, x, y, None, None)
+            tree.scroll_to(viewport, x, y, crate::motion::ScrollMotion::DefaultSpring)
         } else {
             tree.set_scroll_offset(viewport, x, y)
         };

@@ -109,12 +109,15 @@ pub(super) fn scene_call<'js>(
         "scrollTo" => {
             let node = node()?;
             let (x, y) = (numeric(base)?, numeric(base + 1)?);
-            let (stiffness, damping) = (numeric(base + 2)?, numeric(base + 3)?);
+            let motion = if boolean(ctx, args, base + 2)? {
+                engine::motion::JS_PROGRAMMATIC_SCROLL_SPRING
+            } else {
+                engine::motion::ScrollMotion::Instant
+            };
             sync(SyncOp::ScrollTo {
                 id: node,
                 target: [x, y],
-                stiffness: Some(stiffness.max(0.0)),
-                damping: Some(damping.max(0.0)),
+                motion,
             })?;
         }
         "fling" => {
