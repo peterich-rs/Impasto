@@ -455,6 +455,234 @@ pub(super) fn measure_leaf(
     )
 }
 
+impl LayoutEngine {
+    pub(in crate::tree) fn refresh_inline_layout(
+        &mut self,
+        store: &NodeStore,
+        id: NodeId,
+    ) -> Result<(), Error> {
+        let node = store.nodes.node(id)?;
+        let Some(paragraph) = node.has_layout().then_some(node.idx) else {
+            return Ok(());
+        };
+        let text = node.text().ok_or(Error::NotText)?;
+        let transform = text.style.text_transform;
+        let apply_transform =
+            text.editor.is_none() && transform != crate::scene::TextTransform::None;
+        let children = text
+            .inline_anchors
+            .iter()
+            .filter_map(|anchor| {
+                let child = store.nodes.get(anchor.node)?;
+                let orig_byte = super::super::store::utf16_byte(&text.utf8, anchor.utf16_index)?;
+                if child.parent() != Some(id)
+                    || !text.utf8.get(orig_byte..)?.starts_with('\u{fffc}')
+                {
+                    return None;
+                }
+                let byte_index = if apply_transform {
+                    super::super::store::transformed_offset(text, transform, anchor.utf16_index).1
+                } else {
+                    orig_byte
+                };
+                Some((
+                    child.has_layout().then_some(child.idx)?,
+                    crate::text::InlineBoxKey {
+                        id: anchor.node.to_raw(),
+                        byte_index,
+                        align: anchor.align,
+                        width_bits: 0,
+                        height_bits: 0,
+                        baseline_bits: None,
+                    },
+                ))
+            })
+            .collect();
+        self.arena.set_inline(&store.nodes, paragraph, children);
+        Ok(())
+    }
+
+    pub(in crate::tree) fn measure_text(
+        &mut self,
+        utf8: &str,
+        font_size: f32,
+        max_width: f32,
+        text_scale: f32,
+        style: &crate::scene::TextStyle,
+    ) -> TextSize {
+        let key = crate::text::metrics_key(
+            Arc::from(utf8),
+            Arc::new(style.clone()),
+            &[],
+            font_size * text_scale,
+            max_width,
+        );
+        self.shaper.metrics(&key).size
+    }
+
+    pub(in crate::tree) fn text_key_for_editing(
+        &self,
+        store: &NodeStore,
+        id: NodeId,
+        text_scale: f32,
+    ) -> Result<crate::text::MetricsKey, Error> {
+        self.text_key_inner(store, id, text_scale, true)
+    }
+
+    pub(in crate::tree) fn text_key(
+        &self,
+        store: &NodeStore,
+        id: NodeId,
+        text_scale: f32,
+    ) -> Result<crate::text::MetricsKey, Error> {
+        self.text_key_inner(store, id, text_scale, false)
+    }
+
+    fn text_key_inner(
+        &self,
+        store: &NodeStore,
+        id: NodeId,
+        text_scale: f32,
+        editing: bool,
+    ) -> Result<crate::text::MetricsKey, Error> {
+        let node = store.nodes.node(id)?;
+        let text = node.text().ok_or(Error::NotText)?;
+        let transform = text.style.text_transform;
+        let apply_transform =
+            text.editor.is_none() && transform != crate::scene::TextTransform::None;
+        let transformed_spans: Option<Vec<crate::scene::TextSpan>> =
+            (apply_transform && !text.spans.is_empty()).then(|| {
+                text.spans
+                    .iter()
+                    .map(|span| {
+                        let mut span = span.clone();
+                        span.utf8 = transform.apply(&span.utf8).into_owned();
+                        span
+                    })
+                    .collect()
+            });
+        let display: Arc<str> = if editing && text.editor.is_some() && text.utf8.is_empty() {
+            Arc::from("")
+        } else if let Some(ref spans) = transformed_spans {
+            Arc::from(
+                spans
+                    .iter()
+                    .map(|span| span.utf8.as_str())
+                    .collect::<String>(),
+            )
+        } else if apply_transform {
+            Arc::from(transform.apply(text.display_text()).as_ref())
+        } else {
+            Arc::clone(text.display_text())
+        };
+        let spans_slice = transformed_spans.as_deref().unwrap_or(text.spans.as_ref());
+        let mut key = crate::text::metrics_key(
+            display,
+            Arc::clone(&text.style),
+            spans_slice,
+            text.font_size * text_scale,
+            text.max_width.get(),
+        );
+        if !text.inline_anchors.is_empty() && node.has_layout() {
+            key.inline_boxes = self.arena.inline_metrics(node.idx);
+        }
+        Ok(key)
+    }
+
+    pub(in crate::tree) fn sync_metrics(&mut self, store: &mut NodeStore, text_scale: f32) {
+        let started = Instant::now();
+        let ids = std::mem::take(&mut self.pending_text);
+        for id in ids {
+            let flagged = store.nodes.node_mut(id).ok().is_some_and(|mut node| {
+                let flagged = node
+                    .as_ref()
+                    .layout_flags()
+                    .contains(LayoutFlags::TEXT_DIRTY);
+                node.layout_flags_mut().remove(LayoutFlags::TEXT_DIRTY);
+                flagged && node.as_ref().text().is_some()
+            });
+            if !flagged {
+                continue;
+            }
+            let synced = self.sync_metrics_one(store, id, text_scale);
+            self.metrics.record_sync_visit(synced);
+        }
+        self.metrics
+            .add_sync_ms(started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    pub(in crate::tree) fn sync_metrics_one(
+        &mut self,
+        store: &mut NodeStore,
+        id: NodeId,
+        text_scale: f32,
+    ) -> bool {
+        let Ok(key) = self.text_key(store, id, text_scale) else {
+            return false;
+        };
+        if key.text.is_empty() {
+            store.clear_metrics(id);
+            return false;
+        }
+        let same = store
+            .nodes
+            .node(id)
+            .ok()
+            .and_then(|node| node.text())
+            .is_some_and(|text| text.cached.as_ref().is_some_and(|cached| *cached == key));
+        if same {
+            self.shaper.touch(&key);
+            return false;
+        }
+        // Shape at the node's final constraint so the frozen glyphs match the
+        // lines Taffy committed to. A wider intrinsic or provisional probe
+        // may have reused its size, but it did not shape at this width.
+        let metrics = self.shaper.metrics(&key);
+        let Ok(mut node) = store.nodes.node_mut(id) else {
+            return false;
+        };
+        let Some(text) = node.text_mut() else {
+            return false;
+        };
+        text.metrics = Some(metrics);
+        text.cached = Some(key);
+        true
+    }
+
+    pub(in crate::tree) fn note_text(&mut self, store: &mut NodeStore, id: NodeId) {
+        let Ok(mut node) = store.nodes.node_mut(id) else {
+            return;
+        };
+        if node.as_ref().text().is_none()
+            || node
+                .as_ref()
+                .layout_flags()
+                .contains(LayoutFlags::TEXT_DIRTY)
+        {
+            return;
+        }
+        node.layout_flags_mut().insert(LayoutFlags::TEXT_DIRTY);
+        self.pending_text.push(id);
+    }
+
+    pub(in crate::tree) fn note_text_tree(&mut self, store: &mut NodeStore, id: NodeId) {
+        let mut stack = Vec::new();
+        let mut next = Some(id);
+        while let Some(current) = next {
+            self.note_text(store, current);
+            let Some(node) = store.nodes.get(current) else {
+                break;
+            };
+            if current != id
+                && let Some(sibling) = node.next()
+            {
+                stack.push(sibling);
+            }
+            next = node.first_child().or_else(|| stack.pop());
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn short_line_reuses_a_wider_constraint() {

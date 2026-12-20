@@ -3,7 +3,7 @@
 mod create;
 mod mutate;
 mod query;
-pub(in crate::tree) use query::ordered_children;
+pub(in crate::tree) use query::{ordered_children, transformed_offset, utf16_byte};
 mod reconcile;
 mod retire;
 

@@ -628,30 +628,12 @@ impl Tree {
         Ok(())
     }
 
-    fn ancestor_group_id(&self, id: NodeId, name: &str) -> Option<NodeId> {
-        let mut parent = self.get(id).and_then(|node| node.parent());
-        while let Some(id) = parent {
-            if self
-                .style
-                .groups
-                .get(&id)
-                .is_some_and(|group| group.as_ref() == name)
-                || self
-                    .style
-                    .nodes
-                    .get(id.index)
-                    .and_then(|slot| slot.class_list.as_ref())
-                    .is_some_and(|list| list.groups().iter().any(|group| group.as_ref() == name))
-            {
-                return Some(id);
-            }
-            parent = self.get(id).and_then(|node| node.parent());
+    fn style_read_ctx(&self) -> resolve::StyleResolveReadCtx<'_> {
+        resolve::StyleResolveReadCtx {
+            store: &self.store,
+            style: &self.style,
+            viewport: &self.viewport,
         }
-        None
-    }
-
-    fn ancestor_group(&self, id: NodeId, name: &str) -> Option<super::node::NodeRef<'_>> {
-        self.get(self.ancestor_group_id(id, name)?)
     }
 
     fn invalidate_group_children(&mut self, parent: NodeId) {
@@ -668,20 +650,6 @@ impl Tree {
             }
             self.invalidate_group_children(id);
         }
-    }
-
-    fn container_width(&self, id: NodeId) -> Option<f32> {
-        if self.style.containers.is_empty() {
-            return None;
-        }
-        let mut parent = self.get(id).and_then(|n| n.parent());
-        while let Some(node) = parent {
-            if let Some(width) = self.style.containers.get(&node) {
-                return *width;
-            }
-            parent = self.get(node).and_then(|n| n.parent());
-        }
-        None
     }
 
     pub(super) fn commit_container_sizes(&mut self) -> bool {
@@ -701,7 +669,7 @@ impl Tree {
         !self.style.queue.is_empty()
     }
 
-    fn invalidate_container_children(
+    pub(super) fn invalidate_container_children(
         &mut self,
         parent: NodeId,
         widths: Option<(Option<f32>, Option<f32>)>,
@@ -730,7 +698,7 @@ impl Tree {
         }
     }
 
-    fn style_position(
+    pub(super) fn style_position(
         &self,
         id: NodeId,
         sibling_indices: Option<&mut FxHashMap<NodeId, usize>>,
@@ -763,21 +731,6 @@ impl Tree {
         ))
     }
 
-    fn sibling_spacing(&self, id: NodeId) -> Option<&tailwind::Space> {
-        let node = self.get(id)?;
-        node.next()?;
-        let parent = node.parent()?;
-        self.style
-            .nodes
-            .get(parent.index)?
-            .resolved
-            .as_ref()?
-            .props
-            .as_ref()?
-            .space
-            .as_ref()
-    }
-
     pub(super) fn queue_positional_parent(&mut self, parent: NodeId) {
         let Ok(mut node) = self.node_mut(parent) else {
             return;
@@ -793,7 +746,7 @@ impl Tree {
         }
     }
 
-    fn flush_positions(&mut self) {
+    pub(super) fn flush_positions(&mut self) {
         let parents = std::mem::take(&mut self.style.positional_parents);
         for parent in parents {
             let mut child = {
@@ -942,7 +895,7 @@ impl Tree {
         self.invalidate_container_children(id, None);
     }
 
-    fn enqueue_inheriting_children(
+    pub(super) fn enqueue_inheriting_children(
         &mut self,
         id: NodeId,
         direction_changed: bool,
@@ -981,7 +934,7 @@ impl Tree {
         }
     }
 
-    fn style_slot(&mut self, id: NodeId) -> Result<&mut NodeStyle, Error> {
+    pub(super) fn style_slot(&mut self, id: NodeId) -> Result<&mut NodeStyle, Error> {
         let node = self.store.nodes.node(id)?;
         let styles = &mut self.style.nodes;
         let index = id.slot();
@@ -1011,7 +964,7 @@ impl Tree {
         self.style.has_pending_work()
     }
 
-    fn enqueue_style(&mut self, id: NodeId) {
+    pub(super) fn enqueue_style(&mut self, id: NodeId) {
         if let Some(slot) = self.style.nodes.get_mut(id.index)
             && slot.generation == id.generation
             && !std::mem::replace(&mut slot.queued, true)
@@ -1020,7 +973,7 @@ impl Tree {
         }
     }
 
-    fn depth_of(&self, id: NodeId) -> u32 {
+    pub(super) fn depth_of(&self, id: NodeId) -> u32 {
         let mut depth = 0u32;
         let mut current = self.get(id);
         while let Some(node) = current {
@@ -1028,6 +981,41 @@ impl Tree {
             current = node.parent().and_then(|id| self.get(id));
         }
         depth
+    }
+
+    /// Resolves inherited and authored text declarations on one node before layout flush.
+    pub fn resolve_text_style(
+        &mut self,
+        id: NodeId,
+        base: style::TextStyle,
+    ) -> Result<style::TextStyle, Error> {
+        resolve::resolve_text_style(self, id, base)
+    }
+
+    /// Gestures produced while concealing styled nodes.
+    pub fn take_style_gestures(&mut self) -> Vec<Gesture> {
+        self.style.take_gestures()
+    }
+
+    /// Resolves dirty nodes in ancestor order.
+    pub fn flush_styles(&mut self) -> Result<(), Error> {
+        resolve::flush_styles(self)
+    }
+
+    pub(in crate::tree) fn refresh_size_dependent_styles(&mut self) -> Result<(), Error> {
+        resolve::refresh_size_dependent_styles(self)
+    }
+
+    pub(in crate::tree) fn layout_direction_rtl(&self, id: NodeId) -> Option<bool> {
+        resolve::layout_direction_rtl(self.style_read_ctx(), id)
+    }
+
+    pub(in crate::tree) fn settle_style_motion(&mut self, id: NodeId, prop: AnimProp) {
+        transitions::settle_style_motion(self, id, prop);
+    }
+
+    pub(in crate::tree) fn restore_authored_motion_prop(&mut self, id: NodeId, prop: AnimProp) {
+        transitions::restore_authored_motion_prop(self, id, prop);
     }
 
     /// Inspects the class dependencies and resolved style of a live node.

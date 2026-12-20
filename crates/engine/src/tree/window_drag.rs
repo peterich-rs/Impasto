@@ -1,189 +1,189 @@
 //! Paint-ordered projection of desktop window drag/no-drag regions.
 
-use super::hit::SubtreeHitPolicy;
+use super::gesture::InteractionState;
+use super::hit::{HitCtx, SubtreeHitPolicy};
+use super::layout::LayoutEngine;
 use super::node::PaintFlags;
-use super::{NodeId, PointerEvents, Rect, Tree};
+use super::store::NodeStore;
+use super::viewport::ViewportState;
+use super::{NodeId, PointerEvents, Rect};
 pub use crate::scene::{DragRegionKind, WindowDragRegion};
 
-impl Tree {
-    /// Enables or disables paint-ordered window drag region projection for desktop hosts.
-    pub fn set_window_drag_regions_enabled(&mut self, enabled: bool) {
-        self.interaction.window_drag_regions_enabled = enabled;
-    }
+/// Read-only context for collecting paint-ordered window drag and no-drag regions.
+#[derive(Clone, Copy)]
+pub(in crate::tree) struct WindowDragCtx<'a> {
+    pub(super) store: &'a NodeStore,
+    pub(super) layout: &'a LayoutEngine,
+    pub(super) interaction: &'a InteractionState,
+    pub(super) viewport: &'a ViewportState,
+    pub(super) hit: HitCtx<'a>,
+}
 
-    pub fn window_drag_regions_enabled(&self) -> bool {
-        self.interaction.window_drag_regions_enabled
+/// Active drag envelopes (default titlebar area plus visible explicit `app-drag` bounds).
+pub(in crate::tree) fn drag_region_envelopes(ctx: WindowDragCtx<'_>) -> Vec<Rect> {
+    let mut envelopes = Vec::new();
+    let titlebar = ctx.viewport.titlebar_area();
+    if !titlebar.is_empty() {
+        envelopes.push(titlebar);
     }
-
-    /// Active drag envelopes (default titlebar area plus visible explicit `app-drag` bounds).
-    pub(super) fn drag_region_envelopes(&self) -> Vec<Rect> {
-        let mut envelopes = Vec::new();
-        let titlebar = self.viewport.titlebar_area();
-        if !titlebar.is_empty() {
-            envelopes.push(titlebar);
+    for (&id, &region) in &ctx.interaction.app_regions {
+        if region == ::style::AppRegion::Drag
+            && is_drag_region_active(ctx, id)
+            && let Ok(bounds) = ctx.hit.visible_scene_rect(id)
+            && !bounds.is_empty()
+        {
+            envelopes.push(bounds);
         }
-        for (&id, &region) in &self.interaction.app_regions {
-            if region == ::style::AppRegion::Drag
-                && self.is_drag_region_active(id)
-                && let Ok(bounds) = self.visible_scene_rect(id)
-                && !bounds.is_empty()
-            {
-                envelopes.push(bounds);
-            }
-        }
-        envelopes
     }
+    envelopes
+}
 
-    /// Paint-ordered window drag and no-drag regions in scene points.
-    ///
-    /// Hosts hit-test this slice in reverse order so the topmost painted node wins.
-    /// Returns an empty list immediately when disabled (mobile/headless hosts) or when
-    /// neither a titlebar area nor an explicit `app-drag` node is active.
-    pub fn window_drag_regions(&self) -> Vec<WindowDragRegion> {
-        if !self.interaction.window_drag_regions_enabled || !self.layout.laid_out {
-            return Vec::new();
-        }
-        let envelopes = self.drag_region_envelopes();
-        if envelopes.is_empty() {
-            return Vec::new();
-        }
-        let mut regions = Vec::new();
-        let titlebar = self.viewport.titlebar_area();
-        if !titlebar.is_empty() {
-            regions.push(WindowDragRegion {
-                bounds: titlebar,
-                kind: DragRegionKind::Drag,
-            });
-        }
-        if let Some(root) = self.store.root {
-            self.collect_drag_regions(root, true, &envelopes, &mut regions);
-        }
-        regions
+/// Paint-ordered window drag and no-drag regions in scene points.
+///
+/// Hosts hit-test this slice in reverse order so the topmost painted node wins.
+/// Returns an empty list immediately when disabled (mobile/headless hosts) or when
+/// neither a titlebar area nor an explicit `app-drag` node is active.
+pub(in crate::tree) fn window_drag_regions(ctx: WindowDragCtx<'_>) -> Vec<WindowDragRegion> {
+    if !ctx.interaction.window_drag_regions_enabled || !ctx.layout.laid_out {
+        return Vec::new();
     }
-
-    fn is_drag_region_active(&self, id: NodeId) -> bool {
-        let mut current = Some(id);
-        let mut is_self = true;
-        while let Some(node_id) = current {
-            let Some(node) = self.get(node_id) else {
-                return false;
-            };
-            if node.hidden_from_paint() {
-                return false;
-            }
-            match self.hit_ctx().node_hit_policy(node_id) {
-                SubtreeHitPolicy::SkipSubtree => return false,
-                SubtreeHitPolicy::SelfOnly if !is_self => return false,
-                _ => {}
-            }
-            if is_self && node.pointer_events() == PointerEvents::BoxNone {
-                return false;
-            }
-            is_self = false;
-            current = node.parent();
-        }
-        true
+    let envelopes = drag_region_envelopes(ctx);
+    if envelopes.is_empty() {
+        return Vec::new();
     }
+    let mut regions = Vec::new();
+    let titlebar = ctx.viewport.titlebar_area();
+    if !titlebar.is_empty() {
+        regions.push(WindowDragRegion {
+            bounds: titlebar,
+            kind: DragRegionKind::Drag,
+        });
+    }
+    if let Some(root) = ctx.store.root {
+        collect_drag_regions(ctx, root, true, &envelopes, &mut regions);
+    }
+    regions
+}
 
-    fn collect_drag_regions(
-        &self,
-        id: NodeId,
-        ancestor_interactive: bool,
-        envelopes: &[Rect],
-        out: &mut Vec<WindowDragRegion>,
-    ) {
-        if !ancestor_interactive {
-            return;
-        }
-        let Some(node) = self.get(id) else {
-            return;
+fn is_drag_region_active(ctx: WindowDragCtx<'_>, id: NodeId) -> bool {
+    let mut current = Some(id);
+    let mut is_self = true;
+    while let Some(node_id) = current {
+        let Some(node) = ctx.store.nodes.get(node_id) else {
+            return false;
         };
         if node.hidden_from_paint() {
-            return;
+            return false;
         }
-        let (self_allows_hit, children_interactive) = match self.hit_ctx().node_hit_policy(id) {
-            SubtreeHitPolicy::SkipSubtree => return,
-            SubtreeHitPolicy::SelfOnly => (true, false),
-            SubtreeHitPolicy::SelfAndChildren(_) => {
-                (node.pointer_events() != PointerEvents::BoxNone, true)
-            }
-        };
+        match ctx.hit.node_hit_policy(node_id) {
+            SubtreeHitPolicy::SkipSubtree => return false,
+            SubtreeHitPolicy::SelfOnly if !is_self => return false,
+            _ => {}
+        }
+        if is_self && node.pointer_events() == PointerEvents::BoxNone {
+            return false;
+        }
+        is_self = false;
+        current = node.parent();
+    }
+    true
+}
 
-        let bounds = self.visible_scene_rect(id).ok();
-        if (node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP))
-            && let Some(clip) = bounds
-            && !envelopes.iter().any(|env| clip.intersects(*env))
-        {
-            return;
+fn collect_drag_regions(
+    ctx: WindowDragCtx<'_>,
+    id: NodeId,
+    ancestor_interactive: bool,
+    envelopes: &[Rect],
+    out: &mut Vec<WindowDragRegion>,
+) {
+    if !ancestor_interactive {
+        return;
+    }
+    let Some(node) = ctx.store.nodes.get(id) else {
+        return;
+    };
+    if node.hidden_from_paint() {
+        return;
+    }
+    let (self_allows_hit, children_interactive) = match ctx.hit.node_hit_policy(id) {
+        SubtreeHitPolicy::SkipSubtree => return,
+        SubtreeHitPolicy::SelfOnly => (true, false),
+        SubtreeHitPolicy::SelfAndChildren(_) => {
+            (node.pointer_events() != PointerEvents::BoxNone, true)
         }
+    };
 
-        if self_allows_hit {
-            let pv_ctx = super::platform_view::PlatformViewCtx::new(
-                &self.store,
-                &self.layout,
-                self.hit_ctx(),
-            );
-            let hit_bounds = super::platform_view::platform_hit_bounds(pv_ctx, id)
-                .or(bounds)
-                .filter(|rect| !rect.is_empty());
-            match self.interaction.app_regions.get(&id).copied() {
-                Some(::style::AppRegion::Drag) => {
-                    if let Some(rect) = bounds.filter(|rect| !rect.is_empty())
-                        && envelopes.iter().any(|env| rect.intersects(*env))
-                    {
-                        out.push(WindowDragRegion {
-                            bounds: rect,
-                            kind: DragRegionKind::Drag,
-                        });
-                    }
-                }
-                Some(::style::AppRegion::NoDrag) => {
-                    if let Some(rect) = hit_bounds
-                        && envelopes.iter().any(|env| rect.intersects(*env))
-                    {
-                        out.push(WindowDragRegion {
-                            bounds: rect,
-                            kind: DragRegionKind::NoDrag,
-                        });
-                    }
-                }
-                None | Some(::style::AppRegion::None) => {
-                    if node.blocks_window_drag()
-                        && let Some(rect) = hit_bounds
-                        && envelopes.iter().any(|env| rect.intersects(*env))
-                    {
-                        out.push(WindowDragRegion {
-                            bounds: rect,
-                            kind: DragRegionKind::NoDrag,
-                        });
-                    }
-                }
-            }
-        }
+    let bounds = ctx.hit.visible_scene_rect(id).ok();
+    if (node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP))
+        && let Some(clip) = bounds
+        && !envelopes.iter().any(|env| clip.intersects(*env))
+    {
+        return;
+    }
 
-        if !children_interactive {
-            return;
+    if self_allows_hit {
+        let pv_ctx = super::platform_view::PlatformViewCtx::new(ctx.store, ctx.layout, ctx.hit);
+        let hit_bounds = super::platform_view::platform_hit_bounds(pv_ctx, id)
+            .or(bounds)
+            .filter(|rect| !rect.is_empty());
+        match ctx.interaction.app_regions.get(&id).copied() {
+            Some(::style::AppRegion::Drag) => {
+                if let Some(rect) = bounds.filter(|rect| !rect.is_empty())
+                    && envelopes.iter().any(|env| rect.intersects(*env))
+                {
+                    out.push(WindowDragRegion {
+                        bounds: rect,
+                        kind: DragRegionKind::Drag,
+                    });
+                }
+            }
+            Some(::style::AppRegion::NoDrag) => {
+                if let Some(rect) = hit_bounds
+                    && envelopes.iter().any(|env| rect.intersects(*env))
+                {
+                    out.push(WindowDragRegion {
+                        bounds: rect,
+                        kind: DragRegionKind::NoDrag,
+                    });
+                }
+            }
+            None | Some(::style::AppRegion::None) => {
+                if node.blocks_window_drag()
+                    && let Some(rect) = hit_bounds
+                    && envelopes.iter().any(|env| rect.intersects(*env))
+                {
+                    out.push(WindowDragRegion {
+                        bounds: rect,
+                        kind: DragRegionKind::NoDrag,
+                    });
+                }
+            }
         }
-        if let Some(ordered) = self.ordered_children(id, false) {
-            for child in ordered {
-                self.collect_drag_regions(child, true, envelopes, out);
-            }
-        } else if let Some(order) = self.store.list_child_order.get(&id) {
-            for &child in order {
-                self.collect_drag_regions(child, true, envelopes, out);
-            }
-        } else {
-            let mut child = node.first_child();
-            while let Some(child_id) = child {
-                self.collect_drag_regions(child_id, true, envelopes, out);
-                child = self.get(child_id).and_then(|node| node.next());
-            }
+    }
+
+    if !children_interactive {
+        return;
+    }
+    if let Some(ordered) = super::store::ordered_children(ctx.store, id, false) {
+        for child in ordered {
+            collect_drag_regions(ctx, child, true, envelopes, out);
+        }
+    } else if let Some(order) = ctx.store.list_child_order.get(&id) {
+        for &child in order {
+            collect_drag_regions(ctx, child, true, envelopes, out);
+        }
+    } else {
+        let mut child = node.first_child();
+        while let Some(child_id) = child {
+            collect_drag_regions(ctx, child_id, true, envelopes, out);
+            child = ctx.store.nodes.get(child_id).and_then(|node| node.next());
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Tree;
     use super::*;
     use crate::Error;
     use crate::input::{EventKind, EventPhase};

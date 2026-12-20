@@ -229,6 +229,36 @@ impl MotionScrollEngine {
         });
         self.graph_engine.retire_node(id);
     }
+
+    pub(in crate::tree) fn cancel_transition_motions(&mut self, id: NodeId) {
+        self.remove_motions_where(crate::motion::MotionEndReason::Cancelled, |motion| {
+            motion.node == id && motion.origin == MotionOrigin::Transition
+        });
+    }
+
+    pub(in crate::tree) fn has_transition_motion(
+        &self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+    ) -> bool {
+        self.motions.iter().any(|motion| {
+            motion.node == id
+                && motion.origin == MotionOrigin::Transition
+                && motion.prop.conflicts(prop)
+        })
+    }
+
+    pub(in crate::tree) fn cancel_transition_prop(
+        &mut self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+    ) {
+        self.remove_motions_where(crate::motion::MotionEndReason::Cancelled, |motion| {
+            motion.node == id
+                && motion.origin == MotionOrigin::Transition
+                && motion.prop.conflicts(prop)
+        });
+    }
 }
 
 /// Offset and overscroll after [`Tree::resolve_scroll`].
