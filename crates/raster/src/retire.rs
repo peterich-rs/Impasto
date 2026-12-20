@@ -34,7 +34,7 @@ pub(crate) enum FrameCompletion {
     /// remain held until [`RetirementQueue::note_device_drained`] or
     /// [`RetirementQueue::mark_all_completed`] runs.
     #[cfg_attr(
-        not(any(target_os = "android", test)),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
             reason = "drain-blocked frame completion is used when GPU fence creation or sync fails"

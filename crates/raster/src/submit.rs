@@ -107,7 +107,7 @@ impl GpuBackend {
     }
 
     #[cfg_attr(
-        not(any(target_os = "android", test)),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
             reason = "checked synchronous GPU drain is used by CompletionPlan::RequiresGpuDrain"
@@ -214,7 +214,7 @@ impl DeviceState {
     }
 
     #[cfg_attr(
-        not(any(target_os = "android", test)),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
             reason = "checked synchronous GPU drain is used by CompletionPlan::RequiresGpuDrain"

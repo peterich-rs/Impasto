@@ -40,7 +40,7 @@ use rustc_hash::FxHashMap;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use rustc_hash::FxHashSet;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) use submit::build_picture_index;
 pub(crate) use submit::{DeviceState, GpuBackend};
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
@@ -267,13 +267,6 @@ pub struct Rasterizer {
     pub(crate) retirement_wakeup: Option<retire::Wakeup>,
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pipeline_cache_dir: Option<std::path::PathBuf>,
-}
-
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-impl RenderSurface {
-    pub(crate) fn device_generation(&self) -> u64 {
-        self.device_id()
-    }
 }
 
 impl Rasterizer {

@@ -18,29 +18,29 @@ use crate::{
 pub(crate) enum CompletionPlan {
     /// No active external texture leases on this frame, or caller already waited synchronously.
     #[cfg_attr(
-        not(any(target_os = "android", test)),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
-            reason = "completion plans are constructed by Android EGL and follow-up backend wiring"
+            reason = "completion plans are constructed by GPU backends and tests"
         )
     )]
     Immediate,
     /// Independent GPU fence/sync/command-buffer created; waited on background thread.
     #[cfg_attr(
-        not(any(target_os = "android", test)),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
-            reason = "async completion plans are constructed by Android EGL and follow-up backend wiring"
+            reason = "async completion plans are constructed by GPU backends and tests"
         )
     )]
     Async(Box<dyn FnOnce() + Send>),
     /// GPU commands sampling external textures were submitted, but fence creation failed
     /// (or `EGL_KHR_fence_sync` is unavailable, or post-submit present failed).
     #[cfg_attr(
-        not(any(target_os = "android", test)),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
-            reason = "drain-required completion plans are constructed by Android EGL and follow-up backend wiring"
+            reason = "drain-required completion plans are constructed by GPU backends and tests"
         )
     )]
     RequiresGpuDrain,
@@ -58,11 +58,8 @@ pub(crate) struct RetainedBackingState {
 pub(crate) enum BackingPresentMode {
     Retained,
     #[cfg_attr(
-        not(target_os = "android"),
-        expect(
-            dead_code,
-            reason = "direct present mode is used by Android EGL and follow-up backend wiring"
-        )
+        not(any(target_os = "ios", target_os = "macos", target_os = "android")),
+        expect(dead_code, reason = "direct present mode is used by GPU backends")
     )]
     Direct,
 }
@@ -144,10 +141,10 @@ impl Rasterizer {
 
     /// Validates surface usability, prepares dynamic textures, and verifies device generation.
     #[cfg_attr(
-        not(target_os = "android"),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android")),
         expect(
             dead_code,
-            reason = "window present preparation is wired into Android EGL and follow-up backend PRs"
+            reason = "window present preparation is used by GPU backends"
         )
     )]
     pub(crate) fn prepare_window_present(
@@ -294,11 +291,8 @@ impl Rasterizer {
 
     /// Encodes the full installed frame directly onto a swapchain surface.
     #[cfg_attr(
-        not(target_os = "android"),
-        expect(
-            dead_code,
-            reason = "direct surface encoding is wired into Android EGL and follow-up backend PRs"
-        )
+        not(any(target_os = "ios", target_os = "macos", target_os = "android")),
+        expect(dead_code, reason = "direct surface encoding is used by GPU backends")
     )]
     pub(crate) fn encode_direct_surface(
         &mut self,
@@ -379,10 +373,10 @@ impl Rasterizer {
 
     /// Applies a submitted frame's GPU completion contract to the retirement queue.
     #[cfg_attr(
-        not(any(target_os = "android", test)),
+        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
         expect(
             dead_code,
-            reason = "GPU frame completion helper is wired into Android EGL and follow-up backend PRs"
+            reason = "GPU frame completion helper is used by GPU backends and tests"
         )
     )]
     pub(crate) fn finish_gpu_frame(&mut self, plan: CompletionPlan) {
