@@ -71,9 +71,14 @@ pub(super) fn notify_suspend(cx: *mut JsContext, id: u32, generation: u32, suspe
                 state.suspended.remove(&(id, generation));
             }
             let after = !state.suspended.is_empty();
-            (before != after).then(|| (qjs::JS_DupValue(cx, state.is_loading_sig), after))
+            (before != after).then(|| {
+                (
+                    crate::runtime::quickjs::ffi_counters::dup_value(cx, state.is_loading_sig),
+                    after,
+                )
+            })
         };
-        qjs::JS_FreeValue(cx, handle);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, handle);
         next
     };
     if let Some((sig, is_loading)) = next_loading {
@@ -87,7 +92,7 @@ pub(super) fn notify_suspend(cx: *mut JsContext, id: u32, generation: u32, suspe
             },
         );
         // SAFETY: `sig` is the duplicate acquired above on `cx`.
-        unsafe { qjs::JS_FreeValue(cx, sig) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, sig) };
     }
 }
 
@@ -115,7 +120,7 @@ pub(super) unsafe extern "C" fn loading_boundary(
         }
         let children_sig = new_signal(cx, UNDEFINED);
         if qjs::JS_IsException(children_sig) {
-            qjs::JS_FreeValue(cx, is_loading_sig);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, is_loading_sig);
             return children_sig;
         }
         let state = Rc::new(RefCell::new(LoadingState {
@@ -126,16 +131,16 @@ pub(super) unsafe extern "C" fn loading_boundary(
         let class = reactive::loading_class(cx);
         let handle = qjs::JS_NewObjectClass(cx, class);
         if qjs::JS_IsException(handle) {
-            qjs::JS_FreeValue(cx, is_loading_sig);
-            qjs::JS_FreeValue(cx, children_sig);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, is_loading_sig);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, children_sig);
             return handle;
         }
         let raw_ptr = Rc::into_raw(state).cast_mut().cast();
         if qjs::JS_SetOpaque(handle, raw_ptr) != 0 {
             let _ = Rc::from_raw(raw_ptr.cast::<RefCell<LoadingState>>());
-            qjs::JS_FreeValue(cx, handle);
-            qjs::JS_FreeValue(cx, is_loading_sig);
-            qjs::JS_FreeValue(cx, children_sig);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handle);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, is_loading_sig);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, children_sig);
             return qjs::JS_ThrowInternalError(cx, c"Loading boundary init failed".as_ptr());
         }
 
@@ -149,7 +154,7 @@ pub(super) unsafe extern "C" fn loading_boundary(
             child_data.as_mut_ptr(),
         );
         if qjs::JS_IsException(mount_children) {
-            qjs::JS_FreeValue(cx, handle);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handle);
             return mount_children;
         }
 
@@ -162,18 +167,18 @@ pub(super) unsafe extern "C" fn loading_boundary(
             2,
             scope_data.as_mut_ptr(),
         );
-        qjs::JS_FreeValue(cx, mount_children);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, mount_children);
         if qjs::JS_IsException(scope_fn) {
-            qjs::JS_FreeValue(cx, handle);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, handle);
             return scope_fn;
         }
         let scope_val = reactive::render_effect(cx, scope_fn);
-        qjs::JS_FreeValue(cx, scope_val);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, scope_val);
 
         let mut out_data = [handle, is_loading_sig, children_sig, props];
         let out_fn =
             qjs::JS_NewCFunctionData(cx, Some(loading_output), 0, 0, 4, out_data.as_mut_ptr());
-        qjs::JS_FreeValue(cx, handle);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, handle);
         if qjs::JS_IsException(out_fn) {
             return out_fn;
         }
@@ -201,7 +206,7 @@ unsafe extern "C" fn loading_provide_scope(
         provide(cx, key, handle);
         let id = graph(cx).computation(
             Kind::Effect,
-            qjs::JS_DupValue(cx, mount_children).into(),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, mount_children).into(),
             UNDEFINED,
         );
         r::update_computation(JsHost(cx), id);
@@ -254,7 +259,7 @@ unsafe extern "C" fn loading_output(
             return loading;
         }
         let show_fallback = qjs::JS_ToBool(cx, loading) == 1;
-        qjs::JS_FreeValue(cx, loading);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, loading);
         if show_fallback {
             let fallback = qjs::JS_GetPropertyStr(cx, props, c"fallback".as_ptr());
             if qjs::JS_IsException(fallback) {
@@ -262,7 +267,7 @@ unsafe extern "C" fn loading_output(
             }
             if qjs::JS_IsFunction(cx, fallback) {
                 let res = qjs::JS_Call(cx, fallback, UNDEFINED, 0, ptr::null_mut());
-                qjs::JS_FreeValue(cx, fallback);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, fallback);
                 return res;
             }
             fallback
@@ -303,7 +308,7 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
                 std::mem::replace(&mut state.children_sig, UNDEFINED),
             )
         };
-        qjs::JS_FreeValueRT(rt, is_loading_sig);
-        qjs::JS_FreeValueRT(rt, children_sig);
+        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, is_loading_sig);
+        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, children_sig);
     }
 }

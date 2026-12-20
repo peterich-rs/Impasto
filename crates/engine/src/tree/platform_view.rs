@@ -5,11 +5,32 @@ use std::sync::Arc;
 use crate::scene::{CornerShape, PathVerb};
 use kurbo::BezPath;
 
-use super::hit::SubtreeHitPolicy;
+use super::hit::{HitCtx, SubtreeHitPolicy};
+use super::layout::LayoutEngine;
 use super::node::{LayoutFlags, PaintFlags};
+use super::store::NodeStore;
 use super::{NodeId, Rect, Tree};
 
 pub use crate::scene::{PlatformViewClip, PlatformViewGeometry, PlatformViewPlacement};
+
+/// Read-only context for collecting platform view placements and hit bounds.
+#[derive(Clone, Copy)]
+pub(in crate::tree) struct PlatformViewCtx<'a> {
+    store: &'a NodeStore,
+    layout: &'a LayoutEngine,
+    hit: HitCtx<'a>,
+}
+
+impl<'a> PlatformViewCtx<'a> {
+    #[inline]
+    pub(in crate::tree) fn new(
+        store: &'a NodeStore,
+        layout: &'a LayoutEngine,
+        hit: HitCtx<'a>,
+    ) -> Self {
+        Self { store, layout, hit }
+    }
+}
 
 #[derive(PartialEq)]
 #[doc(hidden)]
@@ -33,266 +54,268 @@ impl PlatformViewSpec {
     }
 }
 
-impl Tree {
-    pub fn set_platform_view(&mut self, node: NodeId, kind: &str) -> Result<(), crate::Error> {
-        self.set_platform_view_with_path(node, kind, None)
-    }
+pub(in crate::tree) fn set_platform_view(
+    tree: &mut Tree,
+    node: NodeId,
+    kind: &str,
+) -> Result<(), crate::Error> {
+    set_platform_view_with_path(tree, node, kind, None)
+}
 
-    /// The optional SVG path clips a native slot in its local logical points.
-    pub fn set_platform_view_with_path(
-        &mut self,
-        node: NodeId,
-        kind: &str,
-        svg: Option<&str>,
-    ) -> Result<(), crate::Error> {
-        self.node(node)?;
-        self.install_platform_view(node, PlatformViewSpec::parse(kind, svg)?)
-    }
+/// The optional SVG path clips a native slot in its local logical points.
+pub(in crate::tree) fn set_platform_view_with_path(
+    tree: &mut Tree,
+    node: NodeId,
+    kind: &str,
+    svg: Option<&str>,
+) -> Result<(), crate::Error> {
+    tree.node(node)?;
+    install_platform_view(tree, node, PlatformViewSpec::parse(kind, svg)?)
+}
 
-    pub(super) fn install_platform_view(
-        &mut self,
-        node: NodeId,
-        spec: Option<PlatformViewSpec>,
-    ) -> Result<(), crate::Error> {
-        if self.node(node)?.external() == spec.as_ref() {
-            return Ok(());
-        }
-        let present = spec.is_some();
-        self.node_mut(node)?.set_external(spec);
-        let changed = if present {
-            self.store.platform_views.insert(node);
-            true
-        } else {
-            self.store.platform_views.remove(&node)
-        };
-        if changed {
-            self.repaint_ancestors(node);
-            self.mark_semantics_chain(node);
-        }
-        Ok(())
+pub(in crate::tree) fn install_platform_view(
+    tree: &mut Tree,
+    node: NodeId,
+    spec: Option<PlatformViewSpec>,
+) -> Result<(), crate::Error> {
+    if tree.node(node)?.external() == spec.as_ref() {
+        return Ok(());
     }
-
-    pub fn platform_views(&self) -> Vec<PlatformViewPlacement> {
-        if self.store.platform_views.is_empty() || !self.layout.laid_out {
-            return Vec::new();
-        }
-        let mut placements = Vec::with_capacity(self.store.platform_views.len());
-        if let Some(root) = self.store.root {
-            self.collect_platform_views(root, false, true, &mut placements);
-        }
-        placements
+    let present = spec.is_some();
+    tree.node_mut(node)?.set_external(spec);
+    let changed = if present {
+        tree.store.platform_views.insert(node);
+        true
+    } else {
+        tree.store.platform_views.remove(&node)
+    };
+    if changed {
+        tree.repaint_ancestors(node);
+        tree.mark_semantics_chain(node);
     }
+    Ok(())
+}
 
-    fn collect_platform_views(
-        &self,
-        id: NodeId,
-        ancestor_transparent: bool,
-        ancestor_interactive: bool,
-        placements: &mut Vec<PlatformViewPlacement>,
-    ) {
-        let Some(node) = self.get(id) else {
-            return;
-        };
+pub(in crate::tree) fn platform_views(ctx: PlatformViewCtx<'_>) -> Vec<PlatformViewPlacement> {
+    if ctx.store.platform_views.is_empty() || !ctx.layout.laid_out {
+        return Vec::new();
+    }
+    let mut placements = Vec::with_capacity(ctx.store.platform_views.len());
+    if let Some(root) = ctx.store.root {
+        collect_platform_views(ctx, root, false, true, &mut placements);
+    }
+    placements
+}
+
+fn collect_platform_views(
+    ctx: PlatformViewCtx<'_>,
+    id: NodeId,
+    ancestor_transparent: bool,
+    ancestor_interactive: bool,
+    placements: &mut Vec<PlatformViewPlacement>,
+) {
+    let Some(node) = ctx.store.nodes.get(id) else {
+        return;
+    };
+    if node
+        .layout_flags()
+        .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE)
+        || node.paint_flags().contains(PaintFlags::CULL_PAINT)
+    {
+        return;
+    }
+    let hidden = ancestor_transparent || node.alpha() == Some(0);
+    let (blocks, children_interactive) = if ancestor_interactive {
+        match ctx.hit.node_hit_policy(id) {
+            SubtreeHitPolicy::SkipSubtree => (false, false),
+            SubtreeHitPolicy::SelfOnly => (true, false),
+            SubtreeHitPolicy::SelfAndChildren(blocks) => (blocks, true),
+        }
+    } else {
+        (false, false)
+    };
+    let placement = (!hidden)
+        .then(|| platform_view_placement(ctx, id))
+        .flatten();
+    if (blocks || placement.is_some())
+        && !placements.is_empty()
+        && let Ok(bounds) = ctx.hit.visible_scene_rect(id)
+    {
+        let visual = (!hidden).then_some(bounds);
+        let input = blocks.then(|| platform_hit_bounds(ctx, id).unwrap_or(bounds));
+        for view in &mut *placements {
+            if let Some(overlap) = visual.and_then(|bounds| intersection(view.clip, bounds)) {
+                view.occluders.push(overlap);
+            }
+            if let Some(overlap) = input.and_then(|bounds| intersection(view.clip, bounds)) {
+                view.input_occluders.push(overlap);
+            }
+        }
+    }
+    if let Some(mut placement) = placement {
+        placement.interactive = blocks;
+        placement.paint_order = u32::try_from(placements.len()).unwrap_or(u32::MAX);
+        placements.push(placement);
+    }
+    if let Some(ordered) = super::store::ordered_children(ctx.store, id, false) {
+        for child in ordered {
+            collect_platform_views(ctx, child, hidden, children_interactive, placements);
+        }
+    } else if let Some(order) = ctx.store.list_child_order.get(&id) {
+        for &child in order {
+            collect_platform_views(ctx, child, hidden, children_interactive, placements);
+        }
+    } else {
+        let mut child = node.first_child();
+        while let Some(id) = child {
+            collect_platform_views(ctx, id, hidden, children_interactive, placements);
+            child = ctx.store.nodes.get(id).and_then(|node| node.next());
+        }
+    }
+}
+
+pub(in crate::tree) fn platform_hit_bounds(ctx: PlatformViewCtx<'_>, id: NodeId) -> Option<Rect> {
+    let [top, right, bottom, left] = *ctx.hit.interaction.hit_slop.get(&id)?;
+    let node = ctx.store.nodes.get(id)?;
+    if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
+        return None;
+    }
+    let (x, y) = ctx.hit.layout_point(id).ok()?;
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for point in [
+        (x - left, y - top),
+        (x + node.w() + right, y - top),
+        (x - left, y + node.h() + bottom),
+        (x + node.w() + right, y + node.h() + bottom),
+    ] {
+        let (px, py) = ctx.hit.layout_to_scene(id, point.0, point.1)?;
+        bounds[0] = bounds[0].min(px);
+        bounds[1] = bounds[1].min(py);
+        bounds[2] = bounds[2].max(px);
+        bounds[3] = bounds[3].max(py);
+    }
+    let mut rect = Rect {
+        x: bounds[0],
+        y: bounds[1],
+        w: bounds[2] - bounds[0],
+        h: bounds[3] - bounds[1],
+    };
+    let mut parent = node.parent();
+    while let Some(id) = parent {
+        let node = ctx.store.nodes.get(id)?;
+        if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
+            rect = intersection(rect, ctx.hit.scene_rect(id).ok()?)?;
+        }
+        parent = node.parent();
+    }
+    Some(rect)
+}
+
+fn platform_view_placement(ctx: PlatformViewCtx<'_>, id: NodeId) -> Option<PlatformViewPlacement> {
+    let spec = ctx.store.nodes.get(id)?.external()?;
+    let rect = ctx.hit.scene_rect(id).ok()?;
+    let clip = ctx.hit.visible_scene_rect(id).ok()?;
+    if clip.w <= 0.0 || clip.h <= 0.0 {
+        return None;
+    }
+    let node = ctx.store.nodes.get(id)?;
+    let mut geometry = PlatformViewGeometry {
+        width: node.w(),
+        height: node.h(),
+        transform: platform_transform(ctx, id)?,
+        opacity: 1.0,
+        clips: Vec::new(),
+    };
+    if let Some(path) = &spec.path {
+        geometry.clips.push(PlatformViewClip {
+            width: node.w(),
+            height: node.h(),
+            radius: 0.0,
+            transform: geometry.transform,
+            path: Some(Arc::clone(path)),
+        });
+    }
+    let mut next = Some(id);
+    while let Some(current) = next {
+        let node = ctx.store.nodes.get(current)?;
+        // Filters blending UIKit's contents with the raster backdrop need
+        // a producer texture. A view still supports transforms and masks.
         if node
             .layout_flags()
             .intersects(LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE)
             || node.paint_flags().contains(PaintFlags::CULL_PAINT)
+            || node.alpha() == Some(0)
+            || node.blur() > 0.0
+            || node.backdrop() > 0.0
+            || !node.drop_shadows().is_empty()
+            || node.clip_shape().is_some()
+            || !node.mask_images().is_empty()
+            || node
+                .transform_geom()
+                .is_some_and(|t| t.matrix4.is_some() || t.backface_hidden)
+            || node.blend() != crate::scene::BlendMode::SrcOver
         {
-            return;
+            return None;
         }
-        let hidden = ancestor_transparent || node.alpha() == Some(0);
-        let (blocks, children_interactive) = if ancestor_interactive {
-            match self.node_hit_policy(id) {
-                SubtreeHitPolicy::SkipSubtree => (false, false),
-                SubtreeHitPolicy::SelfOnly => (true, false),
-                SubtreeHitPolicy::SelfAndChildren(blocks) => (blocks, true),
-            }
-        } else {
-            (false, false)
-        };
-        let placement = (!hidden)
-            .then(|| self.platform_view_placement(id))
-            .flatten();
-        if (blocks || placement.is_some())
-            && !placements.is_empty()
-            && let Ok(bounds) = self.visible_scene_rect(id)
-        {
-            let visual = (!hidden).then_some(bounds);
-            let input = blocks.then(|| self.platform_hit_bounds(id).unwrap_or(bounds));
-            for view in &mut *placements {
-                if let Some(overlap) = visual.and_then(|bounds| intersection(view.clip, bounds)) {
-                    view.occluders.push(overlap);
-                }
-                if let Some(overlap) = input.and_then(|bounds| intersection(view.clip, bounds)) {
-                    view.input_occluders.push(overlap);
-                }
-            }
-        }
-        if let Some(mut placement) = placement {
-            placement.interactive = blocks;
-            placement.paint_order = u32::try_from(placements.len()).unwrap_or(u32::MAX);
-            placements.push(placement);
-        }
-        if let Some(ordered) = self.ordered_children(id, false) {
-            for child in ordered {
-                self.collect_platform_views(child, hidden, children_interactive, placements);
-            }
-        } else if let Some(order) = self.store.list_child_order.get(&id) {
-            for &child in order {
-                self.collect_platform_views(child, hidden, children_interactive, placements);
-            }
-        } else {
-            let mut child = node.first_child();
-            while let Some(id) = child {
-                self.collect_platform_views(id, hidden, children_interactive, placements);
-                child = self.get(id).and_then(|node| node.next());
-            }
-        }
-    }
-
-    pub(super) fn platform_hit_bounds(&self, id: NodeId) -> Option<Rect> {
-        let [top, right, bottom, left] = *self.interaction.hit_slop.get(&id)?;
-        let node = self.get(id)?;
+        geometry.opacity *= f32::from(node.alpha().unwrap_or(255)) / 255.0;
         if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
-            return None;
-        }
-        let (x, y) = self.layout_point(id).ok()?;
-        let mut bounds = [
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        ];
-        for point in [
-            (x - left, y - top),
-            (x + node.w() + right, y - top),
-            (x - left, y + node.h() + bottom),
-            (x + node.w() + right, y + node.h() + bottom),
-        ] {
-            let (px, py) = self.layout_to_scene(id, point.0, point.1)?;
-            bounds[0] = bounds[0].min(px);
-            bounds[1] = bounds[1].min(py);
-            bounds[2] = bounds[2].max(px);
-            bounds[3] = bounds[3].max(py);
-        }
-        let mut rect = Rect {
-            x: bounds[0],
-            y: bounds[1],
-            w: bounds[2] - bounds[0],
-            h: bounds[3] - bounds[1],
-        };
-        let mut parent = node.parent();
-        while let Some(id) = parent {
-            let node = self.get(id)?;
-            if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
-                rect = intersection(rect, self.scene_rect(id).ok()?)?;
-            }
-            parent = node.parent();
-        }
-        Some(rect)
-    }
-
-    fn platform_view_placement(&self, id: NodeId) -> Option<PlatformViewPlacement> {
-        let spec = self.get(id)?.external()?;
-        let rect = self.scene_rect(id).ok()?;
-        let clip = self.visible_scene_rect(id).ok()?;
-        if clip.w <= 0.0 || clip.h <= 0.0 {
-            return None;
-        }
-        let node = self.get(id)?;
-        let mut geometry = PlatformViewGeometry {
-            width: node.w(),
-            height: node.h(),
-            transform: self.platform_transform(id)?,
-            opacity: 1.0,
-            clips: Vec::new(),
-        };
-        if let Some(path) = &spec.path {
+            let (radius, path) = node
+                .corners()
+                .map_or((node.corner_radius(), None), |shape| {
+                    if shape.curve == 2.0
+                        && shape.radii.iter().all(|&radius| radius == shape.radii[0])
+                    {
+                        (shape.radii[0], None)
+                    } else {
+                        (0.0, corner_path(shape, node.w(), node.h()))
+                    }
+                });
             geometry.clips.push(PlatformViewClip {
                 width: node.w(),
                 height: node.h(),
-                radius: 0.0,
-                transform: geometry.transform,
-                path: Some(Arc::clone(path)),
+                radius,
+                transform: platform_transform(ctx, current)?,
+                path,
             });
         }
-        let mut next = Some(id);
-        while let Some(current) = next {
-            let node = self.get(current)?;
-            // Filters blending UIKit's contents with the raster backdrop need
-            // a producer texture. A view still supports transforms and masks.
-            if node.layout_flags().intersects(
-                LayoutFlags::HIDDEN | LayoutFlags::INLINE_HIDDEN | LayoutFlags::LIST_SPARE,
-            ) || node.paint_flags().contains(PaintFlags::CULL_PAINT)
-                || node.alpha() == Some(0)
-                || node.blur() > 0.0
-                || node.backdrop() > 0.0
-                || !node.drop_shadows().is_empty()
-                || node.clip_shape().is_some()
-                || !node.mask_images().is_empty()
-                || node
-                    .transform_geom()
-                    .is_some_and(|t| t.matrix4.is_some() || t.backface_hidden)
-                || node.blend() != crate::scene::BlendMode::SrcOver
-            {
-                return None;
-            }
-            geometry.opacity *= f32::from(node.alpha().unwrap_or(255)) / 255.0;
-            if node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP) {
-                let (radius, path) = node
-                    .corners()
-                    .map_or((node.corner_radius(), None), |shape| {
-                        if shape.curve == 2.0
-                            && shape.radii.iter().all(|&radius| radius == shape.radii[0])
-                        {
-                            (shape.radii[0], None)
-                        } else {
-                            (0.0, corner_path(shape, node.w(), node.h()))
-                        }
-                    });
-                geometry.clips.push(PlatformViewClip {
-                    width: node.w(),
-                    height: node.h(),
-                    radius,
-                    transform: self.platform_transform(current)?,
-                    path,
-                });
-            }
-            next = node.parent();
-        }
-        Some(PlatformViewPlacement {
-            node: id,
-            kind: Arc::clone(&spec.kind),
-            rect,
-            clip,
-            paint_order: 0,
-            geometry,
-            occluders: Vec::new(),
-            input_occluders: Vec::new(),
-            interactive: true,
-        })
+        next = node.parent();
     }
+    Some(PlatformViewPlacement {
+        node: id,
+        kind: Arc::clone(&spec.kind),
+        rect,
+        clip,
+        paint_order: 0,
+        geometry,
+        occluders: Vec::new(),
+        input_occluders: Vec::new(),
+        interactive: true,
+    })
+}
 
-    pub(super) fn records_platform_view(&self, id: NodeId) -> bool {
-        self.platform_view_placement(id).is_some()
-    }
+pub(in crate::tree) fn records_platform_view(ctx: PlatformViewCtx<'_>, id: NodeId) -> bool {
+    platform_view_placement(ctx, id).is_some()
+}
 
-    fn platform_transform(&self, id: NodeId) -> Option<[f32; 6]> {
-        let (x, y) = self.layout_point(id).ok()?;
-        let node = self.get(id)?;
-        let w = node.w().max(1.0);
-        let h = node.h().max(1.0);
-        let (tx, ty) = self.layout_to_scene(id, x, y)?;
-        let (ax, ay) = self.layout_to_scene(id, x + w, y)?;
-        let (bx, by) = self.layout_to_scene(id, x, y + h)?;
-        let a = (ax - tx) / w;
-        let b = (ay - ty) / w;
-        let c = (bx - tx) / h;
-        let d = (by - ty) / h;
-        let matrix = [a, b, c, d, tx, ty];
-        (matrix.iter().all(|v| v.is_finite()) && (a * d - b * c).abs() > f32::EPSILON)
-            .then_some(matrix)
-    }
+fn platform_transform(ctx: PlatformViewCtx<'_>, id: NodeId) -> Option<[f32; 6]> {
+    let (x, y) = ctx.hit.layout_point(id).ok()?;
+    let node = ctx.store.nodes.get(id)?;
+    let w = node.w().max(1.0);
+    let h = node.h().max(1.0);
+    let (tx, ty) = ctx.hit.layout_to_scene(id, x, y)?;
+    let (ax, ay) = ctx.hit.layout_to_scene(id, x + w, y)?;
+    let (bx, by) = ctx.hit.layout_to_scene(id, x, y + h)?;
+    let a = (ax - tx) / w;
+    let b = (ay - ty) / w;
+    let c = (bx - tx) / h;
+    let d = (by - ty) / h;
+    let matrix = [a, b, c, d, tx, ty];
+    (matrix.iter().all(|v| v.is_finite()) && (a * d - b * c).abs() > f32::EPSILON).then_some(matrix)
 }
 
 fn corner_path(shape: CornerShape, width: f32, height: f32) -> Option<Arc<[PathVerb]>> {

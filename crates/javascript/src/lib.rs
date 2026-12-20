@@ -8,6 +8,9 @@ pub mod compiler;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 
+#[cfg(all(feature = "runtime", feature = "ffi-counters"))]
+pub use runtime::quickjs::ffi_counters;
+
 #[cfg(feature = "runtime")]
 pub mod standard;
 

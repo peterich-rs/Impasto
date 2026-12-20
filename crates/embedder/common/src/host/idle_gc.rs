@@ -179,7 +179,13 @@ fn on_timer(runtime: &mut UiHost, ticket: u64, now: Instant) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        ANIMATING_CAP, POST_ANIMATION_DELAY, QUIET_DELAY, UiHost, note_frame_activity,
+        note_input_activity, on_timer, resume,
+    };
     use crate::ManualTaskRunner;
 
     fn runtime() -> (UiHost, Arc<ManualTaskRunner>) {

@@ -1,8 +1,9 @@
 use super::ScrollSample;
 use crate::Error;
 use crate::motion::Band;
-use crate::tree::layout::{finite_number, rubber_band};
+use crate::tree::layout::{LayoutEngine, finite_number, rubber_band};
 use crate::tree::node::Kind;
+use crate::tree::store::NodeStore;
 use crate::tree::{Gesture, NodeId, Tree};
 
 pub(super) fn overscroll(tree: &Tree, id: NodeId) -> Result<(f32, f32), Error> {
@@ -14,8 +15,12 @@ pub(super) fn overscroll(tree: &Tree, id: NodeId) -> Result<(f32, f32), Error> {
 }
 
 /// Unclamped desired offset matching current scroll offset plus unstretched overscroll.
-pub(super) fn unclamped_scroll_offset(tree: &Tree, id: NodeId) -> (f32, f32) {
-    unstretch_scroll(tree, id, scroll_physics(tree, id).unwrap_or_default().band)
+pub(in crate::tree) fn unclamped_scroll_offset(tree: &Tree, id: NodeId) -> (f32, f32) {
+    unstretch_scroll(
+        tree,
+        id,
+        scroll_physics(tree, id).unwrap_or_default().resolved_band(),
+    )
 }
 
 pub(super) fn unstretch_scroll(tree: &Tree, id: NodeId, band: Band) -> (f32, f32) {
@@ -30,13 +35,13 @@ pub(super) fn unstretch_scroll(tree: &Tree, id: NodeId, band: Band) -> (f32, f32
     )
 }
 
-pub(super) fn resolve_wheel_drag(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) {
+pub(in crate::tree) fn resolve_wheel_drag(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) {
     let physics = scroll_physics(tree, id).unwrap_or_default().for_trackpad();
-    let (x, y) = unstretch_scroll(tree, id, physics.band);
+    let (x, y) = unstretch_scroll(tree, id, physics.resolved_band());
     let _ = resolve_scroll_with_physics(tree, id, x + dx, y + dy, physics);
 }
 
-pub(super) fn has_overscroll_motion(tree: &Tree, id: NodeId) -> bool {
+pub(in crate::tree) fn has_overscroll_motion(tree: &Tree, id: NodeId) -> bool {
     tree.motion.motions.iter().any(|motion| {
         motion.node == id
             && matches!(
@@ -89,7 +94,7 @@ pub(super) fn resolve_scroll_with_physics(
     if tree.node(id)?.kind() != Kind::Scroll {
         return Err(Error::WrongKind);
     }
-    let axis = tree.axis_of(id);
+    let axis = axis_of(&tree.store, id);
     let (desired_x, desired_y) = axis.filter(desired_x, desired_y);
     let (max_x, max_y) = tree.scroll_limits(id);
     let (ox, oy) = rubber_band(desired_x, desired_y, max_x, max_y);
@@ -137,7 +142,7 @@ pub(super) fn resolve_scroll_with_physics(
         super::tick::mark_scroll_paint(tree, id);
         tree.semantics.mark_scroll_changed(id);
         if !applying {
-            tree.rebase_scroll(id, desired_x, desired_y);
+            super::tick::rebase_scroll(tree, id, desired_x, desired_y);
             tree.motion.scroll_notices.push(Gesture::Scroll(id, ox, oy));
         }
     }
@@ -152,14 +157,14 @@ pub(super) fn resolve_scroll_with_physics(
 
 /// Writes a finger's unclamped desired offset. Ancestors on the fling chain
 /// take the remainder. What nobody takes stretches on the end of that chain.
-pub(super) fn apply_drag_desired(
+pub(in crate::tree) fn apply_drag_desired(
     tree: &mut Tree,
     id: NodeId,
     desired_x: f32,
     desired_y: f32,
 ) -> Result<ScrollSample, Error> {
     let (ox, oy) = tree.scroll_offset(id)?;
-    let axis = tree.axis_of(id);
+    let axis = axis_of(&tree.store, id);
     let (desired_x, desired_y) = axis.filter(desired_x, desired_y);
     let (max_x, max_y) = tree.scroll_limits(id);
     let (cx, cy) = rubber_band(desired_x, desired_y, max_x, max_y);
@@ -183,7 +188,7 @@ pub(super) fn give_remainder(tree: &mut Tree, id: NodeId, rem_x: f32, rem_y: f32
     let Ok((ox, oy)) = tree.scroll_offset(id) else {
         return;
     };
-    let axis = tree.axis_of(id);
+    let axis = axis_of(&tree.store, id);
     let (pass_x, pass_y) = axis.filter(rem_x, rem_y);
     let (max_x, max_y) = tree.scroll_limits(id);
     let (cx, cy) = rubber_band(ox + pass_x, oy + pass_y, max_x, max_y);
@@ -207,7 +212,7 @@ pub(super) fn set_scroll_axis(
     if tree.node(id)?.kind() != Kind::Scroll {
         return Err(Error::WrongKind);
     }
-    if tree.axis_of(id) == axis {
+    if axis_of(&tree.store, id) == axis {
         return Ok(());
     }
     let geom = tree
@@ -225,7 +230,7 @@ pub(super) fn set_scroll_axis(
 
 /// Match the grid tracks to the axis. See [`crate::tree::layout::scroll_style_for`].
 pub(super) fn sync_scroll_tracks(tree: &mut Tree, id: NodeId) -> Result<(), Error> {
-    let next = crate::tree::layout::scroll_style_for(tree.axis_of(id));
+    let next = crate::tree::layout::scroll_style_for(axis_of(&tree.store, id));
     let mut style = tree.node(id)?.style().as_ref().clone();
     style.grid_template_columns = next.grid_template_columns;
     style.grid_template_rows = next.grid_template_rows;
@@ -288,7 +293,7 @@ pub(super) fn set_scroll_physics(
             super::tick::mark_scroll_paint(tree, id);
         }
         if cleared || had_motion {
-            tree.sync_scroll_phase(id);
+            super::tick::sync_scroll_phase(tree, id);
         }
     }
     Ok(())
@@ -331,8 +336,12 @@ pub(super) fn set_scroll_chain_mode(
 }
 
 /// Maximum logical scroll offsets on each axis.
-pub(super) fn scroll_limits(tree: &Tree, id: NodeId) -> (f32, f32) {
-    let Ok(node) = tree.node(id) else {
+pub(in crate::tree) fn scroll_limits(
+    store: &NodeStore,
+    layout: &LayoutEngine,
+    id: NodeId,
+) -> (f32, f32) {
+    let Ok(node) = store.nodes.node(id) else {
         return (0.0, 0.0);
     };
     let (width, height) = (node.w(), node.h());
@@ -343,17 +352,19 @@ pub(super) fn scroll_limits(tree: &Tree, id: NodeId) -> (f32, f32) {
         .map_or((0.0, 0.0), |geom| (geom.content_min_x, geom.content_min_y));
     let (scroll_x, scroll_y) = has_layout
         .then_some(idx)
-        .and_then(|idx| tree.layout.arena.layout(idx).ok())
+        .and_then(|idx| layout.arena.layout(idx).ok())
         .map(|layout| (layout.scroll_width(), layout.scroll_height()))
         .unwrap_or((0.0, 0.0));
     // `scroll_width` / `scroll_height` are already the maximum offsets.
     let limit_x = scroll_x.max((min_x - width).max(0.0));
     let limit_y = scroll_y.max((min_y - height).max(0.0));
-    tree.axis_of(id).filter(limit_x, limit_y)
+    axis_of(store, id).filter(limit_x, limit_y)
 }
 
-pub(super) fn axis_of(tree: &Tree, id: NodeId) -> crate::motion::ScrollAxis {
-    tree.node(id)
+pub(in crate::tree) fn axis_of(store: &NodeStore, id: NodeId) -> crate::motion::ScrollAxis {
+    store
+        .nodes
+        .node(id)
         .ok()
         .and_then(|node| node.scroll_geom())
         .map(|geom| geom.axis)

@@ -19,208 +19,214 @@ const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_SHADER_ID: u64 = (1 << 53) - 1;
 static NEXT_SHADER_ID: AtomicU64 = AtomicU64::new(1);
 
-impl Tree {
-    /// Registers SkSL for this session and reuses an ID for identical registrations.
-    ///
-    /// # Errors
-    /// Returns a [`ShaderError`] for invalid sizes or exhausted registration capacity.
-    pub fn register_shader_program(
-        &mut self,
-        source: &str,
-        clock: ShaderClock,
-    ) -> Result<ShaderProgramId, ShaderError> {
-        if source.len() > MAX_SHADER_SOURCE_BYTES || source.trim().is_empty() {
-            return Err(ShaderError::Source);
+/// Registers SkSL for this session and reuses an ID for identical registrations.
+///
+/// # Errors
+/// Returns a [`ShaderError`] for invalid sizes or exhausted registration capacity.
+pub(in crate::tree) fn register_shader_program(
+    tree: &mut Tree,
+    source: &str,
+    clock: ShaderClock,
+) -> Result<ShaderProgramId, ShaderError> {
+    if source.len() > MAX_SHADER_SOURCE_BYTES || source.trim().is_empty() {
+        return Err(ShaderError::Source);
+    }
+    let animated = clock == ShaderClock::Frame;
+    let programs = &tree.scene.layers.shader_programs;
+    if let Some(program) = programs
+        .iter()
+        .find(|program| program.animated == animated && program.source.as_ref() == source)
+    {
+        return Ok(program.id);
+    }
+    let bytes = programs
+        .iter()
+        .map(|program| program.source.len())
+        .sum::<usize>();
+    if programs.len() >= MAX_PROGRAMS || bytes + source.len() > MAX_SOURCE_BYTES {
+        return Err(ShaderError::Capacity);
+    }
+    let raw = NEXT_SHADER_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id <= MAX_SHADER_ID).then_some(id + 1)
+        })
+        .map_err(|_| ShaderError::Capacity)?;
+    let id = ShaderProgramId(raw);
+    let mut registered = programs.to_vec();
+    registered.push(ShaderProgram {
+        id,
+        source: Arc::from(source),
+        animated,
+    });
+    tree.scene.layers.shader_programs = Arc::from(registered);
+    Ok(id)
+}
+
+/// Installs or updates a declarative offscreen 2D canvas on this tree's layer snapshot.
+pub(in crate::tree) fn set_offscreen_canvas(
+    tree: &mut Tree,
+    spec: crate::scene::OffscreenCanvasSpec,
+) {
+    let mut specs = tree.scene.layers.offscreen_canvases.to_vec();
+    if let Some(slot) = specs.iter_mut().find(|existing| existing.id == spec.id) {
+        *slot = spec;
+    } else {
+        specs.push(spec);
+    }
+    tree.scene.layers.offscreen_canvases = Arc::from(specs);
+    tree.scene.bump_layer_epoch();
+    tree.mark_paint();
+}
+
+/// Removes a declarative offscreen 2D canvas from this tree's layer snapshot.
+pub(in crate::tree) fn remove_offscreen_canvas(tree: &mut Tree, id: &str) {
+    if !tree
+        .scene
+        .layers
+        .offscreen_canvases
+        .iter()
+        .any(|spec| spec.id.as_ref() == id)
+    {
+        return;
+    }
+    let specs: Vec<_> = tree
+        .scene
+        .layers
+        .offscreen_canvases
+        .iter()
+        .filter(|spec| spec.id.as_ref() != id)
+        .cloned()
+        .collect();
+    tree.scene.layers.offscreen_canvases = Arc::from(specs);
+    tree.scene.bump_layer_epoch();
+    tree.mark_paint();
+}
+
+/// Assigns an effect to the content box of a node without invalidating layout.
+///
+/// # Errors
+/// Returns an error for a stale node, an unknown program, or invalid inputs.
+pub(in crate::tree) fn set_shader_effect(
+    tree: &mut Tree,
+    id: NodeId,
+    effect: Option<ShaderEffect>,
+) -> Result<(), crate::Error> {
+    tree.node(id)?;
+    if let Some(next) = &effect {
+        next.validate()?;
+        if tree.scene.layers.shader_program(next.shader).is_none() {
+            return Err(ShaderError::UnknownProgram.into());
         }
-        let animated = clock == ShaderClock::Frame;
-        let programs = &self.scene.layers.shader_programs;
-        if let Some(program) = programs
-            .iter()
-            .find(|program| program.animated == animated && program.source.as_ref() == source)
-        {
-            return Ok(program.id);
-        }
-        let bytes = programs
-            .iter()
-            .map(|program| program.source.len())
-            .sum::<usize>();
-        if programs.len() >= MAX_PROGRAMS || bytes + source.len() > MAX_SOURCE_BYTES {
-            return Err(ShaderError::Capacity);
-        }
-        let raw = NEXT_SHADER_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id <= MAX_SHADER_ID).then_some(id + 1)
-            })
-            .map_err(|_| ShaderError::Capacity)?;
-        let id = ShaderProgramId(raw);
-        let mut registered = programs.to_vec();
-        registered.push(ShaderProgram {
-            id,
-            source: Arc::from(source),
-            animated,
+    }
+    if tree.scene.shader_effects.get(&id) == effect.as_ref() {
+        return Ok(());
+    }
+    let was_owner = tree.is_picture_owner(id);
+    tree.node_mut(id)?
+        .paint_flags_mut()
+        .set(PaintFlags::PICTURE_FROM_SHADER, effect.is_some());
+    tree.motion
+        .remove_motions_where(crate::motion::MotionEndReason::TargetRemoved, |motion| {
+            motion.node == id && matches!(motion.prop, AnimProp::ShaderUniform(_))
         });
-        self.scene.layers.shader_programs = Arc::from(registered);
-        Ok(id)
+    let previous = match effect {
+        Some(next) => tree.scene.shader_effects.insert(id, next),
+        None => tree.scene.shader_effects.remove(&id),
+    };
+    let previous_textures = previous
+        .as_ref()
+        .map_or(&[][..], |effect| effect.textures.as_ref());
+    let textures = tree
+        .scene
+        .shader_effects
+        .get(&id)
+        .map(|effect| Arc::clone(&effect.textures));
+    let next_textures = textures.as_deref().unwrap_or_default();
+    if previous_textures != next_textures {
+        for source in shader::image_textures(previous_textures) {
+            tree.note_image(source, -1);
+        }
+        for source in shader::image_textures(next_textures) {
+            tree.note_image(source, 1);
+        }
     }
+    tree.repaint_picture_owner(id, was_owner);
+    Ok(())
+}
 
-    /// Installs or updates a declarative offscreen 2D canvas on this tree's layer snapshot.
-    pub fn set_offscreen_canvas(&mut self, spec: crate::scene::OffscreenCanvasSpec) {
-        let mut specs = self.scene.layers.offscreen_canvases.to_vec();
-        if let Some(slot) = specs.iter_mut().find(|existing| existing.id == spec.id) {
-            *slot = spec;
-        } else {
-            specs.push(spec);
-        }
-        self.scene.layers.offscreen_canvases = Arc::from(specs);
-        self.scene.bump_layer_epoch();
-        self.mark_paint();
+/// Animates one shader parameter from its current value using the scene clock.
+///
+/// # Errors
+/// Returns an error when the effect or parameter is missing or the motion is invalid.
+pub(in crate::tree) fn animate_shader_uniform(
+    tree: &mut Tree,
+    id: NodeId,
+    index: u8,
+    to: f32,
+    duration_ms: f64,
+    easing: Easing,
+) -> Result<(), crate::Error> {
+    let slot = shader_slot(index).ok_or(ShaderError::Uniforms)?;
+    if !to.is_finite() || !duration_ms.is_finite() || duration_ms <= 0.0 {
+        return Err(crate::Error::BadNumber);
     }
+    let effect = tree
+        .scene
+        .shader_effects
+        .get(&id)
+        .ok_or(crate::Error::WrongKind)?;
+    let from = effect
+        .uniforms
+        .get(slot..slot + size_of::<f32>())
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(f32::from_le_bytes)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    tree.animate(
+        id,
+        AnimProp::ShaderUniform(index),
+        Box::new(Tween {
+            from,
+            to,
+            duration_ms,
+            easing,
+        }),
+    );
+    tree.mark_repaint(id);
+    Ok(())
+}
 
-    /// Removes a declarative offscreen 2D canvas from this tree's layer snapshot.
-    pub fn remove_offscreen_canvas(&mut self, id: &str) {
-        if !self
-            .scene
-            .layers
-            .offscreen_canvases
-            .iter()
-            .any(|spec| spec.id.as_ref() == id)
-        {
-            return;
-        }
-        let specs: Vec<_> = self
-            .scene
-            .layers
-            .offscreen_canvases
-            .iter()
-            .filter(|spec| spec.id.as_ref() != id)
-            .cloned()
-            .collect();
-        self.scene.layers.offscreen_canvases = Arc::from(specs);
-        self.scene.bump_layer_epoch();
-        self.mark_paint();
+pub(in crate::tree) fn apply_shader_uniform(
+    tree: &mut Tree,
+    id: NodeId,
+    index: u8,
+    value: f32,
+) -> bool {
+    let Some(slot) = shader_slot(index).filter(|_| value.is_finite()) else {
+        return true;
+    };
+    let Some(effect) = tree.scene.shader_effects.get_mut(&id) else {
+        return true;
+    };
+    let data = value.to_le_bytes();
+    let end = slot + data.len();
+    if effect.uniforms.get(slot..end) == Some(&data) {
+        return false;
     }
-
-    /// Assigns an effect to the content box of a node without invalidating layout.
-    ///
-    /// # Errors
-    /// Returns an error for a stale node, an unknown program, or invalid inputs.
-    pub fn set_shader_effect(
-        &mut self,
-        id: NodeId,
-        effect: Option<ShaderEffect>,
-    ) -> Result<(), crate::Error> {
-        self.node(id)?;
-        if let Some(next) = &effect {
-            next.validate()?;
-            if self.scene.layers.shader_program(next.shader).is_none() {
-                return Err(ShaderError::UnknownProgram.into());
-            }
-        }
-        if self.scene.shader_effects.get(&id) == effect.as_ref() {
-            return Ok(());
-        }
-        let was_owner = self.is_picture_owner(id);
-        self.node_mut(id)?
-            .paint_flags_mut()
-            .set(PaintFlags::PICTURE_FROM_SHADER, effect.is_some());
-        self.motion
-            .remove_motions_where(crate::motion::MotionEndReason::TargetRemoved, |motion| {
-                motion.node == id && matches!(motion.prop, AnimProp::ShaderUniform(_))
-            });
-        let previous = match effect {
-            Some(next) => self.scene.shader_effects.insert(id, next),
-            None => self.scene.shader_effects.remove(&id),
-        };
-        let previous_textures = previous
-            .as_ref()
-            .map_or(&[][..], |effect| effect.textures.as_ref());
-        let textures = self
-            .scene
-            .shader_effects
-            .get(&id)
-            .map(|effect| Arc::clone(&effect.textures));
-        let next_textures = textures.as_deref().unwrap_or_default();
-        if previous_textures != next_textures {
-            for source in shader::image_textures(previous_textures) {
-                self.note_image(source, -1);
-            }
-            for source in shader::image_textures(next_textures) {
-                self.note_image(source, 1);
-            }
-        }
-        self.repaint_picture_owner(id, was_owner);
-        Ok(())
+    if end > effect.uniforms.len() {
+        let mut bytes = effect.uniforms.to_vec();
+        bytes.resize(end, 0);
+        effect.uniforms = Arc::from(bytes);
     }
+    Arc::make_mut(&mut effect.uniforms)[slot..end].copy_from_slice(&data);
+    tree.mark_repaint(id);
+    false
+}
 
-    /// Animates one shader parameter from its current value using the scene clock.
-    ///
-    /// # Errors
-    /// Returns an error when the effect or parameter is missing or the motion is invalid.
-    pub fn animate_shader_uniform(
-        &mut self,
-        id: NodeId,
-        index: u8,
-        to: f32,
-        duration_ms: f64,
-        easing: Easing,
-    ) -> Result<(), crate::Error> {
-        let slot = shader_slot(index).ok_or(ShaderError::Uniforms)?;
-        if !to.is_finite() || !duration_ms.is_finite() || duration_ms <= 0.0 {
-            return Err(crate::Error::BadNumber);
-        }
-        let effect = self
-            .scene
-            .shader_effects
-            .get(&id)
-            .ok_or(crate::Error::WrongKind)?;
-        let from = effect
-            .uniforms
-            .get(slot..slot + size_of::<f32>())
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(f32::from_le_bytes)
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0);
-        self.animate(
-            id,
-            AnimProp::ShaderUniform(index),
-            Box::new(Tween {
-                from,
-                to,
-                duration_ms,
-                easing,
-            }),
-        );
-        self.mark_repaint(id);
-        Ok(())
-    }
-
-    pub(super) fn apply_shader_uniform(&mut self, id: NodeId, index: u8, value: f32) -> bool {
-        let Some(slot) = shader_slot(index).filter(|_| value.is_finite()) else {
-            return true;
-        };
-        let Some(effect) = self.scene.shader_effects.get_mut(&id) else {
-            return true;
-        };
-        let data = value.to_le_bytes();
-        let end = slot + data.len();
-        if effect.uniforms.get(slot..end) == Some(&data) {
-            return false;
-        }
-        if end > effect.uniforms.len() {
-            let mut bytes = effect.uniforms.to_vec();
-            bytes.resize(end, 0);
-            effect.uniforms = Arc::from(bytes);
-        }
-        Arc::make_mut(&mut effect.uniforms)[slot..end].copy_from_slice(&data);
-        self.mark_repaint(id);
-        false
-    }
-
-    pub(super) fn remove_shader_effect(&mut self, id: NodeId) {
-        if let Some(effect) = self.scene.shader_effects.remove(&id) {
-            for source in shader::image_textures(&effect.textures) {
-                self.note_image(source, -1);
-            }
+pub(in crate::tree) fn remove_shader_effect(tree: &mut Tree, id: NodeId) {
+    if let Some(effect) = tree.scene.shader_effects.remove(&id) {
+        for source in shader::image_textures(&effect.textures) {
+            tree.note_image(source, -1);
         }
     }
 }

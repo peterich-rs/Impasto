@@ -9,8 +9,7 @@ use embedder::{BootError, ImageDecoder, Launch, SessionError};
 use engine::session::Module;
 use objc2_foundation::{NSBundle, NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask};
 
-#[path = "decode.rs"]
-mod decode;
+use crate::decode;
 const FONT_FAMILY: &str = "Sans";
 // This is the same Apache-2.0 licensed Roboto font shipped with raster.
 const FONT: &[u8] = raster::DEFAULT_SANS_FONT;
@@ -26,10 +25,6 @@ pub(crate) struct Bundle {
     pub plugin_services: embedder::PluginServices,
 }
 
-#[allow(
-    unsafe_code,
-    reason = "QuickJS loads trusted compiler output from the installed bundle"
-)]
 pub(crate) fn prepare(
     root: PathBuf,
     native_channel: impasto::os::NativeChannel,

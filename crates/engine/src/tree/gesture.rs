@@ -118,6 +118,10 @@ impl InteractionState {
         self.focused
     }
 
+    pub(super) fn hover_needs_refresh(&self) -> bool {
+        self.cursor_pointer.is_some() && self.pointers.hit_dirty
+    }
+
     pub(super) fn active_scope(&self) -> Option<NodeId> {
         self.scopes.last().copied()
     }
@@ -179,6 +183,57 @@ impl PendingTap {
 }
 
 impl PointerTable {
+    pub(super) fn unlock_pointer(&mut self, pointer: PointerId) {
+        self.scroll_locks.retain(|_, owner| *owner != pointer);
+    }
+
+    pub(super) fn release_capture(&mut self, id: NodeId, pointer: PointerId) {
+        if self.captures.get(&pointer) == Some(&id) {
+            self.captures.remove(&pointer);
+        }
+    }
+
+    pub(super) fn pressed_target(&self, pointer: PointerId) -> Option<NodeId> {
+        self.routes.get(&pointer).and_then(|route| route.pressed)
+    }
+
+    pub(super) fn pointer_capture(&self, pointer: PointerId) -> Option<NodeId> {
+        self.captures.get(&pointer).copied()
+    }
+
+    pub(super) fn pointer_locked(&self, pointer: PointerId) -> bool {
+        self.pointer_capture(pointer).is_some()
+            || self
+                .routes
+                .get(&pointer)
+                .and_then(|route| route.drag.as_ref())
+                .is_some_and(|drag| drag.locked)
+    }
+
+    pub(super) fn next_gesture_deadline_ms(&self) -> Option<f64> {
+        self.routes
+            .values()
+            .filter_map(PointerRoute::long_press_deadline)
+            .chain(self.pending_tap.as_ref().and_then(|tap| tap.deadline_ms))
+            .filter(|deadline| deadline.is_finite())
+            .min_by(f64::total_cmp)
+    }
+
+    pub(super) fn drain_pending(&mut self) -> Vec<Gesture> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub(super) fn pointer_sample(&self) -> Option<PointerEvent> {
+        self.dispatch_pointer.or(self.pointer)
+    }
+
+    pub(super) fn set_dispatch_pointer(
+        &mut self,
+        sample: Option<PointerEvent>,
+    ) -> Option<PointerEvent> {
+        std::mem::replace(&mut self.dispatch_pointer, sample)
+    }
+
     pub(super) fn clear_index(&mut self, index: u32) {
         self.captures.retain(|_, node| node.index != index);
         self.routes.retain(|_, route| {
@@ -362,6 +417,120 @@ pub(super) struct SecondaryPress {
 }
 
 impl Tree {
+    fn window_drag_ctx(&self) -> super::window_drag::WindowDragCtx<'_> {
+        super::window_drag::WindowDragCtx {
+            store: &self.store,
+            layout: &self.layout,
+            interaction: &self.interaction,
+            viewport: &self.viewport,
+            hit: self.hit_ctx(),
+        }
+    }
+
+    pub fn set_window_drag_regions_enabled(&mut self, enabled: bool) {
+        self.interaction.window_drag_regions_enabled = enabled;
+    }
+
+    pub fn window_drag_regions_enabled(&self) -> bool {
+        self.interaction.window_drag_regions_enabled
+    }
+
+    pub fn window_drag_regions(&self) -> Vec<super::window_drag::WindowDragRegion> {
+        super::window_drag::window_drag_regions(self.window_drag_ctx())
+    }
+
+    /// Whether a primary tap on inert background dismisses the focused editor.
+    pub fn set_blur_on_outside_tap(&mut self, enabled: bool) {
+        self.interaction.blur_on_outside_tap = enabled;
+    }
+
+    /// Marks `id` as a tap-to-focus target. Clearing it on the focused node blurs.
+    pub fn set_focusable(&mut self, id: NodeId, focusable: bool) -> Result<Vec<Gesture>, Error> {
+        focus::set_focusable(self, id, focusable)
+    }
+
+    pub fn focused(&self) -> Option<NodeId> {
+        self.interaction.focused()
+    }
+
+    pub fn is_focusable(&self, id: NodeId) -> Result<bool, Error> {
+        Ok(self.node(id)?.is_focusable())
+    }
+
+    pub fn focus(&mut self, id: NodeId) -> Result<Vec<Gesture>, Error> {
+        focus::focus(self, id)
+    }
+
+    pub fn blur(&mut self) -> Vec<Gesture> {
+        focus::move_focus(self, None)
+    }
+
+    pub(in crate::tree) fn move_focus(&mut self, next: Option<NodeId>) -> Vec<Gesture> {
+        focus::move_focus(self, next)
+    }
+
+    pub fn push_focus_scope(&mut self, id: NodeId) -> Result<Vec<Gesture>, Error> {
+        focus::push_focus_scope(self, id)
+    }
+
+    pub fn pop_focus_scope(&mut self) -> bool {
+        self.interaction.pop_focus_scope()
+    }
+
+    pub fn remove_focus_scope(&mut self, id: NodeId) -> bool {
+        self.interaction.remove_focus_scope(id)
+    }
+
+    pub fn active_focus_scope(&self) -> Option<NodeId> {
+        self.interaction.active_scope()
+    }
+
+    pub fn set_focus_group(
+        &mut self,
+        id: NodeId,
+        spec: Option<(FocusOrientation, bool)>,
+    ) -> Result<(), Error> {
+        focus::set_focus_group(self, id, spec)
+    }
+
+    pub fn focus_group_key(&mut self, key: crate::session::Key) -> Option<Vec<Gesture>> {
+        focus::focus_group_key(self, key)
+    }
+
+    pub fn focus_step(&mut self, direction: FocusDirection) -> Vec<Gesture> {
+        focus::focus_step(self, direction)
+    }
+
+    pub(in crate::tree) fn conceal(&mut self, id: NodeId) -> Vec<Gesture> {
+        focus::conceal(self, id)
+    }
+
+    pub(in crate::tree) fn blur_contained(&mut self, root: NodeId) -> Vec<Gesture> {
+        focus::blur_contained(self, root)
+    }
+
+    pub fn set_recognizers(
+        &mut self,
+        id: NodeId,
+        set: crate::input::RecognizerSet,
+    ) -> Result<(), Error> {
+        press::set_recognizers(self, id, set)
+    }
+
+    pub fn set_gesture_relations(
+        &mut self,
+        scope: NodeId,
+        relations: Vec<GestureRelation>,
+    ) -> Result<(), Error> {
+        press::set_gesture_relations(self, scope, relations)
+    }
+
+    /// Cancels an active trackpad wheel scroll session so ancestor scroll
+    /// containers release dragging state and settle any overscroll.
+    pub fn cancel_wheel_scroll(&mut self) {
+        wheel::finish_wheel_scroll(self);
+    }
+
     /// Hit-tests the previous layout and updates the press, drag, and focus gestures.
     ///
     /// A hit on the way down is [`Gesture::Press`]. A move that stays within
@@ -422,17 +591,16 @@ impl Tree {
                 (event.phase != Phase::Cancel).then_some((event.x, event.y));
         }
         #[cfg(debug_assertions)]
-        if self.dev_error_pointer(event) {
+        if super::dev_error::dev_error_pointer(self, event) {
             return Vec::new();
         }
-        if self.pick_remote_pointer(event) {
+        if super::repaint::pick_remote_pointer(self, event) {
             return Vec::new();
         }
         self.interaction.pointers.pointer = Some(event);
         let mut gestures = self.drain_pending();
-        if self.debug.pointer_trace {
-            self.note_pointer(event.x, event.y, phase_name(event.phase));
-        }
+        self.debug
+            .note_pointer(event.x, event.y, phase_name(event.phase));
         if !self.layout.laid_out {
             return self.finish_pointer(gestures);
         }
@@ -467,19 +635,19 @@ impl Tree {
             }
         }
         let produced = match event.phase {
-            Phase::Wheel => self.pointer_wheel(event),
-            Phase::Zoom => self.pointer_zoom(event),
-            Phase::Cancel => self.pointer_cancel(&mut route, event.pointer),
+            Phase::Wheel => wheel::pointer_wheel(self, event),
+            Phase::Zoom => wheel::pointer_zoom(self, event),
+            Phase::Cancel => press::pointer_cancel(self, &mut route, event.pointer),
             Phase::Down | Phase::Move | Phase::Up if event.button == Button::Secondary => {
-                self.pointer_secondary(&mut route, event)
+                press::pointer_secondary(self, &mut route, event)
             }
             Phase::Down | Phase::Up if event.button != Button::Primary => Vec::new(),
             Phase::Move if event.button != Button::None && event.button != Button::Primary => {
                 Vec::new()
             }
-            Phase::Down => self.pointer_down(&mut route, event),
+            Phase::Down => press::pointer_down(self, &mut route, event),
             Phase::Move => self.pointer_move(&mut route, event),
-            Phase::Up => self.pointer_up(&mut route, event),
+            Phase::Up => press::pointer_up(self, &mut route, event),
         };
         let next_pressed = route.pressed;
         if !route.is_empty() {
@@ -503,7 +671,7 @@ impl Tree {
                 Phase::Down | Phase::Move | Phase::Up | Phase::Cancel
             )
         {
-            self.update_rotate(event, &mut gestures);
+            wheel::update_rotate(self, event, &mut gestures);
         }
         self.finish_pointer(gestures)
     }
@@ -519,7 +687,7 @@ impl Tree {
     }
 
     pub fn tick(&mut self, now_ms: f64) -> Vec<Gesture> {
-        let mut gestures = self.tick_long_press(now_ms);
+        let mut gestures = press::tick_long_press(self, now_ms);
         let Some(pending) = self.interaction.pointers.pending_tap.take() else {
             return gestures;
         };
@@ -545,20 +713,7 @@ impl Tree {
 
     /// Earliest gesture expiration on the pointer/display clock.
     pub fn next_gesture_deadline_ms(&self) -> Option<f64> {
-        self.interaction
-            .pointers
-            .routes
-            .values()
-            .filter_map(PointerRoute::long_press_deadline)
-            .chain(
-                self.interaction
-                    .pointers
-                    .pending_tap
-                    .as_ref()
-                    .and_then(|tap| tap.deadline_ms),
-            )
-            .filter(|deadline| deadline.is_finite())
-            .min_by(f64::total_cmp)
+        self.interaction.pointers.next_gesture_deadline_ms()
     }
 
     pub(super) fn pointer_move(
@@ -572,7 +727,7 @@ impl Tree {
         if route.long_press.as_ref().is_some_and(|watch| watch.fired) {
             return Vec::new();
         }
-        self.check_long_press_position(route, event);
+        press::check_long_press_position(self, route, event);
         let claimed = claim_long_press(route, event.time_ms);
         if !claimed.is_empty() {
             return claimed;
@@ -588,12 +743,10 @@ impl Tree {
                 self.update_hover(event.x, event.y)
             };
         };
-        if beyond(origin_x, origin_y, event.x, event.y, drag_slop(event.kind)) {
-            route.outside_editor = None;
-        }
         if !beyond(origin_x, origin_y, event.x, event.y, drag_slop(event.kind)) {
             return self.move_pressed(route, event);
         }
+        route.outside_editor = None;
         let dx = event.x - origin_x;
         let dy = event.y - origin_y;
         let first_scroll = route.contenders.iter().find_map(|member| {
@@ -605,14 +758,143 @@ impl Tree {
             (0., dy)
         };
         let scroll = first_scroll.and_then(|id| {
-            self.scroll_for(id, axis_delta.0, axis_delta.1, Some(event.pointer), true)
+            self.hit_ctx()
+                .scroll_for(id, axis_delta.0, axis_delta.1, Some(event.pointer), true)
         });
+        let Some((mut target, mut is_scroll)) =
+            self.pick_arena_winner(route, event.pointer, dx, dy, first_scroll, scroll)
+        else {
+            if route.drag.as_ref().is_some_and(|drag| !drag.miss_noted) {
+                let reason = self.claim_miss_reason(hit, event.pointer);
+                let scroll = hit
+                    .and_then(|id| self.hit_ctx().drag_of(id))
+                    .map(NodeId::to_raw);
+                if let Some(drag) = route.drag.as_mut() {
+                    drag.miss_noted = true;
+                }
+                tracing::warn!(
+                    target: "impasto::gesture",
+                    reason,
+                    pointer = event.pointer.0,
+                    scroll = scroll.unwrap_or(0),
+                    dx,
+                    dy,
+                    "scroll not claimed"
+                );
+            }
+            return self.move_pressed(route, event);
+        };
+        let mut winner_ref = RecognizerRef {
+            node: target,
+            kind: if is_scroll {
+                GestureRecognizerKind::Scroll
+            } else {
+                GestureRecognizerKind::Drag
+            },
+        };
+        let mut sim_drags = Vec::new();
+        let mut cancel_long_press = false;
+        let contenders = std::mem::take(&mut route.contenders);
+        for other in contenders {
+            let other_ref = other.as_ref();
+            if other_ref == winner_ref {
+                continue;
+            }
+            if self
+                .interaction
+                .pointers
+                .has_exclusive(winner_ref, other_ref)
+            {
+                route.excluded.push(other_ref);
+                if other_ref.kind == GestureRecognizerKind::LongPress
+                    && route
+                        .long_press
+                        .as_ref()
+                        .is_some_and(|w| w.target == other.node)
+                {
+                    cancel_long_press = true;
+                }
+                continue;
+            }
+            if !self
+                .interaction
+                .pointers
+                .has_simultaneous(winner_ref, other_ref)
+            {
+                continue;
+            }
+            if !is_scroll
+                && other.recognizer.kind() == GestureRecognizerKind::Scroll
+                && scroll == Some(other.node)
+            {
+                // Scroll owns the native scroll offset while the simultaneous drag node still receives events.
+                sim_drags.push(target);
+                target = other.node;
+                is_scroll = true;
+                winner_ref = other_ref;
+            } else if matches!(other.recognizer, Recognizer::Drag(axis) if axis.matches(dx, dy)) {
+                sim_drags.push(other.node);
+            }
+        }
+        route.swipe_candidates.retain(|(s_node, _)| {
+            let s_ref = RecognizerRef {
+                node: *s_node,
+                kind: GestureRecognizerKind::Swipe,
+            };
+            if self.interaction.pointers.has_exclusive(winner_ref, s_ref) {
+                return false;
+            }
+            !is_scroll
+                || *s_node == target
+                || self
+                    .interaction
+                    .pointers
+                    .has_simultaneous(winner_ref, s_ref)
+        });
+        let mut gestures = if is_scroll {
+            self.interaction
+                .pointers
+                .scroll_locks
+                .insert(target, event.pointer);
+            self.lock_drag(route, event, target)
+        } else {
+            self.lock_select(route, event, target)
+        };
+        if cancel_long_press && let Some(watch) = route.long_press.as_mut() {
+            watch.cancelled = true;
+        }
+        if !sim_drags.is_empty() {
+            let (sdx, sdy) = route
+                .drag
+                .as_ref()
+                .map(|drag| drag_after_slop(drag, event))
+                .unwrap_or((dx, dy));
+            for sim in sim_drags {
+                if sim != target && !route.simultaneous_drags.contains(&sim) {
+                    route.simultaneous_drags.push(sim);
+                    gestures.push(Gesture::DragBegin(sim));
+                    gestures.push(Gesture::DragBy(sim, sdx, sdy));
+                }
+            }
+        }
+        gestures
+    }
+
+    fn pick_arena_winner(
+        &self,
+        route: &PointerRoute,
+        pointer: PointerId,
+        dx: f32,
+        dy: f32,
+        first_scroll: Option<NodeId>,
+        scroll: Option<NodeId>,
+    ) -> Option<(NodeId, bool)> {
         let can_lock_now = |member: &ArenaMember| -> bool {
             let mref = member.as_ref();
             if route.excluded.contains(&mref) {
                 return false;
             }
-            for target in self.require_failure_targets(mref) {
+            for target in self.interaction.pointers.require_failure_targets(mref) {
                 match target.kind {
                     GestureRecognizerKind::LongPress => {
                         if route.long_press.as_ref().is_some_and(|watch| {
@@ -631,142 +913,32 @@ impl Tree {
                             return false;
                         }
                     }
-                    GestureRecognizerKind::Scroll if scroll == Some(target.node) => {
-                        return false;
-                    }
+                    GestureRecognizerKind::Scroll if scroll == Some(target.node) => return false,
                     _ => {}
                 }
             }
             true
         };
-        let winner = route
-            .contenders
-            .iter()
-            .find_map(|member| {
-                if !can_lock_now(member) {
-                    return None;
-                }
-                match member.recognizer {
-                    Recognizer::Drag(axis) if axis.matches(dx, dy) => Some((member.node, false)),
-                    Recognizer::Scroll if Some(member.node) == scroll => Some((member.node, true)),
-                    _ => None,
-                }
-            })
-            .or_else(|| {
-                first_scroll
-                    .and_then(|id| self.scroll_for(id, dx, dy, Some(event.pointer), true))
-                    .filter(|&id| {
-                        let m = ArenaMember {
-                            node: id,
-                            recognizer: Recognizer::Scroll,
-                        };
-                        can_lock_now(&m)
-                    })
-                    .map(|id| (id, true))
-            });
-        if let Some((mut target, mut is_scroll)) = winner {
-            let mut winner_ref = RecognizerRef {
-                node: target,
-                kind: if is_scroll {
-                    GestureRecognizerKind::Scroll
-                } else {
-                    GestureRecognizerKind::Drag
-                },
-            };
-            let mut sim_drags = Vec::new();
-            let mut cancel_long_press = false;
-            let contenders = std::mem::take(&mut route.contenders);
-            for other in contenders {
-                let other_ref = other.as_ref();
-                if other_ref == winner_ref {
-                    continue;
-                }
-                if self.has_exclusive(winner_ref, other_ref) {
-                    route.excluded.push(other_ref);
-                    if other_ref.kind == GestureRecognizerKind::LongPress
-                        && route
-                            .long_press
-                            .as_ref()
-                            .is_some_and(|w| w.target == other.node)
-                    {
-                        cancel_long_press = true;
-                    }
-                    continue;
-                }
-                if self.has_simultaneous(winner_ref, other_ref) {
-                    if !is_scroll
-                        && other.recognizer.kind() == GestureRecognizerKind::Scroll
-                        && scroll == Some(other.node)
-                    {
-                        // Scroll owns the native scroll offset while the simultaneous drag node still receives events.
-                        sim_drags.push(target);
-                        target = other.node;
-                        is_scroll = true;
-                        winner_ref = other_ref;
-                    } else if matches!(other.recognizer, Recognizer::Drag(axis) if axis.matches(dx, dy))
-                    {
-                        sim_drags.push(other.node);
-                    }
-                }
+        if let Some(winner) = route.contenders.iter().find_map(|member| {
+            if !can_lock_now(member) {
+                return None;
             }
-            route.swipe_candidates.retain(|(s_node, _)| {
-                let s_ref = RecognizerRef {
-                    node: *s_node,
-                    kind: GestureRecognizerKind::Swipe,
-                };
-                if self.has_exclusive(winner_ref, s_ref) {
-                    return false;
-                }
-                if is_scroll && *s_node != target && !self.has_simultaneous(winner_ref, s_ref) {
-                    return false;
-                }
-                true
-            });
-            let mut gestures = if is_scroll {
-                self.interaction
-                    .pointers
-                    .scroll_locks
-                    .insert(target, event.pointer);
-                self.lock_drag(route, event, target)
-            } else {
-                self.lock_select(route, event, target)
-            };
-            if cancel_long_press && let Some(watch) = route.long_press.as_mut() {
-                watch.cancelled = true;
+            match member.recognizer {
+                Recognizer::Drag(axis) if axis.matches(dx, dy) => Some((member.node, false)),
+                Recognizer::Scroll if Some(member.node) == scroll => Some((member.node, true)),
+                _ => None,
             }
-            if !sim_drags.is_empty() {
-                let (sdx, sdy) = route
-                    .drag
-                    .as_ref()
-                    .map(|drag| drag_after_slop(drag, event))
-                    .unwrap_or((dx, dy));
-                for sim in sim_drags {
-                    if sim != target && !route.simultaneous_drags.contains(&sim) {
-                        route.simultaneous_drags.push(sim);
-                        gestures.push(Gesture::DragBegin(sim));
-                        gestures.push(Gesture::DragBy(sim, sdx, sdy));
-                    }
-                }
-            }
-            return gestures;
+        }) {
+            return Some(winner);
         }
-        if route.drag.as_ref().is_some_and(|drag| !drag.miss_noted) {
-            let reason = self.claim_miss_reason(hit, event.pointer);
-            let scroll = hit.and_then(|id| self.drag_of(id)).map(NodeId::to_raw);
-            if let Some(drag) = route.drag.as_mut() {
-                drag.miss_noted = true;
-            }
-            tracing::warn!(
-                target: "impasto::gesture",
-                reason,
-                pointer = event.pointer.0,
-                scroll = scroll.unwrap_or(0),
-                dx,
-                dy,
-                "scroll not claimed"
-            );
-        }
-        self.move_pressed(route, event)
+        let fallback = self
+            .hit_ctx()
+            .scroll_for(first_scroll?, dx, dy, Some(pointer), true)?;
+        let member = ArenaMember {
+            node: fallback,
+            recognizer: Recognizer::Scroll,
+        };
+        can_lock_now(&member).then_some((fallback, true))
     }
 
     /// Why [`Tree::scroll_for`] declined this drag. The innermost scroll is enough
@@ -775,7 +947,7 @@ impl Tree {
         let Some(hit) = hit else {
             return "no-hit";
         };
-        let Some(scroll) = self.drag_of(hit) else {
+        let Some(scroll) = self.hit_ctx().drag_of(hit) else {
             return "no-scroll";
         };
         if crate::input::gesture::scroll_locked_by_other(
@@ -786,6 +958,41 @@ impl Tree {
             "locked-by-other"
         } else {
             "not-claimed"
+        }
+    }
+
+    fn apply_scroll_drag_step(
+        &mut self,
+        route: &mut PointerRoute,
+        scroll: NodeId,
+        dx: f32,
+        dy: f32,
+        base: Option<(f32, f32)>,
+    ) {
+        if super::scroll::has_pre_scroll_ancestor(self, scroll) {
+            if let Ok(sample) = self.apply_chained_delta(scroll, -dx, -dy) {
+                let (ux, uy) = super::scroll::unclamped_scroll_offset(self, scroll);
+                if let Some(drag) = route.drag.as_mut() {
+                    drag.desired_x = ux;
+                    drag.desired_y = uy;
+                }
+                super::scroll::note_edge_pull(self, scroll, uy, sample.offset_y);
+                super::scroll::note_overscroll_pull(self, scroll);
+            }
+            return;
+        }
+        let Some(drag) = route.drag.as_mut() else {
+            return;
+        };
+        let (desired_x, desired_y) = match base {
+            Some((raw_x, raw_y)) => (raw_x - dx, raw_y - dy),
+            None => (drag.desired_x - dx, drag.desired_y - dy),
+        };
+        drag.desired_x = desired_x;
+        drag.desired_y = desired_y;
+        if let Ok(sample) = super::scroll::apply_drag_desired(self, scroll, desired_x, desired_y) {
+            super::scroll::note_edge_pull(self, scroll, desired_y, sample.offset_y);
+            super::scroll::note_overscroll_pull(self, scroll);
         }
     }
 
@@ -801,30 +1008,11 @@ impl Tree {
             return Vec::new();
         };
         let (dx, dy) = note_move(drag, event);
-        let scroll_kind = self
+        if self
             .get(scroll)
-            .is_some_and(|node| node.kind() == Kind::Scroll);
-        if scroll_kind {
-            if self.has_pre_scroll_ancestor(scroll) {
-                if let Ok(sample) = self.apply_chained_delta(scroll, -dx, -dy) {
-                    let (ux, uy) = self.unclamped_scroll_offset(scroll);
-                    if let Some(drag) = route.drag.as_mut() {
-                        drag.desired_x = ux;
-                        drag.desired_y = uy;
-                    }
-                    self.note_edge_pull(scroll, uy, sample.offset_y);
-                    self.note_overscroll_pull(scroll);
-                }
-            } else {
-                drag.desired_x -= dx;
-                drag.desired_y -= dy;
-                let desired_x = drag.desired_x;
-                let desired_y = drag.desired_y;
-                if let Ok(sample) = self.apply_drag_desired(scroll, desired_x, desired_y) {
-                    self.note_edge_pull(scroll, desired_y, sample.offset_y);
-                    self.note_overscroll_pull(scroll);
-                }
-            }
+            .is_some_and(|node| node.kind() == Kind::Scroll)
+        {
+            self.apply_scroll_drag_step(route, scroll, dx, dy, None);
         }
         let mut gestures = vec![Gesture::DragBy(scroll, dx, dy)];
         for &sim in &route.simultaneous_drags {
@@ -850,7 +1038,7 @@ impl Tree {
             watch.cancelled = true;
         }
         let (_, oy) = self.scroll_offset(scroll).unwrap_or((0.0, 0.0));
-        let (raw_x, raw_y) = self.unclamped_scroll_offset(scroll);
+        let (raw_x, raw_y) = super::scroll::unclamped_scroll_offset(self, scroll);
         let phase = self
             .scroll_phase(scroll)
             .map(|phase| phase.name())
@@ -865,28 +1053,15 @@ impl Tree {
             offset_y = oy,
             "scroll locked"
         );
-        if self.has_pre_scroll_ancestor(scroll) {
-            if let Ok(sample) = self.apply_chained_delta(scroll, -dx, -dy) {
-                let (ux, uy) = self.unclamped_scroll_offset(scroll);
-                if let Some(drag) = route.drag.as_mut() {
-                    drag.desired_x = ux;
-                    drag.desired_y = uy;
-                }
-                self.note_edge_pull(scroll, uy, sample.offset_y);
-                self.note_overscroll_pull(scroll);
-            }
-        } else {
-            drag.desired_x = raw_x - dx;
-            drag.desired_y = raw_y - dy;
-            let desired_x = drag.desired_x;
-            let desired_y = drag.desired_y;
-            if let Ok(sample) = self.apply_drag_desired(scroll, desired_x, desired_y) {
-                self.note_edge_pull(scroll, desired_y, sample.offset_y);
-                self.note_overscroll_pull(scroll);
-            }
-        }
-        self.cancel_chained_scroll_motion(scroll);
-        self.note_scroll_phase(scroll, crate::motion::ScrollPhase::Dragging, 0.0, 0.0);
+        self.apply_scroll_drag_step(route, scroll, dx, dy, Some((raw_x, raw_y)));
+        super::scroll::cancel_chained_scroll_motion(self, scroll);
+        super::scroll::note_scroll_phase(
+            self,
+            scroll,
+            crate::motion::ScrollPhase::Dragging,
+            0.0,
+            0.0,
+        );
         let mut gestures = Vec::new();
         if let Some(target) = route.pressed.take() {
             gestures.push(Gesture::Release(target));
@@ -933,7 +1108,7 @@ impl Tree {
         let Some(target) = route.pressed else {
             return Vec::new();
         };
-        let still = self.point_hits_node(target, event.x, event.y);
+        let still = self.hit_ctx().point_hits_node(target, event.x, event.y);
         if still {
             return Vec::new();
         }
@@ -944,12 +1119,13 @@ impl Tree {
             .as_ref()
             .filter(|drag| !drag.locked)
             .and_then(|drag| drag.scroll);
-        let keep = tracked.is_some_and(|scroll| self.point_hits_node(scroll, event.x, event.y));
+        let keep =
+            tracked.is_some_and(|scroll| self.hit_ctx().point_hits_node(scroll, event.x, event.y));
         if let Some(drag) = route.drag.as_ref().filter(|drag| !drag.locked) {
             let dx = event.x - drag.origin_x;
             let dy = event.y - drag.origin_y;
             let dist = (dx * dx + dy * dy).sqrt();
-            let scroll = tracked.or_else(|| self.drag_of(target));
+            let scroll = tracked.or_else(|| self.hit_ctx().drag_of(target));
             let phase = scroll
                 .and_then(|id| self.scroll_phase(id).ok())
                 .map(|phase| phase.name())
@@ -994,13 +1170,6 @@ impl Tree {
         vec![Gesture::Release(target)]
     }
 
-    pub(super) fn unlock_pointer(&mut self, pointer: PointerId) {
-        self.interaction
-            .pointers
-            .scroll_locks
-            .retain(|_, owner| *owner != pointer);
-    }
-
     /// A programmatic write during a drag continues from the requested position.
     pub(super) fn rebase_drag_desired(&mut self, id: NodeId, x: f32, y: f32) {
         let now = self.motion.clock_ms;
@@ -1035,153 +1204,12 @@ impl Tree {
     /// Removing that scroll does. Removing the pressed row only cancels the
     /// click; the drag stays if the scroll is still in the tree.
     pub(super) fn drop_routes_in(&mut self, root: NodeId) {
-        let gestures = self.cancel_routes_in(root);
+        let gestures = press::cancel_routes_in(self, root);
         self.interaction.push_pending(gestures);
     }
 
-    fn cancel_routes_in(&mut self, root: NodeId) -> Vec<Gesture> {
-        let mut gestures = Vec::new();
-        if let Some(first) = self
-            .interaction
-            .pointers
-            .hover_path
-            .entries()
-            .iter()
-            .position(|entry| entry.id == root)
-        {
-            self.truncate_hover(first, &mut gestures);
-        }
-        if self
-            .interaction
-            .pointers
-            .wheel_scroll
-            .target()
-            .is_some_and(|id| self.contains(root, id))
-        {
-            self.finish_wheel_scroll();
-        }
-        if self
-            .interaction
-            .pointers
-            .pending_tap
-            .as_ref()
-            .is_some_and(|tap| {
-                self.contains(root, tap.node)
-                    || tap.double_tap_node.is_some_and(|n| self.contains(root, n))
-                    || tap.focus.is_some_and(|n| self.contains(root, n))
-            })
-        {
-            self.interaction.pointers.pending_tap = None;
-        }
-        let mut touches = std::mem::take(&mut self.interaction.pointers.touches);
-        touches.retain(|_, t| t.target.is_none_or(|n| !self.contains(root, n)));
-        self.interaction.pointers.touches = touches;
-        let mut active_rotations = std::mem::take(&mut self.interaction.pointers.active_rotations);
-        active_rotations.retain(|&target, session| {
-            if self.contains(root, target) {
-                let mut sample =
-                    PointerEvent::new(Phase::Cancel, session.last_x, session.last_y, 0.0);
-                sample.kind = PointerKind::Touch;
-                sample.pointer = session.pointer_b;
-                sample.buttons = crate::input::Buttons::empty();
-                gestures.push(Gesture::Rotate {
-                    id: target,
-                    angle: session.cumulative,
-                    delta: 0.0,
-                    x: session.last_x,
-                    y: session.last_y,
-                    phase: Phase::Cancel,
-                    pointer: sample,
-                });
-                false
-            } else {
-                true
-            }
-        });
-        self.interaction.pointers.active_rotations = active_rotations;
-
-        let mut captures = std::mem::take(&mut self.interaction.pointers.captures);
-        captures.retain(|_, id| !self.contains(root, *id));
-        self.interaction.pointers.captures = captures;
-        let mut routes = std::mem::take(&mut self.interaction.pointers.routes);
-        let mut released = Vec::new();
-        routes.retain(|&pointer, route| {
-            route
-                .contenders
-                .retain(|member| !self.contains(root, member.node));
-            let drag_target = route
-                .drag
-                .as_ref()
-                .and_then(|drag| drag.scroll.or(drag.hit));
-            let drop_drag = drag_target.is_some_and(|id| self.contains(root, id));
-            if let Some(pressed) = route.pressed
-                && (drop_drag || self.contains(root, pressed))
-            {
-                route.pressed = None;
-                route.first_tap_ms = None;
-                released.push(pressed);
-                gestures.push(Gesture::Release(pressed));
-            }
-            if route
-                .secondary
-                .as_ref()
-                .is_some_and(|press| self.contains(root, press.target))
-            {
-                route.secondary = None;
-            }
-            if drop_drag
-                || route
-                    .long_press
-                    .as_ref()
-                    .is_some_and(|watch| self.contains(root, watch.target))
-            {
-                route.long_press = None;
-            }
-            if drop_drag {
-                self.unlock_pointer(pointer);
-                let sims = std::mem::take(&mut route.simultaneous_drags);
-                if let Some(drag) = route.drag.take()
-                    && drag.locked
-                    && let Some(scroll) = drag.scroll
-                {
-                    let mut sample =
-                        PointerEvent::new(Phase::Cancel, drag.last_x, drag.last_y, 0.0);
-                    sample.pointer = pointer;
-                    sample.kind = drag.last_kind;
-                    sample.buttons = crate::input::Buttons::empty();
-                    self.interaction.pointers.pointer = Some(sample);
-                    gestures.push(Gesture::DragEnd(scroll, 0.0, 0.0));
-                    for sim in sims {
-                        gestures.push(Gesture::DragEnd(sim, 0.0, 0.0));
-                    }
-                    self.sync_scroll_phase(scroll);
-                }
-            } else {
-                if let Some(drag) = route.drag.as_mut()
-                    && drag.hit.is_some_and(|hit| self.contains(root, hit))
-                {
-                    drag.hit = None;
-                }
-                let mut kept_sims = Vec::with_capacity(route.simultaneous_drags.len());
-                for sim in std::mem::take(&mut route.simultaneous_drags) {
-                    if self.contains(root, sim) {
-                        gestures.push(Gesture::DragEnd(sim, 0.0, 0.0));
-                    } else {
-                        kept_sims.push(sim);
-                    }
-                }
-                route.simultaneous_drags = kept_sims;
-                route
-                    .swipe_candidates
-                    .retain(|(node, _)| !self.contains(root, *node));
-            }
-            !route.is_empty()
-        });
-        self.interaction.pointers.routes = routes;
-        for id in released {
-            self.refresh_active_chain(id);
-        }
-        gestures
+    pub(super) fn cancel_routes_in(&mut self, root: NodeId) -> Vec<Gesture> {
+        press::cancel_routes_in(self, root)
     }
 
     fn refresh_active_chain(&mut self, id: NodeId) {
@@ -1190,7 +1218,7 @@ impl Tree {
             let active = self.interaction.pointers.routes.values().any(|route| {
                 route
                     .pressed
-                    .is_some_and(|pressed| self.contains(node, pressed))
+                    .is_some_and(|pressed| self.store.nodes.contains(node, pressed))
             });
             self.set_state_bit(node, NodeState::ACTIVE, active);
             current = self.get(node).and_then(|n| n.parent());
@@ -1214,32 +1242,19 @@ impl Tree {
     }
 
     pub fn release_pointer_capture(&mut self, id: NodeId, pointer: PointerId) {
-        if self.interaction.pointers.captures.get(&pointer) == Some(&id) {
-            self.interaction.pointers.captures.remove(&pointer);
-        }
+        self.interaction.pointers.release_capture(id, pointer);
     }
 
     pub fn pressed_target(&self, pointer: PointerId) -> Option<NodeId> {
-        self.interaction
-            .pointers
-            .routes
-            .get(&pointer)
-            .and_then(|route| route.pressed)
+        self.interaction.pointers.pressed_target(pointer)
     }
 
     pub fn pointer_capture(&self, pointer: PointerId) -> Option<NodeId> {
-        self.interaction.pointers.captures.get(&pointer).copied()
+        self.interaction.pointers.pointer_capture(pointer)
     }
 
     pub fn pointer_locked(&self, pointer: PointerId) -> bool {
-        self.pointer_capture(pointer).is_some()
-            || self
-                .interaction
-                .pointers
-                .routes
-                .get(&pointer)
-                .and_then(|route| route.drag.as_ref())
-                .is_some_and(|drag| drag.locked)
+        self.interaction.pointers.pointer_locked(pointer)
     }
 
     pub fn clear_hover(&mut self) -> Vec<Gesture> {
@@ -1250,43 +1265,7 @@ impl Tree {
     }
 
     pub fn cancel_all_pointers(&mut self) -> Vec<Gesture> {
-        self.interaction.pointers.captures.clear();
-        self.interaction.cursor_pointer = None;
-        let mut gestures = self.drain_pending();
-        self.truncate_hover(0, &mut gestures);
-        self.finish_wheel_scroll();
-        self.interaction.pointers.pending_tap = None;
-        self.interaction.pointers.touches.clear();
-        for (target, session) in std::mem::take(&mut self.interaction.pointers.active_rotations) {
-            let mut sample = PointerEvent::new(Phase::Cancel, session.last_x, session.last_y, 0.0);
-            sample.kind = PointerKind::Touch;
-            sample.pointer = session.pointer_b;
-            sample.buttons = crate::input::Buttons::empty();
-            gestures.push(Gesture::Rotate {
-                id: target,
-                angle: session.cumulative,
-                delta: 0.0,
-                x: session.last_x,
-                y: session.last_y,
-                phase: Phase::Cancel,
-                pointer: sample,
-            });
-        }
-        for (pointer, mut route) in std::mem::take(&mut self.interaction.pointers.routes) {
-            if let Some(drag) = route.drag.as_ref() {
-                let mut sample = PointerEvent::new(Phase::Cancel, drag.last_x, drag.last_y, 0.0);
-                sample.pointer = pointer;
-                sample.kind = drag.last_kind;
-                sample.buttons = crate::input::Buttons::empty();
-                self.interaction.pointers.pointer = Some(sample);
-            }
-            let pressed = route.pressed;
-            gestures.extend(self.pointer_cancel(&mut route, pointer));
-            if let Some(id) = pressed {
-                self.refresh_active_chain(id);
-            }
-        }
-        gestures
+        press::cancel_all_pointers(self)
     }
 
     pub(super) fn update_hover(&mut self, x: f32, y: f32) -> Vec<Gesture> {
@@ -1314,7 +1293,7 @@ impl Tree {
     }
 
     pub fn hover_needs_refresh(&self) -> bool {
-        self.interaction.cursor_pointer.is_some() && self.interaction.pointers.hit_dirty
+        self.interaction.hover_needs_refresh()
     }
 
     pub fn refresh_hover(&mut self) -> Vec<Gesture> {
@@ -1329,7 +1308,7 @@ impl Tree {
     }
 
     pub(super) fn drain_pending(&mut self) -> Vec<Gesture> {
-        std::mem::take(&mut self.interaction.pointers.pending)
+        self.interaction.pointers.drain_pending()
     }
 
     /// Scene point of the event [`Tree::pointer`] is handling.
@@ -1340,14 +1319,11 @@ impl Tree {
 
     /// Physical pointer associated with the active gesture, or the latest input sample.
     pub fn pointer_sample(&self) -> Option<PointerEvent> {
-        if self.interaction.pointers.dispatch_pointer.is_some() {
-            return self.interaction.pointers.dispatch_pointer;
-        }
-        self.interaction.pointers.pointer
+        self.interaction.pointers.pointer_sample()
     }
 
     pub fn set_dispatch_pointer(&mut self, sample: Option<PointerEvent>) -> Option<PointerEvent> {
-        std::mem::replace(&mut self.interaction.pointers.dispatch_pointer, sample)
+        self.interaction.pointers.set_dispatch_pointer(sample)
     }
 }
 

@@ -8,40 +8,41 @@ mod pull;
 mod rules;
 mod tick;
 
+pub(in crate::tree) use chain::{
+    arm_chained_overscroll_spring, arm_chained_wheel_return, cancel_chained_scroll_motion,
+    chained_scroll_targets, has_pre_scroll_ancestor, overscroll_target,
+};
 pub use motion_list::ScrollSample;
 pub(in crate::tree) use motion_list::{ActiveMotion, BindingSource, MotionScrollEngine};
+pub(in crate::tree) use physics::{
+    apply_drag_desired, axis_of, has_overscroll_motion, resolve_wheel_drag, scroll_limits,
+    unclamped_scroll_offset,
+};
+pub(in crate::tree) use program::{bounce_wheel, shift_scroll_anchor};
+pub(in crate::tree) use pull::{
+    commit_edge_pull, configure_list_pull, note_edge_pull, note_overscroll_pull,
+    set_list_container_extent, set_list_content_extent,
+};
+pub(in crate::tree) use rules::{
+    binding_values, effective_transform, forget_scroll_rules, scroll_channel_from,
+    scroll_threshold_range_from,
+};
+pub(in crate::tree) use tick::{
+    after_scroll_motion, apply_overscroll, apply_scroll, merge_wheel, note_scroll_phase,
+    scroll_driver_epoch, settle_scroll_pixels, sync_scroll_phase,
+};
 
-use super::node::TransformGeom;
 use super::{Gesture, NodeId, Tree};
 use crate::Error;
-use crate::scene::{
-    CompositorProp, ScrollCurve, ScrollSource, ScrollTargetProp, ScrollThreshold, ScrollValue,
-};
+use crate::scene::{ScrollCurve, ScrollSource, ScrollTargetProp, ScrollThreshold};
 
 impl Tree {
     pub fn take_scroll_paint_updates(&mut self) -> u32 {
         tick::take_scroll_paint_updates(self)
     }
 
-    pub(super) fn scroll_driver_epoch(&self) -> (u64, u64) {
-        tick::scroll_driver_epoch(self)
-    }
-
     pub fn overscroll(&self, id: NodeId) -> Result<(f32, f32), Error> {
         physics::overscroll(self, id)
-    }
-
-    /// Unclamped desired offset matching current scroll offset plus unstretched overscroll.
-    pub(super) fn unclamped_scroll_offset(&self, id: NodeId) -> (f32, f32) {
-        physics::unclamped_scroll_offset(self, id)
-    }
-
-    pub(super) fn resolve_wheel_drag(&mut self, id: NodeId, dx: f32, dy: f32) {
-        physics::resolve_wheel_drag(self, id, dx, dy)
-    }
-
-    pub(super) fn has_overscroll_motion(&self, id: NodeId) -> bool {
-        physics::has_overscroll_motion(self, id)
     }
 
     /// Scroll paint offset in scene points. Does not run Taffy.
@@ -67,41 +68,6 @@ impl Tree {
         physics::resolve_scroll(self, id, desired_x, desired_y)
     }
 
-    /// Writes a finger's unclamped desired offset. Ancestors on the fling chain
-    /// take the remainder. What nobody takes stretches on the end of that chain.
-    pub(super) fn apply_drag_desired(
-        &mut self,
-        id: NodeId,
-        desired_x: f32,
-        desired_y: f32,
-    ) -> Result<ScrollSample, Error> {
-        physics::apply_drag_desired(self, id, desired_x, desired_y)
-    }
-
-    pub(super) fn chained_scroll_targets(&self, id: NodeId) -> Vec<NodeId> {
-        chain::chained_scroll_targets(self, id)
-    }
-
-    pub(super) fn has_pre_scroll_ancestor(&self, id: NodeId) -> bool {
-        chain::has_pre_scroll_ancestor(self, id)
-    }
-
-    pub(super) fn overscroll_target(&self, id: NodeId) -> Option<NodeId> {
-        chain::overscroll_target(self, id)
-    }
-
-    pub(super) fn cancel_chained_scroll_motion(&mut self, id: NodeId) {
-        chain::cancel_chained_scroll_motion(self, id)
-    }
-
-    pub(super) fn arm_chained_overscroll_spring(&mut self, id: NodeId, vx: f32, vy: f32) {
-        chain::arm_chained_overscroll_spring(self, id, vx, vy)
-    }
-
-    pub(super) fn arm_chained_wheel_return(&mut self, id: NodeId, vx: f32, vy: f32) {
-        chain::arm_chained_wheel_return(self, id, vx, vy)
-    }
-
     /// 4-phase incremental delta distribution across nested scroll containers:
     /// 1) PreScroll ancestors consume forward deltas up to `[min, max]`,
     /// 2) `id` consumes remaining delta inside `[0, limits]`,
@@ -121,28 +87,6 @@ impl Tree {
         pull::set_content_min(self, id, min)
     }
 
-    pub(super) fn set_list_content_extent(
-        &mut self,
-        viewport: NodeId,
-        content: NodeId,
-        w: f32,
-        h: f32,
-    ) {
-        pull::set_list_content_extent(self, viewport, content, w, h)
-    }
-
-    pub(super) fn set_list_container_extent(&mut self, id: NodeId, w: f32, h: f32) {
-        pull::set_list_container_extent(self, id, w, h)
-    }
-
-    pub(super) fn configure_list_pull(
-        &mut self,
-        viewport: NodeId,
-        enabled: bool,
-    ) -> Result<(), Error> {
-        pull::configure_list_pull(self, viewport, enabled)
-    }
-
     /// Refresh threshold. `Overscroll` commits at idle. `Edge` commits on drag end.
     pub fn set_scroll_pull(
         &mut self,
@@ -155,19 +99,6 @@ impl Tree {
 
     pub fn take_refresh(&mut self) -> Vec<NodeId> {
         pull::take_refresh(self)
-    }
-
-    /// Edge-mode loss at the top. Called with the unclamped desired and the clamp.
-    pub(super) fn note_edge_pull(&mut self, id: NodeId, raw_y: f32, next_y: f32) {
-        pull::note_edge_pull(self, id, raw_y, next_y)
-    }
-
-    pub(super) fn note_overscroll_pull(&mut self, id: NodeId) {
-        pull::note_overscroll_pull(self, id)
-    }
-
-    pub(super) fn commit_edge_pull(&mut self, id: NodeId) {
-        pull::commit_edge_pull(self, id)
     }
 
     /// Starts coasting. Speeds are scene points per millisecond.
@@ -229,10 +160,9 @@ impl Tree {
         id: NodeId,
         x: f32,
         y: f32,
-        stiffness: Option<f32>,
-        damping: Option<f32>,
+        motion: crate::motion::ScrollMotion,
     ) -> Result<(), Error> {
-        program::scroll_to(self, id, x, y, stiffness, damping)
+        program::scroll_to(self, id, x, y, motion)
     }
 
     /// Friction asymptote clamped to the scroll limits. `None` when this scroll
@@ -247,25 +177,6 @@ impl Tree {
         program::scroll_into_view(self, id, edge)
     }
 
-    pub(super) fn reveal(
-        &mut self,
-        id: NodeId,
-        scroll: NodeId,
-        edge: super::ScrollEdge,
-    ) -> Result<(), Error> {
-        program::reveal(self, id, scroll, edge)
-    }
-
-    pub(super) fn spring_scroll(
-        &mut self,
-        id: NodeId,
-        prop: crate::motion::AnimProp,
-        from: f32,
-        to: f32,
-    ) {
-        program::spring_scroll(self, id, prop, from, to)
-    }
-
     pub fn clear_fling(&mut self) {
         program::clear_fling(self)
     }
@@ -276,68 +187,13 @@ impl Tree {
         tick::tick_fling(self, dt_ms)
     }
 
-    /// Drops coast and overscroll springs on `id`. A locked drag owns both.
-    pub(super) fn cancel_scroll_motion(&mut self, id: NodeId) {
-        program::cancel_scroll_motion(self, id)
-    }
-
-    pub(in crate::tree) fn shift_scroll_anchor(&mut self, id: NodeId, dx: f32, dy: f32) -> bool {
-        program::shift_scroll_anchor(self, id, dx, dy)
-    }
-
-    /// Adds wheel speed into a coast already running on `id`.
-    pub(super) fn merge_wheel(&mut self, id: NodeId, dx: f32, dy: f32) {
-        tick::merge_wheel(self, id, dx, dy)
-    }
-
-    pub(super) fn kick_scroll(&mut self, id: NodeId, prop: crate::motion::AnimProp, delta: f32) {
-        tick::kick_scroll(self, id, prop, delta)
-    }
-
-    pub(super) fn rebase_scroll(&mut self, id: NodeId, x: f32, y: f32) {
-        tick::rebase_scroll(self, id, x, y)
-    }
-
-    pub(super) fn apply_scroll(
-        &mut self,
-        id: NodeId,
-        prop: crate::motion::AnimProp,
-        value: f32,
-    ) -> bool {
-        tick::apply_scroll(self, id, prop, value)
-    }
-
-    pub(super) fn apply_overscroll(
-        &mut self,
-        id: NodeId,
-        prop: crate::motion::AnimProp,
-        value: f32,
-    ) -> bool {
-        tick::apply_overscroll(self, id, prop, value)
-    }
-
-    /// `finger_vx` and `finger_vy` are scene points per millisecond, the same
-    /// sign as pointer movement. A positive finger speed decreases offset, so
-    /// the overscroll derivative is the negation times the band slope.
-    pub(super) fn arm_overscroll_spring(&mut self, id: NodeId, finger_vx: f32, finger_vy: f32) {
-        program::arm_overscroll_spring(self, id, finger_vx, finger_vy)
-    }
-
-    pub(super) fn arm_wheel_return(&mut self, id: NodeId, vx: f32, vy: f32) {
-        program::arm_wheel_return(self, id, vx, vy)
-    }
-
     pub fn take_scroll_notices(&mut self) -> Vec<Gesture> {
         tick::take_scroll_notices(self)
     }
 
     /// Maximum logical scroll offsets on each axis.
     pub fn scroll_limits(&self, id: NodeId) -> (f32, f32) {
-        physics::scroll_limits(self, id)
-    }
-
-    pub(super) fn axis_of(&self, id: NodeId) -> crate::motion::ScrollAxis {
-        physics::axis_of(self, id)
+        scroll_limits(&self.store, &self.layout, id)
     }
 
     pub fn scroll_offset(&self, id: NodeId) -> Result<(f32, f32), Error> {
@@ -347,46 +203,6 @@ impl Tree {
     /// Coast, drag, or settle. The pull machine reads this after layout.
     pub fn scroll_phase(&self, id: NodeId) -> Result<crate::motion::ScrollPhase, Error> {
         physics::scroll_phase(self, id)
-    }
-
-    pub(super) fn after_scroll_motion(
-        &mut self,
-        id: NodeId,
-        prop: crate::motion::AnimProp,
-        velocity: f32,
-        snap: bool,
-    ) {
-        tick::after_scroll_motion(self, id, prop, velocity, snap)
-    }
-
-    pub(super) fn bounce_wheel(
-        &mut self,
-        id: NodeId,
-        prop: crate::motion::AnimProp,
-        velocity: f32,
-    ) {
-        program::bounce_wheel(self, id, prop, velocity)
-    }
-
-    pub(super) fn sync_scroll_phase(&mut self, id: NodeId) {
-        tick::sync_scroll_phase(self, id)
-    }
-
-    pub(super) fn note_scroll_phase(
-        &mut self,
-        id: NodeId,
-        phase: crate::motion::ScrollPhase,
-        vx: f32,
-        vy: f32,
-    ) {
-        tick::note_scroll_phase(self, id, phase, vx, vy)
-    }
-
-    /// Snap a scroll's offsets to whole device pixels after its motion ends.
-    /// A no-op at the default pixel scale of one. Overscroll stays; a fling
-    /// that just hit the wall still has leftover velocity to bounce.
-    pub(super) fn settle_scroll_pixels(&mut self, id: NodeId) {
-        tick::settle_scroll_pixels(self, id)
     }
 
     pub fn add_scroll_threshold(
@@ -401,21 +217,9 @@ impl Tree {
         rules::remove_scroll_threshold(self, id)
     }
 
-    pub(super) fn scroll_channel(&self, node: NodeId, source: ScrollSource) -> Option<(f32, f32)> {
-        rules::scroll_channel(self, node, source)
-    }
-
     /// Initializes rules after layout and returns each edge once.
     pub fn update_scroll_thresholds(&mut self) -> Vec<(u32, bool)> {
         rules::update_scroll_thresholds(self)
-    }
-
-    pub(super) fn scroll_threshold_range(
-        &self,
-        node: NodeId,
-        prop: CompositorProp,
-    ) -> Option<[f32; 2]> {
-        rules::scroll_threshold_range(self, node, prop)
     }
 
     pub fn add_scroll_binding(
@@ -445,23 +249,250 @@ impl Tree {
         rules::remove_scroll_binding(self, id)
     }
 
-    pub(super) fn forget_scroll_rules(&mut self, node: NodeId) {
-        rules::forget_scroll_rules(self, node)
-    }
-
-    pub(super) fn binding_values(
-        &self,
-        target: NodeId,
-    ) -> impl Iterator<Item = (ScrollTargetProp, ScrollValue)> + '_ {
-        rules::binding_values(self, target)
-    }
-
-    pub(super) fn effective_transform(&self, id: NodeId) -> Option<TransformGeom> {
-        rules::effective_transform(self, id)
-    }
-
     /// Reconcile linked offsets before list measurement or input sees the tree.
     pub fn sync_scroll_offsets(&mut self) {
         rules::sync_scroll_offsets(self)
+    }
+
+    /// Writes each motion's end value, then drops it.
+    pub fn finish_motions(&mut self) {
+        super::layout::finish_motions(self)
+    }
+
+    pub fn finish_motions_with(&mut self, reason: crate::motion::MotionEndReason) {
+        super::layout::finish_motions_with(self, reason)
+    }
+
+    /// A spring, coast, timeline, or overscroll return is still sampling.
+    pub fn motion_active(&self) -> bool {
+        super::layout::motion_active(self)
+    }
+
+    /// Current sample of the motion on this property, if it is still running.
+    pub fn motion_position(&self, id: NodeId, prop: crate::motion::AnimProp) -> Option<f32> {
+        super::layout::motion_position(self, id, prop)
+    }
+
+    /// Current `(position, velocity_per_ms)` of an active motion on `(id, prop)`.
+    pub fn motion_state(&self, id: NodeId, prop: crate::motion::AnimProp) -> Option<(f32, f32)> {
+        super::layout::motion_state(self, id, prop)
+    }
+
+    /// Updates the time base for new motions without sampling existing ones.
+    pub fn set_motion_clock(&mut self, target_ms: f64) {
+        super::layout::set_motion_clock(self, target_ms)
+    }
+
+    /// Samples every active motion at `target_ms`. Returns whether any remain.
+    pub fn tick_motions(&mut self, target_ms: f64) -> bool {
+        super::layout::tick_motions(self, target_ms)
+    }
+
+    /// Motions that naturally completed or finished since the last take.
+    pub fn take_motion_ends(&mut self) -> Vec<(NodeId, crate::motion::AnimProp)> {
+        super::layout::take_motion_ends(self)
+    }
+
+    #[doc(hidden)]
+    pub fn take_motion_end_ids(
+        &mut self,
+    ) -> Vec<(
+        crate::scene::CompositorTrackId,
+        NodeId,
+        crate::motion::AnimProp,
+    )> {
+        super::layout::take_motion_end_ids(self)
+    }
+
+    /// All motion termination events (completed, cancelled, interrupted, removed, reduced).
+    pub fn take_motion_end_events(&mut self) -> Vec<crate::motion::MotionEndEvent> {
+        super::layout::take_motion_end_events(self)
+    }
+
+    /// Replaces any motion of `prop` on `id`, starting at the current motion clock.
+    pub fn animate(
+        &mut self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+        simulation: Box<dyn crate::motion::Simulation>,
+    ) -> crate::scene::CompositorTrackId {
+        super::layout::animate(self, id, prop, simulation)
+    }
+
+    /// Starts a fixed-duration motion using the same scene clock as springs.
+    pub fn animate_timing(
+        &mut self,
+        node: NodeId,
+        prop: crate::motion::AnimProp,
+        tween: crate::motion::Tween,
+        delay_ms: f64,
+    ) -> Result<crate::scene::CompositorTrackId, Error> {
+        super::layout::animate_timing(self, node, prop, tween, delay_ms)
+    }
+
+    /// Starts a fixed-duration color motion in premultiplied linear sRGB space.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches animate_timing parameters with separate start/end RGBA colors"
+    )]
+    pub fn animate_color(
+        &mut self,
+        node: NodeId,
+        prop: crate::motion::AnimProp,
+        from: [u8; 4],
+        to: [u8; 4],
+        duration_ms: f64,
+        easing: crate::motion::Easing,
+        delay_ms: f64,
+    ) -> Result<crate::scene::CompositorTrackId, Error> {
+        super::layout::animate_color(self, node, prop, from, to, duration_ms, easing, delay_ms)
+    }
+
+    pub fn cancel_motion(&mut self, id: crate::scene::CompositorTrackId) {
+        super::layout::cancel_motion(self, id)
+    }
+
+    pub fn has_motion(&self, id: crate::scene::CompositorTrackId) -> bool {
+        super::layout::has_motion(self, id)
+    }
+
+    /// Paint transform. Scale is uniform. Rotation is clockwise radians.
+    ///
+    /// Does not mark Taffy dirty. Hit testing inverts this transform.
+    pub fn set_transform(
+        &mut self,
+        id: NodeId,
+        translate_x: f32,
+        translate_y: f32,
+        rotate_rad: f32,
+        scale: f32,
+    ) -> Result<(), Error> {
+        super::layout::set_transform(self, id, translate_x, translate_y, rotate_rad, scale)
+    }
+
+    /// Creates a mutable native scalar `MotionValue` slot.
+    pub fn create_motion_value(&mut self, initial: f32) -> crate::motion::ValueId {
+        self.motion.graph_engine.create_motion_value(initial)
+    }
+
+    /// Creates a pure native `DerivedValue` node in the tree's `MotionGraph`.
+    pub fn create_derived_value(
+        &mut self,
+        op: crate::motion::DerivedOp,
+    ) -> Option<crate::motion::ValueId> {
+        self.motion.graph_engine.create_derived_value(op)
+    }
+
+    /// Releases a `MotionValue` or `DerivedValue`.
+    pub fn release_motion_value(&mut self, id: crate::motion::ValueId) {
+        self.motion.graph_engine.release_motion_value(id)
+    }
+
+    /// Reads the current live scalar value of a view/shader property in normalized public units.
+    pub fn read_motion_prop(&self, node: NodeId, prop: crate::motion::AnimProp) -> f32 {
+        super::motion_graph::read_motion_prop(self, node, prop)
+    }
+
+    /// Reads the current evaluated scalar value of a `MotionValue` or `DerivedValue`.
+    pub fn motion_value_get(&self, id: crate::motion::ValueId) -> Option<f32> {
+        self.motion.graph_engine.motion_value_get(id)
+    }
+
+    /// Writes a scalar value into a `MotionValue`.
+    pub fn motion_value_set(&mut self, id: crate::motion::ValueId, value: f32) {
+        super::motion_graph::motion_value_set(self, id, value)
+    }
+
+    pub fn motion_value_set_offset(&mut self, id: crate::motion::ValueId, offset: f32) {
+        super::motion_graph::motion_value_set_offset(self, id, offset)
+    }
+
+    pub fn motion_value_flatten_offset(&mut self, id: crate::motion::ValueId) {
+        self.motion.graph_engine.motion_value_flatten_offset(id)
+    }
+
+    pub fn motion_value_extract_offset(&mut self, id: crate::motion::ValueId) {
+        self.motion.graph_engine.motion_value_extract_offset(id)
+    }
+
+    /// Binds a `MotionValue` / `DerivedValue` directly to a View or Shader property.
+    pub fn bind_motion(
+        &mut self,
+        value: crate::motion::ValueId,
+        node: NodeId,
+        prop: crate::motion::AnimProp,
+    ) -> Result<super::MotionBindingId, Error> {
+        super::motion_graph::bind_motion(self, value, node, prop)
+    }
+
+    pub fn unbind_motion(&mut self, id: super::MotionBindingId) {
+        self.motion.graph_engine.unbind_motion(id)
+    }
+
+    /// Binds a Scroll node's live offset into a `MotionValue`.
+    pub fn bind_scroll_value(
+        &mut self,
+        scroll_node: NodeId,
+        axis: crate::motion::ScrollAxis,
+        target: crate::motion::ValueId,
+    ) -> Result<super::MotionBindingId, Error> {
+        super::motion_graph::bind_scroll_value(self, scroll_node, axis, target)
+    }
+
+    /// Starts an immutable [`crate::motion::TimelineSpec`] on the tree's motion clock.
+    pub fn play_timeline(
+        &mut self,
+        spec: crate::motion::TimelineSpec,
+        start_policy: crate::motion::StartPolicy,
+        frame_rate_hz: Option<f32>,
+        owned_values: Vec<crate::motion::ValueId>,
+        owned_bindings: Vec<super::MotionBindingId>,
+    ) -> crate::motion::TimelineId {
+        super::motion_graph::play_timeline(
+            self,
+            spec,
+            start_policy,
+            frame_rate_hz,
+            owned_values,
+            owned_bindings,
+        )
+    }
+
+    /// Stops an active timeline (`finished: false`, `reason: Cancelled`).
+    pub fn stop_timeline(&mut self, id: crate::motion::TimelineId) {
+        self.motion.graph_engine.stop_timeline(id)
+    }
+
+    /// Forces a finite timeline to its end state.
+    pub fn finish_timeline(&mut self, id: crate::motion::TimelineId) {
+        super::motion_graph::finish_timeline(self, id)
+    }
+
+    /// Whether any timeline termination events are waiting to be drained.
+    pub fn has_timeline_end_events(&self) -> bool {
+        self.motion.graph_engine.has_timeline_end_events()
+    }
+
+    /// Drains all completed/cancelled/interrupted/removed/reduced timeline events.
+    pub fn take_timeline_end_events(&mut self) -> Vec<super::TimelineEndEvent> {
+        self.motion.graph_engine.take_timeline_end_events()
+    }
+
+    /// Earliest finite completion deadline (in motion clock ms).
+    pub fn next_motion_deadline_ms(&self) -> Option<f64> {
+        super::motion_graph::next_motion_deadline_ms(self)
+    }
+
+    /// Highest explicitly requested frame rate (Hz) across active timelines.
+    pub fn active_timeline_frame_rate_hz(&self) -> Option<f32> {
+        self.motion.graph_engine.active_timeline_frame_rate_hz()
+    }
+
+    pub fn live_motion_value_count(&self) -> usize {
+        self.motion.graph_engine.live_motion_value_count()
+    }
+
+    pub fn active_timeline_count(&self) -> usize {
+        self.motion.graph_engine.active_timeline_count()
     }
 }

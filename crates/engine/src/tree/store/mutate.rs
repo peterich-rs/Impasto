@@ -156,10 +156,10 @@ pub(super) fn insert_child(
         tree.refresh_inline_layout(parent)?;
     }
     tree.refresh_ancestor_style_deps(child);
-    tree.stage_repaint(parent, crate::tree::RepaintReason::TREE_STRUCTURE);
-    tree.stage_repaint(child, crate::tree::RepaintReason::TREE_STRUCTURE);
+    crate::tree::repaint::stage_repaint(tree, parent, crate::tree::RepaintReason::TREE_STRUCTURE);
+    crate::tree::repaint::stage_repaint(tree, child, crate::tree::RepaintReason::TREE_STRUCTURE);
 
-    tree.invalidate_subtree_layers(parent);
+    crate::tree::record::invalidate_subtree_layers(tree, parent);
     if let Ok(mut node) = tree.node_mut(child) {
         node.layout_flags_mut().insert(LayoutFlags::LAYOUT_DIRTY);
     }
@@ -245,7 +245,7 @@ pub(super) fn unlink_kept(
     child: NodeId,
     changed_parent: impl FnMut(NodeId),
 ) -> Result<Vec<Gesture>, Error> {
-    tree.stage_repaint(parent, crate::tree::RepaintReason::TREE_STRUCTURE);
+    crate::tree::repaint::stage_repaint(tree, parent, crate::tree::RepaintReason::TREE_STRUCTURE);
     let mut gestures = super::retire::discontinue_interaction(tree, child);
     tree.motion
         .remove_motions_where(crate::motion::MotionEndReason::TargetRemoved, |motion| {
@@ -314,7 +314,7 @@ pub(super) fn unlink(
             .remove(LayoutFlags::INLINE_HIDDEN);
         tree.refresh_inline_layout(parent)?;
     }
-    tree.invalidate_subtree_layers(parent);
+    crate::tree::record::invalidate_subtree_layers(tree, parent);
     Ok(())
 }
 

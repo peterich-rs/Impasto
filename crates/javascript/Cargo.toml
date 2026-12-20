@@ -10,6 +10,7 @@ description = "Internal QuickJS host contract and runtime for Impasto."
 [features]
 default = ["runtime"]
 runtime = ["dep:getrandom", "dep:libc", "dep:reactive", "dep:rquickjs", "dep:rustc-hash", "dep:url"]
+ffi-counters = []
 
 [dependencies]
 getrandom = { version = "0.3.4", features = ["std"], optional = true }

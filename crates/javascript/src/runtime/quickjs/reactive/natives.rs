@@ -33,7 +33,7 @@ pub(super) fn equals_option(
             return Ok(Equals::Custom(equals));
         }
         let never = qjs::JS_IsBool(equals) && !qjs::JS_VALUE_GET_BOOL(equals);
-        qjs::JS_FreeValue(cx, equals);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, equals);
         Ok(if never {
             Equals::Never
         } else {
@@ -61,10 +61,10 @@ pub(super) fn make_memo(
         let obj = match new_object(cx, class) {
             Ok(obj) => obj,
             Err(exception) => {
-                qjs::JS_FreeValue(cx, func);
-                qjs::JS_FreeValue(cx, value);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, func);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, value);
                 if let Equals::Custom(equals) = equals {
-                    qjs::JS_FreeValue(cx, equals);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, equals);
                 }
                 return exception;
             }
@@ -172,7 +172,7 @@ pub(super) unsafe extern "C" fn root(
         }
         let result = call(cx, func, &mut [dispose]);
         // SAFETY: The disposer is owned by this call.
-        unsafe { qjs::JS_FreeValue(cx, dispose) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, dispose) };
         result.unwrap_or(UNDEFINED)
     };
     let (_, result) = match parent {
@@ -253,10 +253,10 @@ pub(crate) unsafe extern "C" fn flush(
         return unsafe { qjs::JS_ThrowTypeError(cx, c"flush expects a function".as_ptr()) };
     }
     // SAFETY: The callback argument is live. Keep a reference through the flush.
-    let func = unsafe { qjs::JS_DupValue(cx, first) };
+    let func = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, first) };
     let r = r::flush_with(JsHost(cx), || call(cx, func, &mut []));
     // SAFETY: This releases the duplicate kept through the flush.
-    unsafe { qjs::JS_FreeValue(cx, func) };
+    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, func) };
     finish(cx, r.unwrap_or(UNDEFINED))
 }
 
@@ -277,15 +277,15 @@ pub(crate) unsafe extern "C" fn on_cleanup(
 ) -> JsValue {
     let f = arg(argc, argv, 0);
     // SAFETY: The cleanup is live on the callback stack and the graph needs a reference.
-    let owned = unsafe { qjs::JS_DupValue(cx, f) };
+    let owned = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, f) };
     // SAFETY: The context owns the graph and this access runs no JS.
     if let Err(JsCleanup::Script(owned)) = unsafe { graph(cx) }.on_cleanup(JsCleanup::Script(owned))
     {
         // SAFETY: The graph returned ownership of an unregistered cleanup.
-        unsafe { qjs::JS_FreeValue(cx, owned) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, owned) };
     }
     // SAFETY: Returning a callback argument transfers an owned reference.
-    unsafe { qjs::JS_DupValue(cx, f) }
+    unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, f) }
 }
 
 /// `owner()`: a handle, or `undefined`.
@@ -330,10 +330,10 @@ pub(super) unsafe extern "C" fn with_owner_token(
 ) -> JsValue {
     let owner = owner_of(cx, arg(argc, argv, 0)).unwrap_or(UNOWNED);
     // SAFETY: Keep the borrowed function alive through the nested owner call.
-    let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 1)) };
+    let func = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, arg(argc, argv, 1)) };
     let r = r::with_owner(JsHost(cx), owner, || call(cx, func, &mut []));
     // SAFETY: This releases the duplicate kept for the nested owner call.
-    unsafe { qjs::JS_FreeValue(cx, func) };
+    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, func) };
     finish(cx, r.unwrap_or(UNDEFINED))
 }
 
@@ -361,7 +361,9 @@ pub(super) fn find(
         // SAFETY: The frame owns both values and QuickJS strict comparison runs no JS.
         if unsafe { qjs::JS_IsStrictEqual(cx, f.data.key, key) } {
             // SAFETY: The returned value needs its own reference to the frame value.
-            return Some(unsafe { qjs::JS_DupValue(cx, f.data.value) });
+            return Some(unsafe {
+                crate::runtime::quickjs::ffi_counters::dup_value(cx, f.data.value)
+            });
         }
         frame = f.parent.clone();
     }
@@ -397,7 +399,7 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
                         exotic: ptr::null_mut(),
                     };
                     if qjs::JS_NewClass(rt, id, &def) < 0 {
-                        qjs::JS_FreeValue(raw, proto);
+                        crate::runtime::quickjs::ffi_counters::free_value(raw, proto);
                         return Err(rquickjs::Error::Allocation);
                     }
                     qjs::JS_SetClassProto(raw, id, proto);
@@ -414,9 +416,9 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
                 let atom = qjs::JS_NewAtom(raw, name.as_ptr());
                 let get = new_function(raw, name, getter, 0);
                 if atom == qjs::JS_ATOM_NULL || qjs::JS_IsException(get) {
-                    qjs::JS_FreeAtom(raw, atom);
-                    qjs::JS_FreeValue(raw, get);
-                    qjs::JS_FreeValue(raw, signal_proto);
+                    crate::runtime::quickjs::ffi_counters::free_atom(raw, atom);
+                    crate::runtime::quickjs::ffi_counters::free_value(raw, get);
+                    crate::runtime::quickjs::ffi_counters::free_value(raw, signal_proto);
                     return Err(rquickjs::Error::Exception);
                 }
                 let result = qjs::JS_DefinePropertyGetSet(
@@ -427,9 +429,9 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
                     UNDEFINED,
                     qjs::JS_PROP_CONFIGURABLE as c_int,
                 );
-                qjs::JS_FreeAtom(raw, atom);
+                crate::runtime::quickjs::ffi_counters::free_atom(raw, atom);
                 if result < 0 {
-                    qjs::JS_FreeValue(raw, signal_proto);
+                    crate::runtime::quickjs::ffi_counters::free_value(raw, signal_proto);
                     return Err(rquickjs::Error::Exception);
                 }
             }
@@ -439,7 +441,7 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
                     c"Memo",
                     Some(signal_call),
                     true,
-                    qjs::JS_DupValue(raw, function_proto),
+                    crate::runtime::quickjs::ffi_counters::dup_value(raw, function_proto),
                 )?,
                 resource: resource::register(raw)?,
                 selector: selector::register(raw)?,
@@ -451,13 +453,13 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
             }
             let loading_key = qjs::JS_NewObject(raw);
             if qjs::JS_IsException(loading_key) {
-                qjs::JS_FreeValue(raw, boundary_key);
+                crate::runtime::quickjs::ffi_counters::free_value(raw, boundary_key);
                 return Err(rquickjs::Error::Exception);
             }
             let suspended_sentinel = qjs::JS_NewObject(raw);
             if qjs::JS_IsException(suspended_sentinel) {
-                qjs::JS_FreeValue(raw, boundary_key);
-                qjs::JS_FreeValue(raw, loading_key);
+                crate::runtime::quickjs::ffi_counters::free_value(raw, boundary_key);
+                crate::runtime::quickjs::ffi_counters::free_value(raw, loading_key);
                 return Err(rquickjs::Error::Exception);
             }
             Ok(Graph::new(JsData {
@@ -474,7 +476,7 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
                 running: 0,
             }))
         })();
-        qjs::JS_FreeValue(raw, function_proto);
+        crate::runtime::quickjs::ffi_counters::free_value(raw, function_proto);
         result
     }
 }
@@ -486,13 +488,13 @@ pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
     graph.free_all(JsHost(raw));
     if let Some(e) = graph.data.error.take() {
         // SAFETY: the graph's own value; no JS runs from here on.
-        unsafe { qjs::JS_FreeValue(raw, e) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(raw, e) };
     }
     for (boundary, error) in std::mem::take(&mut graph.data.caught) {
         // SAFETY: the graph's own values.
         unsafe {
-            qjs::JS_FreeValue(raw, boundary);
-            qjs::JS_FreeValue(raw, error);
+            crate::runtime::quickjs::ffi_counters::free_value(raw, boundary);
+            crate::runtime::quickjs::ffi_counters::free_value(raw, error);
         }
     }
     let key = std::mem::replace(&mut graph.data.boundary_key, UNDEFINED);
@@ -501,11 +503,11 @@ pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
     let async_errors = std::mem::take(&mut graph.data.async_errors);
     // SAFETY: the graph's own values.
     unsafe {
-        qjs::JS_FreeValue(raw, key);
-        qjs::JS_FreeValue(raw, loading_key);
-        qjs::JS_FreeValue(raw, sentinel);
+        crate::runtime::quickjs::ffi_counters::free_value(raw, key);
+        crate::runtime::quickjs::ffi_counters::free_value(raw, loading_key);
+        crate::runtime::quickjs::ffi_counters::free_value(raw, sentinel);
         for (_, err) in async_errors {
-            qjs::JS_FreeValue(raw, err);
+            crate::runtime::quickjs::ffi_counters::free_value(raw, err);
         }
     }
     if let Some(store) = graph.data.store.take() {
@@ -616,7 +618,7 @@ pub(crate) unsafe extern "C" fn signal(
         Err(exception) => return exception,
     };
     // SAFETY: duplicate the borrowed argument for the graph.
-    let value = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let value = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, arg(argc, argv, 0)) };
     signal_object(cx, value, equals)
 }
 
@@ -663,7 +665,7 @@ pub(super) fn bound_method(
         }
         let name_value = qjs::JS_NewStringLen(cx, name.as_ptr(), name.count_bytes() as _);
         if qjs::JS_IsException(name_value) {
-            qjs::JS_FreeValue(cx, func);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, func);
             return name_value;
         }
         if qjs::JS_DefinePropertyValueStr(
@@ -677,11 +679,11 @@ pub(super) fn bound_method(
                 cx,
                 this,
                 name.as_ptr(),
-                qjs::JS_DupValue(cx, func),
+                crate::runtime::quickjs::ffi_counters::dup_value(cx, func),
                 qjs::JS_PROP_CONFIGURABLE as c_int,
             ) < 0
         {
-            qjs::JS_FreeValue(cx, func);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, func);
             return qjs::JS_EXCEPTION;
         }
         func
@@ -821,7 +823,7 @@ pub(super) unsafe extern "C" fn signal_update(
 )]
 pub(super) fn write_value(cx: *mut JsContext, id: u32, value: JsValue) -> JsValue {
     // SAFETY: The callback borrows value so the graph needs a separate reference.
-    let value = unsafe { qjs::JS_DupValue(cx, value) };
+    let value = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, value) };
     r::write(JsHost(cx), id, value);
     finish(cx, UNDEFINED)
 }
@@ -834,12 +836,13 @@ pub(super) fn write_value(cx: *mut JsContext, id: u32, value: JsValue) -> JsValu
 pub(super) fn update_value(cx: *mut JsContext, id: u32, f: JsValue) -> JsValue {
     let generation = generation(cx, id);
     // SAFETY: duplicate the current value before entering the user callback.
-    let prev = unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) };
+    let prev =
+        unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, *graph(cx).value(id)) };
     let mut args = [prev];
     // SAFETY: a live value; the graph is not borrowed across the call.
     let next = unsafe { qjs::JS_Call(cx, f, UNDEFINED, 1, args.as_mut_ptr()) };
     // SAFETY: The previous value was duplicated for the updater call.
-    unsafe { qjs::JS_FreeValue(cx, args[0]) };
+    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, args[0]) };
     // SAFETY: The result belongs to the updater call.
     if unsafe { qjs::JS_IsException(next) } {
         return next;
@@ -875,19 +878,19 @@ pub(crate) unsafe extern "C" fn computed(
             let present = qjs::JS_HasProperty(cx, options, atom);
             if present > 0 {
                 let v = qjs::JS_GetProperty(cx, options, atom);
-                qjs::JS_FreeAtom(cx, atom);
+                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                 if qjs::JS_IsException(v) {
                     if let Equals::Custom(eq) = equals {
-                        qjs::JS_FreeValue(cx, eq);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
                     }
                     return v;
                 }
                 (v, true)
             } else {
-                qjs::JS_FreeAtom(cx, atom);
+                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                 if present < 0 {
                     if let Equals::Custom(eq) = equals {
-                        qjs::JS_FreeValue(cx, eq);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
                     }
                     return qjs::JS_EXCEPTION;
                 }
@@ -898,7 +901,7 @@ pub(crate) unsafe extern "C" fn computed(
         }
     };
     // SAFETY: Duplicate the borrowed callback before storing it in the graph.
-    let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let func = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, arg(argc, argv, 0)) };
     let obj = make_memo(cx, func, initial_value, equals);
     // SAFETY: Inspecting the tag preserves the exception, if any.
     if unsafe { qjs::JS_IsException(obj) } {
@@ -939,15 +942,15 @@ pub(crate) unsafe extern "C" fn is_pending(
         if !qjs::JS_IsFunction(cx, read_fn) {
             return qjs::JS_ThrowTypeError(cx, c"isPending expects a function".as_ptr());
         }
-        qjs::JS_DupValue(cx, read_fn)
+        crate::runtime::quickjs::ffi_counters::dup_value(cx, read_fn)
     };
     let (res, saw_pending) = r::probe_pending(JsHost(cx), || call(cx, dup, &mut []));
     // SAFETY: releases the duplicate kept across `probe_pending`.
-    unsafe { qjs::JS_FreeValue(cx, dup) };
+    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, dup) };
     match res {
         Ok(val) => {
             // SAFETY: releases the discarded return value of `read_fn`.
-            unsafe { qjs::JS_FreeValue(cx, val) };
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, val) };
             finish(
                 cx,
                 if saw_pending {
@@ -975,19 +978,13 @@ pub(super) fn attach_async_memo(
     let then = unsafe {
         let then = qjs::JS_GetPropertyStr(cx, promise, c"then".as_ptr());
         if qjs::JS_IsException(then) {
-            qjs::JS_FreeValue(cx, promise);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, promise);
             let exc = qjs::JS_GetException(cx);
-            if qjs::JS_IsUncatchableError(exc) || should_abort(cx) {
-                keep_abort(cx, exc);
-            } else if let Some(boundary) = boundary_of(cx, owner) {
-                catch(cx, boundary, exc);
-            } else {
-                keep_error(cx, exc);
-            }
+            route_exception_for_owner(cx, owner, exc, None);
             return r::CallOutcome::Failed;
         }
         if !qjs::JS_IsFunction(cx, then) {
-            qjs::JS_FreeValue(cx, then);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, then);
             return r::CallOutcome::Value(promise);
         }
         then
@@ -1029,20 +1026,14 @@ pub(super) fn attach_async_thenable(
             }
         };
         for v in [then, thenable, epoch_val, handlers[0], handlers[1]] {
-            qjs::JS_FreeValue(cx, v);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, v);
         }
         if qjs::JS_IsException(call_res) {
             let exc = qjs::JS_GetException(cx);
-            if qjs::JS_IsUncatchableError(exc) || should_abort(cx) {
-                keep_abort(cx, exc);
-            } else if let Some(boundary) = boundary_of(cx, owner) {
-                catch(cx, boundary, exc);
-            } else {
-                keep_error(cx, exc);
-            }
+            route_exception_for_owner(cx, owner, exc, None);
             r::CallOutcome::Failed
         } else {
-            qjs::JS_FreeValue(cx, call_res);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, call_res);
             r::CallOutcome::Pending
         }
     }
@@ -1079,7 +1070,7 @@ pub(super) unsafe extern "C" fn async_memo_settled(
     let val = arg(argc, argv, 0);
     if magic == 0 {
         // SAFETY: duplicates the borrowed fulfillment value for the graph.
-        let owned = unsafe { qjs::JS_DupValue(cx, val) };
+        let owned = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, val) };
         r::resolve_async(JsHost(cx), token, owned);
     } else {
         // SAFETY: short borrow to check token liveness and record the rejection value.
@@ -1087,13 +1078,13 @@ pub(super) unsafe extern "C" fn async_memo_settled(
         if live {
             // SAFETY: duplicates `val` into `async_errors` and frees any replaced error on `cx`.
             unsafe {
-                let err = qjs::JS_DupValue(cx, val);
+                let err = crate::runtime::quickjs::ffi_counters::dup_value(cx, val);
                 if let Some(old) = graph(cx)
                     .data
                     .async_errors
                     .insert((token.id, token.generation), err)
                 {
-                    qjs::JS_FreeValue(cx, old);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, old);
                 }
             }
             let _ = r::reject_async(JsHost(cx), token);
@@ -1160,7 +1151,7 @@ pub(super) unsafe extern "C" fn effect_run(
             // The effect is the running owner.
             add_cleanup(cx, r);
         } else {
-            qjs::JS_FreeValue(cx, r);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, r);
         }
     }
     UNDEFINED

@@ -1,13 +1,28 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use super::cache_cmds::HostImageSink;
+use super::raster_host::{RasterHost, RasterHostConfig, RasterPort};
 use super::{
-    AccessibilityState, Acks, Arc, AtomicBool, Boot, BootError, Command, CompositorCoordinator,
-    DiagnosticsBridge, Duration, ExitGuard, FramePipeline, FrameScheduler, Gpu, ImageCache,
-    ImageCoordinator, ImageDecoder, ImageLoader, Inbox, Input, Instant, Launch, Link, Mutex,
-    Ordering, Poster, RasterHost, RasterPort, Rc, RefCell, RunnerSlot, StartupTimings,
-    SurfaceCoordinator, SurfaceHost, SurfaceId, SwitchableTaskRunner, TaskRunner, TaskRunners,
-    TelemetryHub, TelemetryProfile, ThreadRole, ThreadTaskRunner, UiHost, WakeTimer,
-    WorkerTaskRunner, compositor_animation, console_log, elapsed_ms, frame_listeners, idle_gc,
-    images, lock, mono_ns, mpsc, on_command, publish_back_ownership, surface_cmds,
+    AccessibilityState, Acks, CompositorCoordinator, DiagnosticsBridge, ExitGuard, FramePipeline,
+    ImageCoordinator, Link, Poster, StartupTimings, SurfaceCoordinator, UiHost, WakeTimer,
+    compositor_animation, console_log, elapsed_ms, frame_listeners, idle_gc, lock, on_command,
+    publish_back_ownership, surface_cmds,
 };
+use crate::command::{Command, SurfaceId};
+use crate::diagnostics::TelemetryHub;
+use crate::diagnostics::telemetry::{TelemetryProfile, mono_ns};
+use crate::error::BootError;
+use crate::images::{self, ImageDecoder, ImageLoader};
+use crate::input::Input;
+use crate::queue::Inbox;
+use crate::scheduler::FrameScheduler;
+use crate::surface::SurfaceHost;
+use crate::task_runner::{RunnerSlot, ThreadRole, WorkerTaskRunner};
+use crate::{Boot, Launch, SwitchableTaskRunner, TaskRunner, TaskRunners, ThreadTaskRunner};
 
 static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
 static PANIC_HUBS: std::sync::LazyLock<
@@ -679,7 +694,7 @@ fn run_boot(
         host_runtime,
         registry.clone(),
         Arc::clone(&boot.decoder),
-        Arc::new(super::cache_cmds::HostImageSink::new(Arc::downgrade(inbox))),
+        Arc::new(HostImageSink::new(Arc::downgrade(inbox))),
         Arc::clone(&upload),
         telemetry.clone(),
         boot.plugin_services.paths.cache_dir().ok(),
@@ -843,28 +858,17 @@ fn spawn_raster_port(
         }
         let open_ms = elapsed_ms(started);
         Ok::<_, BootError>((
-            RasterHost {
+            RasterHost::new(RasterHostConfig {
                 raster: Rc::new(RefCell::new(raster)),
                 surfaces: SurfaceHost::with_gate(surface_gate),
                 open_surface,
                 aliases: raster_aliases,
-                alias_guards: Default::default(),
-                external_gpu: Default::default(),
-                installed: None,
-                needs_present: false,
-                images: ImageCache::new(),
                 load_image,
                 upload,
-                present_failures: 0,
-                device_recoveries: 0,
-                frame_retry_at: None,
-                resource_retry_delay_ms: None,
                 clock: raster_clock,
-                gpu: Gpu::Live,
-                last_step: None,
                 busy: raster_busy,
                 performance_hint,
-            },
+            }),
             open_ms,
         ))
     };
@@ -884,18 +888,13 @@ fn spawn_raster_port(
             let flag = Arc::clone(&pending_poll);
             wakeup_runner.post(Box::new(move || {
                 flag.store(false, Ordering::Release);
-                slot.with(|graphics| {
-                    let _ = graphics.raster.borrow_mut().poll_retired_leases();
-                });
+                slot.with(RasterHost::poll_retired_leases);
             }));
         });
         let (ready, response) = mpsc::sync_channel(1);
         runners.raster.post(Box::new(move || {
             let result = create().map(|(raster, open_ms)| {
-                raster
-                    .raster
-                    .borrow_mut()
-                    .set_retirement_wakeup(Some(wakeup));
+                raster.set_retirement_wakeup(Some(wakeup));
                 target.install(raster);
                 open_ms
             });
@@ -905,14 +904,11 @@ fn spawn_raster_port(
     } else {
         let (raster, open_ms) = create()?;
         let queue = Arc::downgrade(inbox);
-        raster
-            .raster
-            .borrow_mut()
-            .set_retirement_wakeup(Some(Arc::new(move || {
-                if let Some(queue) = queue.upgrade() {
-                    queue.post(Command::PollRetiredTextures);
-                }
-            })));
+        raster.set_retirement_wakeup(Some(Arc::new(move || {
+            if let Some(queue) = queue.upgrade() {
+                queue.post(Command::PollRetiredTextures);
+            }
+        })));
         Ok((RasterPort::Local(Box::new(raster)), None, Some(open_ms)))
     }
 }
@@ -1209,7 +1205,10 @@ fn open_ui(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use super::{BootError, dispatch_panic_to_hubs, install_panic_hook, start_async_with_exit};
 
     #[test]
     fn panic_hook_dispatches_to_multiple_hubs_without_leaking_dropped_ones() {

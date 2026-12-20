@@ -700,3 +700,75 @@ fn range_list_accepts_explicit_count_and_measures_variable_rows() {
     .expect("follow the measured content edge");
     assert!(app.take_faults().is_empty());
 }
+
+#[test]
+fn js_scroll_to_animated_uses_250_30_spring_even_with_custom_snap() {
+    use engine::motion::{RestThreshold, Simulation, Spring};
+    let mut app = launch(
+        r#"
+        import { Scroll, View, createScrollController, mount } from "impasto";
+        const ctrl = createScrollController();
+        mount(() => (
+            <Scroll
+                scrollController={ctrl}
+                physics={{ snap: { stiffness: 20, damping: 100 } }}
+                style={{ width: 100, height: 100 }}
+            >
+                <View style={{ width: 100, height: 800 }} />
+            </Scroll>
+        ));
+        globalThis.animateCtrl = () => ctrl.scrollTo(0, 200, true);
+        globalThis.animateNode = () => ctrl.node().scrollTo(0, 200, true);
+        globalThis.jumpZero = () => ctrl.node().scrollTo(0, 0, false);
+        globalThis.offsetY = () => ctrl.offset().y;
+        "#,
+    );
+    pump_first(&mut app);
+
+    let expected_96ms = Spring {
+        x0: 0.0,
+        v0: 0.0,
+        target: 200.0,
+        stiffness: 250.0,
+        damping: 30.0,
+        threshold: RestThreshold::SCROLL,
+    }
+    .x(96.0);
+    let custom_snap_96ms = Spring {
+        x0: 0.0,
+        v0: 0.0,
+        target: 200.0,
+        stiffness: 20.0,
+        damping: 100.0,
+        threshold: RestThreshold::SCROLL,
+    }
+    .x(96.0);
+    assert!(
+        (expected_96ms - custom_snap_96ms).abs() > 50.0,
+        "test springs must diverge clearly: expected={expected_96ms} snap={custom_snap_96ms}"
+    );
+
+    // 1. ScrollController.scrollTo(..., true)
+    app.frame(FrameTime::at(100.0));
+    app.test_eval("animateCtrl()").unwrap();
+    app.frame(FrameTime::at(196.0));
+    app.test_eval(&format!(
+        "if (!(Math.abs(offsetY() - {expected_96ms}) < 2.0)) throw Error('ScrollController.scrollTo should use 250/30 spring: got ' + offsetY() + ', expected {expected_96ms} (snap would be {custom_snap_96ms})');"
+    ))
+    .unwrap();
+
+    // 2. DomElement.scrollTo(..., false) jumps immediately
+    app.test_eval("jumpZero()").unwrap();
+    app.test_eval("if (offsetY() !== 0) throw Error('expected instant jump, got ' + offsetY());")
+        .unwrap();
+
+    // 3. DomElement.scrollTo(..., true)
+    app.frame(FrameTime::at(200.0));
+    app.test_eval("animateNode()").unwrap();
+    app.frame(FrameTime::at(296.0));
+    app.test_eval(&format!(
+        "if (!(Math.abs(offsetY() - {expected_96ms}) < 2.0)) throw Error('DomElement.scrollTo should use 250/30 spring: got ' + offsetY() + ', expected {expected_96ms} (snap would be {custom_snap_96ms})');"
+    ))
+    .unwrap();
+    assert!(app.take_faults().is_empty());
+}

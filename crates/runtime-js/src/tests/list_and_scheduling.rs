@@ -1173,3 +1173,288 @@ fn list_separator_emits_rects_without_extra_nodes() {
     let faults = app.take_faults();
     assert!(faults.is_empty(), "{faults:?}");
 }
+
+#[test]
+fn item_type_failure_at_k_does_not_poison_same_layout_recovery() {
+    let source = tsx(r#"
+        import { List, Text, mount, signal } from "impasto";
+        const rows = signal([
+            { id: "a", kind: "h", span: 2 },
+            { id: "b", kind: "c", span: 1 },
+            { id: "c", kind: "c", span: 1 },
+        ]);
+        let failAt = -1;
+        mount(() => <List
+            style={{ width: 200, height: 120 }}
+            columns={2}
+            gap={4}
+            items={rows()}
+            key={r => r.id}
+            itemType={(r, i) => {
+                if (i === failAt) throw new Error("itemType boom");
+                return r.kind;
+            }}
+            span={r => r.span}
+            estimatedItemHeight={24}
+            renderItem={r => <Text style={{ height: 24 }}>{r().id}</Text>}
+        />);
+        globalThis.triggerFail = () => {
+            failAt = 1;
+            rows.set([
+                { id: "a", kind: "h", span: 2 },
+                { id: "b", kind: "x", span: 1 },
+                { id: "c", kind: "c", span: 1 },
+            ]);
+        };
+        globalThis.recover = () => {
+            failAt = -1;
+            rows.set([
+                { id: "a", kind: "h", span: 2 },
+                { id: "b", kind: "c", span: 1 },
+                { id: "c", kind: "c", span: 1 },
+            ]);
+        };
+        globalThis.verifyNext = () => {
+            rows.set([
+                { id: "d", kind: "h", span: 2 },
+                { id: "b", kind: "c", span: 1 },
+                { id: "c", kind: "c", span: 1 },
+            ]);
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-itemtype-fail.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let initial = pump_first(&mut app);
+    assert!(app.take_faults().is_empty());
+    assert_eq!(texts(&initial), vec!["a", "b", "c"]);
+
+    app.test_eval("triggerFail()")
+        .expect("queue failing update");
+    app.frame(session::FrameTime::at(32.0));
+    let faults = app.take_faults();
+    assert!(
+        faults.iter().any(|f| f.message.contains("itemType boom")),
+        "expected itemType boom, got {faults:?}"
+    );
+
+    app.test_eval("recover()").expect("queue recovery update");
+    let _ = app.frame(session::FrameTime::at(48.0));
+    assert!(app.take_faults().is_empty(), "recovery produced faults");
+    let inspector = app.inspector_snapshot().expect("inspector snapshot");
+    assert!(inspector.contains(r#""text":"a""#), "{inspector}");
+    assert!(inspector.contains(r#""text":"b""#), "{inspector}");
+    assert!(inspector.contains(r#""text":"c""#), "{inspector}");
+
+    app.test_eval("verifyNext()")
+        .expect("queue post-recovery update");
+    let mut frame = app.frame(session::FrameTime::at(64.0));
+    for step in 5..8 {
+        if frame.layers.is_some() {
+            break;
+        }
+        frame = app.frame(session::FrameTime::at(f64::from(step) * 16.0));
+    }
+    assert!(
+        app.take_faults().is_empty(),
+        "post-recovery produced faults"
+    );
+    let rendered = texts(&frame);
+    assert!(
+        rendered.contains(&"d".to_owned()),
+        "missing d: {rendered:?}"
+    );
+    assert!(
+        rendered.contains(&"b".to_owned()),
+        "missing b: {rendered:?}"
+    );
+    assert!(
+        rendered.contains(&"c".to_owned()),
+        "missing c: {rendered:?}"
+    );
+}
+
+#[test]
+fn key_conversion_failure_at_k_reclaims_staged_edge_slots() {
+    let source = tsx(r#"
+        import { List, Text, View, mount, signal } from "impasto";
+        const show = signal(true);
+        const rows = signal([{ n: 0 }, { n: 1 }]);
+        mount(() => <View>{() => show() ? <List
+            style={{ width: 200, height: 120 }}
+            items={rows()}
+            estimatedItemHeight={24}
+            renderItem={r => <Text style={{ height: 24 }}>item-{r().n}</Text>}
+        /> : <Text>unmounted</Text>}</View>);
+        globalThis.replaceObjects = base => {
+            rows.set(Array.from({ length: 5 }, (_, i) => ({ n: base + i })));
+        };
+        globalThis.unmountList = () => show.set(false);
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-key-edge-fail.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let _ = pump_first(&mut app);
+    assert!(app.take_faults().is_empty());
+
+    crate::player::test_set_fail_key_edge_at(Some(3));
+    app.test_eval("replaceObjects(10)").expect("trigger fail");
+    app.frame(session::FrameTime::at(32.0));
+    let reclaimed = crate::player::test_last_reclaimed_key_slots();
+    crate::player::test_set_fail_key_edge_at(None);
+    let faults = app.take_faults();
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.message.contains("injected key edge allocation failure")),
+        "expected injected failure, got {faults:?}"
+    );
+    assert_eq!(reclaimed, 3, "expected 3 staged EdgeSlots reclaimed");
+
+    app.test_eval("replaceObjects(20)").expect("recover");
+    let frame = app.frame(session::FrameTime::at(48.0));
+    assert!(app.take_faults().is_empty());
+    let rendered = texts(&frame);
+    assert!(
+        rendered.iter().any(|t| t.contains("item-20")),
+        "recovery failed: {rendered:?}"
+    );
+
+    app.test_eval("unmountList()").expect("unmount");
+    app.frame(session::FrameTime::at(64.0));
+    app.test_collect_garbage().expect("gc");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn bigint_item_type_global_string_reentrancy_does_not_borrow_panic() {
+    let source = tsx(r#"
+        import { List, Text, mount, signal } from "impasto";
+        const origString = globalThis.String;
+        let listNode = null;
+        let reentered = 0;
+        const rows = signal([
+            { id: "0", kind: 0n },
+            { id: "1", kind: 1n },
+        ]);
+        globalThis.String = function(v) {
+            if (typeof v === "bigint") {
+                reentered++;
+                if (listNode) {
+                    void listNode.rect();
+                }
+            }
+            return origString(v);
+        };
+        mount(() => <List
+            ref={n => { listNode = n; }}
+            style={{ width: 200, height: 120 }}
+            items={rows()}
+            key={r => r.id}
+            itemType={r => r.kind}
+            estimatedItemHeight={24}
+            renderItem={(r, _i, t) => <Text style={{ height: 24 }}>{r().id}:{origString(t)}</Text>}
+        />);
+        globalThis.update = () => {
+            rows.set([
+                { id: "0", kind: 0n },
+                { id: "1", kind: 1n },
+                { id: "2", kind: 2n },
+            ]);
+        };
+        globalThis.check = () => {
+            if (reentered === 0) throw new Error("globalThis.String was not invoked");
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-bigint-reentry.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let _ = pump_first(&mut app);
+    app.test_eval("update()").expect("update with bigint types");
+    let frame = app.frame(session::FrameTime::at(32.0));
+    app.test_eval("check()").expect("verify String called");
+    let faults = app.take_faults();
+    assert!(
+        faults.is_empty(),
+        "unexpected reentrancy faults: {faults:?}"
+    );
+    let rendered = texts(&frame);
+    assert!(rendered.iter().any(|t| t == "2:2"), "rendered={rendered:?}");
+}
+
+#[test]
+fn partial_failure_recovery_resubmits_identical_types_spans_and_layout() {
+    let source = tsx(r#"
+        import { List, Text, mount, signal } from "impasto";
+        const rows = signal([
+            { id: "a", kind: "h", span: 2 },
+            { id: "b", kind: "c", span: 1 },
+            { id: "c", kind: "c", span: 1 },
+        ]);
+        mount(() => <List
+            style={{ width: 200, height: 120 }}
+            columns={2}
+            gap={6}
+            items={rows()}
+            key={r => r.id}
+            itemType={r => r.kind}
+            span={r => r.span}
+            estimatedItemHeight={24}
+            renderItem={r => <Text style={{ height: 24 }}>{r().id}</Text>}
+        />);
+        globalThis.reorder = () => {
+            rows.set([
+                { id: "a", kind: "h", span: 2 },
+                { id: "c", kind: "c", span: 1 },
+                { id: "b", kind: "c", span: 1 },
+            ]);
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-stage3-recover.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let _ = pump_first(&mut app);
+    assert!(app.take_faults().is_empty());
+
+    let _ = crate::player::test_take_stage3_publish_log();
+    crate::player::test_set_fail_stage3_diff(true);
+    app.test_eval("reorder()").expect("trigger stage3 failure");
+    app.frame(session::FrameTime::at(32.0));
+    crate::player::test_set_fail_stage3_diff(false);
+    let faults = app.take_faults();
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.message.contains("injected stage3 diff failure")),
+        "expected stage3 failure, got {faults:?}"
+    );
+
+    let _ = crate::player::test_take_stage3_publish_log();
+    app.test_eval("reorder()").expect("retry identical config");
+    app.frame(session::FrameTime::at(48.0));
+    assert!(app.take_faults().is_empty(), "retry produced faults");
+    let log = crate::player::test_take_stage3_publish_log();
+    assert!(log.contains(&"layout"), "missing layout republish: {log:?}");
+    assert!(log.contains(&"types"), "missing types republish: {log:?}");
+    assert!(log.contains(&"spans"), "missing spans republish: {log:?}");
+}

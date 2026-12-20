@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,40 +12,28 @@ use engine::session::FrameTime;
 
 use crate::command::{Command, SurfaceId};
 use crate::diagnostics::TelemetryHub;
-use crate::diagnostics::telemetry::{TelemetryProfile, mono_ns};
 use crate::error::BootError;
-use crate::images::{self, ImageCache, ImageDecoder, ImageLoader, ImageService};
+use crate::images::{self, ImageService};
 use crate::input::Input;
 use crate::queue::Inbox;
-use crate::scheduler::{FrameScheduler, Gpu};
-
-use crate::surface::SurfaceHost;
-use crate::task_runner::{RunnerSlot, ThreadRole, WorkerTaskRunner};
-use crate::{
-    Boot, Launch, Services, SwitchableTaskRunner, TaskHandle, TaskRunner, TaskRunners,
-    ThreadTaskRunner,
-};
+use crate::scheduler::FrameScheduler;
+use crate::task_runner::TaskRunner;
+use crate::{Services, TaskHandle};
 
 mod boot;
 use boot::Shell;
 pub(crate) use boot::host_os_version;
-#[cfg(test)]
-use boot::{PlatformHandoff, new_link};
 pub use boot::{start, start_async, start_async_with_exit, start_on};
-#[cfg(test)]
-use ui_frame::fault_followup;
 
 mod cache_cmds;
 mod compositor_animation;
 mod frame_cmds;
 mod idle_gc;
 mod raster_host;
-use raster_host::{FrameSubmission, RasterCompletion, RasterHost, RasterPort, raster_frame};
+use raster_host::{RasterHost, RasterPort};
 mod session_cmds;
 mod surface_cmds;
 mod ui_frame;
-
-use ui_frame::{on_frame, skipped_frame};
 
 pub fn console_log() -> crate::ConsoleLog {
     Box::new(|level, message| {
@@ -297,7 +285,7 @@ impl Drop for Link {
 }
 
 struct ExitGuard {
-    done: Option<Sender<Result<(), BootError>>>,
+    done: Option<std::sync::mpsc::Sender<Result<(), BootError>>>,
     acks: Arc<Acks>,
     inbox: Arc<Inbox>,
 }
@@ -804,122 +792,6 @@ impl FramePipeline {
     }
 }
 
-#[cfg(debug_assertions)]
-fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'static str, String> {
-    let session = runtime
-        .session
-        .as_mut()
-        .ok_or("the UI session is unavailable")?;
-    if patch {
-        if !session.apply_source_patch(source)? {
-            return Err("the running script has no hot module graph".to_owned());
-        }
-        session.set_dev_error(None);
-        arm(runtime);
-        return Ok("patched");
-    }
-    let restoration = runtime.services.restoration();
-    let staged = restoration.as_ref().map(crate::Restoration::stage_update);
-    let now = runtime.wake.runner.monotonic_ms();
-    let result = session.update_source(
-        source,
-        Box::new(Rc::clone(&runtime.shaper)),
-        FrameTime {
-            vsync_ms: now,
-            target_ms: now,
-            interval_ms: 16.0,
-            mono_ms: now,
-        },
-    );
-    if result.is_ok() {
-        if let Some(update) = staged {
-            update.commit();
-        }
-        runtime.input.reset_for_source_update();
-        runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
-        runtime.surface.raster_dirty = true;
-        runtime.graphics.post(|graphics| {
-            graphics.raster.borrow_mut().invalidate_pictures();
-            graphics.installed = None;
-        });
-        runtime.accessibility.semantics = None;
-        runtime.diagnostics.diag_armed = false;
-        let services = &*runtime.services;
-        services.apply_ime(&engine::session::ImeUpdate::Hide);
-        services.semantics(&[]);
-        runtime.accessibility.platform_views = Arc::default();
-        runtime.accessibility.published_views = None;
-        if let Some(surface) = runtime.surface.active {
-            services.platform_views(surface, &[]);
-        }
-        arm(runtime);
-    }
-    result.map(|()| "reloaded")
-}
-
-#[cfg(debug_assertions)]
-fn development(
-    runtime: &mut UiHost,
-    action: crate::dev_channel::Action,
-) -> Result<&'static str, String> {
-    use crate::dev_channel::{Action, runtime_overlay};
-    use engine::session::DevErrorCategory;
-
-    match action {
-        Action::Source { patch, code } => {
-            let result = update_source(runtime, patch, &code);
-            if let Err(error) = &result {
-                let category = if patch {
-                    DevErrorCategory::HmrRejected
-                } else {
-                    DevErrorCategory::Runtime
-                };
-                tracing::error!(target: "impasto::script", "{error}");
-                if let Some(session) = &mut runtime.session {
-                    session.set_dev_error(Some(runtime_overlay(
-                        category,
-                        "Script update failed",
-                        error,
-                        "",
-                    )));
-                }
-                arm(runtime);
-            }
-            result
-        }
-        Action::Image(path) => {
-            let (stem, extension) = path.rsplit_once('.').unwrap_or((&path, ""));
-            let base = stem
-                .strip_suffix("@2x")
-                .or_else(|| stem.strip_suffix("@3x"))
-                .unwrap_or(stem);
-            let _ = cache_cmds::handle(runtime, Command::ReloadImage(format!("asset:{base}")));
-            let _ = cache_cmds::handle(
-                runtime,
-                Command::ReloadImage(format!("asset:{base}.{extension}")),
-            );
-            if base != stem {
-                let _ = cache_cmds::handle(runtime, Command::ReloadImage(format!("asset:{path}")));
-            }
-            Ok("asset")
-        }
-        Action::Font { path, bytes } => {
-            if let Some(session) = &mut runtime.session {
-                session.reload_dev_font(&path, bytes)?;
-            }
-            arm(runtime);
-            Ok("asset")
-        }
-        Action::Overlay(error) => {
-            if let Some(session) = &mut runtime.session {
-                session.set_dev_error(error);
-            }
-            arm(runtime);
-            Ok("overlay")
-        }
-    }
-}
-
 fn publish_back_ownership(runtime: &mut UiHost) {
     if let Some(session) = runtime.session.as_mut() {
         session_call(|| {
@@ -947,41 +819,12 @@ fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
 fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Result<bool, BootError> {
     runtime.busy.enter(crate::command::command_tag(&command));
     if let Command::Deadline { ticket } = command {
-        let Some(present_retry) = runtime.wake.accept(ticket) else {
-            runtime.busy.leave();
-            return Ok(false);
-        };
-        if !present_retry
-            && let Some(generation) = runtime.compositor.generation
-            && runtime.compositor.mode.running()
-            && let Some(session) = runtime.session.as_mut()
-        {
-            use engine::session::ScriptInvalidation;
-
-            let now = runtime.wake.runner.monotonic_ms();
-            let invalidation =
-                session_call_result(|| session.advance_script_deadline(crate::timing::ms_i64(now)));
-            let policy = effective_frame_rate_policy(runtime);
-            runtime.compositor.mode.set_policy(policy);
-            match invalidation {
-                Some(ScriptInvalidation::Unchanged) => {
-                    refresh_wake(runtime);
-                    runtime.busy.leave();
-                    return Ok(false);
-                }
-                Some(ScriptInvalidation::Content)
-                    if runtime.compositor.mode.prepare_content(generation) =>
-                {
-                    let time = frame_cmds::wake_time(now, runtime.last_vsync);
-                    let result = on_frame(runtime, time, false, Some(generation), acks);
-                    runtime.busy.leave();
-                    return result;
-                }
-                _ => {}
-            }
-        }
+        let outcome = frame_cmds::deadline(runtime, ticket, acks);
         runtime.busy.leave();
-        return on_command(runtime, Command::Wake, acks);
+        return match outcome {
+            Some(result) => result,
+            None => on_command(runtime, Command::Wake, acks),
+        };
     }
     if matches!(
         &command,
@@ -1041,15 +884,11 @@ fn dispatch_command(
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         command @ Command::Devtools { .. } => session_cmds::handle(runtime, command),
         Command::Shutdown => Ok(true),
-        Command::Deadline { .. } => Ok(false),
-        #[cfg(debug_assertions)]
-        Command::Development { action, reply } => {
-            let _ = reply.try_send(development(runtime, action));
-            Ok(false)
-        }
         command @ (Command::SurfaceDestroyed { .. }
         | Command::SurfaceReady(_)
         | Command::SurfaceChanged { .. }) => surface_cmds::handle(runtime, command, acks),
+        #[cfg(debug_assertions)]
+        command @ Command::Development { .. } => session_cmds::handle(runtime, command),
         command @ (Command::Pointer(_)
         | Command::PointerMoves { .. }
         | Command::Input(_)
@@ -1082,39 +921,11 @@ fn dispatch_command(
         | Command::PollRetiredTextures
         | Command::ImageSchemeChanged(_)
         | Command::ReloadImage(_)) => cache_cmds::handle(runtime, command),
-        command @ (Command::Wake | Command::Frame { .. }) => {
-            frame_cmds::handle(runtime, command, acks)
-        }
-        Command::PrefetchCompositorWindow { generation, time } => {
-            if runtime.compositor.generation == Some(generation)
-                && runtime.compositor.mode.running()
-                && !runtime.input.is_paused()
-            {
-                on_frame(runtime, time, false, Some(generation), acks)
-            } else {
-                Ok(false)
-            }
-        }
-        Command::CommitCompositorState {
-            generation,
-            snapshot,
-            time,
-        } => {
-            if runtime.compositor.generation != Some(generation) {
-                return Ok(false);
-            }
-            compositor_animation::stop(runtime, snapshot);
-            if runtime.input.is_paused() {
-                return Ok(false);
-            }
-            if let Some(time) = time
-                && let Some(token) = runtime.scheduler.request()
-            {
-                return frame_cmds::handle(runtime, Command::Frame { token, time }, acks);
-            }
-            arm(runtime);
-            Ok(false)
-        }
+        command @ (Command::Wake
+        | Command::Frame { .. }
+        | Command::Deadline { .. }
+        | Command::PrefetchCompositorWindow { .. }
+        | Command::CommitCompositorState { .. }) => frame_cmds::handle(runtime, command, acks),
     }
 }
 
@@ -1344,21 +1155,14 @@ fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
 fn flush_gpu(runtime: &mut UiHost, reason: &'static str) {
     tracing::info!(target: "impasto::render::gpu", reason, "gpu flush");
     runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
-    runtime.graphics.post(|graphics| {
-        graphics.raster.borrow_mut().trim();
-        graphics.installed = None;
-        graphics.gpu = Gpu::Flush;
-        graphics.needs_present = false;
-        graphics.present_failures = 0;
-        graphics.frame_retry_at = None;
-    });
+    runtime.graphics.post(RasterHost::flush_gpu);
     runtime.surface.present_retry_at = None;
     runtime.wake.set(None);
 }
 
 fn note_scale(runtime: &mut UiHost, next: f32) {
     if (next - runtime.surface.point_scale).abs() > f32::EPSILON {
-        runtime.graphics.post(|graphics| graphics.installed = None);
+        runtime.graphics.post(RasterHost::clear_installed_scene);
     }
     runtime.surface.point_scale = next;
 }

@@ -4,14 +4,14 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use libloading::Library;
 use skia_safe::gpu::{self, DirectContext, SurfaceOrigin, ganesh};
-use skia_safe::{Color, ColorSpace, ColorType};
+use skia_safe::{ColorSpace, ColorType};
 
 use crate::pipeline_cache::{PersistentCacheHandle, PipelineCacheStats};
-use crate::playback::{self, PlaybackOutput};
+use crate::present::{CompletionPlan, PresentOutcome};
 use crate::{PixelSize, RasterBackend, Rasterizer, RenderSurface, Status};
 
 type EglDisplay = *mut c_void;
@@ -596,6 +596,13 @@ impl EglContext {
         let _ = self.direct_context.flush_submit_and_sync_cpu();
     }
 
+    pub(crate) fn try_sync_idle(&mut self) -> bool {
+        if self.is_lost() || self.make_current(self.core.pbuffer).is_err() {
+            return false;
+        }
+        self.direct_context.flush_submit_and_sync_cpu().is_ok()
+    }
+
     pub(crate) fn trim_gpu(&mut self) {
         if self.make_current(self.core.pbuffer).is_ok() {
             self.direct_context.free_gpu_resources();
@@ -789,31 +796,61 @@ fn map_egl_error(api: &EglApi) -> Status {
     }
 }
 
+fn build_egl_completion_plan(egl: &EglContext) -> CompletionPlan {
+    let (Some(create_sync), Some(_), Some(_)) = (
+        egl.core.api.create_sync_khr,
+        egl.core.api.client_wait_sync_khr,
+        egl.core.api.destroy_sync_khr,
+    ) else {
+        return CompletionPlan::RequiresGpuDrain;
+    };
+    #[expect(
+        unsafe_code,
+        reason = "creating EGL_KHR_fence_sync on current context for GPU completion retirement"
+    )]
+    // SAFETY: `egl.core.context` is current on this thread and `egl.core.display` is live.
+    let sync = unsafe { create_sync(egl.core.display, EGL_SYNC_FENCE_KHR, null()) };
+    if sync == EGL_NO_SYNC_KHR {
+        return CompletionPlan::RequiresGpuDrain;
+    }
+    let core = Arc::clone(&egl.core);
+    let sync_addr = sync.expose_provenance();
+    CompletionPlan::Async(Box::new(move || {
+        if let (Some(wait_sync), Some(destroy_sync)) =
+            (core.api.client_wait_sync_khr, core.api.destroy_sync_khr)
+        {
+            let sync = std::ptr::with_exposed_provenance_mut(sync_addr);
+            #[expect(
+                unsafe_code,
+                reason = "waiting on EGL_KHR_fence_sync from retirement thread per EGL spec"
+            )]
+            // SAFETY: `core` retains `EGLDisplay`; `eglClientWaitSyncKHR` and `eglDestroySyncKHR`
+            // are thread-safe display operations per EGL_KHR_fence_sync.
+            unsafe {
+                let _ = wait_sync(
+                    core.display,
+                    sync,
+                    EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
+                    EGL_FOREVER_KHR,
+                );
+                let _ = destroy_sync(core.display, sync);
+            }
+        }
+    }))
+}
+
 impl Rasterizer {
     pub(crate) fn present_android_egl(
         &mut self,
         surface: &mut RenderSurface,
         pixels: PixelSize,
     ) -> Result<(), Status> {
-        if !pixels.is_usable() {
-            return Err(Status::AcquireMiss);
-        }
+        let _generation = self.prepare_window_present(surface, pixels)?;
         let width = i32::try_from(pixels.width).map_err(|_| Status::BadScene)?;
         let height = i32::try_from(pixels.height).map_err(|_| Status::BadScene)?;
 
-        self.render_gpu_views_for_frame(pixels);
-        self.prepare_offscreen_canvases();
-
-        let generation = {
-            let device = self.device.as_ref().ok_or(Status::NotReady)?;
-            device.generation
-        };
-        if surface.device_generation() != generation {
-            return Err(Status::DeviceLost);
-        }
-
         let present_start = Instant::now();
-        let (out, flush_elapsed, submit_elapsed, submit_done, completion_sync) = {
+        let mut skia_surface = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
             let egl = match gpu_ref.as_mut() {
@@ -840,7 +877,7 @@ impl Rasterizer {
                 protected: gpu::Protected::No,
             };
             let rt = ganesh::gl::backend_render_targets::make_gl((width, height), 0, 8, fb);
-            let mut skia_surface = gpu::surfaces::wrap_backend_render_target(
+            gpu::surfaces::wrap_backend_render_target(
                 &mut egl.direct_context,
                 &rt,
                 SurfaceOrigin::BottomLeft,
@@ -848,38 +885,32 @@ impl Rasterizer {
                 Some(ColorSpace::new_srgb()),
                 None,
             )
-            .ok_or(Status::PresentFailed)?;
+            .ok_or(Status::PresentFailed)?
+        };
 
-            let elapsed_secs = self.elapsed_shader_time_secs();
-            let encode_start = Instant::now();
-            skia_surface.canvas().clear(Color::TRANSPARENT);
-            let out = if let Some(frame) = self.frame.as_ref() {
-                let mut pic_cache = device.picture_cache.borrow_mut();
-                pic_cache.begin_frame();
-                playback::render_tree_slice(
-                    &mut skia_surface,
-                    &frame.tree,
-                    Some(&frame.picture_index),
-                    &self.fonts,
-                    &device.textures.entries,
-                    &mut self.effects,
-                    &mut self.path_cache,
-                    &mut self.text_cache,
-                    &mut device.shadow_cache.borrow_mut(),
-                    Some(&mut pic_cache),
-                    &frame.compositor_overrides,
-                    &frame.shader_uniform_overrides,
-                    None,
-                    crate::damage::viewport_logical_rect(pixels, frame.scale),
-                    Some(&frame.bounds),
-                    frame.scale,
-                    pixels,
-                    elapsed_secs,
-                )
-            } else {
-                PlaybackOutput::default()
+        let (out, encode_elapsed) = self.encode_direct_surface(&mut skia_surface, pixels);
+
+        enum PostFlushOutcome {
+            Presented {
+                flush_elapsed: Duration,
+                submit_elapsed: Duration,
+                submit_done: Instant,
+                completion_plan: CompletionPlan,
+            },
+            SwapFailed(Status),
+        }
+
+        let post_flush = {
+            let device = self.device.as_ref().ok_or(Status::NotReady)?;
+            let mut gpu_ref = device.gpu.borrow_mut();
+            let egl = match gpu_ref.as_mut() {
+                Some(crate::GpuBackend::Gles(egl)) => egl,
+                _ => return Err(Status::NotReady),
             };
-            self.stats.encode = encode_start.elapsed();
+            let egl_surface = match &surface.backend {
+                Some(crate::surface::SurfaceBackend::Gles(s)) => s,
+                _ => return Err(Status::SurfaceLost),
+            };
 
             let flush_start = Instant::now();
             if egl.direct_context.flush_and_submit().is_err() {
@@ -896,70 +927,54 @@ impl Rasterizer {
             )]
             // SAFETY: context and `egl_surface.surface` are current on this thread.
             let ok = unsafe { (egl.core.api.swap_buffers)(egl.core.display, egl_surface.surface) };
-            let done = Instant::now();
-            let submit_elapsed = done.duration_since(swap_start);
+            let submit_done = Instant::now();
+            let submit_elapsed = submit_done.duration_since(swap_start);
             if ok == EGL_FALSE {
                 let err = map_egl_error(&egl.core.api);
                 if err == Status::DeviceLost {
                     egl.lost = true;
                 }
+                PostFlushOutcome::SwapFailed(err)
+            } else {
+                let completion_plan = if device.needs_async_frame_completion() {
+                    build_egl_completion_plan(egl)
+                } else {
+                    CompletionPlan::Immediate
+                };
+                PostFlushOutcome::Presented {
+                    flush_elapsed,
+                    submit_elapsed,
+                    submit_done,
+                    completion_plan,
+                }
+            }
+        };
+
+        let (flush_elapsed, submit_elapsed, submit_done, completion_plan) = match post_flush {
+            PostFlushOutcome::Presented {
+                flush_elapsed,
+                submit_elapsed,
+                submit_done,
+                completion_plan,
+            } => (flush_elapsed, submit_elapsed, submit_done, completion_plan),
+            PostFlushOutcome::SwapFailed(err) => {
+                self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
                 return Err(err);
             }
-            let completion_sync = if device.needs_async_frame_completion()
-                && let (Some(create_sync), Some(_), Some(_)) = (
-                    egl.core.api.create_sync_khr,
-                    egl.core.api.client_wait_sync_khr,
-                    egl.core.api.destroy_sync_khr,
-                ) {
-                #[expect(
-                    unsafe_code,
-                    reason = "creating EGL_KHR_fence_sync on current context for GPU completion retirement"
-                )]
-                // SAFETY: `egl.core.context` is current on this thread and `egl.core.display` is live.
-                let sync = unsafe { create_sync(egl.core.display, EGL_SYNC_FENCE_KHR, null()) };
-                (sync != EGL_NO_SYNC_KHR).then(|| (Arc::clone(&egl.core), sync.expose_provenance()))
-            } else {
-                None
-            };
-            (out, flush_elapsed, submit_elapsed, done, completion_sync)
         };
 
         surface.pixels = pixels;
-        if let Some(device) = self.device.as_mut() {
-            if let Some((core, sync_addr)) = completion_sync {
-                let done = device.retirements.schedule_wait(move || {
-                    if let (Some(wait_sync), Some(destroy_sync)) =
-                        (core.api.client_wait_sync_khr, core.api.destroy_sync_khr)
-                    {
-                        let sync = std::ptr::with_exposed_provenance_mut(sync_addr);
-                        #[expect(
-                            unsafe_code,
-                            reason = "waiting on EGL_KHR_fence_sync from retirement thread per EGL spec"
-                        )]
-                        // SAFETY: `core` retains `EGLDisplay`; `eglClientWaitSyncKHR` and `eglDestroySyncKHR`
-                        // are thread-safe display operations per EGL_KHR_fence_sync.
-                        unsafe {
-                            let _ = wait_sync(
-                                core.display,
-                                sync,
-                                EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
-                                EGL_FOREVER_KHR,
-                            );
-                            let _ = destroy_sync(core.display, sync);
-                        }
-                    }
-                });
-                device.finish_frame(crate::retire::FrameCompletion::Async(done));
-            } else {
-                device.finish_frame(crate::retire::FrameCompletion::Immediate);
-            }
-        }
-        self.stats.render = out.stats;
-        self.stats.flush = flush_elapsed;
-        self.stats.queue_submit = submit_elapsed;
-        self.stats.submit_done = Some(submit_done);
-        self.stats.surface_present = present_start.elapsed();
-        self.effect_failures = out.effect_failures;
+        self.finish_gpu_frame(completion_plan);
+        self.record_present_outcome(PresentOutcome {
+            damage: None,
+            render: out.stats,
+            encode: encode_elapsed,
+            flush: flush_elapsed,
+            queue_submit: submit_elapsed,
+            submit_done: Some(submit_done),
+            surface_present: present_start.elapsed(),
+            effect_failures: out.effect_failures,
+        });
         Ok(())
     }
 }

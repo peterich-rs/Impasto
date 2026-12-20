@@ -3,6 +3,7 @@
 mod create;
 mod mutate;
 mod query;
+pub(in crate::tree) use query::{ordered_children, transformed_offset, utf16_byte};
 mod reconcile;
 mod retire;
 
@@ -436,10 +437,30 @@ impl Tree {
         query::note_image(self, source, delta)
     }
 
+    pub fn set_platform_view(&mut self, node: NodeId, kind: &str) -> Result<(), Error> {
+        super::platform_view::set_platform_view(self, node, kind)
+    }
+
+    /// The optional SVG path clips a native slot in its local logical points.
+    pub fn set_platform_view_with_path(
+        &mut self,
+        node: NodeId,
+        kind: &str,
+        svg: Option<&str>,
+    ) -> Result<(), Error> {
+        super::platform_view::set_platform_view_with_path(self, node, kind, svg)
+    }
+
+    pub fn platform_views(&self) -> Vec<super::PlatformViewPlacement> {
+        let ctx =
+            super::platform_view::PlatformViewCtx::new(&self.store, &self.layout, self.hit_ctx());
+        super::platform_view::platform_views(ctx)
+    }
+
     /// Siblings with a non-zero `z_index`, in paint order. `hit` reverses that
     /// order. `None` means every sibling is zero and the default order is enough.
     pub(super) fn ordered_children(&self, id: NodeId, hit: bool) -> Option<Vec<NodeId>> {
-        query::ordered_children(self, id, hit)
+        ordered_children(&self.store, id, hit)
     }
 
     pub(super) fn is_under(&self, node: NodeId, ancestor: NodeId) -> Result<bool, Error> {

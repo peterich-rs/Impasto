@@ -191,6 +191,36 @@ impl Constraints {
         self.measured.remove(&node);
         self.observed.remove(&node);
     }
+
+    pub(in crate::tree) fn geometry_observer_below(
+        &self,
+        store: &super::store::NodeStore,
+        root: NodeId,
+    ) -> Option<NodeId> {
+        self.pagers
+            .values()
+            .filter(|(pager, targets)| {
+                store.nodes.contains(root, *pager)
+                    || targets.iter().any(|id| store.nodes.contains(root, *id))
+            })
+            .map(|(pager, _)| *pager)
+            .chain(
+                self.observed
+                    .keys()
+                    .copied()
+                    .filter(|id| store.nodes.contains(root, *id)),
+            )
+            .chain(self.entries.iter().filter_map(|(id, spec)| {
+                (store.nodes.contains(root, *id)
+                    || spec
+                        .dependencies()
+                        .into_iter()
+                        .flatten()
+                        .any(|dep| store.nodes.contains(root, dep)))
+                .then_some(*id)
+            }))
+            .min_by_key(|id| id.to_raw())
+    }
 }
 
 impl Tree {
@@ -203,12 +233,12 @@ impl Tree {
         self.node(marker)?;
         if let Some((scroll, targets)) = &pager {
             self.scroll_offset(*scroll)?;
-            if self.contains(marker, *scroll) {
+            if self.store.nodes.contains(marker, *scroll) {
                 return Err(Error::NotAChild);
             }
             for target in targets {
                 self.node(*target)?;
-                if self.contains(marker, *target) {
+                if self.store.nodes.contains(marker, *target) {
                     return Err(Error::NotAChild);
                 }
             }
@@ -248,8 +278,8 @@ impl Tree {
                 let first = (page as usize).min(targets.len() - 1);
                 let last = (first + usize::from(page.fract() > 0.)).min(targets.len() - 1);
                 let fraction = page.fract();
-                if self.contains(link.space, targets[first])
-                    && self.contains(link.space, targets[last])
+                if self.store.nodes.contains(link.space, targets[first])
+                    && self.store.nodes.contains(link.space, targets[last])
                     && let Some(a) = self.relative_bounds(targets[first], parent)?
                 {
                     if first == last {
@@ -399,7 +429,7 @@ impl Tree {
     ) -> Result<Vec<(NodeId, Constraint)>, Error> {
         if entries.iter().any(|(node, spec)| {
             self.constraint_dependencies(*node, *spec, pagers)
-                .any(|dep| self.contains(*node, dep))
+                .any(|dep| self.store.nodes.contains(*node, dep))
         }) {
             return Err(Error::NotAChild);
         }
@@ -411,10 +441,10 @@ impl Tree {
         for (source, &(other, _)) in entries.iter().enumerate() {
             for (target, &(node, spec)) in entries.iter().enumerate() {
                 if source != target
-                    && (self.contains(other, node)
+                    && (self.store.nodes.contains(other, node)
                         || self
                             .constraint_dependencies(node, spec, pagers)
-                            .any(|dep| self.contains(other, dep)))
+                            .any(|dep| self.store.nodes.contains(other, dep)))
                 {
                     edges[source].push(target);
                     incoming[target] += 1;
@@ -513,7 +543,9 @@ impl Tree {
                     )
                 }
                 Constraint::Bounds(link) => {
-                    if !self.contains(link.space, link.target) || !self.contains(link.space, id) {
+                    if !self.store.nodes.contains(link.space, link.target)
+                        || !self.store.nodes.contains(link.space, id)
+                    {
                         self.constraints.bounds_motion.remove(&id);
                         continue;
                     }
@@ -586,6 +618,7 @@ impl Tree {
             (x + node.w(), y + node.h()),
         ] {
             let Some((lx, ly)) = self
+                .hit_ctx()
                 .layout_to_scene(target, cx, cy)
                 .and_then(|(sx, sy)| self.pointer_local(parent, sx, sy))
             else {
@@ -609,33 +642,6 @@ impl Tree {
             return self.scene_rect(node);
         }
         Ok(self.viewport.anchor_boundary_rect(boundary))
-    }
-
-    pub(super) fn geometry_observer_below(&self, root: NodeId) -> Option<NodeId> {
-        self.constraints
-            .pagers
-            .values()
-            .filter(|(pager, targets)| {
-                self.contains(root, *pager) || targets.iter().any(|id| self.contains(root, *id))
-            })
-            .map(|(pager, _)| *pager)
-            .chain(
-                self.constraints
-                    .observed
-                    .keys()
-                    .copied()
-                    .filter(|id| self.contains(root, *id)),
-            )
-            .chain(self.constraints.entries.iter().filter_map(|(id, spec)| {
-                (self.contains(root, *id)
-                    || spec
-                        .dependencies()
-                        .into_iter()
-                        .flatten()
-                        .any(|dep| self.contains(root, dep)))
-                .then_some(*id)
-            }))
-            .min_by_key(|id| id.to_raw())
     }
 
     pub fn observe_rect(&mut self, id: NodeId) -> Result<(), Error> {

@@ -1,17 +1,46 @@
 //! Rust side of the UIKit host. Built as a static library for the iOS app.
 #![cfg(target_os = "ios")]
 
-#[allow(
+#[expect(
     unsafe_code,
-    reason = "C entry points and Objective-C object ownership"
+    reason = "QuickJS loads trusted compiler output from the installed bundle"
 )]
-mod bridge;
 mod bundle;
-#[allow(
+#[expect(
+    unsafe_code,
+    reason = "Core Animation overlay layers and Metal drawable leases"
+)]
+mod compositor;
+#[expect(
+    unsafe_code,
+    reason = "ImageIO and Core Graphics require native handles and bitmap buffers"
+)]
+mod decode;
+mod dev;
+mod events;
+#[expect(
+    unsafe_code,
+    reason = "iOS C ABI entry points and borrowed foreign buffers"
+)]
+mod ffi;
+#[expect(
+    unsafe_code,
+    reason = "host handle table and sandbox pipeline cache directory"
+)]
+mod host;
+mod input;
+mod services;
+#[expect(
     unsafe_code,
     reason = "Metal drawables and the CAMetalLayer ownership lease"
 )]
 mod surface;
+#[expect(
+    unsafe_code,
+    reason = "external Metal texture import and foreign release guard"
+)]
+mod textures;
+mod vsync;
 
 pub use embedder::PluginBundle;
 

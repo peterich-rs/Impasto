@@ -47,7 +47,7 @@ xcodebuild -project macos/Runner.xcodeproj -scheme Runner -configuration Debug -
 | iOS arm64 模拟器 | SwiftPM 解析出 ImpastoHost、ImpastoCamera、ImpastoPermissions 和聚合包。链接失败，未定义符号包括 `_impasto_install_app_plugins` 和 `_impasto_ios_attach` | 在该工程执行 `impasto build ios --ios-simulator --debug` 成功，.app 含 app.js、插件清单和相机资源包 |
 | macOS | SwiftPM 解析成功，Debug 设置中没有 IMPASTO_RESOURCES 和 Rust 静态库链接参数 | 仅检查配置，未做完整构建对照 |
 
-两份 APK 的合并 Manifest 都包含 CAMERA。即使模块、权限和 JNI 都正确，[Android 宿主的 load_script](../../crates/embedder/android/src/app.rs#L1368) 默认仍需 app.bin 或 app.js，两者都缺失会返回运行时错误。上述验证检查了构建结果与文件内容，未安装到设备。Flutter 部分为源码追踪，未做跨框架性能比较。
+两份 APK 的合并 Manifest 都包含 CAMERA。即使模块、权限和 JNI 都正确，[Android 宿主的 load_script](../../crates/embedder/android/src/app/assets.rs#L27) 默认仍需 app.bin 或 app.js，两者都缺失会返回运行时错误。上述验证检查了构建结果与文件内容，未安装到设备。Flutter 部分为源码追踪，未做跨框架性能比较。
 
 ## 2. Flutter 源码中值得借鉴的分工
 

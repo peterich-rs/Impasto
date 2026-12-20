@@ -40,7 +40,7 @@ pub(super) fn reconcile_node(
     };
     if pair.1 != 0 && !state.seen.insert(pair) {
         // SAFETY: frees owned `next_raw` on cycle exit.
-        unsafe { qjs::JS_FreeValue(cx, next_raw) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw) };
         return Ok(());
     }
     state.depth += 1;
@@ -65,7 +65,7 @@ pub(super) fn reconcile_node(
                 c"reconcile expected an object".as_ptr(),
             ))
         };
-        qjs::JS_FreeValue(cx, next_raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
         res
     };
     state.depth -= 1;
@@ -90,23 +90,23 @@ pub(super) fn reconcile_prop(
     let next_raw = unwrap_raw_owned(cx, next_val);
     // SAFETY: compares and recursively diffs live QuickJS values on `cx`.
     unsafe {
-        let parent_raw = qjs::JS_DupValue(cx, parent.borrow().raw);
+        let parent_raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, parent.borrow().raw);
         let existed = qjs::JS_GetOwnProperty(cx, ptr::null_mut(), parent_raw, atom);
         if existed < 0 {
-            qjs::JS_FreeValue(cx, parent_raw);
-            qjs::JS_FreeValue(cx, next_raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, parent_raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
             return Err(qjs::JS_EXCEPTION);
         }
         if existed > 0 {
             let prev = qjs::JS_GetProperty(cx, parent_raw, atom);
-            qjs::JS_FreeValue(cx, parent_raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, parent_raw);
             if qjs::JS_IsException(prev) {
-                qjs::JS_FreeValue(cx, next_raw);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
                 return Err(prev);
             }
             if qjs::JS_IsSameValue(cx, prev, next_raw) {
-                qjs::JS_FreeValue(cx, prev);
-                qjs::JS_FreeValue(cx, next_raw);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, prev);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
                 return Ok(());
             }
             let both_arrays = qjs::JS_IsArray(prev) && qjs::JS_IsArray(next_raw);
@@ -115,26 +115,26 @@ pub(super) fn reconcile_prop(
                 && is_wrappable(cx, next_raw)
                 && !qjs::JS_IsArray(prev)
                 && !qjs::JS_IsArray(next_raw);
-            qjs::JS_FreeValue(cx, prev);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, prev);
             if both_arrays || both_plain {
                 let child_proxy = r::untracked(JsHost(cx), || read_prop(cx, parent, atom));
                 if qjs::JS_IsException(child_proxy) {
-                    qjs::JS_FreeValue(cx, next_raw);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
                     return Err(child_proxy);
                 }
                 if let Some(child_node) = node_of_proxy(cx, child_proxy) {
                     let res = reconcile_node(cx, &child_node, next_raw, opts, state);
-                    qjs::JS_FreeValue(cx, child_proxy);
-                    qjs::JS_FreeValue(cx, next_raw);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, child_proxy);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
                     return res;
                 }
-                qjs::JS_FreeValue(cx, child_proxy);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, child_proxy);
             }
         } else {
-            qjs::JS_FreeValue(cx, parent_raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, parent_raw);
         }
         let res = set_prop_value(cx, parent, atom, next_raw);
-        qjs::JS_FreeValue(cx, next_raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
         res
     }
 }
@@ -165,7 +165,7 @@ pub(super) fn reconcile_object(
                 return Err(val);
             }
             let res = reconcile_prop(cx, node, atom, val, opts, state);
-            qjs::JS_FreeValue(cx, val);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, val);
             if let Err(exc) = res {
                 qjs::JS_FreePropertyEnum(cx, next_tab, next_len);
                 return Err(exc);
@@ -174,11 +174,11 @@ pub(super) fn reconcile_object(
         qjs::JS_FreePropertyEnum(cx, next_tab, next_len);
 
         if !opts.merge {
-            let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+            let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
             let mut prev_tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
             let mut prev_len: u32 = 0;
             let rc = qjs::JS_GetOwnPropertyNames(cx, &mut prev_tab, &mut prev_len, raw, flags);
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             if rc < 0 {
                 return Err(qjs::JS_EXCEPTION);
             }
@@ -228,11 +228,11 @@ pub(super) fn extract_item_key(
             return Err(kval);
         }
         if qjs::JS_IsUndefined(kval) || qjs::JS_IsNull(kval) {
-            qjs::JS_FreeValue(cx, kval);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, kval);
             return Ok(None);
         }
         let key = make_key(cx, kval);
-        qjs::JS_FreeValue(cx, kval);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, kval);
         match key {
             Ok(pair) => Ok(Some(pair)),
             Err(()) => Err(qjs::JS_EXCEPTION),
@@ -260,12 +260,12 @@ pub(super) fn reconcile_array_keyed(
 
     // SAFETY: operates on live QuickJS arrays and frees all temporary handles before returning.
     unsafe {
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let (mut old_len_i64, mut new_len_i64) = (0i64, 0i64);
         if qjs::JS_GetLength(cx, raw, &mut old_len_i64) < 0
             || qjs::JS_GetLength(cx, next_arr, &mut new_len_i64) < 0
         {
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return Err(qjs::JS_EXCEPTION);
         }
         let old_len = clamp_array_len(old_len_i64);
@@ -283,7 +283,7 @@ pub(super) fn reconcile_array_keyed(
                 result = Err(item);
                 break;
             }
-            old_raw_at.push(qjs::JS_DupValue(cx, item));
+            old_raw_at.push(crate::runtime::quickjs::ffi_counters::dup_value(cx, item));
             match extract_item_key(cx, item, key_atom) {
                 Ok(Some((skey, opt_atom))) => {
                     old_is_keyed.push(true);
@@ -295,8 +295,8 @@ pub(super) fn reconcile_array_keyed(
                         .borrow()
                         .children
                         .get(&idx_atom)
-                        .map(|&p| qjs::JS_DupValue(cx, p));
-                    qjs::JS_FreeAtom(cx, idx_atom);
+                        .map(|&p| crate::runtime::quickjs::ffi_counters::dup_value(cx, p));
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
                     old_by_key.entry(skey).or_default().push_back(OldItem {
                         old_idx: i,
                         raw_item: item,
@@ -305,11 +305,11 @@ pub(super) fn reconcile_array_keyed(
                 }
                 Ok(None) => {
                     old_is_keyed.push(false);
-                    qjs::JS_FreeValue(cx, item);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, item);
                 }
                 Err(exc) => {
                     old_is_keyed.push(false);
-                    qjs::JS_FreeValue(cx, item);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, item);
                     result = Err(exc);
                     break;
                 }
@@ -325,18 +325,18 @@ pub(super) fn reconcile_array_keyed(
                     break;
                 }
                 let next_item = unwrap_raw_owned(cx, next_item_val);
-                qjs::JS_FreeValue(cx, next_item_val);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, next_item_val);
 
                 let matched_old = match extract_item_key(cx, next_item, key_atom) {
                     Ok(Some((skey, opt_atom))) => {
                         if let Some(a) = opt_atom {
-                            qjs::JS_FreeAtom(cx, a);
+                            crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                         }
                         old_by_key.get_mut(&skey).and_then(VecDeque::pop_front)
                     }
                     Ok(None) => None,
                     Err(exc) => {
-                        qjs::JS_FreeValue(cx, next_item);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, next_item);
                         result = Err(exc);
                         break;
                     }
@@ -350,26 +350,33 @@ pub(super) fn reconcile_array_keyed(
                             cx,
                             raw,
                             idx_atom,
-                            qjs::JS_DupValue(cx, old_entry.raw_item),
+                            crate::runtime::quickjs::ffi_counters::dup_value(
+                                cx,
+                                old_entry.raw_item,
+                            ),
                         );
                         if rc < 0 {
-                            qjs::JS_FreeAtom(cx, idx_atom);
-                            qjs::JS_FreeValue(cx, old_entry.raw_item);
+                            crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
+                            crate::runtime::quickjs::ffi_counters::free_value(
+                                cx,
+                                old_entry.raw_item,
+                            );
                             if let Some(p) = old_entry.cached_proxy {
-                                qjs::JS_FreeValue(cx, p);
+                                crate::runtime::quickjs::ffi_counters::free_value(cx, p);
                             }
-                            qjs::JS_FreeValue(cx, next_item);
+                            crate::runtime::quickjs::ffi_counters::free_value(cx, next_item);
                             result = Err(qjs::JS_EXCEPTION);
                             break;
                         }
                         evict_child(cx, node, idx_atom);
                         if let Some(proxy) = old_entry.cached_proxy {
-                            let owned_idx = qjs::JS_DupAtom(cx, idx_atom);
+                            let owned_idx =
+                                crate::runtime::quickjs::ffi_counters::dup_atom(cx, idx_atom);
                             node.borrow_mut().children.insert(owned_idx, proxy);
                         }
                         bump_prop(cx, node, idx_atom);
                     } else if let Some(proxy) = old_entry.cached_proxy {
-                        qjs::JS_FreeValue(cx, proxy);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, proxy);
                     }
 
                     let same_ref = qjs::JS_IsStrictEqual(cx, old_entry.raw_item, next_item);
@@ -383,14 +390,14 @@ pub(super) fn reconcile_array_keyed(
                             result = Err(child_proxy);
                         } else if let Some(child_node) = node_of_proxy(cx, child_proxy) {
                             result = reconcile_node(cx, &child_node, next_item, opts, state);
-                            qjs::JS_FreeValue(cx, child_proxy);
+                            crate::runtime::quickjs::ffi_counters::free_value(cx, child_proxy);
                         } else {
-                            qjs::JS_FreeValue(cx, child_proxy);
+                            crate::runtime::quickjs::ffi_counters::free_value(cx, child_proxy);
                         }
                     }
-                    qjs::JS_FreeValue(cx, old_entry.raw_item);
-                    qjs::JS_FreeValue(cx, next_item);
-                    qjs::JS_FreeAtom(cx, idx_atom);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, old_entry.raw_item);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, next_item);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
                     if result.is_err() {
                         break;
                     }
@@ -408,8 +415,8 @@ pub(super) fn reconcile_array_keyed(
                     } else {
                         reconcile_prop(cx, node, idx_atom, next_item, opts, state)
                     };
-                    qjs::JS_FreeValue(cx, next_item);
-                    qjs::JS_FreeAtom(cx, idx_atom);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, next_item);
+                    crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
                     if result.is_err() {
                         break;
                     }
@@ -423,25 +430,25 @@ pub(super) fn reconcile_array_keyed(
                 let idx_atom = qjs::JS_NewAtomUInt32(cx, i);
                 evict_child(cx, node, idx_atom);
                 bump_prop(cx, node, idx_atom);
-                qjs::JS_FreeAtom(cx, idx_atom);
+                crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
             }
         }
 
         for v in old_raw_at {
-            qjs::JS_FreeValue(cx, v);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, v);
         }
         for a in owned_atoms {
-            qjs::JS_FreeAtom(cx, a);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
         }
         for q in old_by_key.into_values() {
             for entry in q {
-                qjs::JS_FreeValue(cx, entry.raw_item);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, entry.raw_item);
                 if let Some(p) = entry.cached_proxy {
-                    qjs::JS_FreeValue(cx, p);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, p);
                 }
             }
         }
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
 
         if result.is_ok() && structure_changed {
             bump_own_keys(cx, node);
@@ -460,12 +467,12 @@ pub(super) fn reconcile_array_positional(
 ) -> Result<(), JsValue> {
     // SAFETY: operates on live QuickJS arrays belonging to `cx`.
     unsafe {
-        let raw = qjs::JS_DupValue(cx, node.borrow().raw);
+        let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
         let (mut old_len_i64, mut new_len_i64) = (0i64, 0i64);
         if qjs::JS_GetLength(cx, raw, &mut old_len_i64) < 0
             || qjs::JS_GetLength(cx, next_arr, &mut new_len_i64) < 0
         {
-            qjs::JS_FreeValue(cx, raw);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return Err(qjs::JS_EXCEPTION);
         }
         let old_len = clamp_array_len(old_len_i64);
@@ -473,15 +480,15 @@ pub(super) fn reconcile_array_positional(
         for i in 0..new_len {
             let next_item = qjs::JS_GetPropertyUint32(cx, next_arr, i);
             if qjs::JS_IsException(next_item) {
-                qjs::JS_FreeValue(cx, raw);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
                 return Err(next_item);
             }
             let idx_atom = qjs::JS_NewAtomUInt32(cx, i);
             let res = reconcile_prop(cx, node, idx_atom, next_item, opts, state);
-            qjs::JS_FreeAtom(cx, idx_atom);
-            qjs::JS_FreeValue(cx, next_item);
+            crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, next_item);
             if let Err(exc) = res {
-                qjs::JS_FreeValue(cx, raw);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
                 return Err(exc);
             }
         }
@@ -491,10 +498,10 @@ pub(super) fn reconcile_array_positional(
                 let idx_atom = qjs::JS_NewAtomUInt32(cx, i);
                 evict_child(cx, node, idx_atom);
                 bump_prop(cx, node, idx_atom);
-                qjs::JS_FreeAtom(cx, idx_atom);
+                crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
             }
         }
-        qjs::JS_FreeValue(cx, raw);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
         if new_len != old_len {
             bump_own_keys(cx, node);
         }

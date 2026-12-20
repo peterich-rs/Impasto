@@ -745,10 +745,14 @@ impl TelemetryHub {
                 frames.buf.reserve(FRAME_CAP - available);
             }
         }
-        self.profile.store(profile as u8, Ordering::Relaxed);
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        let mut layers = lock(&self.latest_layers);
+
+        self.profile.store(profile as u8, Ordering::Release);
+
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         if profile != TelemetryProfile::DeepInspect {
-            *lock(&self.latest_layers) = None;
+            *layers = None;
         }
     }
 
@@ -846,11 +850,12 @@ impl TelemetryHub {
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_layers(&self, frame: u64, tree: &Arc<engine::scene::LayerTree>) {
-        if self.profile.load(Ordering::Relaxed) == TelemetryProfile::DeepInspect as u8 {
-            let mut layers = lock(&self.latest_layers);
-            if self.profile.load(Ordering::Relaxed) == TelemetryProfile::DeepInspect as u8 {
-                *layers = Some((frame, Arc::clone(tree)));
-            }
+        if self.profile.load(Ordering::Acquire) != TelemetryProfile::DeepInspect as u8 {
+            return;
+        }
+        let mut layers = lock(&self.latest_layers);
+        if self.profile() == TelemetryProfile::DeepInspect {
+            *layers = Some((frame, Arc::clone(tree)));
         }
     }
 
@@ -1460,5 +1465,53 @@ mod tests {
         let entry = lock(&hub.network).tail(0).next().cloned().unwrap();
         assert_eq!(entry.seq, 1);
         assert_eq!(entry.status, Some(200));
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    #[test]
+    fn exiting_deep_inspect_clears_layers_under_concurrent_writes() {
+        use std::sync::atomic::AtomicBool;
+
+        let hub = Arc::new(TelemetryHub::new());
+        let tree = Arc::new(engine::scene::LayerTree::empty());
+        let running = Arc::new(AtomicBool::new(true));
+        let writers: Vec<_> = (0..4)
+            .map(|worker| {
+                let hub = Arc::clone(&hub);
+                let tree = Arc::clone(&tree);
+                let running = Arc::clone(&running);
+                std::thread::spawn(move || {
+                    let mut frame = worker * 1_000_000;
+                    while running.load(Ordering::Relaxed) {
+                        hub.note_layers(frame, &tree);
+                        frame = frame.wrapping_add(1);
+                    }
+                })
+            })
+            .collect();
+
+        for iter in 0..500 {
+            hub.set_profile(TelemetryProfile::DeepInspect);
+            hub.note_layers(iter, &tree);
+            std::thread::yield_now();
+            let next = if iter % 2 == 0 {
+                TelemetryProfile::Counters
+            } else {
+                TelemetryProfile::Off
+            };
+            hub.set_profile(next);
+            assert!(
+                hub.retained_layers(None).is_none(),
+                "stale layers remained after switching from DeepInspect to {next:?}"
+            );
+        }
+
+        running.store(false, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        if hub.profile() != TelemetryProfile::DeepInspect {
+            assert!(hub.retained_layers(None).is_none());
+        }
     }
 }

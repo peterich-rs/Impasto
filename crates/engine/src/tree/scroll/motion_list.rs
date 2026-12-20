@@ -229,6 +229,84 @@ impl MotionScrollEngine {
         });
         self.graph_engine.retire_node(id);
     }
+
+    pub(in crate::tree) fn cancel_transition_motions(&mut self, id: NodeId) {
+        self.remove_motions_where(crate::motion::MotionEndReason::Cancelled, |motion| {
+            motion.node == id && motion.origin == MotionOrigin::Transition
+        });
+    }
+
+    pub(in crate::tree) fn has_transition_motion(
+        &self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+    ) -> bool {
+        self.motions.iter().any(|motion| {
+            motion.node == id
+                && motion.origin == MotionOrigin::Transition
+                && motion.prop.conflicts(prop)
+        })
+    }
+
+    pub(in crate::tree) fn cancel_transition_prop(
+        &mut self,
+        id: NodeId,
+        prop: crate::motion::AnimProp,
+    ) {
+        self.remove_motions_where(crate::motion::MotionEndReason::Cancelled, |motion| {
+            motion.node == id
+                && motion.origin == MotionOrigin::Transition
+                && motion.prop.conflicts(prop)
+        });
+    }
+    pub(in crate::tree) fn has_non_scroll_motion(&self, target: NodeId) -> bool {
+        self.motions
+            .iter()
+            .any(|motion| motion.node == target && !is_scroll_motion(motion.prop))
+    }
+
+    pub(in crate::tree) fn scroll_target_blocked(
+        &self,
+        target: NodeId,
+        channel: ScrollSource,
+    ) -> bool {
+        self.list_compositor_windows.contains_key(&target)
+            || self
+                .scroll_thresholds
+                .values()
+                .any(|state| state.node == target && state.rule.source == channel)
+            || self.scroll_bindings.values().any(|rules| {
+                rules.values().any(|rule| {
+                    rule.source
+                        == (BindingSource::Scroll {
+                            node: target,
+                            channel,
+                        })
+                })
+            })
+            || self.motions.iter().any(|motion| motion.node == target)
+    }
+
+    pub(in crate::tree) fn list_scroll_prediction(
+        &self,
+        node: NodeId,
+        horizontal: bool,
+        max_limit: f32,
+    ) -> Option<f32> {
+        let prop = if horizontal {
+            crate::motion::AnimProp::ScrollX
+        } else {
+            crate::motion::AnimProp::ScrollY
+        };
+        let motion = self
+            .motions
+            .iter()
+            .find(|motion| motion.node == node && motion.prop == prop)?;
+        let curve = motion.simulation.compositor_curve()?;
+        let predicted =
+            crate::scene::list_scroll_prediction(curve, motion.started_ms, self.clock_ms);
+        Some(predicted.clamp(0.0, max_limit.max(0.0)))
+    }
 }
 
 /// Offset and overscroll after [`Tree::resolve_scroll`].

@@ -20,7 +20,7 @@ pub(super) fn set_content_min(tree: &mut Tree, id: NodeId, min: f32) -> Result<(
     Ok(())
 }
 
-pub(super) fn set_list_content_extent(
+pub(in crate::tree) fn set_list_content_extent(
     tree: &mut Tree,
     viewport: NodeId,
     content: NodeId,
@@ -43,10 +43,10 @@ pub(super) fn set_list_content_extent(
             tree.paint_layer_value();
         }
     }
-    tree.set_list_container_extent(content, w, h);
+    set_list_container_extent(tree, content, w, h);
 }
 
-pub(super) fn set_list_container_extent(tree: &mut Tree, id: NodeId, w: f32, h: f32) {
+pub(in crate::tree) fn set_list_container_extent(tree: &mut Tree, id: NodeId, w: f32, h: f32) {
     let changed = {
         let Ok(mut node) = tree.node_mut(id) else {
             return;
@@ -81,7 +81,7 @@ pub(super) fn set_list_container_extent(tree: &mut Tree, id: NodeId, w: f32, h: 
         tree.motion.bump_scroll_geometry_epoch();
         tree.semantics_geometry_changed(Some(id));
         if sized_paint
-            || tree.uses_paint_slot(id)
+            || crate::tree::record::uses_paint_slot(tree, id)
             || tree.scene.shader_effects.contains_key(&id)
             || tree.store.platform_views.contains(&id)
             || tree.motion.scroll_bindings.contains_key(&id)
@@ -94,7 +94,7 @@ pub(super) fn set_list_container_extent(tree: &mut Tree, id: NodeId, w: f32, h: 
     }
 }
 
-pub(super) fn configure_list_pull(
+pub(in crate::tree) fn configure_list_pull(
     tree: &mut Tree,
     viewport: NodeId,
     enabled: bool,
@@ -135,7 +135,7 @@ pub(super) fn take_refresh(tree: &mut Tree) -> Vec<NodeId> {
 }
 
 /// Edge-mode loss at the top. Called with the unclamped desired and the clamp.
-pub(super) fn note_edge_pull(tree: &mut Tree, id: NodeId, raw_y: f32, next_y: f32) {
+pub(in crate::tree) fn note_edge_pull(tree: &mut Tree, id: NodeId, raw_y: f32, next_y: f32) {
     let Ok(node) = tree.node(id) else {
         return;
     };
@@ -156,7 +156,7 @@ pub(super) fn note_edge_pull(tree: &mut Tree, id: NodeId, raw_y: f32, next_y: f3
     geom.pull += delta;
 }
 
-pub(super) fn note_overscroll_pull(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn note_overscroll_pull(tree: &mut Tree, id: NodeId) {
     let Ok((_, oy)) = tree.overscroll(id) else {
         return;
     };
@@ -172,7 +172,7 @@ pub(super) fn note_overscroll_pull(tree: &mut Tree, id: NodeId) {
     }
 }
 
-pub(super) fn commit_edge_pull(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn commit_edge_pull(tree: &mut Tree, id: NodeId) {
     let fire = {
         let Ok(node) = tree.node(id) else {
             return;

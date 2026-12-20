@@ -6,13 +6,16 @@ use std::sync::{Arc, Mutex};
 
 use engine::session::{FrameOutput, FrameTime, IoEvent, Metrics};
 
+use super::raster_host::{RasterHost, RasterPort};
+use super::ui_frame::{fault_followup, on_frame};
 use super::{
     AccessibilityState, Acks, CompositorCoordinator, DiagnosticsBridge, DropWait, ExitGuard,
-    FramePipeline, ImageCoordinator, Inbox, Installed, RasterHost, RasterPort, SurfaceCoordinator,
-    UiHost, WakeTimer, fault_followup, lock, on_command, on_frame, start_async,
+    FramePipeline, ImageCoordinator, SurfaceCoordinator, UiHost, WakeTimer, lock, on_command,
+    start_async,
 };
 use crate::command::{Command, FrameToken, SurfaceId, SurfaceTarget};
 use crate::images::{ImageHandle, ImageReady};
+use crate::queue::Inbox;
 use crate::scheduler::FrameScheduler;
 use crate::scheduler::Gpu;
 use crate::surface::{SURFACE_OPEN_ATTEMPTS, SurfaceHost};
@@ -221,29 +224,19 @@ impl TestHarness {
         let aliases = Arc::default();
         let runtime = UiHost {
             shaper,
-            graphics: RasterPort::Local(Box::new(RasterHost {
-                raster,
-                load_image: Arc::new(|_| true),
-                busy: Arc::new(crate::watchdog::Busy::new()),
-                frame_retry_at: None,
-                resource_retry_delay_ms: None,
-                clock: Arc::new(crate::ManualTaskRunner::default()),
-
-                aliases: Arc::clone(&aliases),
-                alias_guards: Default::default(),
-                external_gpu: Default::default(),
-                surfaces: SurfaceHost::new(),
-                open_surface: Box::new(|_, _| Ok(Box::new(NullSurface))),
-                installed: None,
-                needs_present: false,
-                images: crate::images::ImageCache::new(),
-                upload: Arc::new(Mutex::new(None)),
-                present_failures: 0,
-                device_recoveries: 0,
-                gpu: Gpu::Live,
-                last_step: None,
-                performance_hint: None,
-            })),
+            graphics: RasterPort::Local(Box::new(RasterHost::new(
+                super::raster_host::RasterHostConfig {
+                    raster,
+                    load_image: Arc::new(|_| true),
+                    busy: Arc::new(crate::watchdog::Busy::new()),
+                    clock: Arc::new(crate::ManualTaskRunner::default()),
+                    aliases: Arc::clone(&aliases),
+                    surfaces: SurfaceHost::new(),
+                    open_surface: Box::new(|_, _| Ok(Box::new(NullSurface))),
+                    upload: Arc::new(Mutex::new(None)),
+                    performance_hint: None,
+                },
+            ))),
             frames: FramePipeline::default(),
             inbox: Arc::new(Inbox::new()),
             services: Box::new(NullServices),
@@ -297,7 +290,7 @@ impl TestHarness {
             NativePtr(std::ptr::null_mut()),
             Metrics::new(360.0, 640.0, 2.0),
         ))));
-        assert!(self.runtime.graphics.local().surfaces.is_open());
+        assert!(self.runtime.graphics.local().surface_is_open());
         id
     }
 
@@ -629,31 +622,28 @@ fn resumed_clears_present_backoff_and_rearms() {
         .runtime
         .graphics
         .local()
-        .surfaces
-        .fail_attempt(target, SURFACE_OPEN_ATTEMPTS - 1);
+        .fail_surface_attempt(target, SURFACE_OPEN_ATTEMPTS - 1);
     assert!(
         harness
             .runtime
             .graphics
             .local()
-            .surfaces
-            .take_attempt()
+            .take_pending_surface_attempt()
             .is_none()
     );
-    harness.runtime.graphics.local().needs_present = false;
-    harness.runtime.graphics.local().present_failures = 3;
+    harness.runtime.graphics.local().set_needs_present(false);
+    harness.runtime.graphics.local().set_present_failures(3);
     harness.runtime.surface.present_retry_at = Some(1);
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Resumed)));
-    assert!(harness.runtime.graphics.local().needs_present);
-    assert_eq!(harness.runtime.graphics.local().present_failures, 0);
+    assert!(harness.runtime.graphics.local().needs_present());
+    assert_eq!(harness.runtime.graphics.local().present_failures(), 0);
     assert!(harness.runtime.surface.present_retry_at.is_none());
     assert!(
         harness
             .runtime
             .graphics
             .local()
-            .surfaces
-            .take_attempt()
+            .take_pending_surface_attempt()
             .is_some()
     );
 }
@@ -684,15 +674,13 @@ fn memory_warning_drops_installed_list_and_trims_images() {
         .runtime
         .graphics
         .local()
-        .images
-        .request("asset:logo", 1)
+        .request_image("asset:logo", 1)
         .expect("pending decode");
     harness
         .runtime
         .graphics
         .local()
-        .images
-        .apply(ImageReady::Decoded(ImageHandle {
+        .apply_image_for_test(ImageReady::Decoded(ImageHandle {
             geometry: Default::default(),
             source: Arc::from("asset:logo"),
             generation: request.generation,
@@ -707,22 +695,20 @@ fn memory_warning_drops_installed_list_and_trims_images() {
             .runtime
             .graphics
             .local()
-            .images
-            .contains("asset:logo", 1)
+            .contains_image("asset:logo", 1)
     );
-    harness.runtime.graphics.local().installed = Some(Installed { scale: 2.0 });
+    harness.runtime.graphics.local().set_installed_scale(2.0);
     let tokens_before = harness.vsync.token_count();
     assert!(!harness.command(Command::MemoryWarning));
-    assert!(harness.runtime.graphics.local().installed.is_none());
+    assert!(!harness.runtime.graphics.local().has_installed_scene());
     assert!(
         !harness
             .runtime
             .graphics
             .local()
-            .images
-            .contains("asset:logo", 1)
+            .contains_image("asset:logo", 1)
     );
-    assert_eq!(harness.runtime.graphics.local().gpu, Gpu::Flush);
+    assert_eq!(harness.runtime.graphics.local().gpu(), Gpu::Flush);
     assert!(harness.vsync.token_count() > tokens_before);
 }
 
@@ -731,24 +717,28 @@ fn hidden_flushes_the_gpu_and_does_not_acquire() {
     let presents = Arc::new(AtomicU32::new(0));
     let mut harness = TestHarness::new();
     let counted = Arc::clone(&presents);
-    harness.runtime.graphics.local().open_surface = Box::new(move |_, _| {
-        let presents = Arc::clone(&counted);
-        Ok(Box::new(CountSurface {
-            presents,
-            pixels: Arc::new(Mutex::new(raster::PixelSize::default())),
-        }))
-    });
+    harness
+        .runtime
+        .graphics
+        .local()
+        .set_open_surface(Box::new(move |_, _| {
+            let presents = Arc::clone(&counted);
+            Ok(Box::new(CountSurface {
+                presents,
+                pixels: Arc::new(Mutex::new(raster::PixelSize::default())),
+            }))
+        }));
     harness.open_dummy();
     harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
-    harness.runtime.graphics.local().installed = Some(Installed { scale: 2.0 });
-    harness.runtime.graphics.local().needs_present = true;
+    harness.runtime.graphics.local().set_installed_scale(2.0);
+    harness.runtime.graphics.local().set_needs_present(true);
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Hidden)));
-    assert_eq!(harness.runtime.graphics.local().gpu, Gpu::Flush);
-    assert!(harness.runtime.graphics.local().installed.is_none());
+    assert_eq!(harness.runtime.graphics.local().gpu(), Gpu::Flush);
+    assert!(!harness.runtime.graphics.local().has_installed_scene());
     assert!(harness.runtime.input.is_paused());
     assert!(!on_frame(&mut harness.runtime, now(), false, None, &harness.acks).unwrap());
     assert_eq!(presents.load(Ordering::Relaxed), 0);
-    harness.runtime.graphics.local().gpu = Gpu::Dead;
+    harness.runtime.graphics.local().set_gpu(Gpu::Dead);
     harness.runtime.input.resume();
     assert!(!on_frame(&mut harness.runtime, now(), false, None, &harness.acks).unwrap());
     assert_eq!(presents.load(Ordering::Relaxed), 0);
@@ -759,17 +749,21 @@ fn present_passes_the_pixels_the_host_posted() {
     let seen = Arc::new(Mutex::new(raster::PixelSize::default()));
     let mut harness = TestHarness::new();
     let seen_open = Arc::clone(&seen);
-    harness.runtime.graphics.local().open_surface = Box::new(move |_, _| {
-        Ok(Box::new(CountSurface {
-            presents: Arc::new(AtomicU32::new(0)),
-            pixels: Arc::clone(&seen_open),
-        }))
-    });
+    harness
+        .runtime
+        .graphics
+        .local()
+        .set_open_surface(Box::new(move |_, _| {
+            Ok(Box::new(CountSurface {
+                presents: Arc::new(AtomicU32::new(0)),
+                pixels: Arc::clone(&seen_open),
+            }))
+        }));
     harness.open_dummy();
     harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
-    harness.runtime.graphics.local().installed = Some(Installed { scale: 2.0 });
+    harness.runtime.graphics.local().set_installed_scale(2.0);
     harness.runtime.surface.point_scale = 2.0;
-    harness.runtime.graphics.local().needs_present = true;
+    harness.runtime.graphics.local().set_needs_present(true);
     assert!(!on_frame(&mut harness.runtime, now(), false, None, &harness.acks).unwrap());
     assert_eq!(*lock(&seen), raster::PixelSize::new(720, 1280));
 }
@@ -800,20 +794,25 @@ fn device_loss_keeps_the_latest_layers_and_requests_a_fresh_submission() {
     let recoveries = Arc::new(AtomicU32::new(0));
     let counted = Arc::clone(&recoveries);
     let mut harness = TestHarness::new();
-    harness.runtime.graphics.local().open_surface =
-        Box::new(move |_, _| Ok(Box::new(LostDevice(Arc::clone(&counted)))));
+    harness
+        .runtime
+        .graphics
+        .local()
+        .set_open_surface(Box::new(move |_, _| {
+            Ok(Box::new(LostDevice(Arc::clone(&counted))))
+        }));
     harness.open_dummy();
     let latest = Arc::new(engine::scene::LayerTree::empty());
     harness.runtime.latest = Some(Arc::clone(&latest));
-    harness.runtime.graphics.local().installed = Some(Installed { scale: 2.0 });
+    harness.runtime.graphics.local().set_installed_scale(2.0);
     harness.runtime.surface.point_scale = 2.0;
-    harness.runtime.graphics.local().needs_present = true;
+    harness.runtime.graphics.local().set_needs_present(true);
 
     let token = harness.vsync.last_token().expect("initial vsync");
     assert!(!harness.command(Command::Frame { token, time: now() }));
     assert_eq!(recoveries.load(Ordering::Relaxed), 1);
-    assert!(harness.runtime.graphics.local().installed.is_none());
-    assert_eq!(harness.runtime.graphics.local().gpu, Gpu::Flush);
+    assert!(!harness.runtime.graphics.local().has_installed_scene());
+    assert_eq!(harness.runtime.graphics.local().gpu(), Gpu::Flush);
     assert!(
         harness
             .runtime
@@ -921,11 +920,11 @@ fn dropped_surface_cancels_vsync_and_scheduler() {
     let id = harness.open_dummy();
     assert!(harness.acks.arm(id));
     assert!(!harness.acks.poll(id));
-    harness.runtime.graphics.local().installed = Some(Installed { scale: 1.0 });
+    harness.runtime.graphics.local().set_installed_scale(1.0);
     let cancels_before = harness.vsync.cancel_count();
     assert!(!harness.command(Command::SurfaceDestroyed { id }));
-    assert!(harness.runtime.graphics.local().installed.is_none());
-    assert!(!harness.runtime.graphics.local().surfaces.is_open());
+    assert!(!harness.runtime.graphics.local().has_installed_scene());
+    assert!(!harness.runtime.graphics.local().surface_is_open());
     assert!(harness.acks.poll(id));
     assert!(harness.vsync.cancel_count() > cancels_before);
     assert!(
@@ -1000,7 +999,7 @@ fn closing_during_preparation_reports_cancelled_once() {
 
 #[test]
 fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() {
-    use super::{PlatformHandoff, Shell, new_link};
+    use crate::host::boot::{PlatformHandoff, Shell, new_link};
     use crate::task_runner::{RunnerSlot, SwitchableTaskRunner, TaskRunner, ThreadTaskRunner};
     use std::time::Duration;
 
@@ -1067,7 +1066,7 @@ fn buffer_resize_repaints_even_when_logical_metrics_are_unchanged() {
     // An idle frame has already delivered these logical metrics.
     let metrics = Metrics::new(360.0, 640.0, 2.0);
     assert_eq!(harness.runtime.input.begin_frame().metrics, Some(metrics));
-    harness.runtime.graphics.local().needs_present = false;
+    harness.runtime.graphics.local().set_needs_present(false);
     harness.runtime.scheduler.cancel();
 
     assert!(!harness.command(Command::SurfaceChanged {
@@ -1075,7 +1074,7 @@ fn buffer_resize_repaints_even_when_logical_metrics_are_unchanged() {
         metrics,
         pixels: raster::PixelSize::new(800, 1280),
     }));
-    assert!(harness.runtime.graphics.local().needs_present);
+    assert!(harness.runtime.graphics.local().needs_present());
     assert!(harness.runtime.scheduler.token_armed());
     assert!(harness.runtime.input.begin_frame().metrics.is_none());
 }
@@ -1102,7 +1101,7 @@ fn remaining_command_arms_are_reachable() {
     assert!(!harness.command(Command::ImeDismissed));
     assert!(!harness.command(Command::Metrics(Metrics::new(360.0, 640.0, 3.0))));
     assert!(!harness.command(Command::Invalidate));
-    assert!(harness.runtime.graphics.local().needs_present);
+    assert!(harness.runtime.graphics.local().needs_present());
     assert!(!harness.command(Command::Settings(
         engine::session::PlatformSettings::default()
     )));
@@ -1257,15 +1256,19 @@ fn editor_copy_without_clipboard_logs_not_linked() {
 #[test]
 fn not_ready_surface_waits_and_a_gave_up_change_rearms() {
     let mut harness = TestHarness::new();
-    harness.runtime.graphics.local().open_surface = Box::new(|_, _| Err(raster::Status::NotReady));
+    harness
+        .runtime
+        .graphics
+        .local()
+        .set_open_surface(Box::new(|_, _| Err(raster::Status::NotReady)));
     let id = SurfaceId::fresh();
     assert!(!harness.command(Command::SurfaceReady(SurfaceTarget::new(
         id,
         NativePtr(std::ptr::null_mut()),
         Metrics::new(360.0, 640.0, 2.0),
     ))));
-    assert!(!harness.runtime.graphics.local().surfaces.is_open());
-    harness.runtime.graphics.local().surfaces.fail_attempt(
+    assert!(!harness.runtime.graphics.local().surface_is_open());
+    harness.runtime.graphics.local().fail_surface_attempt(
         SurfaceTarget::new(
             id,
             NativePtr(std::ptr::null_mut()),
@@ -1283,8 +1286,7 @@ fn not_ready_surface_waits_and_a_gave_up_change_rearms() {
             .runtime
             .graphics
             .local()
-            .surfaces
-            .take_attempt()
+            .take_pending_surface_attempt()
             .is_some()
     );
 }
@@ -1296,16 +1298,20 @@ fn noop_pointer_move_does_not_record_telemetry_frame_or_present() {
     let mut harness = TestHarness::new();
     let telemetry = Arc::new(crate::diagnostics::TelemetryHub::new());
     harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
-    harness.runtime.graphics.local().open_surface = Box::new(move |_, _| {
-        Ok(Box::new(CountSurface {
-            presents: Arc::clone(&counted),
-            pixels: Arc::new(Mutex::new(raster::PixelSize::default())),
-        }))
-    });
+    harness
+        .runtime
+        .graphics
+        .local()
+        .set_open_surface(Box::new(move |_, _| {
+            Ok(Box::new(CountSurface {
+                presents: Arc::clone(&counted),
+                pixels: Arc::new(Mutex::new(raster::PixelSize::default())),
+            }))
+        }));
     harness.open_dummy();
     harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
-    harness.runtime.graphics.local().installed = Some(Installed { scale: 2.0 });
-    harness.runtime.graphics.local().needs_present = true;
+    harness.runtime.graphics.local().set_installed_scale(2.0);
+    harness.runtime.graphics.local().set_needs_present(true);
     let first_token = harness.vsync.last_token().expect("initial frame token");
     assert!(!harness.command(Command::Frame {
         token: first_token,
@@ -1364,13 +1370,13 @@ fn resource_wait_retries_without_counting_drawable_failures() {
     harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
     let clock = Arc::new(crate::ManualTaskRunner::default());
     let graphics = harness.runtime.graphics.local();
-    graphics.clock = Arc::clone(&clock) as Arc<dyn crate::TaskRunner>;
-    graphics.open_surface = Box::new(|_, _| Ok(Box::new(PendingSurface)));
+    graphics.set_clock(Arc::clone(&clock) as Arc<dyn crate::TaskRunner>);
+    graphics.set_open_surface(Box::new(|_, _| Ok(Box::new(PendingSurface))));
     harness.open_dummy();
     harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
     let graphics = harness.runtime.graphics.local();
-    graphics.installed = Some(Installed { scale: 2.0 });
-    graphics.needs_present = true;
+    graphics.set_installed_scale(2.0);
+    graphics.set_needs_present(true);
 
     let mut elapsed = 0;
     for delay in [16, 32, 64, 128, 128] {
@@ -1378,9 +1384,9 @@ fn resource_wait_retries_without_counting_drawable_failures() {
         assert!(!harness.command(Command::Wake));
         elapsed += delay;
         let graphics = harness.runtime.graphics.local();
-        assert!(graphics.needs_present);
-        assert_eq!(graphics.present_failures, 0);
-        assert_eq!(graphics.frame_retry_at, Some(elapsed));
+        assert!(graphics.needs_present());
+        assert_eq!(graphics.present_failures(), 0);
+        assert_eq!(graphics.frame_retry_at(), Some(elapsed));
         clock.advance(std::time::Duration::from_millis(delay.unsigned_abs()));
     }
     let (_, frames) = telemetry.frames_since(0);
@@ -1434,8 +1440,7 @@ fn external_aliases_keep_shared_producer_updates_live_until_unregister() {
             .runtime
             .graphics
             .local()
-            .images
-            .request(uri, 1)
+            .request_image(uri, 1)
             .unwrap();
         harness.command(Command::ImageReady(ImageReady::Aliased {
             source: request.source,
@@ -1508,7 +1513,11 @@ fn performance_hint_receives_presented_frames_interactions_and_lifecycle() {
     let hint: Arc<dyn crate::FramePerformanceHint> =
         Arc::clone(&spy) as Arc<dyn crate::FramePerformanceHint>;
     harness.runtime.performance_hint = Some(Arc::clone(&hint));
-    harness.runtime.graphics.local().performance_hint = Some(hint);
+    harness
+        .runtime
+        .graphics
+        .local()
+        .set_performance_hint(Some(hint));
     harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
 
     harness.open_dummy();

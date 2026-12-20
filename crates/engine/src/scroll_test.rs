@@ -701,7 +701,8 @@ fn scroll_into_view_on_a_vertical_scroll_leaves_x() -> Result<(), crate::Error> 
 }
 
 #[test]
-fn scroll_to_springs_then_zero_stiffness_jumps() -> Result<(), crate::Error> {
+fn scroll_to_supports_default_spring_instant_and_validated_spring() -> Result<(), crate::Error> {
+    use crate::motion::{RestThreshold, ScrollMotion, Simulation, Spring};
     let mut tree = Tree::new(mono());
     tree.set_viewport(0.0, 0.0, 100.0, 40.0)?;
     let scroll = tree.scroll()?;
@@ -713,14 +714,71 @@ fn scroll_to_springs_then_zero_stiffness_jumps() -> Result<(), crate::Error> {
     let body = tree.sized(80.0, 400.0)?;
     tree.add_child(scroll, body)?;
     tree.layout()?;
-    tree.scroll_to(scroll, 0.0, 80.0, None, None)?;
+
+    tree.scroll_to(scroll, 0.0, 80.0, ScrollMotion::DefaultSpring)?;
     tree.tick_motions(800.0);
     let y = tree.scroll_offset(scroll)?.1;
     assert!(y > 1.0, "springed y {y}");
-    tree.scroll_to(scroll, 0.0, 0.0, Some(0.0), None)?;
+
+    tree.scroll_to(scroll, 0.0, 0.0, ScrollMotion::Instant)?;
     assert_eq!(tree.scroll_offset(scroll)?.1, 0.0);
+
+    let stiffness = 400.0;
+    let damping = 40.0;
+    tree.scroll_to(
+        scroll,
+        0.0,
+        100.0,
+        ScrollMotion::Spring { stiffness, damping },
+    )?;
+    tree.tick_motions(896.0);
+    let expected = Spring {
+        x0: 0.0,
+        v0: 0.0,
+        target: 100.0,
+        stiffness,
+        damping,
+        threshold: RestThreshold::SCROLL,
+    }
+    .x(96.0);
+    let actual = tree.scroll_offset(scroll)?.1;
+    assert!(
+        (actual - expected).abs() < 0.5,
+        "custom spring mismatch: actual={actual} expected={expected}"
+    );
+
+    for (s, d) in [
+        (0.0, 30.0),
+        (250.0, 0.0),
+        (-10.0, 30.0),
+        (250.0, -10.0),
+        (f32::NAN, 30.0),
+        (250.0, f32::NAN),
+        (f32::INFINITY, 30.0),
+        (250.0, f32::INFINITY),
+    ] {
+        assert!(
+            matches!(
+                tree.scroll_to(
+                    scroll,
+                    0.0,
+                    0.0,
+                    ScrollMotion::Spring {
+                        stiffness: s,
+                        damping: d,
+                    },
+                ),
+                Err(crate::Error::BadNumber)
+            ),
+            "expected BadNumber for stiffness={s} damping={d}"
+        );
+    }
+
     let text = tree.text("no", 16.0, [0, 0, 0, 255])?;
-    assert!(tree.scroll_to(text, 0.0, 0.0, None, None).is_err());
+    assert!(
+        tree.scroll_to(text, 0.0, 0.0, ScrollMotion::DefaultSpring)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -801,7 +859,12 @@ fn a_settling_scroll_lands_on_whole_device_pixels() -> Result<(), crate::Error> 
     tree.set_scroll_offset(scroll, 0.0, 10.3)?;
     tree.tick_motions(16.0);
     // A direct write is a finger write; the settle runs when a motion ends.
-    tree.scroll_to(scroll, 0.0, 33.3, None, None)?;
+    tree.scroll_to(
+        scroll,
+        0.0,
+        33.3,
+        crate::motion::ScrollMotion::DefaultSpring,
+    )?;
     let mut now = 0.0f64;
     while tree.tick_motions(now + 16.0) {
         now += 16.0;
@@ -829,7 +892,12 @@ fn pixel_settle_keeps_overscroll() -> Result<(), crate::Error> {
     tree.set_scroll_offset(scroll, 0.0, -40.0)?;
     let held = tree.overscroll(scroll)?.1;
     assert!(held < -1.0, "pull {held}");
-    tree.scroll_to(scroll, 0.0, 33.3, None, None)?;
+    tree.scroll_to(
+        scroll,
+        0.0,
+        33.3,
+        crate::motion::ScrollMotion::DefaultSpring,
+    )?;
     let mut now = 0.0f64;
     while tree.tick_motions(now + 16.0) {
         now += 16.0;

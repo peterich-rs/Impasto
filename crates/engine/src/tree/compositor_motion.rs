@@ -70,115 +70,193 @@ struct ResolvedTrackTarget {
     transform: Option<CompositorTransform>,
 }
 
-impl Tree {
-    pub(super) fn begin_compositor_record(&mut self) {
-        let prev = std::mem::take(&mut self.scene.motion_layers);
-        for (&node, rules) in &self.motion.scroll_bindings {
-            let layers = self.scene.motion_layers.entry(node).or_default();
-            for rule in rules.values() {
-                layers.linked_transform |= rule.prop.is_transform();
-                layers.transition_opacity |= rule.prop == ScrollTargetProp::Opacity;
-                layers.linked_effect = true;
-            }
-        }
+/// Read-only context for compositor track eligibility, conflict analysis, and sampling.
+#[derive(Clone, Copy)]
+pub(in crate::tree) struct CompositorCtx<'a> {
+    pub(super) store: &'a super::store::NodeStore,
+    pub(super) layout: &'a super::layout::LayoutEngine,
+    pub(super) interaction: &'a super::gesture::InteractionState,
+    pub(super) motion: &'a super::scroll::MotionScrollEngine,
+    pub(super) scene: &'a super::record::SceneState,
+    pub(super) constraints: &'a super::constraints::Constraints,
+    pub(super) viewport: &'a super::viewport::ViewportState,
+    pub(super) style: &'a super::style::StyleEngine,
+}
 
-        if self.platform_view_conflict().is_none() {
-            for motion in &self.motion.motions {
-                let freeze = self.get(motion.node).is_some_and(|node| {
-                    node.paint_flags().contains(PaintFlags::TRANSITION_SNAPSHOT)
-                });
-                let layers = self.scene.motion_layers.entry(motion.node).or_default();
-                if freeze {
-                    match motion.prop {
-                        AnimProp::Opacity => layers.transition_opacity = true,
-                        AnimProp::TranslateX
-                        | AnimProp::TranslateY
-                        | AnimProp::Rotate
-                        | AnimProp::Scale
-                        | AnimProp::ScaleX
-                        | AnimProp::ScaleY => {
-                            layers.linked_transform = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(Some(window)) = self.motion.list_compositor_windows.get(&motion.node) {
-                    for link in [
-                        window.horizontal_thumb,
-                        window.vertical_thumb,
-                        window.sticky,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        self.scene
-                            .motion_layers
-                            .entry(link.node)
-                            .or_default()
-                            .linked_transform = true;
-                    }
-                }
-            }
-        }
-        self.mark_motion_graph_layers();
-
-        let mut changed = Vec::new();
-        for (&node, layers) in &prev {
-            let now_forces = self
-                .scene
-                .motion_layers
-                .get(&node)
-                .is_some_and(MotionLayers::forces_layer);
-            if layers.forces_layer() != now_forces {
-                changed.push(node);
-            }
-        }
-        for (&node, layers) in &self.scene.motion_layers {
-            if layers.forces_layer() && !prev.contains_key(&node) {
-                changed.push(node);
-            }
-        }
-        for node in changed {
-            self.invalidate_subtree_layers(node);
+impl<'a> CompositorCtx<'a> {
+    #[inline]
+    pub(in crate::tree) fn from_tree(tree: &'a Tree) -> Self {
+        Self {
+            store: &tree.store,
+            layout: &tree.layout,
+            interaction: &tree.interaction,
+            motion: &tree.motion,
+            scene: &tree.scene,
+            constraints: &tree.constraints,
+            viewport: &tree.viewport,
+            style: &tree.style,
         }
     }
 
-    pub(super) fn finish_compositor_record(&mut self) {
-        let mut tracks = Vec::with_capacity(self.scene.motion_layers.len());
-        for motion in &self.motion.motions {
-            let Some(track) = self.compositor_track(motion) else {
-                tracks.clear();
-                break;
-            };
-            tracks.push(track);
-        }
-        tracks.sort_by_key(|track| track.layer.0);
-        self.scene.retained.tracked_layers.clear();
-        for track in &tracks {
-            self.scene.retained.tracked_layers.insert(track.layer);
-            for binding in track.scroll_bindings.iter() {
-                self.scene.retained.tracked_layers.insert(binding.layer);
-            }
-        }
-        let programs = self.build_compositor_programs();
-        for program in &programs {
-            for binding in program.bindings.iter() {
-                self.scene.retained.tracked_layers.insert(binding.layer);
-            }
-        }
-        self.motion.motions.mark_tracks_fresh();
-        self.scene.layers.tracks = if tracks.is_empty() {
-            Arc::default()
-        } else {
-            Arc::from(tracks)
-        };
-        self.scene.layers.programs = if programs.is_empty() {
-            Arc::default()
-        } else {
-            Arc::from(programs)
-        };
+    #[inline]
+    fn get(self, id: NodeId) -> Option<super::node::NodeRef<'a>> {
+        self.store.nodes.get(id)
     }
 
+    #[inline]
+    fn node(self, id: NodeId) -> Result<super::node::NodeRef<'a>, crate::Error> {
+        self.store.nodes.node(id)
+    }
+
+    #[inline]
+    fn scroll_limits(self, id: NodeId) -> (f32, f32) {
+        super::scroll::scroll_limits(self.store, self.layout, id)
+    }
+
+    #[inline]
+    fn scroll_offset(self, id: NodeId) -> Result<(f32, f32), crate::Error> {
+        let node = self.node(id)?;
+        if node.kind() != super::node::Kind::Scroll {
+            return Err(crate::Error::WrongKind);
+        }
+        Ok(node.scroll_offset())
+    }
+
+    #[inline]
+    fn overscroll(self, id: NodeId) -> Result<(f32, f32), crate::Error> {
+        let node = self.node(id)?;
+        if node.kind() != super::node::Kind::Scroll {
+            return Err(crate::Error::WrongKind);
+        }
+        Ok(node.overscroll())
+    }
+
+    #[inline]
+    fn hit_ctx(self) -> super::hit::HitCtx<'a> {
+        super::hit::HitCtx {
+            store: self.store,
+            layout: self.layout,
+            interaction: self.interaction,
+            motion: self.motion,
+            viewport: self.viewport,
+            style: self.style,
+        }
+    }
+}
+
+pub(in crate::tree) fn begin_compositor_record(tree: &mut Tree) {
+    let prev = std::mem::take(&mut tree.scene.motion_layers);
+    for (&node, rules) in &tree.motion.scroll_bindings {
+        let layers = tree.scene.motion_layers.entry(node).or_default();
+        for rule in rules.values() {
+            layers.linked_transform |= rule.prop.is_transform();
+            layers.transition_opacity |= rule.prop == ScrollTargetProp::Opacity;
+            layers.linked_effect = true;
+        }
+    }
+
+    if CompositorCtx::from_tree(tree)
+        .platform_view_conflict()
+        .is_none()
+    {
+        for motion in &tree.motion.motions {
+            let freeze = tree
+                .get(motion.node)
+                .is_some_and(|node| node.paint_flags().contains(PaintFlags::TRANSITION_SNAPSHOT));
+            let layers = tree.scene.motion_layers.entry(motion.node).or_default();
+            if freeze {
+                match motion.prop {
+                    AnimProp::Opacity => layers.transition_opacity = true,
+                    AnimProp::TranslateX
+                    | AnimProp::TranslateY
+                    | AnimProp::Rotate
+                    | AnimProp::Scale
+                    | AnimProp::ScaleX
+                    | AnimProp::ScaleY => {
+                        layers.linked_transform = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(Some(window)) = tree.motion.list_compositor_windows.get(&motion.node) {
+                for link in [
+                    window.horizontal_thumb,
+                    window.vertical_thumb,
+                    window.sticky,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    tree.scene
+                        .motion_layers
+                        .entry(link.node)
+                        .or_default()
+                        .linked_transform = true;
+                }
+            }
+        }
+    }
+    super::motion_graph::mark_motion_graph_layers(tree);
+
+    let mut changed = Vec::new();
+    for (&node, layers) in &prev {
+        let now_forces = tree
+            .scene
+            .motion_layers
+            .get(&node)
+            .is_some_and(MotionLayers::forces_layer);
+        if layers.forces_layer() != now_forces {
+            changed.push(node);
+        }
+    }
+    for (&node, layers) in &tree.scene.motion_layers {
+        if layers.forces_layer() && !prev.contains_key(&node) {
+            changed.push(node);
+        }
+    }
+    for node in changed {
+        super::record::invalidate_subtree_layers(tree, node);
+    }
+}
+
+pub(in crate::tree) fn finish_compositor_record(tree: &mut Tree) {
+    let ctx = CompositorCtx::from_tree(tree);
+    let mut tracks = Vec::with_capacity(tree.scene.motion_layers.len());
+    for motion in &tree.motion.motions {
+        let Some(track) = ctx.compositor_track(motion) else {
+            tracks.clear();
+            break;
+        };
+        tracks.push(track);
+    }
+    tracks.sort_by_key(|track| track.layer.0);
+    tree.scene.retained.tracked_layers.clear();
+    for track in &tracks {
+        tree.scene.retained.tracked_layers.insert(track.layer);
+        for binding in track.scroll_bindings.iter() {
+            tree.scene.retained.tracked_layers.insert(binding.layer);
+        }
+    }
+    let programs = super::motion_graph::build_compositor_programs(tree);
+    for program in &programs {
+        for binding in program.bindings.iter() {
+            tree.scene.retained.tracked_layers.insert(binding.layer);
+        }
+    }
+    tree.motion.motions.mark_tracks_fresh();
+    tree.scene.layers.tracks = if tracks.is_empty() {
+        Arc::default()
+    } else {
+        Arc::from(tracks)
+    };
+    tree.scene.layers.programs = if programs.is_empty() {
+        Arc::default()
+    } else {
+        Arc::from(programs)
+    };
+}
+
+impl CompositorCtx<'_> {
     fn resolve_track_target(
         &self,
         motion: &ActiveMotion,
@@ -373,61 +451,38 @@ impl Tree {
                 let Some(layers) = self.scene.motion_layers.get(&target) else {
                     continue;
                 };
-                if self.motion.motions.iter().any(|motion| {
-                    motion.node == target
-                        && !matches!(
-                            motion.prop,
-                            AnimProp::ScrollX
-                                | AnimProp::ScrollY
-                                | AnimProp::OverscrollX
-                                | AnimProp::OverscrollY
-                        )
-                }) {
+                if self.motion.has_non_scroll_motion(target) {
                     return None;
                 }
                 let mut transform = None;
                 let mut scroll = None;
-                let layer =
-                    match rule.prop {
-                        ScrollTargetProp::Opacity => layers.opacity?,
-                        ScrollTargetProp::BlurSigma => layers.blur?,
-                        ScrollTargetProp::BackdropBlurSigma => layers.backdrop?,
-                        ScrollTargetProp::BackgroundColor => layers.fill?,
-                        ScrollTargetProp::ShaderUniform(_) => self.scroll_shader_layer(target)?,
-                        ScrollTargetProp::ScrollX | ScrollTargetProp::ScrollY => {
-                            let channel = rule.prop.scroll_channel()?;
-                            if self.motion.list_compositor_windows.contains_key(&target)
-                                || self.motion.scroll_thresholds.values().any(|state| {
-                                    state.node == target && state.rule.source == channel
-                                })
-                                || self.motion.scroll_bindings.values().any(|rules| {
-                                    rules.values().any(|rule| {
-                                        rule.source
-                                            == (BindingSource::Scroll {
-                                                node: target,
-                                                channel,
-                                            })
-                                    })
-                                })
-                                || self
-                                    .motion
-                                    .motions
-                                    .iter()
-                                    .any(|motion| motion.node == target)
-                            {
-                                return None;
-                            }
-                            let (_, limit) = self.scroll_channel(target, channel)?;
-                            let (x, y) = self.overscroll(target).ok()?;
-                            scroll = Some([limit, if channel == ScrollSource::X { x } else { y }]);
-                            layers.scroll?
+                let layer = match rule.prop {
+                    ScrollTargetProp::Opacity => layers.opacity?,
+                    ScrollTargetProp::BlurSigma => layers.blur?,
+                    ScrollTargetProp::BackdropBlurSigma => layers.backdrop?,
+                    ScrollTargetProp::BackgroundColor => layers.fill?,
+                    ScrollTargetProp::ShaderUniform(_) => self.scroll_shader_layer(target)?,
+                    ScrollTargetProp::ScrollX | ScrollTargetProp::ScrollY => {
+                        let channel = rule.prop.scroll_channel()?;
+                        if self.motion.scroll_target_blocked(target, channel) {
+                            return None;
                         }
-                        _ => {
-                            let (layer, base) = layers.transform?;
-                            transform = Some(base);
-                            layer
-                        }
-                    };
+                        let (_, limit) = super::scroll::scroll_channel_from(
+                            self.store,
+                            self.layout,
+                            target,
+                            channel,
+                        )?;
+                        let (x, y) = self.overscroll(target).ok()?;
+                        scroll = Some([limit, if channel == ScrollSource::X { x } else { y }]);
+                        layers.scroll?
+                    }
+                    _ => {
+                        let (layer, base) = layers.transform?;
+                        transform = Some(base);
+                        layer
+                    }
+                };
                 bindings.push(ScrollBinding {
                     layer,
                     prop: rule.prop,
@@ -472,7 +527,13 @@ impl Tree {
         self.append_list_window_bindings(motion, prop, &mut track, &mut bindings)?;
         self.append_scroll_rule_bindings(motion, prop, &mut bindings)?;
         track.scroll_bindings = bindings.into();
-        track.threshold_window = self.scroll_threshold_range(motion.node, prop);
+        track.threshold_window = super::scroll::scroll_threshold_range_from(
+            self.store,
+            self.layout,
+            self.motion,
+            motion.node,
+            prop,
+        );
         if matches!(prop, CompositorProp::ScrollX | CompositorProp::ScrollY)
             && let Some(Some(window)) = self.motion.list_compositor_windows.get(&motion.node)
             && let Some(bounds) = window.viewability_bounds
@@ -484,24 +545,6 @@ impl Tree {
         }
         track.sample(self.motion.clock_ms)?;
         Some(track)
-    }
-
-    pub(super) fn list_scroll_prediction(&self, node: NodeId, horizontal: bool) -> Option<f32> {
-        let prop = if horizontal {
-            AnimProp::ScrollX
-        } else {
-            AnimProp::ScrollY
-        };
-        let motion = self
-            .motion
-            .motions
-            .iter()
-            .find(|motion| motion.node == node && motion.prop == prop)?;
-        let curve = motion.simulation.compositor_curve()?;
-        let predicted =
-            crate::scene::list_scroll_prediction(curve, motion.started_ms, self.motion.clock_ms);
-        let (x, y) = self.scroll_limits(node);
-        Some(predicted.clamp(0.0, if horizontal { x } else { y }))
     }
 
     fn motion_targets(&self, motion: &ActiveMotion) -> impl Iterator<Item = (NodeId, bool)> + '_ {
@@ -548,14 +591,14 @@ impl Tree {
         std::iter::once((node, scroll)).chain(list).chain(bindings)
     }
 
-    pub fn observes_compositor_motion(&self, node: NodeId) -> bool {
+    pub(in crate::tree) fn observes_compositor_motion(&self, node: NodeId) -> bool {
         self.motion.motions.iter().any(|motion| {
             self.motion_targets(motion)
-                .any(|(target, _)| self.contains(target, node))
+                .any(|(target, _)| self.store.nodes.contains(target, node))
         })
     }
 
-    pub(super) fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
+    pub(in crate::tree) fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
         let root = self.store.root?;
         let graph_targets = self.motion.graph_engine.active_binding_nodes();
         if self.store.platform_views.is_empty()
@@ -571,7 +614,7 @@ impl Tree {
             if self.store.platform_views.contains(&id) {
                 views.push(id);
             }
-            if let Some(children) = self.ordered_children(id, true) {
+            if let Some(children) = super::store::ordered_children(self.store, id, true) {
                 pending.extend(children);
             } else if let Some(order) = self.store.list_child_order.get(&id) {
                 pending.extend(order.iter().rev().copied());
@@ -594,12 +637,12 @@ impl Tree {
             .chain(graph_targets.into_iter().map(|node| (node, false, node)))
             .collect();
         for view in views {
-            let clip = self.visible_scene_rect(view).ok();
+            let clip = self.hit_ctx().visible_scene_rect(view).ok();
             for &(target, scroll, source) in &targets {
                 let Some(&rank) = order.get(&target) else {
                     continue;
                 };
-                if self.contains(target, view) {
+                if self.store.nodes.contains(target, view) {
                     return Some((view, source));
                 }
                 if rank <= order[&view] || clip.is_some_and(|rect| rect.w <= 0.0 || rect.h <= 0.0) {
@@ -616,11 +659,18 @@ impl Tree {
         None
     }
 
-    pub(super) fn drag_region_conflict(&self) -> Option<NodeId> {
+    fn drag_region_conflict(&self) -> Option<NodeId> {
         if !self.interaction.window_drag_regions_enabled || self.motion.motions.is_empty() {
             return None;
         }
-        let envelopes = self.drag_region_envelopes();
+        let envelopes =
+            super::window_drag::drag_region_envelopes(super::window_drag::WindowDragCtx {
+                store: self.store,
+                layout: self.layout,
+                interaction: self.interaction,
+                viewport: self.viewport,
+                hit: self.hit_ctx(),
+            });
         if envelopes.is_empty() {
             return None;
         }
@@ -638,7 +688,7 @@ impl Tree {
                 .interaction
                 .app_regions
                 .keys()
-                .any(|&node| self.contains(target, node))
+                .any(|&node| self.store.nodes.contains(target, node))
             {
                 return Some(source);
             }
@@ -695,10 +745,10 @@ impl Tree {
             let node = self.get(id)?;
             if (node.is_scroll() || node.paint_flags().contains(PaintFlags::CLIP))
                 && targets.iter().all(|&(moving, scroll, _)| {
-                    !self.contains(moving, id) || moving == id && scroll
+                    !self.store.nodes.contains(moving, id) || moving == id && scroll
                 })
             {
-                return self.scene_rect(id).ok().filter(|rect| {
+                return self.hit_ctx().scene_rect(id).ok().filter(|rect| {
                     [rect.x, rect.y, rect.w, rect.h]
                         .into_iter()
                         .all(f32::is_finite)
@@ -710,7 +760,7 @@ impl Tree {
     }
 
     /// Whether all active source motions still match the installed layer tracks.
-    pub fn compositor_eligibility(
+    pub(in crate::tree) fn compositor_eligibility(
         &self,
         tracks: &[CompositorTrack],
         scroll_observed: impl Fn(NodeId) -> bool,
@@ -722,7 +772,7 @@ impl Tree {
 
         for motion in &self.motion.motions {
             for (target, _) in self.motion_targets(motion) {
-                if let Some(node) = self.geometry_observer_below(target) {
+                if let Some(node) = self.constraints.geometry_observer_below(self.store, target) {
                     return Err(CompositorBlockReason::GeometryObserver {
                         node: node.to_raw(),
                     });
@@ -754,7 +804,7 @@ impl Tree {
             }
         }
         for target in self.motion.graph_engine.active_binding_nodes() {
-            if let Some(node) = self.geometry_observer_below(target) {
+            if let Some(node) = self.constraints.geometry_observer_below(self.store, target) {
                 return Err(CompositorBlockReason::GeometryObserver {
                     node: node.to_raw(),
                 });
@@ -771,7 +821,7 @@ impl Tree {
                 motion_node: motion.to_raw(),
             });
         }
-        if self.needs_layout() || self.needs_paint() {
+        if self.layout.needs_layout || self.scene.needs_paint || self.style.has_pending_work() {
             return Err(CompositorBlockReason::PendingUiWork);
         }
         for motion in &self.motion.motions {
@@ -815,7 +865,7 @@ impl Tree {
         Ok(())
     }
 
-    pub(super) fn scroll_shader_layer(&self, node: NodeId) -> Option<LayerId> {
+    pub(in crate::tree) fn scroll_shader_layer(&self, node: NodeId) -> Option<LayerId> {
         let picture = super::picture_id::self_picture_id(node);
         self.scene.shader_effects.get(&node)?;
         let index = self.scene.layers.layers.iter().position(
@@ -823,50 +873,52 @@ impl Tree {
         )?;
         Some(LayerId(crate::cast::u32_from_usize(index)))
     }
+}
 
-    /// Align the tree with the last frame actually shown before delivering input.
-    pub fn commit_compositor_state(&mut self, snapshot: &CompositorSnapshot) {
-        self.motion.clock_ms = self.motion.clock_ms.max(snapshot.target_ms);
-        self.commit_compositor_programs(snapshot.target_ms, &snapshot.program_samples);
-        for sample in &snapshot.samples {
-            if let Some(motion) = self
-                .motion
-                .motions
-                .iter()
-                .find(|motion| motion.id == sample.id)
-            {
-                let node = motion.node;
-                let prop = motion.prop;
-                let color_endpoints = motion.color_endpoints;
-                self.apply_motion(node, prop, sample.value, color_endpoints);
-                if let Some(Some(window)) = self.motion.list_compositor_windows.get(&node).copied()
-                {
-                    let links = match prop {
-                        AnimProp::ScrollX => [window.horizontal_thumb, window.sticky],
-                        AnimProp::ScrollY => [window.vertical_thumb, window.sticky],
-                        _ => [None; 2],
+/// Align the tree with the last frame actually shown before delivering input.
+pub(in crate::tree) fn commit_compositor_state(tree: &mut Tree, snapshot: &CompositorSnapshot) {
+    tree.motion.clock_ms = tree.motion.clock_ms.max(snapshot.target_ms);
+    super::motion_graph::commit_compositor_programs(
+        tree,
+        snapshot.target_ms,
+        &snapshot.program_samples,
+    );
+    for sample in &snapshot.samples {
+        if let Some(motion) = tree
+            .motion
+            .motions
+            .iter()
+            .find(|motion| motion.id == sample.id)
+        {
+            let node = motion.node;
+            let prop = motion.prop;
+            let color_endpoints = motion.color_endpoints;
+            super::layout::apply_motion(tree, node, prop, sample.value, color_endpoints);
+            if let Some(Some(window)) = tree.motion.list_compositor_windows.get(&node).copied() {
+                let links = match prop {
+                    AnimProp::ScrollX => [window.horizontal_thumb, window.sticky],
+                    AnimProp::ScrollY => [window.vertical_thumb, window.sticky],
+                    _ => [None; 2],
+                };
+                for link in links.into_iter().flatten() {
+                    let curve = ScrollCurve::Linear {
+                        factor: link.factor,
+                        offset: link.offset,
+                        maximum: link.maximum,
                     };
-                    for link in links.into_iter().flatten() {
-                        let curve = ScrollCurve::Linear {
-                            factor: link.factor,
-                            offset: link.offset,
-                            maximum: link.maximum,
+                    if let crate::scene::ScrollValue::Scalar(value) = curve.sample(sample.value) {
+                        let (x, y) = if prop == AnimProp::ScrollX {
+                            (value, 0.0)
+                        } else {
+                            (0.0, value)
                         };
-                        if let crate::scene::ScrollValue::Scalar(value) = curve.sample(sample.value)
-                        {
-                            let (x, y) = if prop == AnimProp::ScrollX {
-                                (value, 0.0)
-                            } else {
-                                (0.0, value)
-                            };
-                            let _ = self.set_transform(link.node, x, y, 0.0, 1.0);
-                        }
+                        let _ = super::layout::set_transform(tree, link.node, x, y, 0.0, 1.0);
                     }
                 }
             }
         }
-        self.sync_scroll_offsets();
     }
+    tree.sync_scroll_offsets();
 }
 
 #[cfg(test)]
@@ -1109,10 +1161,16 @@ mod platform_conflicts {
         tree.layout()?;
         assert!(tree.platform_views().is_empty());
         animate(&mut tree, scroll, AnimProp::ScrollY, 100.0);
-        assert_eq!(tree.platform_view_conflict(), Some((view, scroll)));
+        assert_eq!(
+            super::CompositorCtx::from_tree(&tree).platform_view_conflict(),
+            Some((view, scroll))
+        );
         tree.motion.motions.clear();
         animate(&mut tree, view, AnimProp::TranslateY, -100.0);
-        assert_eq!(tree.platform_view_conflict(), Some((view, view)));
+        assert_eq!(
+            super::CompositorCtx::from_tree(&tree).platform_view_conflict(),
+            Some((view, view))
+        );
         Ok(())
     }
 
@@ -1165,7 +1223,10 @@ mod platform_conflicts {
         tree.layout()?;
         animate(&mut tree, drawer, AnimProp::TranslateX, 60.0);
         animate(&mut tree, drawer, AnimProp::TranslateY, -100.0);
-        assert_eq!(tree.platform_view_conflict(), Some((view, drawer)));
+        assert_eq!(
+            super::CompositorCtx::from_tree(&tree).platform_view_conflict(),
+            Some((view, drawer))
+        );
         Ok(())
     }
 
@@ -1309,7 +1370,10 @@ mod platform_conflicts {
         tree.remove(root, header)?;
         tree.layout()?;
         animate(&mut tree, scroll, AnimProp::ScrollY, 120.0);
-        assert_eq!(tree.drag_region_conflict(), Some(scroll));
+        assert_eq!(
+            super::CompositorCtx::from_tree(&tree).drag_region_conflict(),
+            Some(scroll)
+        );
         Ok(())
     }
 

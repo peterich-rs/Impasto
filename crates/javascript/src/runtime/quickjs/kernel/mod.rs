@@ -176,7 +176,7 @@ pub fn define_readonly_getter<'js>(
             cx,
             obj.as_raw(),
             raw_atom,
-            qjs::JS_DupValue(cx, getter.as_raw()),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, getter.as_raw()),
             qjs::JS_UNDEFINED,
             qjs::JS_PROP_ENUMERABLE as i32,
         )
@@ -260,7 +260,7 @@ pub fn define_atom<'js>(
             cx,
             object.as_raw(),
             raw_atom,
-            qjs::JS_DupValue(cx, value.as_raw()),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, value.as_raw()),
             qjs::JS_PROP_C_W_E as i32,
         )
     };
@@ -319,7 +319,7 @@ pub fn define_index<'js>(
             cx,
             array.as_raw(),
             index,
-            qjs::JS_DupValue(cx, value.as_raw()),
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, value.as_raw()),
             qjs::JS_PROP_C_W_E as i32,
         )
     };
@@ -445,7 +445,12 @@ pub fn own_property_atoms(
     let mut out = Vec::with_capacity(guard.len as usize);
     for idx in 0..guard.len {
         // SAFETY: `idx < guard.len`, and duplicating transfers an owned atom ref for `GcAtom`.
-        let atom = unsafe { qjs::JS_DupAtom(cx, (*guard.table.add(idx as usize)).atom) };
+        let atom = unsafe {
+            crate::runtime::quickjs::ffi_counters::dup_atom(
+                cx,
+                (*guard.table.add(idx as usize)).atom,
+            )
+        };
         out.push(GcAtom::from_owned_raw(Rc::clone(&registry), cx, atom)?);
     }
     Ok(out)
@@ -508,9 +513,9 @@ pub fn copy_own_properties<'js>(ctx: &Ctx<'js>, sources: &[Value<'js>]) -> Resul
                     desc.setter,
                     flags as i32,
                 );
-                qjs::JS_FreeValue(cx, desc.value);
-                qjs::JS_FreeValue(cx, desc.getter);
-                qjs::JS_FreeValue(cx, desc.setter);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, desc.value);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, desc.getter);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, desc.setter);
                 status
             };
             if status < 0 {
@@ -635,7 +640,7 @@ pub fn is_array(ctx: &Ctx<'_>, value: &Value<'_>) -> bool {
             let cx = ctx.as_raw().as_ptr();
             let target = qjs::JS_GetProxyTarget(cx, raw);
             let matched = qjs::JS_IsArray(target);
-            qjs::JS_FreeValue(cx, target);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, target);
             return matched;
         }
         false

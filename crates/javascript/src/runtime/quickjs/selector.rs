@@ -134,14 +134,14 @@ pub(crate) fn make_key(
             return Ok((SelectorKey::Number(bits), None));
         }
         if qjs::JS_IsString(val) {
-            let atom = qjs::JS_ValueToAtom(cx, val);
+            let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, val);
             if atom == qjs::JS_ATOM_NULL {
                 return Err(());
             }
             return Ok((SelectorKey::StringAtom(atom), Some(atom)));
         }
         if qjs::JS_IsBigInt(val) {
-            let atom = qjs::JS_ValueToAtom(cx, val);
+            let atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, val);
             if atom == qjs::JS_ATOM_NULL {
                 return Err(());
             }
@@ -162,7 +162,7 @@ pub(crate) fn make_key(
 fn free_atom(cx: *mut JsContext, atom: Option<qjs::JSAtom>) {
     if let Some(atom) = atom {
         // SAFETY: `atom` is owned on `cx`.
-        unsafe { qjs::JS_FreeAtom(cx, atom) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_atom(cx, atom) };
     }
 }
 
@@ -188,7 +188,7 @@ fn match_value(
                     return Err(res);
                 }
                 let matched = qjs::JS_ToBool(cx, res) == 1;
-                qjs::JS_FreeValue(cx, res);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, res);
                 Ok(matched)
             }
         }
@@ -235,30 +235,30 @@ pub(super) unsafe extern "C" fn create_selector(
         let custom_equals = if qjs::JS_IsUndefined(eq_arg) || qjs::JS_IsNull(eq_arg) {
             None
         } else if qjs::JS_IsFunction(cx, eq_arg) {
-            Some(qjs::JS_DupValue(cx, eq_arg))
+            Some(crate::runtime::quickjs::ffi_counters::dup_value(cx, eq_arg))
         } else {
             return qjs::JS_ThrowTypeError(cx, c"selector comparator must be a function".as_ptr());
         };
-        let owned_source = qjs::JS_DupValue(cx, source);
+        let owned_source = crate::runtime::quickjs::ffi_counters::dup_value(cx, source);
         let data = Rc::new(RefCell::new(SelectorData::new(owned_source, custom_equals)));
         let weak = Rc::downgrade(&data);
 
         let class = reactive::selector_class(cx);
         let obj = qjs::JS_NewObjectClass(cx, class);
         if qjs::JS_IsException(obj) {
-            qjs::JS_FreeValue(cx, owned_source);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, owned_source);
             if let Some(eq) = custom_equals {
-                qjs::JS_FreeValue(cx, eq);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
             }
             return obj;
         }
         let raw_ptr = Rc::into_raw(Rc::clone(&data)).cast_mut().cast();
         if qjs::JS_SetOpaque(obj, raw_ptr) != 0 {
             let _ = Rc::from_raw(raw_ptr.cast::<RefCell<SelectorData>>());
-            qjs::JS_FreeValue(cx, obj);
-            qjs::JS_FreeValue(cx, owned_source);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, obj);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, owned_source);
             if let Some(eq) = custom_equals {
-                qjs::JS_FreeValue(cx, eq);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
             }
             return qjs::JS_ThrowInternalError(cx, c"selector initialization failed".as_ptr());
         }
@@ -307,12 +307,12 @@ pub(super) fn run_driver(
             return Some(UNDEFINED);
         }
         // SAFETY: `state.source` is live on `cx`.
-        unsafe { qjs::JS_DupValue(cx, state.source) }
+        unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, state.source) }
     };
     // SAFETY: calls `source()` under the driver's listener and checks for exceptions.
     let next_val = unsafe {
         let v = qjs::JS_Call(cx, source, UNDEFINED, 0, ptr::null_mut());
-        qjs::JS_FreeValue(cx, source);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, source);
         if qjs::JS_IsException(v) {
             reactive::route_current_exception(cx);
             return None;
@@ -324,7 +324,7 @@ pub(super) fn run_driver(
         Ok(pair) => pair,
         Err(()) => {
             // SAFETY: frees `next_val` on error before routing the pending exception.
-            unsafe { qjs::JS_FreeValue(cx, next_val) };
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, next_val) };
             reactive::route_current_exception(cx);
             return None;
         }
@@ -347,7 +347,7 @@ pub(super) fn run_driver(
         let mut state = data.borrow_mut();
         if state.disposed {
             // SAFETY: frees unused `next_val` because selector was disposed.
-            unsafe { qjs::JS_FreeValue(cx, next_val) };
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, next_val) };
             free_atom(cx, next_atom);
             return Some(UNDEFINED);
         }
@@ -366,12 +366,18 @@ pub(super) fn run_driver(
                 let entries: Vec<(u32, u32, JsValue)> = state
                     .subs
                     .values()
-                    .map(|e| (e.sig_id, e.sig_gen, qjs::JS_DupValue(cx, e.key_val)))
+                    .map(|e| {
+                        (
+                            e.sig_id,
+                            e.sig_gen,
+                            crate::runtime::quickjs::ffi_counters::dup_value(cx, e.key_val),
+                        )
+                    })
                     .collect();
                 (
                     entries,
-                    qjs::JS_DupValue(cx, eq),
-                    qjs::JS_DupValue(cx, state.prev_val),
+                    crate::runtime::quickjs::ffi_counters::dup_value(cx, eq),
+                    crate::runtime::quickjs::ffi_counters::dup_value(cx, state.prev_val),
                 )
             };
             (
@@ -388,7 +394,7 @@ pub(super) fn run_driver(
             let unchanged = unsafe { qjs::JS_IsSameValue(cx, state.prev_val, next_val) };
             if unchanged {
                 // SAFETY: frees redundant `next_val` on unchanged value.
-                unsafe { qjs::JS_FreeValue(cx, next_val) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, next_val) };
                 free_atom(cx, next_atom);
                 (Plan::Noop, None, None)
             } else {
@@ -411,7 +417,7 @@ pub(super) fn run_driver(
 
     if let Some(old_val) = old_val_to_free {
         // SAFETY: `old_val` was replaced out of `state` and is owned here.
-        unsafe { qjs::JS_FreeValue(cx, old_val) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, old_val) };
     }
     free_atom(cx, old_atom_to_free);
 
@@ -458,12 +464,12 @@ pub(super) fn run_driver(
                     }
                 }
                 // SAFETY: releases the duplicated `key_val`.
-                unsafe { qjs::JS_FreeValue(cx, key_val) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, key_val) };
             }
             // SAFETY: releases the duplicated comparator and value.
             unsafe {
-                qjs::JS_FreeValue(cx, eq);
-                qjs::JS_FreeValue(cx, next_dup);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, next_dup);
             }
             if failed {
                 return None;
@@ -520,17 +526,19 @@ unsafe extern "C" fn selector_call(
             // SAFETY: duplicates live values owned by `state`.
             unsafe {
                 (
-                    qjs::JS_DupValue(cx, state.prev_val),
-                    state.custom_equals.map(|e| qjs::JS_DupValue(cx, e)),
+                    crate::runtime::quickjs::ffi_counters::dup_value(cx, state.prev_val),
+                    state
+                        .custom_equals
+                        .map(|e| crate::runtime::quickjs::ffi_counters::dup_value(cx, e)),
                 )
             }
         };
         let res = match_value(cx, key_arg, prev_val, eq);
         // SAFETY: releases the duplicates acquired above.
         unsafe {
-            qjs::JS_FreeValue(cx, prev_val);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, prev_val);
             if let Some(eq) = eq {
-                qjs::JS_FreeValue(cx, eq);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
             }
         }
         return match res {
@@ -563,8 +571,10 @@ unsafe extern "C" fn selector_call(
             // SAFETY: duplicates live values owned by `state`.
             unsafe {
                 (
-                    qjs::JS_DupValue(cx, state.prev_val),
-                    state.custom_equals.map(|e| qjs::JS_DupValue(cx, e)),
+                    crate::runtime::quickjs::ffi_counters::dup_value(cx, state.prev_val),
+                    state
+                        .custom_equals
+                        .map(|e| crate::runtime::quickjs::ffi_counters::dup_value(cx, e)),
                 )
             }
         };
@@ -573,9 +583,9 @@ unsafe extern "C" fn selector_call(
             Err(exc) => {
                 // SAFETY: releases temporary duplicates before returning exception.
                 unsafe {
-                    qjs::JS_FreeValue(cx, prev_val);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, prev_val);
                     if let Some(eq) = eq {
-                        qjs::JS_FreeValue(cx, eq);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
                     }
                 }
                 free_atom(cx, opt_atom);
@@ -584,9 +594,9 @@ unsafe extern "C" fn selector_call(
         };
         // SAFETY: releases temporary duplicates after comparison.
         unsafe {
-            qjs::JS_FreeValue(cx, prev_val);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, prev_val);
             if let Some(eq) = eq {
-                qjs::JS_FreeValue(cx, eq);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
             }
         }
         let mut state = data.borrow_mut();
@@ -611,7 +621,7 @@ unsafe extern "C" fn selector_call(
                 (id, generation)
             };
             // SAFETY: duplicates borrowed `key_arg` for storage in `SubEntry`.
-            let key_val = unsafe { qjs::JS_DupValue(cx, key_arg) };
+            let key_val = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, key_arg) };
             state.subs.insert(
                 skey,
                 SubEntry {
@@ -682,7 +692,7 @@ pub(super) fn run_unsub(cx: *mut JsContext, weak: Weak<RefCell<SelectorData>>, k
             held.free(JsHost(cx));
         }
         // SAFETY: releases the retired entry's owned key value on `cx`.
-        unsafe { qjs::JS_FreeValue(cx, entry.key_val) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, entry.key_val) };
         free_atom(cx, entry.owned_atom);
     }
 }
@@ -729,7 +739,7 @@ pub(super) fn run_dispose(cx: *mut JsContext, weak: Weak<RefCell<SelectorData>>)
     }
     for entry in subs.into_values() {
         // SAFETY: releases each retired entry's owned JS value on `cx`.
-        unsafe { qjs::JS_FreeValue(cx, entry.key_val) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, entry.key_val) };
         free_atom(cx, entry.owned_atom);
     }
 }
@@ -811,18 +821,18 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     }
     // SAFETY: releases all owned JS values and atoms on `rt`.
     unsafe {
-        qjs::JS_FreeValueRT(rt, source);
+        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, source);
         if let Some(eq) = custom_equals {
-            qjs::JS_FreeValueRT(rt, eq);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(rt, eq);
         }
-        qjs::JS_FreeValueRT(rt, prev_val);
+        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, prev_val);
         if let Some(atom) = prev_atom {
-            qjs::JS_FreeAtomRT(rt, atom);
+            crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, atom);
         }
         for entry in subs.into_values() {
-            qjs::JS_FreeValueRT(rt, entry.key_val);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(rt, entry.key_val);
             if let Some(atom) = entry.owned_atom {
-                qjs::JS_FreeAtomRT(rt, atom);
+                crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, atom);
             }
         }
     }

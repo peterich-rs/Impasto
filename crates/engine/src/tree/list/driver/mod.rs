@@ -324,7 +324,12 @@ impl ListDriver {
         main: f32,
         delta: f32,
     ) -> bool {
-        let prediction = tree.list_scroll_prediction(viewport, self.axis == ListAxis::Horizontal);
+        let horizontal = self.axis == ListAxis::Horizontal;
+        let (max_x, max_y) = tree.scroll_limits(viewport);
+        let max_limit = if horizontal { max_x } else { max_y };
+        let prediction = tree
+            .motion
+            .list_scroll_prediction(viewport, horizontal, max_limit);
         let mut replace_window = self.force;
         if !(self.force
             || !self.covers(offset, main)
@@ -385,7 +390,7 @@ impl ListDriver {
                 || slot
                     .node
                     .zip(tree.focused())
-                    .is_some_and(|(node, focused)| tree.contains(node, focused))
+                    .is_some_and(|(node, focused)| tree.store.nodes.contains(node, focused))
             {
                 continue;
             }

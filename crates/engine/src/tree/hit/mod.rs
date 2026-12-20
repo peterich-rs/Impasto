@@ -11,29 +11,85 @@ mod traversal;
 pub(crate) use math::Affine;
 pub(in crate::tree) use math::SubtreeHitPolicy;
 
+use super::gesture::InteractionState;
+use super::layout::LayoutEngine;
+use super::node::{NodeRef, TransformGeom};
+use super::scroll::MotionScrollEngine;
+use super::store::NodeStore;
+use super::style::StyleEngine;
+use super::viewport::ViewportState;
 use super::{NodeId, Rect, Tree};
 
 /// Read-only hit-testing and ancestor-query context borrowed from [`Tree`].
 #[derive(Clone, Copy)]
-pub(super) struct HitCtx<'a> {
-    pub(super) tree: &'a Tree,
+pub(in crate::tree) struct HitCtx<'a> {
+    pub(super) store: &'a NodeStore,
+    pub(super) layout: &'a LayoutEngine,
+    pub(super) interaction: &'a InteractionState,
+    pub(super) motion: &'a MotionScrollEngine,
+    pub(super) viewport: &'a ViewportState,
+    pub(super) style: &'a StyleEngine,
 }
 
 impl<'a> HitCtx<'a> {
     #[inline]
-    pub(super) fn new(tree: &'a Tree) -> Self {
-        Self { tree }
+    pub(super) fn get(self, id: NodeId) -> Option<NodeRef<'a>> {
+        self.store.nodes.get(id)
+    }
+
+    #[inline]
+    pub(super) fn node(self, id: NodeId) -> Result<NodeRef<'a>, crate::Error> {
+        self.store.nodes.node(id)
+    }
+
+    #[inline]
+    pub(super) fn layout_point(self, id: NodeId) -> Result<(f32, f32), crate::Error> {
+        super::layout::layout_point(self.store, self.viewport, id)
+    }
+
+    #[inline]
+    pub(super) fn effective_transform(self, id: NodeId) -> Option<TransformGeom> {
+        super::scroll::effective_transform(self.store, self.layout, self.motion, id)
+    }
+
+    #[inline]
+    pub(super) fn scroll_limits(self, id: NodeId) -> (f32, f32) {
+        super::scroll::scroll_limits(self.store, self.layout, id)
+    }
+
+    #[inline]
+    pub(super) fn scroll_offset(self, id: NodeId) -> Result<(f32, f32), crate::Error> {
+        let node = self.node(id)?;
+        if node.kind() != super::node::Kind::Scroll {
+            return Err(crate::Error::WrongKind);
+        }
+        Ok(node.scroll_offset())
+    }
+
+    #[inline]
+    pub(super) fn rect(self, id: NodeId) -> Result<Rect, crate::Error> {
+        let (x, y) = self.layout_point(id)?;
+        let node = self.node(id)?;
+        Ok(Rect {
+            x,
+            y,
+            w: node.w(),
+            h: node.h(),
+        })
     }
 }
 
 impl Tree {
     #[inline]
-    fn hit_ctx(&self) -> HitCtx<'_> {
-        HitCtx::new(self)
-    }
-
-    pub(super) fn node_hit_policy(&self, id: NodeId) -> SubtreeHitPolicy {
-        self.hit_ctx().node_hit_policy(id)
+    pub(in crate::tree) fn hit_ctx(&self) -> HitCtx<'_> {
+        HitCtx {
+            store: &self.store,
+            layout: &self.layout,
+            interaction: &self.interaction,
+            motion: &self.motion,
+            viewport: &self.viewport,
+            style: &self.style,
+        }
     }
 
     /// Extends the local hit box by top, right, bottom and left scene points.
@@ -59,10 +115,6 @@ impl Tree {
         }
         self.interaction.mark_hit_dirty();
         Ok(())
-    }
-
-    pub(super) fn point_hits_node(&self, id: NodeId, scene_x: f32, scene_y: f32) -> bool {
-        self.hit_ctx().point_hits_node(id, scene_x, scene_y)
     }
 
     /// Fills `out` from the root to the leaf under the scene point. The buffer is cleared first.
@@ -92,18 +144,6 @@ impl Tree {
         Some(next)
     }
 
-    pub(super) fn hit_root(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.hit_ctx().hit_root(x, y)
-    }
-
-    pub(super) fn scene_to_layout(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
-        self.hit_ctx().scene_to_layout(id, x, y)
-    }
-
-    pub(super) fn layout_to_scene(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
-        self.hit_ctx().layout_to_scene(id, x, y)
-    }
-
     pub fn canvas_local(&self, id: NodeId, scene_x: f32, scene_y: f32) -> Option<(f32, f32)> {
         self.hit_ctx().canvas_local(id, scene_x, scene_y)
     }
@@ -123,41 +163,5 @@ impl Tree {
     /// Nearest scroll ancestor, including the supplied node.
     pub fn scroll_ancestor(&self, id: NodeId) -> Option<NodeId> {
         self.hit_ctx().scroll_ancestor(id)
-    }
-
-    pub(super) fn drag_of(&self, id: NodeId) -> Option<NodeId> {
-        self.hit_ctx().drag_of(id)
-    }
-
-    pub(super) fn scroll_for(
-        &self,
-        start: NodeId,
-        dx: f32,
-        dy: f32,
-        pointer: Option<crate::input::PointerId>,
-        lock_at_edge: bool,
-    ) -> Option<NodeId> {
-        self.hit_ctx()
-            .scroll_for(start, dx, dy, pointer, lock_at_edge)
-    }
-
-    pub(super) fn scroll_content(&self, id: NodeId) -> Option<(f32, f32)> {
-        self.hit_ctx().scroll_content(id)
-    }
-
-    pub(super) fn focusable_of(&self, id: NodeId) -> Option<NodeId> {
-        self.hit_ctx().focusable_of(id)
-    }
-
-    pub(super) fn inside_scope(&self, id: NodeId) -> bool {
-        self.hit_ctx().inside_scope(id)
-    }
-
-    pub(super) fn region_of(&self, id: NodeId) -> Option<NodeId> {
-        self.hit_ctx().region_of(id)
-    }
-
-    pub(super) fn contains(&self, target: NodeId, hit: NodeId) -> bool {
-        self.hit_ctx().contains(target, hit)
     }
 }

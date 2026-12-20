@@ -19,12 +19,12 @@ use objc2_image_io::{
     kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
 };
 
-pub(super) struct Decoder {
+pub(crate) struct Decoder {
     root: PathBuf,
 }
 
 impl Decoder {
-    pub(super) fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf) -> Self {
         Self { root }
     }
 }
@@ -97,10 +97,6 @@ impl ImageDecoder for Decoder {
     }
 }
 
-#[allow(
-    unsafe_code,
-    reason = "ImageIO and Core Graphics require native handles and bitmap buffers"
-)]
 fn decode(
     source: &str,
     bytes: &[u8],

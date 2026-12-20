@@ -131,8 +131,8 @@ impl Drop for JsFrame {
         // SAFETY: frames only live in a graph, which is torn down before
         // its context.
         unsafe {
-            qjs::JS_FreeValueRT(self.rt, self.key);
-            qjs::JS_FreeValueRT(self.rt, self.value);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(self.rt, self.key);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(self.rt, self.value);
         }
     }
 }
@@ -173,14 +173,14 @@ unsafe impl r::Host for JsHost {
     #[expect(unsafe_code, reason = "a live value")]
     fn dup(self, v: &JsValue) -> JsValue {
         // SAFETY: a live value.
-        unsafe { qjs::JS_DupValue(self.0, *v) }
+        unsafe { crate::runtime::quickjs::ffi_counters::dup_value(self.0, *v) }
     }
 
     #[inline]
     #[expect(unsafe_code, reason = "an owned value")]
     fn free(self, v: JsValue) {
         // SAFETY: an owned value.
-        unsafe { qjs::JS_FreeValue(self.0, v) }
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(self.0, v) }
     }
 
     #[inline]
@@ -192,7 +192,9 @@ unsafe impl r::Host for JsHost {
                 target: self.dup(&binding.target),
                 getter: self.dup(&binding.getter),
                 // SAFETY: the binding holds a live atom on this context.
-                name: unsafe { qjs::JS_DupAtom(self.0, binding.name) },
+                name: unsafe {
+                    crate::runtime::quickjs::ffi_counters::dup_atom(self.0, binding.name)
+                },
                 apply: binding.apply,
             }),
             JsFunc::SelectorDriver(weak) => JsFunc::SelectorDriver(std::rc::Weak::clone(weak)),
@@ -206,7 +208,7 @@ unsafe impl r::Host for JsHost {
             JsFunc::Script(script) => self.free(script),
             JsFunc::Binding(binding) => {
                 // SAFETY: the binding owns its atom reference on this context.
-                unsafe { qjs::JS_FreeAtom(self.0, binding.name) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_atom(self.0, binding.name) };
                 self.free(binding.target);
                 self.free(binding.getter);
             }
@@ -245,7 +247,7 @@ unsafe impl r::Host for JsHost {
             .remove(&(token.id, token.generation))
         {
             // SAFETY: `old_err` was owned by `async_errors` on `cx`.
-            unsafe { qjs::JS_FreeValue(cx, old_err) };
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, old_err) };
         }
         if self.should_abort() {
             self.free(prev);
@@ -283,7 +285,7 @@ unsafe impl r::Host for JsHost {
                 JsFunc::SelectorDriver(_) => unreachable!("handled above"),
             };
             graph(cx).data.running -= 1;
-            qjs::JS_FreeValue(cx, prev);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, prev);
             result
         };
         // SAFETY: the result belongs to the live context. An exception is pending on failure.
@@ -294,30 +296,19 @@ unsafe impl r::Host for JsHost {
                     std::mem::replace(&mut graph(cx).data.propagating_async_error, false);
                 let sentinel = graph(cx).data.suspended_sentinel;
                 if qjs::JS_IsStrictEqual(cx, exception, sentinel) {
-                    qjs::JS_FreeValue(cx, exception);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, exception);
                     return r::CallOutcome::Suspended;
                 }
-                if qjs::JS_IsUncatchableError(exception) || self.should_abort() {
-                    keep_abort(cx, exception);
-                } else if let Some(boundary) = boundary_of(cx, owner) {
-                    catch(cx, boundary, exception);
-                } else if from_async && graph(cx).is_memo_with_observers(token.id, token.generation)
-                {
-                    let old = graph(cx)
-                        .data
-                        .async_errors
-                        .insert((token.id, token.generation), exception);
-                    if let Some(old) = old {
-                        qjs::JS_FreeValue(cx, old);
-                    }
-                    r::propagate_async_error(self, token.id, token.generation);
-                } else {
-                    keep_error(cx, exception);
-                }
+                route_exception_for_owner(
+                    cx,
+                    owner,
+                    exception,
+                    from_async.then_some((self, token)),
+                );
                 return r::CallOutcome::Failed;
             }
             if self.should_abort() {
-                qjs::JS_FreeValue(cx, result);
+                crate::runtime::quickjs::ffi_counters::free_value(cx, result);
                 return r::CallOutcome::Failed;
             }
             // Only Memo nodes treat returned Promises / thenables as async graph values.
@@ -328,18 +319,14 @@ unsafe impl r::Host for JsHost {
                     match qjs::JS_PromiseState(cx, result) {
                         qjs::JSPromiseStateEnum_JS_PROMISE_FULFILLED => {
                             let settled = qjs::JS_PromiseResult(cx, result);
-                            qjs::JS_FreeValue(cx, result);
+                            crate::runtime::quickjs::ffi_counters::free_value(cx, result);
                             return r::CallOutcome::Value(settled);
                         }
                         qjs::JSPromiseStateEnum_JS_PROMISE_REJECTED => {
                             qjs::JS_PromiseMarkAsHandled(cx, result);
                             let err = qjs::JS_PromiseResult(cx, result);
-                            qjs::JS_FreeValue(cx, result);
-                            if let Some(boundary) = boundary_of(cx, owner) {
-                                catch(cx, boundary, err);
-                            } else {
-                                keep_error(cx, err);
-                            }
+                            crate::runtime::quickjs::ffi_counters::free_value(cx, result);
+                            route_exception_for_owner(cx, owner, err, None);
                             return r::CallOutcome::Failed;
                         }
                         _ => {
@@ -353,21 +340,15 @@ unsafe impl r::Host for JsHost {
                         qjs::JS_GetPropertyStr(cx, result, c"then".as_ptr())
                     });
                     if qjs::JS_IsException(then) {
-                        qjs::JS_FreeValue(cx, result);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, result);
                         let exception = qjs::JS_GetException(cx);
-                        if qjs::JS_IsUncatchableError(exception) || self.should_abort() {
-                            keep_abort(cx, exception);
-                        } else if let Some(boundary) = boundary_of(cx, owner) {
-                            catch(cx, boundary, exception);
-                        } else {
-                            keep_error(cx, exception);
-                        }
+                        route_exception_for_owner(cx, owner, exception, None);
                         return r::CallOutcome::Failed;
                     }
                     if qjs::JS_IsFunction(cx, then) {
                         return attach_async_thenable(cx, result, then, token, owner);
                     }
-                    qjs::JS_FreeValue(cx, then);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, then);
                 }
             }
             r::CallOutcome::Value(result)
@@ -490,8 +471,8 @@ use renderer::*;
 
 pub(super) use natives::{EXPORTS, api_object, native_value, new_graph, owned_value};
 pub(crate) use natives::{Native, arg, effect, free_all, lookup, new_function};
-pub(crate) use objects::{boundary_of, graph, owner_handle};
 pub(super) use objects::{finish, release_held, should_abort};
+pub(crate) use objects::{graph, owner_handle};
 pub(crate) use renderer::{
     add_cleanup, bind_safe, dispose_owner, finish_value, flush_now, flush_with, memo, memo_pinned,
     new_signal, peek_number, provide, render_effect, resource_class, set_flush_mode, set_signal,
@@ -539,6 +520,98 @@ mod tests {
             "#,
             )?;
             assert!(result);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "creates an uncatchable QuickJS error and checks execution abort state"
+    )]
+    fn rejected_promise_uncatchable_error_bypasses_error_boundary() -> rquickjs::Result<()> {
+        let runtime = Runtime::builder()
+            .build_unstarted()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            let cx = ctx.as_raw().as_ptr();
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            // Normal rejected Promise returned from a Memo inside an ErrorBoundary is still caught.
+            let caught_normal: String = ctx.eval(
+                r#"
+                let normalView;
+                R.root(() => {
+                    normalView = R.ErrorBoundary({
+                        fallback: (err) => "ERR:" + err.message,
+                        children: () => {
+                            const m = R.computed(() => Promise.reject(new Error("normal boom")));
+                            return m();
+                        },
+                    });
+                });
+                let v = normalView();
+                while (typeof v === "function") v = v();
+                v;
+                "#,
+            )?;
+            assert_eq!(caught_normal, "ERR:normal boom");
+            let initial_interrupted =
+                // SAFETY: live VM context on the owning thread.
+                unsafe { &(*opaque::of_context(cx)).execution }
+                    .interrupted
+                    .get();
+            assert!(!initial_interrupted);
+
+            // Already-rejected Promise carrying an uncatchable error must bypass ErrorBoundary
+            // and propagate as an uncatchable abort error.
+            // SAFETY: `abort_error` returns an owned uncatchable error on `cx`.
+            let uncatchable = unsafe {
+                let err = abort_error(cx, c"abort boom");
+                Value::from_raw(ctx.clone(), err)
+            };
+            ctx.globals().set("__uncatchable", uncatchable)?;
+            let eval_result: rquickjs::Result<()> = ctx.eval(
+                r#"
+                globalThis.fallbackCalled = false;
+                R.root(() => {
+                    R.ErrorBoundary({
+                        fallback: () => {
+                            globalThis.fallbackCalled = true;
+                            return "SWALLOWED";
+                        },
+                        children: () => {
+                            const m = R.computed(() => Promise.reject(globalThis.__uncatchable));
+                            return m();
+                        },
+                    });
+                });
+                "#,
+            );
+            assert!(eval_result.is_err());
+            // SAFETY: live VM context; the pending exception was cleared by rquickjs catch.
+            let interrupted = unsafe { &(*opaque::of_context(cx)).execution }
+                .interrupted
+                .get();
+            assert!(
+                interrupted,
+                "uncatchable promise rejection must set interrupted"
+            );
+            let caught = ctx.catch();
+            assert!(
+                // SAFETY: `caught` belongs to `ctx`.
+                unsafe { qjs::JS_IsUncatchableError(caught.as_raw()) },
+                "propagated exception must remain uncatchable"
+            );
+            // Clear the interrupted flag to verify the boundary fallback was never invoked.
+            // SAFETY: live VM context on the owning thread.
+            unsafe { &(*opaque::of_context(cx)).execution }
+                .interrupted
+                .set(false);
+            let fallback_called: bool = ctx.eval("globalThis.fallbackCalled")?;
+            assert!(
+                !fallback_called,
+                "ErrorBoundary fallback must not swallow uncatchable promise rejections"
+            );
             Ok(())
         })
     }

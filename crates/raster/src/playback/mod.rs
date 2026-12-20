@@ -152,6 +152,7 @@ pub(crate) fn compute_platform_view_slices(tree: &LayerTree) -> Vec<FxHashSet<La
 }
 
 /// Renders `tree` into `canvas` at logical pixel dimensions `pixels` and `point_scale`.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal playback entry carries pre-resolved font, texture, effect cache, and timing state"

@@ -70,7 +70,9 @@ fn same_context(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<()> {
 fn dup(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<qjs::JSValue> {
     same_context(ctx, value)?;
     // SAFETY: this duplicates a live value of the current context.
-    Ok(unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), value.as_raw()) })
+    Ok(unsafe {
+        crate::runtime::quickjs::ffi_counters::dup_value(ctx.as_raw().as_ptr(), value.as_raw())
+    })
 }
 
 #[expect(

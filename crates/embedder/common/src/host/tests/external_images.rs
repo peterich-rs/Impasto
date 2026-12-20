@@ -77,7 +77,7 @@ fn tick(harness: &mut TestHarness) {
 
 fn check_frame(harness: &mut TestHarness, upload_bytes: u64, samples: &[(usize, usize, [u8; 4])]) {
     tick(harness);
-    let mut raster = harness.runtime.graphics.local().raster.borrow_mut();
+    let mut raster = harness.runtime.graphics.local().raster_borrow_mut();
     let stats = raster.submit_stats().image_upload;
     assert_eq!(
         stats.source_bytes, upload_bytes,
@@ -116,11 +116,16 @@ fn aliases_render_replacements_and_rotated_recovery_then_clear_on_final_drop() {
         Err(error) => panic!("headless raster: {error}"),
     };
     let mut harness = TestHarness::new();
-    *harness.runtime.graphics.local().raster.borrow_mut() = device;
+    *harness.runtime.graphics.local().raster_borrow_mut() = device;
     let lose_device = Arc::new(AtomicBool::new(false));
     let lose_on_present = Arc::clone(&lose_device);
-    harness.runtime.graphics.local().open_surface =
-        Box::new(move |_, _| Ok(Box::new(ReplaceDevice(Arc::clone(&lose_on_present)))));
+    harness
+        .runtime
+        .graphics
+        .local()
+        .set_open_surface(Box::new(move |_, _| {
+            Ok(Box::new(ReplaceDevice(Arc::clone(&lose_on_present))))
+        }));
     harness.command(Command::SurfaceReady(SurfaceTarget::new(
         SurfaceId::fresh(),
         NativePtr(std::ptr::null_mut()),
@@ -140,8 +145,7 @@ fn aliases_render_replacements_and_rotated_recovery_then_clear_on_final_drop() {
             .runtime
             .graphics
             .local()
-            .images
-            .request(name, 1)
+            .request_image(name, 1)
             .unwrap();
         harness.command(Command::ImageReady(ImageReady::Aliased {
             source: request.source,
@@ -198,21 +202,19 @@ fn aliases_render_replacements_and_rotated_recovery_then_clear_on_final_drop() {
         .runtime
         .graphics
         .local()
-        .raster
-        .borrow()
+        .raster_borrow()
         .texture_factory()
         .unwrap()
         .device_generation();
     lose_device.store(true, Ordering::Release);
-    harness.runtime.graphics.local().needs_present = true;
+    harness.runtime.graphics.local().set_needs_present(true);
     harness.runtime.surface.raster_dirty = true;
     tick(&mut harness);
     let new_device = harness
         .runtime
         .graphics
         .local()
-        .raster
-        .borrow()
+        .raster_borrow()
         .texture_factory()
         .unwrap()
         .device_generation();
@@ -233,9 +235,9 @@ fn aliases_render_replacements_and_rotated_recovery_then_clear_on_final_drop() {
     drop(producer);
     check_frame(&mut harness, 0, &[(48, 5, [0; 4]), (48, 27, [0; 4])]);
     let graphics = harness.runtime.graphics.local();
-    assert!(!graphics.external_gpu.contains_key(target.as_ref()));
+    assert!(!graphics.has_external_gpu(target.as_ref()));
     assert_eq!(
-        super::lock(&graphics.aliases).target("cache:b"),
+        graphics.alias_target("cache:b").as_deref(),
         Some(target.as_ref())
     );
 }

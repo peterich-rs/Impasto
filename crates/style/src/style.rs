@@ -533,17 +533,28 @@ pub struct Style {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct AuthoredProperties([u64; STYLE_TYPES.len().div_ceil(64)]);
+pub(crate) struct AuthoredProperties {
+    bits: [u64; STYLE_TYPES.len().div_ceil(64)],
+    perspective: bool,
+}
 
 impl AuthoredProperties {
     pub(crate) fn contains(self, key: StyleKey) -> bool {
         let index = key as usize;
-        self.0[index / 64] & (1 << (index % 64)) != 0
+        self.bits[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    pub(crate) fn perspective(self) -> bool {
+        self.perspective
     }
 
     fn insert(&mut self, key: StyleKey) {
         let index = key as usize;
-        self.0[index / 64] |= 1 << (index % 64);
+        self.bits[index / 64] |= 1 << (index % 64);
+    }
+
+    fn insert_perspective(&mut self) {
+        self.perspective = true;
     }
 }
 
@@ -559,13 +570,13 @@ pub(crate) struct Pending {
     /// `outlineWidth` as set.
     outline_width: Points,
     /// `outlineStyle: "none"` / `"hidden"`.
-    outline_hidden: bool,
+    pub(crate) outline_hidden: bool,
     /// The border widths as set: top, right, bottom, left.
     border_widths: [Points; 4],
     /// `borderStartWidth`, `borderEndWidth` as set.
     border_logical: [Option<Points>; 2],
     /// `borderStyle: "none"` / `"hidden"`: every used width is 0.
-    border_hidden: bool,
+    pub(crate) border_hidden: bool,
     /// `position: "fixed"`: laid out and mounted in its root view's box.
     pub(crate) fixed_position: bool,
     /// `position: "sticky"`: laid out as `relative`, its insets where it
@@ -826,6 +837,34 @@ impl Style {
         Ok(())
     }
 
+    /// Appends a bound transform step after the authored transform properties
+    /// and marks `transform` authored.
+    pub(crate) fn push_transform(
+        &mut self,
+        kind: TransformKind,
+        amount: f32,
+    ) -> Result<(), StyleError> {
+        self.view
+            .transform
+            .push(kind, amount)
+            .ok_or(StyleError::InvalidValue)?;
+        self.pending.transform_counts[TRANSFORM_PARTS - 1] += 1;
+        self.pending.authored.insert(StyleKey::Transform);
+        Ok(())
+    }
+
+    /// Sets CSS's `perspective` property and marks it authored.
+    pub fn set_perspective(&mut self, value: Option<Points>) {
+        self.perspective = value;
+        self.pending.authored.insert_perspective();
+    }
+
+    /// Drops the gradient backgrounds and marks `backgroundImage` authored.
+    pub(crate) fn clear_background_images(&mut self) {
+        self.pending.authored.insert(StyleKey::BackgroundImage);
+        self.view.clear_background_images();
+    }
+
     /// Changes the effects lists (copying them if shared).
     pub fn edit_effects(&mut self, f: impl FnOnce(&mut Effects)) {
         let mut effects = self
@@ -992,6 +1031,7 @@ impl Style {
             }
             // CSS: `color: currentColor` is the inherited color.
             self.text.color = None;
+            self.pending.authored.insert(K::Color);
             return Ok(());
         }
         let l = &mut self.layout;

@@ -7,7 +7,7 @@ use crate::scene::Command;
 use crate::tree::node::PaintFlags;
 use crate::tree::{NodeId, PaintPath, Tree};
 
-pub(super) fn sweep_subtree_layers(tree: &mut Tree, id: NodeId) -> bool {
+pub(in crate::tree) fn sweep_subtree_layers(tree: &mut Tree, id: NodeId) -> bool {
     tree.scene.scratch.sweep_stack.clear();
     tree.scene.scratch.sweep_stack.push(SweepFrame {
         id,
@@ -69,7 +69,7 @@ pub(super) fn sweep_subtree_layers(tree: &mut Tree, id: NodeId) -> bool {
     tree.renders_layer_node(id) || !subtree_flat(tree, id)
 }
 
-pub(super) fn invalidate_subtree_layers(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn invalidate_subtree_layers(tree: &mut Tree, id: NodeId) {
     let mut current = Some(id);
     while let Some(id) = current {
         if tree.scene.subtree_layers.remove(&id).is_none() {
@@ -236,14 +236,16 @@ pub(super) fn close_run(tree: &mut Tree) {
         return;
     }
     if let Some(mut members) = members {
-        tree.commit_repaint(
+        crate::tree::repaint::commit_repaint(
+            tree,
             scope.owner,
             PaintPath::FullPictureRebuild,
             Some(picture_id),
             captured.len(),
         );
         for node in members.drain(..) {
-            tree.commit_repaint(
+            crate::tree::repaint::commit_repaint(
+                tree,
                 node,
                 PaintPath::FullPictureRebuild,
                 Some(picture_id),
@@ -430,7 +432,8 @@ pub(super) fn store_picture(
     }
     tree.scene.picture_writes = tree.scene.picture_writes.saturating_add(commands.len());
     let picture_id = crate::tree::picture_id::child_picture_id(id);
-    tree.commit_picture_repaint(
+    crate::tree::repaint::commit_picture_repaint(
+        tree,
         id,
         PaintPath::FullPictureRebuild,
         picture_id,
@@ -459,7 +462,9 @@ pub(super) fn adopt_picture(tree: &mut Tree, picture: Arc<crate::scene::Picture>
 }
 
 pub(super) fn emit_platform_view(tree: &mut Tree, id: NodeId, abs: (f32, f32)) {
-    if tree.records_platform_view(id)
+    let pv_ctx =
+        crate::tree::platform_view::PlatformViewCtx::new(&tree.store, &tree.layout, tree.hit_ctx());
+    if crate::tree::platform_view::records_platform_view(pv_ctx, id)
         && let Some((w, h)) = tree.get(id).map(|node| (node.w(), node.h()))
     {
         close_run(tree);

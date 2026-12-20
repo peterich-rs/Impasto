@@ -175,7 +175,7 @@ unsafe fn eval_script(ctx: &Ctx<'_>, payload: &[u8]) -> Result<(), BytecodeError
         return Err(caught(ctx, rquickjs::Error::Exception));
     }
     // SAFETY: the completion value is owned and live in this context.
-    unsafe { qjs::JS_FreeValue(ctx_ptr, result) };
+    unsafe { crate::runtime::quickjs::ffi_counters::free_value(ctx_ptr, result) };
     Ok(())
 }
 

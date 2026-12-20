@@ -1,4 +1,3 @@
-use super::HitCtx;
 use crate::Error;
 use crate::input::HitPath;
 use crate::motion::ScrollAxis;
@@ -69,7 +68,8 @@ fn assert_grid_matches_reference(tree: &Tree, width: usize, height: usize, step:
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
             tree.hit_path(fx, fy, &mut pruned);
-            HitCtx::new(tree).hit_path_with::<false>(fx, fy, &mut reference);
+            tree.hit_ctx()
+                .hit_path_with::<false>(fx, fy, &mut reference);
             assert_eq!(
                 pruned.entries(),
                 reference.entries(),
@@ -263,12 +263,12 @@ fn clip_path_shapes_prune_hit_testing() -> Result<(), Error> {
     tree.layout()?;
 
     // Inside circle (50, 50) hits circle_box; corner (5, 5) misses to root.
-    assert_eq!(tree.hit_root(50.0, 50.0), Some(circle_box));
-    assert_eq!(tree.hit_root(5.0, 5.0), Some(root));
+    assert_eq!(tree.hit_ctx().hit_root(50.0, 50.0), Some(circle_box));
+    assert_eq!(tree.hit_ctx().hit_root(5.0, 5.0), Some(root));
 
     // Inside triangle center (150, 75) hits poly_box; top-left (105, 5) misses to root.
-    assert_eq!(tree.hit_root(150.0, 75.0), Some(poly_box));
-    assert_eq!(tree.hit_root(105.0, 5.0), Some(root));
+    assert_eq!(tree.hit_ctx().hit_root(150.0, 75.0), Some(poly_box));
+    assert_eq!(tree.hit_ctx().hit_root(105.0, 5.0), Some(root));
 
     Ok(())
 }
@@ -373,8 +373,8 @@ fn transform_matrix_homography_and_backface_cull() -> Result<(), Error> {
 
     tree.layout()?;
     // Hit inside flipped card hits `back`, NOT `front` (culled).
-    assert_eq!(tree.hit_root(100.0, 100.0), Some(back));
+    assert_eq!(tree.hit_ctx().hit_root(100.0, 100.0), Some(back));
     // Inside skewed bottom corner (55, 38) hits `skew_box`!
-    assert_eq!(tree.hit_root(55.0, 38.0), Some(skew_box));
+    assert_eq!(tree.hit_ctx().hit_root(55.0, 38.0), Some(skew_box));
     Ok(())
 }

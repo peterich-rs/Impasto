@@ -56,7 +56,7 @@ impl ListDriver {
                 let delta = to - from;
                 if delta.abs() > HEIGHT_EPS {
                     let (dx, dy) = axis.dimensions(delta, 0.0);
-                    if tree.shift_scroll_anchor(viewport, dx, dy) {
+                    if crate::tree::scroll::shift_scroll_anchor(tree, viewport, dx, dy) {
                         offset += delta;
                         active_anchor_shift = true;
                     }
@@ -150,7 +150,7 @@ impl ListDriver {
 
         if let Some(content) = self.nodes.content {
             let (w, h) = axis.dimensions(self.total_extent(), cross);
-            tree.set_list_content_extent(viewport, content, w, h);
+            crate::tree::scroll::set_list_content_extent(tree, viewport, content, w, h);
         } else if axis == ListAxis::Vertical {
             let _ = tree.set_content_min(viewport, self.total_extent());
         }
@@ -191,7 +191,8 @@ impl ListDriver {
             if pending.animated {
                 if changed {
                     let (x, y) = axis.dimensions(next, cross_offset);
-                    let _ = tree.scroll_to(viewport, x, y, None, None);
+                    let _ =
+                        tree.scroll_to(viewport, x, y, crate::motion::ScrollMotion::DefaultSpring);
                 }
             } else {
                 target = next;
@@ -443,7 +444,7 @@ impl ListDriver {
                 (0.0, 0.0)
             };
             let (w, h) = self.axis.dimensions(extent, cross);
-            tree.set_list_container_extent(container, w, h);
+            crate::tree::scroll::set_list_container_extent(tree, container, w, h);
             let (x, y) = self.axis.dimensions(translate, 0.0);
             let _ = tree.set_transform(container, x, y, 0.0, 1.0);
         }

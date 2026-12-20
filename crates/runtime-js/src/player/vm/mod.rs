@@ -17,6 +17,11 @@ use crate::{Error, compiler};
 mod bindings;
 pub(super) mod canvas;
 mod dom;
+#[cfg(test)]
+pub(crate) use dom::{
+    test_last_reclaimed_key_slots, test_set_fail_key_edge_at, test_set_fail_stage3_diff,
+    test_take_stage3_publish_log,
+};
 mod drivers;
 mod modules;
 mod protocol;

@@ -377,11 +377,11 @@ fn new_method_function<'js>(
         }));
         if qjs::JS_SetOpaque(data_obj, ptr.cast()) < 0 {
             drop(Box::from_raw(ptr));
-            qjs::JS_FreeValue(cx, data_obj);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, data_obj);
             return Err(rquickjs::Error::Allocation);
         }
         let func = qjs::JS_NewCFunctionData(cx, Some(method_trampoline), 0, 0, 1, &mut data_obj);
-        qjs::JS_FreeValue(cx, data_obj);
+        crate::runtime::quickjs::ffi_counters::free_value(cx, data_obj);
         if qjs::JS_IsException(func) {
             return Err(rquickjs::Error::Exception);
         }
@@ -475,7 +475,12 @@ unsafe extern "C" fn method_trampoline(
         let mut owned = Vec::with_capacity(count);
         for i in 0..count {
             // SAFETY: `i < argc`; `JS_DupValue` transfers an owned reference into `Value`.
-            let duped = unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(cx, *argv.add(i))) };
+            let duped = unsafe {
+                Value::from_raw(
+                    ctx.clone(),
+                    crate::runtime::quickjs::ffi_counters::dup_value(cx, *argv.add(i)),
+                )
+            };
             owned.push(duped);
         }
         heap_args = match decode_args_with(&ctx, owned, slot.strict) {
@@ -505,7 +510,9 @@ unsafe extern "C" fn method_trampoline(
                 other => match encode(&ctx, &other) {
                     Ok(val) => {
                         // SAFETY: returns an owned reference to JS before `val` is dropped.
-                        let raw = unsafe { qjs::JS_DupValue(cx, val.as_raw()) };
+                        let raw = unsafe {
+                            crate::runtime::quickjs::ffi_counters::dup_value(cx, val.as_raw())
+                        };
                         drop(val);
                         raw
                     }
@@ -525,7 +532,8 @@ unsafe extern "C" fn method_trampoline(
             // The one-shot completion rejects on drop if the method unwinds.
             let _ = catch_unwind(AssertUnwindSafe(|| invoke(args_slice, settle, &**exec)));
             // SAFETY: returns an owned reference to `promise` before dropping the handle.
-            let raw = unsafe { qjs::JS_DupValue(cx, promise.as_raw()) };
+            let raw =
+                unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, promise.as_raw()) };
             drop(promise);
             raw
         }

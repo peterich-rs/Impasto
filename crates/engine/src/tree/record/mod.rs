@@ -25,7 +25,14 @@ use paint_prep::{
     PaintKind, PreparedGradient, RectPaint, intersect, outside, paint_kind, prepared_gradient,
     rect_paint,
 };
+pub(in crate::tree) use pictures::{invalidate_subtree_layers, sweep_subtree_layers};
 use retained::{LayerKey, OwnerCommands};
+pub(in crate::tree) use retained::{
+    arm_paint_slot_for_motion, forget_paint_slot, invalidate_layer_delta,
+    queue_list_cell_origin_patch, queue_list_cell_picture_patch, queue_picture_patch,
+    queue_scroll_patch, update_clip_path_slot, update_clip_radius, update_opacity_slot,
+    update_rect_slot, update_transform_slot, uses_paint_slot,
+};
 pub(in crate::tree) use state::SceneState;
 use state::{FlatList, PaintClip, RecordAt, RunScope, SubtreeLayers, SweepFrame};
 
@@ -289,10 +296,10 @@ impl Tree {
             .is_some_and(|picture| picture.id == super::repaint::OVERLAY_PICTURE_ID);
         if out.0.is_none()
             && !had_overlay
-            && !self.overlay_visible()
+            && !self.debug.overlay_visible()
             && retained::apply_layer_patches(self)
         {
-            self.finish_repaints();
+            super::repaint::finish_repaints(self);
             return Ok(());
         }
         let mut previous = std::mem::take(&mut self.scene.retained.spare);
@@ -307,9 +314,9 @@ impl Tree {
         self.scene.retained.keys.clear();
         self.scene.layers.shader_uniforms.clear();
         self.scene.scratch.reset();
-        self.begin_compositor_record();
+        super::compositor_motion::begin_compositor_record(self);
         let root = self.store.root.ok_or(Error::NoRoot)?;
-        let _ = pictures::sweep_subtree_layers(self, root);
+        let _ = sweep_subtree_layers(self, root);
         let origin = self.viewport.origin();
         self.scene.scratch.run.scope = Some(RunScope {
             owner: root,
@@ -321,7 +328,7 @@ impl Tree {
         pictures::close_run(self);
         pictures::leave_owner(self, root);
         self.scene.scratch.run.scope = None;
-        self.finish_compositor_record();
+        super::compositor_motion::finish_compositor_record(self);
         if self.debug.repaint.is_some() {
             let prior: FxHashMap<_, _> = previous
                 .keys
@@ -338,13 +345,19 @@ impl Tree {
                     .get(&key)
                     .is_none_or(|kind| **kind != self.scene.layers.layers[index].kind)
                 {
-                    self.commit_repaint(node, super::PaintPath::FullPictureRebuild, None, 0);
+                    super::repaint::commit_repaint(
+                        self,
+                        node,
+                        super::PaintPath::FullPictureRebuild,
+                        None,
+                        0,
+                    );
                 }
             }
         }
-        self.finish_repaints();
-        if self.overlay_visible() {
-            let commands = self.overlay_commands();
+        super::repaint::finish_repaints(self);
+        if self.debug.overlay_visible() {
+            let commands = super::repaint::overlay_commands(self);
             if !commands.is_empty() {
                 pictures::adopt_picture(
                     self,
@@ -460,80 +473,145 @@ impl Tree {
         ))
     }
 
-    pub(super) fn sweep_subtree_layers(&mut self, id: NodeId) -> bool {
-        pictures::sweep_subtree_layers(self, id)
-    }
-
-    pub(super) fn invalidate_subtree_layers(&mut self, id: NodeId) {
-        pictures::invalidate_subtree_layers(self, id)
-    }
-
     /// The last retained scene changes, relative to the preceding layer snapshot.
     pub fn take_scene_delta(&mut self) -> Option<crate::scene::SceneDelta> {
         retained::take_scene_delta(self)
     }
 
-    pub(in crate::tree) fn invalidate_layer_delta(&mut self) {
-        retained::invalidate_layer_delta(self)
+    /// Independent scale for a transform node. Non-finite values or values whose
+    /// absolute value is below `1e-4` are rejected and leave the node unchanged.
+    pub fn set_scale_xy(&mut self, id: NodeId, scale_x: f32, scale_y: f32) -> Result<(), Error> {
+        super::paint_props::set_scale_xy(self, id, scale_x, scale_y)
     }
 
-    pub(in crate::tree) fn uses_paint_slot(&self, id: NodeId) -> bool {
-        retained::uses_paint_slot(self, id)
+    /// Center stroke on this node's fill rectangle. Non-positive width clears it.
+    pub fn set_stroke(&mut self, id: NodeId, width: f32, color: [u8; 4]) -> Result<(), Error> {
+        super::paint_props::set_stroke(self, id, width, color)
     }
 
-    pub(in crate::tree) fn forget_paint_slot(&mut self, id: NodeId) {
-        retained::forget_paint_slot(self, id)
-    }
-
-    pub(in crate::tree) fn update_rect_slot(&mut self, id: NodeId) -> bool {
-        retained::update_rect_slot(self, id)
-    }
-
-    pub(in crate::tree) fn update_clip_radius(&mut self, id: NodeId) -> bool {
-        retained::update_clip_radius(self, id)
-    }
-
-    pub(in crate::tree) fn arm_paint_slot_for_motion(&mut self, id: NodeId) {
-        retained::arm_paint_slot_for_motion(self, id)
-    }
-
-    pub(in crate::tree) fn update_clip_path_slot(&mut self, id: NodeId) -> bool {
-        retained::update_clip_path_slot(self, id)
-    }
-
-    pub(in crate::tree) fn update_transform_slot(&mut self, id: NodeId) -> bool {
-        retained::update_transform_slot(self, id)
-    }
-
-    pub(in crate::tree) fn update_opacity_slot(&mut self, id: NodeId, alpha: u8) -> bool {
-        retained::update_opacity_slot(self, id, alpha)
-    }
-
-    pub(in crate::tree) fn queue_picture_patch(&mut self, owner: NodeId) -> bool {
-        retained::queue_picture_patch(self, owner)
-    }
-
-    pub(in crate::tree) fn queue_list_cell_picture_patch(&mut self, cell: NodeId) -> bool {
-        retained::queue_list_cell_picture_patch(self, cell)
-    }
-
-    pub(in crate::tree) fn queue_list_cell_origin_patch(
+    /// Unit-square gradient. Fewer than two legal stops records as a solid fill.
+    pub fn set_gradient(
         &mut self,
-        cell: NodeId,
-        x: f32,
-        y: f32,
-    ) -> bool {
-        retained::queue_list_cell_origin_patch(self, cell, x, y)
+        id: NodeId,
+        gradient: Option<crate::scene::Gradient>,
+    ) -> Result<(), Error> {
+        super::paint_props::set_gradient(self, id, gradient)
     }
 
-    pub(in crate::tree) fn queue_scroll_patch(&mut self, id: NodeId) -> bool {
-        retained::queue_scroll_patch(self, id)
+    /// Material shadow. Non-positive elevation records no shadow.
+    pub fn set_shadow(
+        &mut self,
+        id: NodeId,
+        shadow: Option<crate::scene::Shadow>,
+    ) -> Result<(), Error> {
+        super::paint_props::set_shadow(self, id, shadow)
+    }
+
+    /// Box shadows drawn before the rectangle, in the same picture.
+    pub fn set_box_shadows(
+        &mut self,
+        id: NodeId,
+        shadows: impl Into<Arc<[crate::scene::BoxShadow]>>,
+    ) -> Result<(), Error> {
+        super::paint_props::set_box_shadows(self, id, shadows.into())
+    }
+
+    /// Foreground blur in scene points. Non-positive or non-finite sigma records nothing.
+    pub fn set_blur(&mut self, id: NodeId, sigma: f32) -> Result<(), Error> {
+        super::paint_props::set_blur(self, id, sigma)
+    }
+
+    /// Backdrop blur in scene points. Non-positive or non-finite sigma records nothing.
+    pub fn set_backdrop_blur(&mut self, id: NodeId, sigma: f32) -> Result<(), Error> {
+        super::paint_props::set_backdrop_blur(self, id, sigma)
+    }
+
+    /// Composites the backdrop with a material inside this node's bounds.
+    pub fn set_backdrop_material(
+        &mut self,
+        id: NodeId,
+        material: Option<Arc<crate::scene::BackdropMaterial>>,
+    ) -> Result<(), Error> {
+        super::paint_props::set_backdrop_material(self, id, material)
+    }
+
+    /// Filters this node and its descendants after they have been composited.
+    pub fn set_color_filter(
+        &mut self,
+        id: NodeId,
+        matrix: Option<Arc<crate::scene::ColorMatrix>>,
+    ) -> Result<(), Error> {
+        super::paint_props::set_color_filter(self, id, matrix)
+    }
+
+    /// Layer blend. [`crate::scene::BlendMode::SrcOver`] records no push and no pop.
+    pub fn set_blend(&mut self, id: NodeId, mode: crate::scene::BlendMode) -> Result<(), Error> {
+        super::paint_props::set_blend(self, id, mode)
+    }
+
+    /// Registers SkSL for this session and reuses an ID for identical registrations.
+    pub fn register_shader_program(
+        &mut self,
+        source: &str,
+        clock: crate::scene::ShaderClock,
+    ) -> Result<crate::scene::ShaderProgramId, crate::scene::ShaderError> {
+        super::shader::register_shader_program(self, source, clock)
+    }
+
+    /// Installs or updates a declarative offscreen 2D canvas on this tree's layer snapshot.
+    pub fn set_offscreen_canvas(&mut self, spec: crate::scene::OffscreenCanvasSpec) {
+        super::shader::set_offscreen_canvas(self, spec)
+    }
+
+    /// Removes a declarative offscreen 2D canvas from this tree's layer snapshot.
+    pub fn remove_offscreen_canvas(&mut self, id: &str) {
+        super::shader::remove_offscreen_canvas(self, id)
+    }
+
+    /// Assigns an effect to the content box of a node without invalidating layout.
+    pub fn set_shader_effect(
+        &mut self,
+        id: NodeId,
+        effect: Option<crate::scene::ShaderEffect>,
+    ) -> Result<(), Error> {
+        super::shader::set_shader_effect(self, id, effect)
+    }
+
+    /// Animates one shader parameter from its current value using the scene clock.
+    pub fn animate_shader_uniform(
+        &mut self,
+        id: NodeId,
+        index: u8,
+        to: f32,
+        duration_ms: f64,
+        easing: crate::motion::Easing,
+    ) -> Result<(), Error> {
+        super::shader::animate_shader_uniform(self, id, index, to, duration_ms, easing)
+    }
+
+    pub fn observes_compositor_motion(&self, node: NodeId) -> bool {
+        super::compositor_motion::CompositorCtx::from_tree(self).observes_compositor_motion(node)
+    }
+
+    /// Whether all active source motions still match the installed layer tracks.
+    pub fn compositor_eligibility(
+        &self,
+        tracks: &[crate::scene::CompositorTrack],
+        scroll_observed: impl Fn(NodeId) -> bool,
+    ) -> crate::scene::CompositorEligibility {
+        super::compositor_motion::CompositorCtx::from_tree(self)
+            .compositor_eligibility(tracks, scroll_observed)
+    }
+
+    /// Align the tree with the last frame actually shown before delivering input.
+    pub fn commit_compositor_state(&mut self, snapshot: &crate::scene::CompositorSnapshot) {
+        super::compositor_motion::commit_compositor_state(self, snapshot)
     }
 
     #[cfg(test)]
     pub(in crate::tree) fn assert_full_scene_matches(&mut self) -> Result<(), Error> {
         let mut patched = self.layer_tree();
-        self.invalidate_layer_delta();
+        invalidate_layer_delta(self);
         self.scene.pictures.clear();
         self.record_layers()?;
         let mut fresh = self.layer_tree();

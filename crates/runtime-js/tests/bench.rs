@@ -606,12 +606,21 @@ fn bench_calls() {
     );
 }
 
+fn summarize_percentiles(
+    samples: &mut [Duration],
+) -> (Duration, Duration, Duration, Duration, Duration) {
+    samples.sort_unstable();
+    let n = samples.len();
+    let pct = |p: usize| samples[(p * (n - 1)) / 100];
+    (samples[0], pct(50), pct(95), pct(99), samples[n - 1])
+}
+
 #[test]
 #[ignore]
 fn bench_list_scroll() {
     let rows_code = bundle_bench("src/rows.tsx");
-    let mut hot = Vec::with_capacity(32);
-    let mut evicted = Vec::with_capacity(32);
+    let mut hot = Vec::with_capacity(160);
+    let mut evicted = Vec::with_capacity(160);
     let mut evict_buf = vec![1u8; 32 * 1024 * 1024];
 
     for (evict, out) in [(false, &mut hot), (true, &mut evicted)] {
@@ -621,7 +630,7 @@ fn bench_list_scroll() {
         session.metrics(&Metrics::new(390.0, 844.0, 2.0));
         let _ = pump_first(&mut session);
 
-        for step in 0..36u32 {
+        for step in 0..164u32 {
             if evict {
                 for chunk in evict_buf.chunks_mut(64) {
                     chunk[0] = chunk[0].wrapping_add(1);
@@ -640,18 +649,24 @@ fn bench_list_scroll() {
         }
     }
 
-    let (h_min, h_med) = summarize(&mut hot);
-    let (e_min, e_med) = summarize(&mut evicted);
-    println!("RowsTs.tsx");
+    let (h_min, h_p50, h_p95, h_p99, h_max) = summarize_percentiles(&mut hot);
+    let (e_min, e_p50, e_p95, e_p99, e_max) = summarize_percentiles(&mut evicted);
+    println!("RowsTs.tsx (160 samples)");
     println!(
-        "  hot_scroll_frame: min {}, median {}",
+        "  hot_scroll_frame: min {}, p50 {}, p95 {}, p99 {}, max {}",
         fmt_dur(h_min),
-        fmt_dur(h_med)
+        fmt_dur(h_p50),
+        fmt_dur(h_p95),
+        fmt_dur(h_p99),
+        fmt_dur(h_max),
     );
     println!(
-        "  evict_32m_scroll_frame: min {}, median {}",
+        "  evict_32m_scroll_frame: min {}, p50 {}, p95 {}, p99 {}, max {}",
         fmt_dur(e_min),
-        fmt_dur(e_med)
+        fmt_dur(e_p50),
+        fmt_dur(e_p95),
+        fmt_dur(e_p99),
+        fmt_dur(e_max),
     );
 }
 

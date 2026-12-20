@@ -297,8 +297,7 @@ pub enum SyncOp {
     ScrollTo {
         id: NodeId,
         target: [f32; 2],
-        stiffness: Option<f32>,
-        damping: Option<f32>,
+        motion: crate::motion::ScrollMotion,
     },
     Fling {
         id: NodeId,
@@ -519,7 +518,7 @@ impl Tree {
                     .list_configure_layout(id, *layout)
                     .map_err(|_| Error::BadNumber)?;
             }
-            Op::SetListContent(id) => self.set_list_container_extent(id, 0.0, 0.0),
+            Op::SetListContent(id) => super::scroll::set_list_container_extent(self, id, 0.0, 0.0),
             Op::ListApplyDiff { id, diff, shifts } => {
                 *shifts.borrow_mut() =
                     self.with_drivers(|drivers, tree| drivers.apply_list_diff(tree, id, *diff));
@@ -553,7 +552,7 @@ impl Tree {
                 self.drivers.set_list_observe_range(id, observe);
             }
             Op::ListSetPull(viewport, enabled) => {
-                self.configure_list_pull(viewport, enabled)?;
+                super::scroll::configure_list_pull(self, viewport, enabled)?;
             }
             Op::ListSetSticky(id, sticky) => self.drivers.set_list_sticky(id, sticky),
             Op::ListSetPin(id, pin) => self.drivers.set_list_pin(id, pin),
@@ -601,7 +600,7 @@ impl Tree {
             Op::StopScroll(id) => self.stop_scroll(id)?,
             Op::ZoomTarget { id, enabled } => self.set_zoom_target(id, enabled)?,
             Op::SetPlatformView { id, spec } => {
-                self.install_platform_view(id, spec.map(|spec| *spec))?
+                super::platform_view::install_platform_view(self, id, spec.map(|spec| *spec))?
             }
             Op::SetShaderEffect { id, effect } => {
                 self.set_shader_effect(id, effect.map(|effect| *effect))?
@@ -627,10 +626,9 @@ impl Tree {
             SyncOp::ScrollTo {
                 id,
                 target: [x, y],
-                stiffness,
-                damping,
+                motion,
             } => {
-                self.scroll_to(id, x, y, stiffness, damping)?;
+                self.scroll_to(id, x, y, motion)?;
                 Reply::Done
             }
             SyncOp::Fling {

@@ -105,7 +105,9 @@ pub enum ListConfigError {
 
 impl ListAxis {
     pub(super) fn for_viewport(tree: &Tree, viewport: NodeId) -> Self {
-        if tree.axis_of(viewport) == crate::motion::ScrollAxis::Horizontal {
+        if crate::tree::scroll::axis_of(&tree.store, viewport)
+            == crate::motion::ScrollAxis::Horizontal
+        {
             Self::Horizontal
         } else {
             Self::Vertical

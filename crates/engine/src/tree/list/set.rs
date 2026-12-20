@@ -360,7 +360,7 @@ impl DriverSet {
 
     pub fn tick(&mut self, tree: &mut Tree) {
         let pending = tree.take_refresh();
-        let epoch = tree.scroll_driver_epoch();
+        let epoch = crate::tree::scroll::scroll_driver_epoch(tree);
         if pending.is_empty() && !self.dirty && self.geometry_epoch == Some(epoch) {
             return;
         }

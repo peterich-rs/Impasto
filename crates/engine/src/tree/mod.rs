@@ -564,10 +564,13 @@ mod canvas_tests {
         let scene_x = px - scroll_x + 12.0 + 4.0;
         let scene_y = py - scroll_y + 18.0 + 5.0;
         assert!(near(tree.canvas_local(node, scene_x, scene_y), (cx, cy)));
-        assert_ne!(tree.scene_to_layout(node, scene_x, scene_y), Some((px, py)));
+        assert_ne!(
+            tree.hit_ctx().scene_to_layout(node, scene_x, scene_y),
+            Some((px, py))
+        );
 
         tree.set_transform(node, 12.0, 18.0, std::f32::consts::FRAC_PI_4, 1.5)?;
-        let scene = tree.layout_to_scene(node, px, py);
+        let scene = tree.hit_ctx().layout_to_scene(node, px, py);
         assert!(scene.is_some());
         if let Some((sx, sy)) = scene {
             assert!(near(tree.canvas_local(node, sx, sy), (cx, cy)));
@@ -630,9 +633,19 @@ mod canvas_tests {
 
         tree.set_scroll_offset(outer, 0.0, 0.0)?;
         assert!(!tree.canvas_is_offscreen(canvas));
-        tree.apply_overscroll(inner, crate::motion::AnimProp::OverscrollY, -100.0);
+        super::scroll::apply_overscroll(
+            &mut tree,
+            inner,
+            crate::motion::AnimProp::OverscrollY,
+            -100.0,
+        );
         assert!(tree.canvas_is_offscreen(canvas));
-        tree.apply_overscroll(inner, crate::motion::AnimProp::OverscrollY, 0.0);
+        super::scroll::apply_overscroll(
+            &mut tree,
+            inner,
+            crate::motion::AnimProp::OverscrollY,
+            0.0,
+        );
         assert!(!tree.canvas_is_offscreen(canvas));
 
         tree.set_viewport(0.0, 0.0, 40.0, 8.0)?;

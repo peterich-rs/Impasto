@@ -1,6 +1,6 @@
 use super::{
-    Color, FlexDirection, PropertyValue, Style, StyleError, StyleKey, StyleValue, TRANSFORM_PARTS,
-    TransformKind, TransformProperty,
+    Color, FlexDirection, PropertyValue, Style, StyleError, StyleKey, StyleValue, TransformKind,
+    TransformProperty,
 };
 
 /// One declaration of a [`StylePatch`].
@@ -31,13 +31,7 @@ impl StyleDecl {
             StyleDecl::SetTransform(property, steps) => style.set_transform(*property, steps),
             StyleDecl::Transform(kind, amount) => {
                 // The bound steps are the list's last part: they go at its end.
-                style
-                    .view
-                    .transform
-                    .push(*kind, *amount)
-                    .ok_or(StyleError::InvalidValue)?;
-                style.pending.transform_counts[TRANSFORM_PARTS - 1] += 1;
-                Ok(())
+                style.push_transform(*kind, *amount)
             }
             StyleDecl::Default(..) | StyleDecl::CurrentColor(_) => Ok(()),
         }

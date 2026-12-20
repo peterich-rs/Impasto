@@ -1,12 +1,13 @@
 use std::sync::Arc;
-use std::time::Instant;
 
 use engine::session::Metrics;
 
-use super::{Acks, RasterHost, UiHost, arm, elapsed_ms, mono_ns, note_scale};
+use super::raster_host::{RasterHost, SurfaceOpenResult};
+use super::{Acks, UiHost, arm, note_scale};
 use crate::command::{Command, SurfaceId, SurfaceTarget};
+use crate::diagnostics::telemetry::mono_ns;
 use crate::error::BootError;
-use crate::surface::{Changed, Destroyed, OpenRetry, PendingMetrics, Ready};
+use crate::surface::{Changed, OpenRetry, PendingMetrics};
 
 pub(super) fn handle(
     runtime: &mut UiHost,
@@ -42,15 +43,7 @@ pub(super) fn retire(graphics: &mut RasterHost, id: SurfaceId) -> bool {
         queue = "raster",
     )
     .entered();
-    graphics.surfaces.drop_pending(id);
-    if graphics.surfaces.destroyed(id) == Destroyed::Dropped {
-        graphics.installed = None;
-        graphics.needs_present = crate::scheduler::surface_lost().needs_present;
-        graphics.frame_retry_at = None;
-        true
-    } else {
-        false
-    }
+    graphics.retire_surface(id)
 }
 
 pub(super) fn did_retire(runtime: &mut UiHost, id: SurfaceId, _dropped: bool) {
@@ -89,7 +82,7 @@ fn ready(runtime: &mut UiHost, target: SurfaceTarget, acks: &Arc<Acks>) -> Resul
     let acks = Arc::clone(acks);
     runtime.update_raster_checked(
         move |graphics| {
-            let attempts = graphics.surfaces.take_prior_attempts(target.id);
+            let attempts = graphics.take_prior_surface_attempts(target.id);
             open(graphics, target, attempts)
         },
         move |runtime, result| apply(runtime, result, &acks),
@@ -103,8 +96,7 @@ pub(super) fn retry(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<(), BootEr
     runtime.update_raster_checked(
         |graphics| {
             graphics
-                .surfaces
-                .take_attempt()
+                .take_pending_surface_attempt()
                 .map_or(OpenOutcome::Stale, |(target, attempts)| {
                     open(graphics, target, attempts)
                 })
@@ -116,51 +108,20 @@ pub(super) fn retry(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<(), BootEr
 fn open(graphics: &mut RasterHost, target: SurfaceTarget, attempts: u32) -> OpenOutcome {
     let id = target.id;
     let metrics = target.metrics;
-    let pixels = target.pixels;
-    let kept = SurfaceTarget {
-        id,
-        metrics,
-        pixels,
-        layer: target.layer,
-    };
-    let mut raster = graphics.raster.borrow_mut();
-    let _span = tracing::info_span!(target: "impasto::render::surface", "surface_open",
-        surface = id.0, attempts)
-    .entered();
-    let open_started = Instant::now();
-    match graphics
-        .surfaces
-        .ready(target, &mut raster, graphics.open_surface.as_mut())
-    {
-        Ready::Opened { replaced, .. } => {
-            let open_ms = elapsed_ms(open_started);
-            for frame in graphics.external_gpu.values_mut() {
-                if frame.image.is_none() {
-                    frame.import(&mut raster);
-                }
-            }
-            *super::lock(&graphics.upload) = raster.texture_factory();
-            graphics.needs_present = true;
-            graphics.installed = None;
-            OpenOutcome::Opened {
-                id,
-                metrics,
-                replaced,
-                open_ms,
-            }
-        }
-        Ready::Failed(
-            raster::Status::NotReady | raster::Status::SurfaceLost | raster::Status::AcquireMiss,
-        ) => {
-            let retry = graphics.surfaces.fail_attempt(kept, attempts);
-            OpenOutcome::Retry {
-                id,
-                attempts,
-                retry,
-            }
-        }
-        Ready::Failed(status) => OpenOutcome::Failed { id, status },
-        Ready::Stale => OpenOutcome::Stale,
+    match graphics.open_surface_target(target, attempts) {
+        SurfaceOpenResult::Opened { replaced, open_ms } => OpenOutcome::Opened {
+            id,
+            metrics,
+            replaced,
+            open_ms,
+        },
+        SurfaceOpenResult::Retry(retry) => OpenOutcome::Retry {
+            id,
+            attempts,
+            retry,
+        },
+        SurfaceOpenResult::Failed(status) => OpenOutcome::Failed { id, status },
+        SurfaceOpenResult::Stale => OpenOutcome::Stale,
     }
 }
 
@@ -229,16 +190,7 @@ fn changed(
     pixels: raster::PixelSize,
 ) -> Result<bool, BootError> {
     runtime.update_raster(
-        move |graphics| {
-            let changed = graphics.surfaces.changed(id, metrics, pixels);
-            let pending = if let Changed::Staged { resized } = changed {
-                graphics.needs_present |= resized;
-                PendingMetrics::Absent
-            } else {
-                graphics.surfaces.retarget(id, metrics, pixels)
-            };
-            (changed, pending)
-        },
+        move |graphics| graphics.change_surface(id, metrics, pixels),
         move |runtime, (changed, pending)| match (changed, pending) {
             (Changed::Staged { resized }, _) if runtime.surface.active == Some(id) => {
                 note_scale(runtime, metrics.device_pixel_ratio);

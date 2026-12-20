@@ -197,49 +197,35 @@ impl ListDriver {
         self.force = true;
         true
     }
+}
 
-    pub fn apply_diff(&mut self, tree: &mut Tree, diff: ListDiff) -> Vec<(u32, i32)> {
-        if let ListDiff::Move { from, to } = &diff
-            && (*from >= self.len || *to >= self.len || from == to)
-        {
-            return Vec::new();
-        }
-        if let ListDiff::Splice {
-            at,
-            removed: 0,
-            new_len,
-            ..
-        } = &diff
-            && *at == self.len
-            && self.len > 0
-            && *new_len > self.len
-            && !self.mirror_main()
-            && (!self.has_row_prefix() || (self.cols() == 1 && self.row_prefix.is_uniform()))
-            && !self.plan.uses_masonry()
-            && !self.plan.uses_span_grid()
-            && self.plan.spans().is_empty()
-        {
-            self.prefix.extend_estimated(*new_len as usize);
-            if self.has_row_prefix() {
-                self.row_prefix.extend_estimated(*new_len as usize);
-            }
-            if !self.item_types.is_empty() {
-                self.item_types.resize(*new_len as usize, 0);
-            }
-            self.len = *new_len;
-            self.force = true;
-            return Vec::new();
-        }
+/// Precomputed index mapping and animation intent for one `apply_diff` pass.
+struct DiffPlan<'a> {
+    diff: &'a ListDiff,
+    inverse: Vec<Option<u32>>,
+    animate_now: bool,
+}
+
+impl<'a> DiffPlan<'a> {
+    fn new(diff: &'a ListDiff, prev_len: u32, animate_now: bool) -> Self {
         let mut inverse = Vec::new();
-        if let ListDiff::Map { old_indices } = &diff {
-            inverse.resize(self.len as usize, None);
+        if let ListDiff::Map { old_indices } = diff {
+            inverse.resize(prev_len as usize, None);
             for (new, &old) in old_indices.iter().enumerate() {
                 if let Some(index) = inverse.get_mut(old as usize) {
                     *index = Some(crate::cast::u32_from_usize(new));
                 }
             }
         }
-        let map = |old: u32| match &diff {
+        Self {
+            diff,
+            inverse,
+            animate_now,
+        }
+    }
+
+    fn map_index(&self, old: u32) -> Option<u32> {
+        match self.diff {
             ListDiff::Splice {
                 at, removed, added, ..
             } => {
@@ -251,7 +237,7 @@ impl ListDriver {
                     None
                 }
             }
-            ListDiff::Map { .. } => inverse.get(old as usize).copied().flatten(),
+            ListDiff::Map { .. } => self.inverse.get(old as usize).copied().flatten(),
             ListDiff::Move { from, to } => {
                 if old == *from {
                     Some(*to)
@@ -263,51 +249,122 @@ impl ListDriver {
                     Some(old)
                 }
             }
+        }
+    }
+}
+
+impl ListDriver {
+    pub fn apply_diff(&mut self, tree: &mut Tree, diff: ListDiff) -> Vec<(u32, i32)> {
+        if let ListDiff::Move { from, to } = &diff
+            && (*from >= self.len || *to >= self.len || from == to)
+        {
+            return Vec::new();
+        }
+        if self.try_append_splice(&diff) {
+            return Vec::new();
+        }
+        let plan = DiffPlan::new(&diff, self.len, self.animation.enabled && self.placed);
+        // Stage 1: snapshot animation origins and pending inserts before slots move.
+        self.stage_diff_animations(tree, &plan);
+        // Stage 2: capture scroll anchor and remap any pending scroll-to target.
+        let (from, anchor) = self.resolve_diff_anchor(tree, &plan);
+        // Stage 3: remap active slots and pin, animating or freeing removed cells.
+        let shifts = self.remap_diff_slots(tree, &plan);
+        // Stage 4: remap auxiliary tables, rebuild prefix sums, and commit anchor.
+        self.remap_diff_metadata(&plan);
+        self.rebuild_prefix();
+        self.pending_anchor =
+            anchor.map(|(index, inside)| (from, self.anchored_offset(index, inside)));
+        self.range = WindowRange::EMPTY;
+        self.force = true;
+        shifts
+    }
+
+    fn try_append_splice(&mut self, diff: &ListDiff) -> bool {
+        let ListDiff::Splice {
+            at,
+            removed: 0,
+            new_len,
+            ..
+        } = diff
+        else {
+            return false;
         };
-        let animate_now = self.animation.enabled && self.placed;
-        if animate_now {
-            if self.animation.move_items {
-                for (id, slot) in self.slots.iter().enumerate() {
-                    if let Some((_, node)) = slot.bound()
-                        && tree.is_cell_ready(node)
-                        && let Ok(rect) = tree.rect(node)
-                    {
-                        self.prev_origins
-                            .insert(crate::cast::u32_from_usize(id), (rect.x, rect.y));
-                    }
-                }
-            }
-            if self.animation.insert {
-                match &diff {
-                    ListDiff::Splice { at, added, .. } => {
-                        let lo = (*at as usize).max(self.range.start.saturating_sub(self.overscan));
-                        let hi = ((*at + *added) as usize).min(
-                            self.range
-                                .end
-                                .saturating_add(self.overscan)
-                                .saturating_add(*added as usize),
-                        );
-                        for idx in lo..hi {
-                            self.pending_inserts
-                                .insert(crate::cast::u32_from_usize(idx));
-                        }
-                    }
-                    ListDiff::Map { old_indices } => {
-                        for (new_idx, &old) in old_indices.iter().enumerate() {
-                            if old == u32::MAX
-                                && (self.range.start.saturating_sub(self.overscan)
-                                    ..self.range.end.saturating_add(self.overscan))
-                                    .contains(&new_idx)
-                            {
-                                self.pending_inserts
-                                    .insert(crate::cast::u32_from_usize(new_idx));
-                            }
-                        }
-                    }
-                    ListDiff::Move { .. } => {}
+        if *at != self.len
+            || self.len == 0
+            || *new_len <= self.len
+            || self.mirror_main()
+            || (self.has_row_prefix() && !(self.cols() == 1 && self.row_prefix.is_uniform()))
+            || self.plan.uses_masonry()
+            || self.plan.uses_span_grid()
+            || !self.plan.spans().is_empty()
+        {
+            return false;
+        }
+        self.prefix.extend_estimated(*new_len as usize);
+        if self.has_row_prefix() {
+            self.row_prefix.extend_estimated(*new_len as usize);
+        }
+        if !self.item_types.is_empty() {
+            self.item_types.resize(*new_len as usize, 0);
+        }
+        self.len = *new_len;
+        self.force = true;
+        true
+    }
+
+    fn stage_diff_animations(&mut self, tree: &Tree, plan: &DiffPlan<'_>) {
+        if !plan.animate_now {
+            return;
+        }
+        if self.animation.move_items {
+            for (id, slot) in self.slots.iter().enumerate() {
+                if let Some((_, node)) = slot.bound()
+                    && tree.is_cell_ready(node)
+                    && let Ok(rect) = tree.rect(node)
+                {
+                    self.prev_origins
+                        .insert(crate::cast::u32_from_usize(id), (rect.x, rect.y));
                 }
             }
         }
+        if self.animation.insert {
+            match plan.diff {
+                ListDiff::Splice { at, added, .. } => {
+                    let lo = (*at as usize).max(self.range.start.saturating_sub(self.overscan));
+                    let hi = ((*at + *added) as usize).min(
+                        self.range
+                            .end
+                            .saturating_add(self.overscan)
+                            .saturating_add(*added as usize),
+                    );
+                    for idx in lo..hi {
+                        self.pending_inserts
+                            .insert(crate::cast::u32_from_usize(idx));
+                    }
+                }
+                ListDiff::Map { old_indices } => {
+                    for (new_idx, &old) in old_indices.iter().enumerate() {
+                        if old == u32::MAX
+                            && (self.range.start.saturating_sub(self.overscan)
+                                ..self.range.end.saturating_add(self.overscan))
+                                .contains(&new_idx)
+                        {
+                            self.pending_inserts
+                                .insert(crate::cast::u32_from_usize(new_idx));
+                        }
+                    }
+                }
+                ListDiff::Move { .. } => {}
+            }
+        }
+    }
+
+    fn resolve_diff_anchor(
+        &mut self,
+        tree: &Tree,
+        plan: &DiffPlan<'_>,
+    ) -> (f32, Option<(usize, f32)>) {
         let live_offset = self
             .nodes
             .viewport
@@ -320,28 +377,32 @@ impl ListDriver {
         let (from, offset) = self.pending_anchor.unwrap_or((live_offset, live_offset));
         let anchor = self
             .placed
-            .then(|| self.anchor_after_update(offset, map))
+            .then(|| self.anchor_after_update(offset, |old| plan.map_index(old)))
             .flatten();
         if let Some(target) = &mut self.pending_scroll_to {
-            if let Some(index) = map(target.index) {
+            if let Some(index) = plan.map_index(target.index) {
                 target.index = index;
             } else {
                 self.pending_scroll_to = None;
             }
         }
+        (from, anchor)
+    }
+
+    fn remap_diff_slots(&mut self, tree: &mut Tree, plan: &DiffPlan<'_>) -> Vec<(u32, i32)> {
         let mut shifts = Vec::new();
         self.by_index.clear();
         for (id, slot) in self.slots.iter_mut().enumerate() {
             let Some(old) = slot.index else { continue };
             let id_u32 = crate::cast::u32_from_usize(id);
-            slot.index = map(old);
+            slot.index = plan.map_index(old);
             if let Some(index) = slot.index {
                 self.by_index.insert(index, id_u32);
                 if slot.rendered.is_some() && slot.index != Some(old) {
                     slot.rendered = slot.index;
                     shifts.push((id_u32, index_value(slot.index)));
                 }
-            } else if animate_now
+            } else if plan.animate_now
                 && self.animation.remove
                 && (self.range.start..self.range.end).contains(&(old as usize))
                 && let Some(node) = slot.node
@@ -387,7 +448,7 @@ impl ListDriver {
             }
         }
         if let Some(old) = self.pin.index {
-            self.pin.index = map(old);
+            self.pin.index = plan.map_index(old);
             if self.pin.rendered.is_some() && self.pin.index != Some(old) {
                 self.pin.rendered = self.pin.index;
                 shifts.push((PIN_SLOT, index_value(self.pin.index)));
@@ -398,12 +459,16 @@ impl ListDriver {
                 tree.set_cell_spare(node, true);
             }
         }
+        shifts
+    }
+
+    fn remap_diff_metadata(&mut self, plan: &DiffPlan<'_>) {
         if !self.sizes.is_empty() {
-            self.sizes = match &diff {
+            self.sizes = match plan.diff {
                 ListDiff::Splice { .. } | ListDiff::Move { .. } => self
                     .sizes
                     .iter()
-                    .filter_map(|(&old, &extent)| Some((map(old)?, extent)))
+                    .filter_map(|(&old, &extent)| Some((plan.map_index(old)?, extent)))
                     .collect(),
                 ListDiff::Map { old_indices } => old_indices
                     .iter()
@@ -415,7 +480,7 @@ impl ListDriver {
             };
         }
         if !self.item_types.is_empty() {
-            self.item_types = match &diff {
+            self.item_types = match plan.diff {
                 ListDiff::Splice {
                     at,
                     removed,
@@ -448,7 +513,7 @@ impl ListDriver {
         if !self.viewable_confirmed.is_empty() || !self.viewable_pending.is_empty() {
             let mut next_confirmed = FxHashSet::default();
             for old in self.viewable_confirmed.drain() {
-                if let Some(new_idx) = map(old) {
+                if let Some(new_idx) = plan.map_index(old) {
                     next_confirmed.insert(new_idx);
                 } else {
                     self.pending_viewability_exits.push(old);
@@ -458,12 +523,12 @@ impl ListDriver {
             self.viewable_pending = self
                 .viewable_pending
                 .drain()
-                .filter_map(|(old, ts)| Some((map(old)?, ts)))
+                .filter_map(|(old, ts)| Some((plan.map_index(old)?, ts)))
                 .collect();
         }
         let preseeded_spans = self.len == 0
             && matches!(
-                &diff,
+                plan.diff,
                 ListDiff::Splice {
                     at: 0,
                     removed: 0,
@@ -472,7 +537,7 @@ impl ListDriver {
                 } if self.plan.spans().len() == *new_len as usize
             );
         if !preseeded_spans {
-            match &diff {
+            match plan.diff {
                 ListDiff::Splice {
                     at,
                     removed,
@@ -494,17 +559,11 @@ impl ListDriver {
                 }
             }
         }
-        self.len = match diff {
-            ListDiff::Splice { new_len, .. } => new_len,
+        self.len = match plan.diff {
+            ListDiff::Splice { new_len, .. } => *new_len,
             ListDiff::Map { old_indices } => crate::cast::u32_from_usize(old_indices.len()),
             ListDiff::Move { .. } => self.len,
         };
-        self.rebuild_prefix();
-        self.pending_anchor =
-            anchor.map(|(index, inside)| (from, self.anchored_offset(index, inside)));
-        self.range = WindowRange::EMPTY;
-        self.force = true;
-        shifts
     }
 
     pub(super) fn anchor_after_update(

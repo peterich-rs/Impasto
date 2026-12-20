@@ -1,0 +1,173 @@
+//! UI-thread-owned view tree, overlay, and JavaScript runtime RPC handlers.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use devtools_protocol::BinaryMsgType;
+use serde_json::Value;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::command::{Command, DevtoolsQuery};
+use crate::host::Poster;
+
+use super::{IO_TIMEOUT, PENDING_RPC_LIMIT, RpcContext, binary, error, response, text};
+
+#[derive(Default)]
+pub(super) struct UiLease(Option<(u64, Poster)>);
+
+impl UiLease {
+    fn claim(&mut self, poster: &Poster) -> u64 {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        self.0
+            .get_or_insert_with(|| (NEXT_OWNER.fetch_add(1, Ordering::Relaxed), poster.clone()))
+            .0
+    }
+}
+
+impl Drop for UiLease {
+    fn drop(&mut self) {
+        if let Some((owner, poster)) = &self.0 {
+            for query in [
+                DevtoolsQuery::ClearOverlay { owner: *owner },
+                DevtoolsQuery::ClearSampler { owner: *owner },
+            ] {
+                let (reply, abandoned) = tokio::sync::oneshot::channel();
+                drop(abandoned);
+                poster.post(Command::Devtools { query, reply });
+            }
+        }
+    }
+}
+
+pub(super) fn handle(
+    ctx: &RpcContext<'_>,
+    lease: &mut UiLease,
+    pending: &mut JoinSet<Message>,
+) -> Option<Message> {
+    let params = ctx.params;
+    if ctx.method == "view.layout_issues" && params["inspect"].as_bool() != Some(true) {
+        return Some(
+            match serde_json::from_str::<Value>(&ctx.agent.hub.layout_report()) {
+                Ok(report) if report["issues"].is_array() => ctx.ok(report),
+                _ => ctx.fail(-32603, "invalid layout report"),
+            },
+        );
+    }
+    if pending.len() >= PENDING_RPC_LIMIT {
+        return Some(ctx.fail(-32002, "too many pending requests"));
+    }
+    let Some(poster) = &ctx.agent.poster else {
+        return Some(ctx.fail(-32004, "session closed"));
+    };
+    let query = match ctx.method {
+        "view.snapshot" => DevtoolsQuery::ViewSnapshot {
+            max_nodes: usize::try_from(params["max_nodes"].as_u64().unwrap_or(512).min(20_000))
+                .unwrap_or(512),
+        },
+        "view.layout_issues" => DevtoolsQuery::ViewLayoutIssues,
+        "view.probe" => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "hit testing uses scene coordinates represented as f32"
+            )]
+            let coordinates = params["x"]
+                .as_f64()
+                .zip(params["y"].as_f64())
+                .map(|(x, y)| (x as f32, y as f32));
+            let Some((x, y)) = coordinates.filter(|(x, y)| x.is_finite() && y.is_finite()) else {
+                return Some(ctx.fail(-32602, "expected finite scene coordinates"));
+            };
+            DevtoolsQuery::ViewProbe { x, y }
+        }
+        "view.repaint_leaderboard" => DevtoolsQuery::ViewRepaintLeaderboard {
+            limit: usize::try_from(params["limit"].as_u64().unwrap_or(32).min(256)).unwrap_or(32),
+        },
+        "js.memory_detail" => DevtoolsQuery::JsMemoryDetail,
+        "js.resources" => DevtoolsQuery::JsResources,
+        "js.run_gc" => DevtoolsQuery::JsRunGc,
+        "js.eval" => {
+            if !ctx.agent.console_eval {
+                return Some(ctx.fail(-32601, "Console evaluation is disabled"));
+            }
+            let Some(source) = params["source"]
+                .as_str()
+                .filter(|source| !source.trim().is_empty() && source.len() <= 16_384)
+            else {
+                return Some(ctx.fail(-32602, "Expected a nonempty expression up to 16 KiB"));
+            };
+            DevtoolsQuery::JsEval {
+                source: source.to_owned(),
+            }
+        }
+        "js.set_sampler_config" => {
+            let Some(config) = sampler_config(params) else {
+                return Some(ctx.fail(-32602, "invalid sampler configuration"));
+            };
+            DevtoolsQuery::SetSampler {
+                owner: lease.claim(poster),
+                config,
+            }
+        }
+        _ => {
+            let Ok(config) = serde_json::from_value(params.clone()) else {
+                return Some(ctx.fail(-32602, "invalid overlay configuration"));
+            };
+            DevtoolsQuery::ViewSetOverlay {
+                owner: lease.claim(poster),
+                config,
+            }
+        }
+    };
+    let (reply, done) = tokio::sync::oneshot::channel();
+    if !poster.post_devtools(Command::Devtools { query, reply }) {
+        return Some(ctx.fail(-32002, "UI queue is unavailable or busy"));
+    }
+    let binary_kind = (ctx.method == "view.snapshot").then_some(BinaryMsgType::ViewSnapshot);
+    pending.spawn(ui_reply(ctx.id, binary_kind, done));
+    None
+}
+
+fn sampler_config(params: &Value) -> Option<engine::session::SamplerConfig> {
+    let enabled = params.get("enabled").map_or(Some(true), Value::as_bool)?;
+    if !enabled {
+        return Some(engine::session::SamplerConfig::default());
+    }
+    let get = |name, default| params.get(name).map_or(Some(default), Value::as_u64);
+    let interval_us = get("interval_us", 500)?;
+    let max_depth = usize::try_from(get("max_depth", 32)?).ok()?;
+    let max_samples = usize::try_from(get("max_samples", 128)?).ok()?;
+    if !(100..=1_000_000).contains(&interval_us)
+        || !(1..=64).contains(&max_depth)
+        || !(1..=512).contains(&max_samples)
+    {
+        return None;
+    }
+    Some(engine::session::SamplerConfig {
+        enabled,
+        interval_us,
+        max_depth,
+        max_samples,
+    })
+}
+
+pub(super) async fn ui_reply(
+    id: u64,
+    kind: Option<BinaryMsgType>,
+    done: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
+) -> Message {
+    let value = match timeout(IO_TIMEOUT, done).await {
+        Ok(Ok(Ok(payload))) => {
+            if let Some(kind) = kind {
+                return binary(id, kind, &payload);
+            }
+            serde_json::from_slice(&payload)
+                .map(|value| response(Some(id), value))
+                .unwrap_or_else(|_| error(Some(id), -32603, "invalid UI reply"))
+        }
+        Ok(Ok(Err(message))) => error(Some(id), -32004, &message),
+        Ok(Err(_)) => error(Some(id), -32004, "session closed"),
+        Err(_) => error(Some(id), -32005, "UI query timed out"),
+    };
+    text(value)
+}

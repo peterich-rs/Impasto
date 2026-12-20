@@ -2,6 +2,11 @@
 
 mod flow;
 pub(super) mod list;
+#[cfg(test)]
+pub(crate) use list::{
+    test_last_reclaimed_key_slots, test_set_fail_key_edge_at, test_set_fail_stage3_diff,
+    test_take_stage3_publish_log,
+};
 pub(in crate::player) mod motion;
 pub(super) mod node;
 mod props;

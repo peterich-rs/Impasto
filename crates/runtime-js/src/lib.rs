@@ -14,6 +14,8 @@ pub use compiler::{compile, compile_archive, compile_with_native_exports, compil
 pub use declarations::type_definitions;
 pub use error::Error;
 pub use javascript::compiler::CompiledBytecode;
+#[cfg(feature = "ffi-counters")]
+pub use javascript::ffi_counters;
 pub use player::JsSession;
 
 /// Console callback. Level 3 is an error. Other levels are informational.

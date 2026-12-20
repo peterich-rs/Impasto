@@ -231,6 +231,7 @@ impl ClassList {
             if let Some(p) = parts.as_mut() {
                 p.touched = 0;
                 p.transform_parts = 0;
+                p.perspective = None;
                 p.screen.clear();
             }
             for rule in self
@@ -263,7 +264,7 @@ impl ClassList {
         }
         // Unless the inline style replaced the state's color.
         if state_background && !state_image && style.view.background_color == state_color {
-            style.view.clear_background_images();
+            style.clear_background_images();
         }
     }
 }

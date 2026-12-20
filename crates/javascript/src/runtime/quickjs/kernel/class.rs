@@ -93,7 +93,7 @@ impl EdgeView<'_> {
             .ok_or_else(|| Exception::throw_type(ctx, "invalid edge slot"))?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `raw` is traced on this same runtime; `cx` acquires an independent ref.
-        let duped = unsafe { qjs::JS_DupValue(cx, raw) };
+        let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, raw) };
         // SAFETY: `duped` is an owned JSValue bound to `ctx`.
         Ok(unsafe { Value::from_raw(ctx.clone(), duped) })
     }
@@ -126,7 +126,7 @@ impl EdgeMut<'_> {
             .ok_or_else(|| Exception::throw_type(ctx, "invalid edge slot"))?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `raw` is live on this runtime.
-        let duped = unsafe { qjs::JS_DupValue(cx, raw) };
+        let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, raw) };
         // SAFETY: `duped` is an owned JSValue bound to `ctx`.
         Ok(unsafe { Value::from_raw(ctx.clone(), duped) })
     }
@@ -146,7 +146,7 @@ impl EdgeMut<'_> {
         let _ = check_ctx_runtime(ctx, self.handles.runtime_id())?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `value` is live on `cx`.
-        let duped = unsafe { qjs::JS_DupValue(cx, value.as_raw()) };
+        let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, value.as_raw()) };
         let inserted = self.edges.borrow_mut().insert(duped);
         match inserted {
             Ok(slot) => Ok(slot),
@@ -174,7 +174,7 @@ impl EdgeMut<'_> {
         let _ = check_ctx_runtime(ctx, self.handles.runtime_id())?;
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `value` is live on `cx`.
-        let duped = unsafe { qjs::JS_DupValue(cx, value.as_raw()) };
+        let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, value.as_raw()) };
         let prev = self.edges.borrow_mut().replace_slot(slot, duped);
         if let Some(prev) = prev {
             if let Some(rt) = self.handles.runtime_ptr() {
@@ -222,7 +222,7 @@ impl EdgeMut<'_> {
 fn flush_deferred(deferred: Vec<(RuntimePtr, qjs::JSValue)>) {
     for (rt, val) in deferred {
         // SAFETY: deferred values own one refcount on the live owning runtime.
-        unsafe { qjs::JS_FreeValueRT(rt.0, val) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value_rt(rt.0, val) };
     }
 }
 
@@ -265,7 +265,7 @@ unsafe extern "C" fn finalize_managed<S: 'static>(rt: *mut qjs::JSRuntime, value
         // SAFETY: `rt` is live on its owning thread and `edges` has released its borrow.
         unsafe {
             for edge in edges {
-                qjs::JS_FreeValueRT(rt, edge);
+                crate::runtime::quickjs::ffi_counters::free_value_rt(rt, edge);
             }
         }
         drop(slot);
@@ -409,7 +409,9 @@ impl<S: 'static> InstanceHandle<S> {
         }
         let cx = ctx.as_raw().as_ptr();
         // SAFETY: `self_value` points to the live JSObject on this same runtime.
-        let duped = unsafe { qjs::JS_DupValue(cx, self.0.self_value.get()) };
+        let duped = unsafe {
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, self.0.self_value.get())
+        };
         // SAFETY: `duped` is a newly acquired owned reference bound to `ctx`.
         Ok(unsafe { Value::from_raw(ctx.clone(), duped) })
     }
@@ -568,7 +570,7 @@ impl<S: 'static> ClassToken<S> {
                 // SAFETY: `rt` is live on its owning thread.
                 unsafe {
                     for edge in edges {
-                        qjs::JS_FreeValueRT(rt, edge);
+                        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, edge);
                     }
                 }
             }
@@ -736,7 +738,7 @@ impl<S: 'static> ClassBuilder<S> {
             if !qjs::JS_IsNull(proto) && !qjs::JS_IsUndefined(proto) {
                 qjs::JS_SetConstructor(cx, func.as_raw(), proto);
             }
-            qjs::JS_FreeValue(cx, proto);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, proto);
         }
         Ok((token, func.into_value()))
     }
@@ -809,7 +811,7 @@ impl<S: 'static> ClassBuilder<S> {
                         },
                     )?;
                     // SAFETY: duplicates `func` so QuickJS takes an owned ref for the descriptor.
-                    unsafe { qjs::JS_DupValue(cx, func.as_raw()) }
+                    unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, func.as_raw()) }
                 } else {
                     qjs::JS_UNDEFINED
                 };
@@ -828,7 +830,7 @@ impl<S: 'static> ClassBuilder<S> {
                         },
                     )?;
                     // SAFETY: duplicates `func` so QuickJS takes an owned ref for the descriptor.
-                    unsafe { qjs::JS_DupValue(cx, func.as_raw()) }
+                    unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, func.as_raw()) }
                 } else {
                     qjs::JS_UNDEFINED
                 };
@@ -838,8 +840,8 @@ impl<S: 'static> ClassBuilder<S> {
                 if atom == qjs::JS_ATOM_NULL {
                     // SAFETY: release previously duplicated descriptor functions on failure.
                     unsafe {
-                        qjs::JS_FreeValue(cx, get_raw);
-                        qjs::JS_FreeValue(cx, set_raw);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, get_raw);
+                        crate::runtime::quickjs::ffi_counters::free_value(cx, set_raw);
                     }
                     return Err(Error::Exception);
                 }
@@ -849,13 +851,19 @@ impl<S: 'static> ClassBuilder<S> {
                     qjs::JS_DefinePropertyGetSet(cx, proto.as_raw(), atom, get_raw, set_raw, flags)
                 };
                 // SAFETY: release our temporary atom reference.
-                unsafe { qjs::JS_FreeAtom(cx, atom) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_atom(cx, atom) };
                 if status < 0 {
                     return Err(Error::Exception);
                 }
             }
             // SAFETY: `JS_SetClassProto` consumes one owned duplicate of `proto`.
-            unsafe { qjs::JS_SetClassProto(cx, class_id, qjs::JS_DupValue(cx, proto.as_raw())) };
+            unsafe {
+                qjs::JS_SetClassProto(
+                    cx,
+                    class_id,
+                    crate::runtime::quickjs::ffi_counters::dup_value(cx, proto.as_raw()),
+                )
+            };
         }
 
         let boxed_hook: Option<Rc<dyn std::any::Any>> = token

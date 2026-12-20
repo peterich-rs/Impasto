@@ -96,12 +96,12 @@ pub(super) fn keep_abort(cx: *mut JsContext, exception: JsValue) {
         let exception = if qjs::JS_IsUncatchableError(exception) {
             exception
         } else {
-            qjs::JS_FreeValue(cx, exception);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, exception);
             abort_error(cx, c"interrupted")
         };
         let previous = graph(cx).data.error.replace(exception);
         if let Some(previous) = previous {
-            qjs::JS_FreeValue(cx, previous);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, previous);
         }
     }
 }
@@ -115,7 +115,7 @@ pub(super) fn keep_error(cx: *mut JsContext, exception: JsValue) {
         g.data.error = Some(exception);
     } else {
         // SAFETY: ours.
-        unsafe { qjs::JS_FreeValue(cx, exception) };
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, exception) };
     }
 }
 
@@ -133,8 +133,8 @@ pub(super) fn catch(cx: *mut JsContext, boundary: JsValue, exception: JsValue) {
     if known {
         // SAFETY: ours.
         unsafe {
-            qjs::JS_FreeValue(cx, boundary);
-            qjs::JS_FreeValue(cx, exception);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, boundary);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, exception);
         }
     } else {
         g.data.caught.push((boundary, exception));
@@ -168,6 +168,45 @@ pub(crate) fn owner_handle(cx: *mut JsContext) -> (u32, u32) {
     }
 }
 
+/// Routes an owned `exception` for `owner` to abort state, an enclosing error boundary,
+/// downstream async memo observers (when `async_memo` is supplied), or the round's error slot.
+///
+/// # Safety
+///
+/// `cx` is the live primary context and `exception` is an owned value on it.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS FFI operates on owned exception values on the live context"
+)]
+pub(super) unsafe fn route_exception_for_owner(
+    cx: *mut JsContext,
+    owner: (u32, u32),
+    exception: JsValue,
+    async_memo: Option<(JsHost, r::AsyncToken)>,
+) {
+    // SAFETY: caller guarantees `cx` is live and `exception` is owned on it.
+    unsafe {
+        if qjs::JS_IsUncatchableError(exception) || should_abort(cx) {
+            keep_abort(cx, exception);
+        } else if let Some(boundary) = boundary_of(cx, owner) {
+            catch(cx, boundary, exception);
+        } else if let Some((host, token)) = async_memo
+            && graph(cx).is_memo_with_observers(token.id, token.generation)
+        {
+            let old = graph(cx)
+                .data
+                .async_errors
+                .insert((token.id, token.generation), exception);
+            if let Some(old) = old {
+                crate::runtime::quickjs::ffi_counters::free_value(cx, old);
+            }
+            r::propagate_async_error(host, token.id, token.generation);
+        } else {
+            keep_error(cx, exception);
+        }
+    }
+}
+
 /// Hands a pending property getter exception to the active boundary.
 #[expect(unsafe_code, reason = "an exception is pending on this context")]
 pub(super) fn catch_pending_at(cx: *mut JsContext, boundary: JsValue) {
@@ -177,7 +216,11 @@ pub(super) fn catch_pending_at(cx: *mut JsContext, boundary: JsValue) {
         if qjs::JS_IsUncatchableError(exception) || should_abort(cx) {
             keep_abort(cx, exception);
         } else {
-            catch(cx, qjs::JS_DupValue(cx, boundary), exception);
+            catch(
+                cx,
+                crate::runtime::quickjs::ffi_counters::dup_value(cx, boundary),
+                exception,
+            );
         }
     }
 }
@@ -198,8 +241,8 @@ pub(super) fn deliver_caught(cx: *mut JsContext) {
             for (boundary, error) in caught {
                 // SAFETY: Both values are owned by this delivery.
                 unsafe {
-                    qjs::JS_FreeValue(cx, boundary);
-                    qjs::JS_FreeValue(cx, error);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, boundary);
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, error);
                 }
             }
             // SAFETY: Report directly to the caller so a boundary cannot catch its own limit.
@@ -219,12 +262,12 @@ pub(super) fn deliver_caught(cx: *mut JsContext) {
                     take_exception(cx);
                 } else if should_abort(cx) {
                     // SAFETY: the array is owned here and is no longer needed.
-                    unsafe { qjs::JS_FreeValue(cx, wrapped) };
+                    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, wrapped) };
                 } else {
                     set_signal(cx, boundary, wrapped);
                 }
                 // SAFETY: ours.
-                unsafe { qjs::JS_FreeValue(cx, boundary) };
+                unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, boundary) };
             }
         });
     }
@@ -314,7 +357,7 @@ pub(super) unsafe extern "C" fn signal_call(
                     g.data
                         .async_errors
                         .get(&(id, generation))
-                        .map(|&e| qjs::JS_DupValue(cx, e))
+                        .map(|&e| crate::runtime::quickjs::ffi_counters::dup_value(cx, e))
                 } else {
                     None
                 }
@@ -335,7 +378,10 @@ pub(super) unsafe extern "C" fn signal_call(
                 r::ReadOutcome::Suspended => {
                     // SAFETY: `suspended_sentinel` is a live graph-owned object on `cx`.
                     unsafe {
-                        let sentinel = qjs::JS_DupValue(cx, graph(cx).data.suspended_sentinel);
+                        let sentinel = crate::runtime::quickjs::ffi_counters::dup_value(
+                            cx,
+                            graph(cx).data.suspended_sentinel,
+                        );
                         qjs::JS_Throw(cx, sentinel)
                     }
                 }
@@ -367,11 +413,11 @@ pub(in crate::runtime::quickjs) fn finish(cx: *mut JsContext, value: JsValue) ->
         }
         let error = graph(cx).data.error.take();
         if let Some(error) = error {
-            qjs::JS_FreeValue(cx, value);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, value);
             return qjs::JS_Throw(cx, error);
         }
         if should_abort(cx) {
-            qjs::JS_FreeValue(cx, value);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, value);
             return throw_abort(cx);
         }
         value
@@ -519,7 +565,7 @@ pub(super) fn attach(cx: *mut JsContext, obj: JsValue, id: u32) -> Result<JsValu
         let generation = graph(cx).generation(id);
         #[cfg(target_pointer_width = "32")]
         if id >= 1 << 20 {
-            qjs::JS_FreeValue(cx, obj);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, obj);
             return Err(qjs::JS_ThrowRangeError(
                 cx,
                 c"reactive slot limit exceeded".as_ptr(),
@@ -528,7 +574,7 @@ pub(super) fn attach(cx: *mut JsContext, obj: JsValue, id: u32) -> Result<JsValu
         if qjs::JS_SetOpaque(obj, pack(id, generation)) == 0 {
             Ok(obj)
         } else {
-            qjs::JS_FreeValue(cx, obj);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, obj);
             Err(qjs::JS_ThrowInternalError(
                 cx,
                 c"reactive class initialization failed".as_ptr(),
@@ -577,15 +623,17 @@ pub(in crate::runtime::quickjs) fn release_held(held: r::Held<JsHost>, rt: *mut 
     // SAFETY: all values belong to this runtime and have left the graph.
     unsafe {
         for value in std::iter::once(value).chain(equals) {
-            qjs::JS_FreeValueRT(rt, value);
+            crate::runtime::quickjs::ffi_counters::free_value_rt(rt, value);
         }
         if let Some(func) = func {
             match func {
-                JsFunc::Script(script) => qjs::JS_FreeValueRT(rt, script),
+                JsFunc::Script(script) => {
+                    crate::runtime::quickjs::ffi_counters::free_value_rt(rt, script)
+                }
                 JsFunc::Binding(binding) => {
-                    qjs::JS_FreeAtomRT(rt, binding.name);
-                    qjs::JS_FreeValueRT(rt, binding.target);
-                    qjs::JS_FreeValueRT(rt, binding.getter);
+                    crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, binding.name);
+                    crate::runtime::quickjs::ffi_counters::free_value_rt(rt, binding.target);
+                    crate::runtime::quickjs::ffi_counters::free_value_rt(rt, binding.getter);
                 }
                 JsFunc::SelectorDriver(weak) => drop(weak),
             }

@@ -163,9 +163,9 @@ impl SemanticsGeometry {
         self.origin.1 += node.y();
         let x = self.origin.0 - self.scroll.0;
         let y = self.origin.1 - self.scroll.1;
-        if let Some(geom) = tree
-            .effective_transform(id)
-            .filter(|geom| !geom.is_identity())
+        if let Some(geom) =
+            super::scroll::effective_transform(&tree.store, &tree.layout, &tree.motion, id)
+                .filter(|geom| !geom.is_identity())
         {
             let geom = geom.placed(x, y, node.w(), node.h());
             let matrix = Affine::paint(
@@ -365,7 +365,7 @@ impl Tree {
             .and_then(|hint| hint.live)
             .unwrap_or(crate::semantics::LiveRegion::Off);
         let scroll_content = (!autofill_only && node.is_scroll())
-            .then(|| self.scroll_content(id))
+            .then(|| self.hit_ctx().scroll_content(id))
             .flatten();
         let pointer = node.is_pointer();
         let text = node.text().map_or("", |text| text.utf8.as_ref());
@@ -778,7 +778,7 @@ impl Tree {
             .get(id)
             .filter(|node| node.is_scroll())
             .map(|node| node.scroll_offset());
-        let content = scroll.and_then(|_| self.scroll_content(id));
+        let content = scroll.and_then(|_| self.hit_ctx().scroll_content(id));
         if let Some(cached) = self.semantics.cache.get_mut(&sid) {
             cached.seen = self.semantics.generation;
             let node = &mut cached.node;
@@ -923,7 +923,7 @@ impl Tree {
                 let Some(node) = self.lookup(id) else {
                     return Vec::new();
                 };
-                if !self.inside_scope(node)
+                if !self.hit_ctx().inside_scope(node)
                     || self.get(node).is_none_or(|n| {
                         n.hidden_from_semantics() || n.state().contains(super::NodeState::DISABLED)
                     })
