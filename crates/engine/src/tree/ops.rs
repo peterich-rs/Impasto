@@ -518,7 +518,7 @@ impl Tree {
                     .list_configure_layout(id, *layout)
                     .map_err(|_| Error::BadNumber)?;
             }
-            Op::SetListContent(id) => self.set_list_container_extent(id, 0.0, 0.0),
+            Op::SetListContent(id) => super::scroll::set_list_container_extent(self, id, 0.0, 0.0),
             Op::ListApplyDiff { id, diff, shifts } => {
                 *shifts.borrow_mut() =
                     self.with_drivers(|drivers, tree| drivers.apply_list_diff(tree, id, *diff));
@@ -552,7 +552,7 @@ impl Tree {
                 self.drivers.set_list_observe_range(id, observe);
             }
             Op::ListSetPull(viewport, enabled) => {
-                self.configure_list_pull(viewport, enabled)?;
+                super::scroll::configure_list_pull(self, viewport, enabled)?;
             }
             Op::ListSetSticky(id, sticky) => self.drivers.set_list_sticky(id, sticky),
             Op::ListSetPin(id, pin) => self.drivers.set_list_pin(id, pin),

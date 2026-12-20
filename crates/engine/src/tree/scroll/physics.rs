@@ -15,7 +15,7 @@ pub(super) fn overscroll(tree: &Tree, id: NodeId) -> Result<(f32, f32), Error> {
 }
 
 /// Unclamped desired offset matching current scroll offset plus unstretched overscroll.
-pub(super) fn unclamped_scroll_offset(tree: &Tree, id: NodeId) -> (f32, f32) {
+pub(in crate::tree) fn unclamped_scroll_offset(tree: &Tree, id: NodeId) -> (f32, f32) {
     unstretch_scroll(
         tree,
         id,
@@ -35,13 +35,13 @@ pub(super) fn unstretch_scroll(tree: &Tree, id: NodeId, band: Band) -> (f32, f32
     )
 }
 
-pub(super) fn resolve_wheel_drag(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) {
+pub(in crate::tree) fn resolve_wheel_drag(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) {
     let physics = scroll_physics(tree, id).unwrap_or_default().for_trackpad();
     let (x, y) = unstretch_scroll(tree, id, physics.resolved_band());
     let _ = resolve_scroll_with_physics(tree, id, x + dx, y + dy, physics);
 }
 
-pub(super) fn has_overscroll_motion(tree: &Tree, id: NodeId) -> bool {
+pub(in crate::tree) fn has_overscroll_motion(tree: &Tree, id: NodeId) -> bool {
     tree.motion.motions.iter().any(|motion| {
         motion.node == id
             && matches!(
@@ -94,7 +94,7 @@ pub(super) fn resolve_scroll_with_physics(
     if tree.node(id)?.kind() != Kind::Scroll {
         return Err(Error::WrongKind);
     }
-    let axis = tree.axis_of(id);
+    let axis = axis_of(&tree.store, id);
     let (desired_x, desired_y) = axis.filter(desired_x, desired_y);
     let (max_x, max_y) = tree.scroll_limits(id);
     let (ox, oy) = rubber_band(desired_x, desired_y, max_x, max_y);
@@ -142,7 +142,7 @@ pub(super) fn resolve_scroll_with_physics(
         super::tick::mark_scroll_paint(tree, id);
         tree.semantics.mark_scroll_changed(id);
         if !applying {
-            tree.rebase_scroll(id, desired_x, desired_y);
+            super::tick::rebase_scroll(tree, id, desired_x, desired_y);
             tree.motion.scroll_notices.push(Gesture::Scroll(id, ox, oy));
         }
     }
@@ -157,14 +157,14 @@ pub(super) fn resolve_scroll_with_physics(
 
 /// Writes a finger's unclamped desired offset. Ancestors on the fling chain
 /// take the remainder. What nobody takes stretches on the end of that chain.
-pub(super) fn apply_drag_desired(
+pub(in crate::tree) fn apply_drag_desired(
     tree: &mut Tree,
     id: NodeId,
     desired_x: f32,
     desired_y: f32,
 ) -> Result<ScrollSample, Error> {
     let (ox, oy) = tree.scroll_offset(id)?;
-    let axis = tree.axis_of(id);
+    let axis = axis_of(&tree.store, id);
     let (desired_x, desired_y) = axis.filter(desired_x, desired_y);
     let (max_x, max_y) = tree.scroll_limits(id);
     let (cx, cy) = rubber_band(desired_x, desired_y, max_x, max_y);
@@ -188,7 +188,7 @@ pub(super) fn give_remainder(tree: &mut Tree, id: NodeId, rem_x: f32, rem_y: f32
     let Ok((ox, oy)) = tree.scroll_offset(id) else {
         return;
     };
-    let axis = tree.axis_of(id);
+    let axis = axis_of(&tree.store, id);
     let (pass_x, pass_y) = axis.filter(rem_x, rem_y);
     let (max_x, max_y) = tree.scroll_limits(id);
     let (cx, cy) = rubber_band(ox + pass_x, oy + pass_y, max_x, max_y);
@@ -212,7 +212,7 @@ pub(super) fn set_scroll_axis(
     if tree.node(id)?.kind() != Kind::Scroll {
         return Err(Error::WrongKind);
     }
-    if tree.axis_of(id) == axis {
+    if axis_of(&tree.store, id) == axis {
         return Ok(());
     }
     let geom = tree
@@ -230,7 +230,7 @@ pub(super) fn set_scroll_axis(
 
 /// Match the grid tracks to the axis. See [`crate::tree::layout::scroll_style_for`].
 pub(super) fn sync_scroll_tracks(tree: &mut Tree, id: NodeId) -> Result<(), Error> {
-    let next = crate::tree::layout::scroll_style_for(tree.axis_of(id));
+    let next = crate::tree::layout::scroll_style_for(axis_of(&tree.store, id));
     let mut style = tree.node(id)?.style().as_ref().clone();
     style.grid_template_columns = next.grid_template_columns;
     style.grid_template_rows = next.grid_template_rows;
@@ -293,7 +293,7 @@ pub(super) fn set_scroll_physics(
             super::tick::mark_scroll_paint(tree, id);
         }
         if cleared || had_motion {
-            tree.sync_scroll_phase(id);
+            super::tick::sync_scroll_phase(tree, id);
         }
     }
     Ok(())

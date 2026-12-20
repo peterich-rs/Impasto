@@ -110,7 +110,7 @@ pub(super) fn apply_presentation(
         return Ok(());
     }
     if !same_layer_effects {
-        tree.stage_repaint(id, RepaintReason::EFFECT_LAYER);
+        crate::tree::repaint::stage_repaint(tree, id, RepaintReason::EFFECT_LAYER);
     }
     let mut node = tree.node_mut(id)?;
     let zero_alpha_image = node
@@ -151,24 +151,25 @@ pub(super) fn apply_presentation(
     }
     if paints_inside_owner
         && let Some(cell) = tree.list_cell_ancestor(id)
-        && tree.queue_list_cell_picture_patch(cell)
+        && crate::tree::record::queue_list_cell_picture_patch(tree, cell)
     {
-        tree.stage_repaint(id, RepaintReason::STYLE_PAINT);
+        crate::tree::repaint::stage_repaint(tree, id, RepaintReason::STYLE_PAINT);
         tree.dirty_picture(cell);
         return Ok(());
     }
     if !topology_changed && !text_changed && !image_changed {
         let patched = if transform_changed {
-            !paint_changed && tree.update_transform_slot(id)
+            !paint_changed && crate::tree::record::update_transform_slot(tree, id)
         } else if clip_path_inset_only {
             !picture_changed
                 && non_clip_layer_effects_same
                 && old_alpha == next.paint.alpha
-                && tree.update_clip_path_slot(id)
+                && crate::tree::record::update_clip_path_slot(tree, id)
         } else {
-            rect_only && tree.update_rect_slot(id)
-                || clip_only && tree.update_clip_radius(id)
-                || alpha.is_some_and(|alpha| tree.update_opacity_slot(id, alpha))
+            rect_only && crate::tree::record::update_rect_slot(tree, id)
+                || clip_only && crate::tree::record::update_clip_radius(tree, id)
+                || alpha
+                    .is_some_and(|alpha| crate::tree::record::update_opacity_slot(tree, id, alpha))
         };
         if patched {
             return Ok(());
@@ -203,7 +204,8 @@ fn drive_scalar_transition(
 ) {
     if (old_v - new_v).abs() > 1e-4 {
         if spec.properties.has(group) && spec.run_ms() > 0.0 && (live_v - new_v).abs() > 1e-4 {
-            tree.start_motion_entry(
+            crate::tree::layout::start_motion_entry(
+                tree,
                 id,
                 anim_prop,
                 transition_curve(spec, anim_prop, live_v, new_v),
@@ -413,7 +415,8 @@ fn start_color_transition(
         crate::scene::srgb_bytes_to_linear(from),
         crate::scene::srgb_bytes_to_linear(to),
     );
-    tree.start_motion_entry(
+    crate::tree::layout::start_motion_entry(
+        tree,
         id,
         prop,
         transition_curve(spec, prop, 0.0, 1.0),

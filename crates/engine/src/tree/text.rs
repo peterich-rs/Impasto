@@ -519,7 +519,7 @@ fn set_shared_text(tree: &mut Tree, id: NodeId, next: Arc<str>) -> Result<(), Er
     if !text_changed && !cleared_runs {
         return Ok(());
     }
-    tree.stage_repaint(id, super::RepaintReason::TEXT_CONTENT);
+    super::repaint::stage_repaint(tree, id, super::RepaintReason::TEXT_CONTENT);
     tree.mark_semantics_text(id);
     tree.queue_text_measure(id);
     Ok(())
@@ -584,7 +584,7 @@ fn set_single_literal_text(
             p_text.links = Arc::from([]);
         }
     }
-    tree.stage_repaint(parent, super::RepaintReason::TEXT_CONTENT);
+    super::repaint::stage_repaint(tree, parent, super::RepaintReason::TEXT_CONTENT);
     tree.mark_semantics_text(parent);
     tree.queue_text_measure(parent);
     Ok(Some((true, parent_is_text)))
@@ -753,7 +753,7 @@ fn snap_resting_scrolls(tree: &mut Tree) {
         .collect();
     for id in scrolls {
         if tree.scroll_phase(id).ok() == Some(crate::motion::ScrollPhase::Idle) {
-            tree.settle_scroll_pixels(id);
+            super::scroll::settle_scroll_pixels(tree, id);
         }
     }
 }

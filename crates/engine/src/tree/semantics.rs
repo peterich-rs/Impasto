@@ -163,9 +163,9 @@ impl SemanticsGeometry {
         self.origin.1 += node.y();
         let x = self.origin.0 - self.scroll.0;
         let y = self.origin.1 - self.scroll.1;
-        if let Some(geom) = tree
-            .effective_transform(id)
-            .filter(|geom| !geom.is_identity())
+        if let Some(geom) =
+            super::scroll::effective_transform(&tree.store, &tree.layout, &tree.motion, id)
+                .filter(|geom| !geom.is_identity())
         {
             let geom = geom.placed(x, y, node.w(), node.h());
             let matrix = Affine::paint(

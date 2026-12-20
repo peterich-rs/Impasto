@@ -419,11 +419,11 @@ pub(in crate::tree) fn pointer_up(
         }
         if let Some(id) = scroll {
             if tree.get(id).is_some_and(|node| node.kind() == Kind::Scroll) {
-                tree.commit_edge_pull(id);
-                if tree.overscroll_target(id).is_none() {
+                crate::tree::scroll::commit_edge_pull(tree, id);
+                if crate::tree::scroll::overscroll_target(tree, id).is_none() {
                     let _ = tree.arm_fling(id, speed.0, speed.1);
                 }
-                tree.arm_chained_overscroll_spring(id, speed.0, speed.1);
+                crate::tree::scroll::arm_chained_overscroll_spring(tree, id, speed.0, speed.1);
             }
             gestures.push(Gesture::DragEnd(id, speed.0, speed.1));
         }
@@ -674,7 +674,7 @@ pub(in crate::tree) fn pointer_cancel(
         for sim in std::mem::take(&mut route.simultaneous_drags) {
             gestures.push(Gesture::DragEnd(sim, 0.0, 0.0));
         }
-        tree.arm_chained_overscroll_spring(scroll, 0.0, 0.0);
+        crate::tree::scroll::arm_chained_overscroll_spring(tree, scroll, 0.0, 0.0);
     } else {
         route.simultaneous_drags.clear();
     }
@@ -802,7 +802,7 @@ pub(super) fn cancel_routes_in(tree: &mut Tree, root: NodeId) -> Vec<Gesture> {
                 for sim in sims {
                     gestures.push(Gesture::DragEnd(sim, 0.0, 0.0));
                 }
-                tree.sync_scroll_phase(scroll);
+                crate::tree::scroll::sync_scroll_phase(tree, scroll);
             }
         } else {
             if let Some(drag) = route.drag.as_mut()

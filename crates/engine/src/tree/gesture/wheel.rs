@@ -286,14 +286,14 @@ fn drag_wheel(tree: &mut Tree, event: PointerEvent) -> Option<Gesture> {
                 .scroll_for(hit, -event.dx, -event.dy, None, true)?;
             tree.interaction.pointers.wheel_scroll = WheelScroll::Dragging(id);
             tree.interaction.pointers.wheel_velocity = WheelVelocity::default();
-            tree.cancel_chained_scroll_motion(id);
-            tree.note_scroll_phase(id, MotionPhase::Dragging, 0.0, 0.0);
+            crate::tree::scroll::cancel_chained_scroll_motion(tree, id);
+            crate::tree::scroll::note_scroll_phase(tree, id, MotionPhase::Dragging, 0.0, 0.0);
             id
         }
         WheelScroll::Dragging(id) => id,
         WheelScroll::Momentum { .. } => return None,
     };
-    let (dx, dy) = tree.axis_of(id).filter(event.dx, event.dy);
+    let (dx, dy) = crate::tree::scroll::axis_of(&tree.store, id).filter(event.dx, event.dy);
     tree.interaction
         .pointers
         .wheel_velocity
@@ -301,10 +301,10 @@ fn drag_wheel(tree: &mut Tree, event: PointerEvent) -> Option<Gesture> {
     if dx == 0.0 && dy == 0.0 {
         return None;
     }
-    if tree.has_pre_scroll_ancestor(id) {
+    if crate::tree::scroll::has_pre_scroll_ancestor(tree, id) {
         let _ = tree.apply_chained_delta(id, dx, dy);
     } else {
-        tree.resolve_wheel_drag(id, dx, dy);
+        crate::tree::scroll::resolve_wheel_drag(tree, id, dx, dy);
     }
     Some(Gesture::Wheel(id, dx, dy))
 }
@@ -316,21 +316,21 @@ fn release_wheel(tree: &mut Tree, event: PointerEvent) -> Option<Gesture> {
     // Some devices deliver the last contact delta with the release.
     let wheel = drag_wheel(tree, event);
     tree.interaction.pointers.wheel_scroll = WheelScroll::Idle;
-    if tree.overscroll_target(id).is_some() {
+    if crate::tree::scroll::overscroll_target(tree, id).is_some() {
         let (vx, vy) = tree
             .interaction
             .pointers
             .wheel_velocity
             .samples
             .velocity_at(event.time_ms);
-        tree.arm_chained_wheel_return(id, vx, vy);
+        crate::tree::scroll::arm_chained_wheel_return(tree, id, vx, vy);
     } else {
         tree.interaction.pointers.wheel_scroll = WheelScroll::Momentum {
             id,
             sample_ms: event.time_ms,
         };
     }
-    tree.sync_scroll_phase(id);
+    crate::tree::scroll::sync_scroll_phase(tree, id);
     wheel
 }
 
@@ -338,16 +338,15 @@ fn coast_wheel(tree: &mut Tree, event: PointerEvent) -> Option<Gesture> {
     let WheelScroll::Momentum { id, sample_ms } = tree.interaction.pointers.wheel_scroll else {
         return None;
     };
-    if tree
-        .chained_scroll_targets(id)
+    if crate::tree::scroll::chained_scroll_targets(tree, id)
         .into_iter()
-        .any(|target| tree.has_overscroll_motion(target))
+        .any(|target| crate::tree::scroll::has_overscroll_motion(tree, target))
     {
         finish_wheel_scroll(tree);
         return None;
     }
-    if tree.has_pre_scroll_ancestor(id) {
-        let (dx, dy) = tree.axis_of(id).filter(event.dx, event.dy);
+    if crate::tree::scroll::has_pre_scroll_ancestor(tree, id) {
+        let (dx, dy) = crate::tree::scroll::axis_of(&tree.store, id).filter(event.dx, event.dy);
         let dt = crate::cast::f32_from_f64((event.time_ms - sample_ms).max(1.0));
         let (vx, vy) = (dx / dt, dy / dt);
         let _ = tree.apply_chained_delta(id, dx, dy);
@@ -355,17 +354,17 @@ fn coast_wheel(tree: &mut Tree, event: PointerEvent) -> Option<Gesture> {
             id,
             sample_ms: event.time_ms,
         };
-        if tree.overscroll_target(id).is_some() {
+        if crate::tree::scroll::overscroll_target(tree, id).is_some() {
             tree.interaction.pointers.wheel_scroll = WheelScroll::Idle;
-            tree.arm_chained_wheel_return(id, vx, vy);
+            crate::tree::scroll::arm_chained_wheel_return(tree, id, vx, vy);
         } else {
-            tree.note_scroll_phase(id, MotionPhase::Coasting, vx, vy);
+            crate::tree::scroll::note_scroll_phase(tree, id, MotionPhase::Coasting, vx, vy);
         }
         return (dx != 0.0 || dy != 0.0).then_some(Gesture::Wheel(id, dx, dy));
     }
     let (x, y) = tree.scroll_offset(id).ok()?;
     let (max_x, max_y) = tree.scroll_limits(id);
-    let (dx, dy) = tree.axis_of(id).filter(event.dx, event.dy);
+    let (dx, dy) = crate::tree::scroll::axis_of(&tree.store, id).filter(event.dx, event.dy);
     let dx = if max_x > 0.5 { dx } else { 0.0 };
     let dy = if max_y > 0.5 { dy } else { 0.0 };
     tree.interaction.pointers.wheel_scroll = WheelScroll::Momentum {
@@ -385,22 +384,22 @@ fn coast_wheel(tree: &mut Tree, event: PointerEvent) -> Option<Gesture> {
     let (vx, vy) = (dx / dt, dy / dt);
     if nx != next_x || ny != next_y {
         if nx != next_x {
-            tree.bounce_wheel(id, AnimProp::ScrollX, vx);
+            crate::tree::scroll::bounce_wheel(tree, id, AnimProp::ScrollX, vx);
         }
         if ny != next_y {
-            tree.bounce_wheel(id, AnimProp::ScrollY, vy);
+            crate::tree::scroll::bounce_wheel(tree, id, AnimProp::ScrollY, vy);
         }
         tree.interaction.pointers.wheel_scroll = WheelScroll::Idle;
-        tree.sync_scroll_phase(id);
+        crate::tree::scroll::sync_scroll_phase(tree, id);
     } else {
-        tree.note_scroll_phase(id, MotionPhase::Coasting, vx, vy);
+        crate::tree::scroll::note_scroll_phase(tree, id, MotionPhase::Coasting, vx, vy);
     }
     Some(Gesture::Wheel(id, dx, dy))
 }
 
 pub(super) fn finish_wheel_scroll(tree: &mut Tree) {
     if let Some(id) = std::mem::take(&mut tree.interaction.pointers.wheel_scroll).target() {
-        tree.arm_chained_wheel_return(id, 0.0, 0.0);
+        crate::tree::scroll::arm_chained_wheel_return(tree, id, 0.0, 0.0);
     }
 }
 
@@ -409,15 +408,15 @@ fn step_wheel(tree: &mut Tree, event: PointerEvent) -> Option<Gesture> {
     let id = tree
         .hit_ctx()
         .scroll_for(hit, -event.dx, -event.dy, None, false)?;
-    let (dx, dy) = tree.axis_of(id).filter(event.dx, event.dy);
+    let (dx, dy) = crate::tree::scroll::axis_of(&tree.store, id).filter(event.dx, event.dy);
     let (x, y) = tree.scroll_offset(id).ok()?;
-    if tree.has_pre_scroll_ancestor(id) {
+    if crate::tree::scroll::has_pre_scroll_ancestor(tree, id) {
         let _ = tree.apply_chained_delta(id, dx, dy);
     } else {
         let (max_x, max_y) = tree.scroll_limits(id);
         let (nx, ny) = super::super::layout::rubber_band(x + dx, y + dy, max_x, max_y);
         let _ = tree.resolve_scroll(id, nx, ny);
     }
-    tree.merge_wheel(id, dx, dy);
+    crate::tree::scroll::merge_wheel(tree, id, dx, dy);
     Some(Gesture::Wheel(id, dx, dy))
 }

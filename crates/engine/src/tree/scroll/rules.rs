@@ -31,7 +31,7 @@ pub(super) fn remove_scroll_threshold(tree: &mut Tree, id: u32) {
     }
 }
 
-fn scroll_channel_from(
+pub(in crate::tree) fn scroll_channel_from(
     store: &NodeStore,
     layout: &LayoutEngine,
     node: NodeId,
@@ -57,7 +57,7 @@ pub(super) fn scroll_channel(
 
 /// Initializes rules after layout and returns each edge once.
 pub(super) fn update_scroll_thresholds(tree: &mut Tree) -> Vec<(u32, bool)> {
-    let epoch = tree.scroll_driver_epoch();
+    let epoch = super::tick::scroll_driver_epoch(tree);
     if tree.motion.scroll_thresholds.is_empty() || tree.motion.scroll_threshold_epoch == Some(epoch)
     {
         return Vec::new();
@@ -66,7 +66,7 @@ pub(super) fn update_scroll_thresholds(tree: &mut Tree) -> Vec<(u32, bool)> {
     let mut changes = Vec::new();
     let mut rules = std::mem::take(&mut tree.motion.scroll_thresholds);
     rules.retain(|&id, state| {
-        let Some((value, limit)) = tree.scroll_channel(state.node, state.rule.source) else {
+        let Some((value, limit)) = scroll_channel(tree, state.node, state.rule.source) else {
             return false;
         };
         let active = state.rule.evaluate(value, limit, state.active);
@@ -80,19 +80,22 @@ pub(super) fn update_scroll_thresholds(tree: &mut Tree) -> Vec<(u32, bool)> {
     changes
 }
 
-pub(super) fn scroll_threshold_range(
-    tree: &Tree,
+pub(in crate::tree) fn scroll_threshold_range_from(
+    store: &NodeStore,
+    layout: &LayoutEngine,
+    motion: &MotionScrollEngine,
     node: NodeId,
     prop: CompositorProp,
 ) -> Option<[f32; 2]> {
     let mut range: Option<[f32; 2]> = None;
-    for state in tree.motion.scroll_thresholds.values() {
+    for state in motion.scroll_thresholds.values() {
         if state.node != node || state.rule.source.prop() != prop {
             continue;
         }
-        let (Some(active), Some((_, limit))) =
-            (state.active, tree.scroll_channel(node, state.rule.source))
-        else {
+        let (Some(active), Some((_, limit))) = (
+            state.active,
+            scroll_channel_from(store, layout, node, state.rule.source),
+        ) else {
             // The UI must initialize newly registered rules before installing tracks.
             return Some([0.0, 0.0]);
         };
@@ -170,7 +173,7 @@ pub(super) fn add_visual_binding(
             ScrollSource::X => AnimProp::ScrollX,
             _ => AnimProp::ScrollY,
         };
-        if !tree.axis_of(target).allows(anim)
+        if !super::physics::axis_of(&tree.store, target).allows(anim)
             || source == target
             || tree
                 .motion
@@ -241,7 +244,7 @@ pub(super) fn remove_scroll_binding(tree: &mut Tree, id: u32) {
     }
 }
 
-pub(super) fn forget_scroll_rules(tree: &mut Tree, node: NodeId) {
+pub(in crate::tree) fn forget_scroll_rules(tree: &mut Tree, node: NodeId) {
     for target in tree.motion.forget_scroll_rules(node) {
         tree.repaint_ancestors(target);
     }
@@ -269,7 +272,7 @@ fn binding_values_from<'a>(
         })
 }
 
-pub(super) fn binding_values(
+pub(in crate::tree) fn binding_values(
     tree: &Tree,
     target: NodeId,
 ) -> impl Iterator<Item = (ScrollTargetProp, ScrollValue)> + '_ {
@@ -312,23 +315,22 @@ pub(super) fn sync_scroll_offsets(tree: &mut Tree) {
         .scroll_bindings
         .keys()
         .flat_map(|&target| {
-            tree.binding_values(target)
-                .filter_map(move |(prop, value)| {
-                    let channel = prop.scroll_channel()?;
-                    let ScrollValue::Scalar(value) = value else {
-                        return None;
-                    };
-                    let anim = if channel == ScrollSource::X {
-                        AnimProp::ScrollX
-                    } else {
-                        AnimProp::ScrollY
-                    };
-                    Some((target, anim, value))
-                })
+            binding_values(tree, target).filter_map(move |(prop, value)| {
+                let channel = prop.scroll_channel()?;
+                let ScrollValue::Scalar(value) = value else {
+                    return None;
+                };
+                let anim = if channel == ScrollSource::X {
+                    AnimProp::ScrollX
+                } else {
+                    AnimProp::ScrollY
+                };
+                Some((target, anim, value))
+            })
         })
         .collect();
     for (target, prop, value) in offsets {
-        tree.apply_motion(target, prop, value, None);
+        crate::tree::layout::apply_motion(tree, target, prop, value, None);
     }
 }
 

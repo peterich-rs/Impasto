@@ -11,7 +11,7 @@ pub(super) fn take_scene_delta(tree: &mut Tree) -> Option<crate::scene::SceneDel
     tree.scene.retained.delta.take()
 }
 
-pub(super) fn invalidate_layer_delta(tree: &mut Tree) {
+pub(in crate::tree) fn invalidate_layer_delta(tree: &mut Tree) {
     // queue_text_measure enqueues the text before invalidating layout. Its
     // probe can reuse the previous boxes. A dirtied boundary invalidates
     // again after draining changed_text, forcing a full record.
@@ -28,18 +28,18 @@ pub(super) fn invalidate_layer_delta(tree: &mut Tree) {
     tree.scene.retained.invalidate();
 }
 
-pub(super) fn uses_paint_slot(tree: &Tree, id: NodeId) -> bool {
+pub(in crate::tree) fn uses_paint_slot(tree: &Tree, id: NodeId) -> bool {
     tree.scene.retained.paint_nodes.contains(&id)
         && tree.get(id).is_some_and(slot_compatible)
         && !tree.motion.scroll_bindings.contains_key(&id)
 }
 
-pub(super) fn forget_paint_slot(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn forget_paint_slot(tree: &mut Tree, id: NodeId) {
     tree.scene.retained.paint_nodes.remove(&id);
 }
 
-pub(super) fn update_rect_slot(tree: &mut Tree, id: NodeId) -> bool {
-    tree.stage_repaint(id, super::super::RepaintReason::STYLE_PAINT);
+pub(in crate::tree) fn update_rect_slot(tree: &mut Tree, id: NodeId) -> bool {
+    crate::tree::repaint::stage_repaint(tree, id, super::super::RepaintReason::STYLE_PAINT);
     if tree.store.platform_views.contains(&id) {
         return false;
     }
@@ -125,8 +125,8 @@ pub(super) fn try_register_rect_slot(tree: &mut Tree, id: NodeId) -> bool {
     false
 }
 
-pub(super) fn update_clip_radius(tree: &mut Tree, id: NodeId) -> bool {
-    tree.stage_repaint(id, super::super::RepaintReason::CLIP_OR_RADIUS);
+pub(in crate::tree) fn update_clip_radius(tree: &mut Tree, id: NodeId) -> bool {
+    crate::tree::repaint::stage_repaint(tree, id, super::super::RepaintReason::CLIP_OR_RADIUS);
     if subtree_has_platform_view(tree, id) {
         return false;
     }
@@ -142,7 +142,7 @@ pub(super) fn update_clip_radius(tree: &mut Tree, id: NodeId) -> bool {
     }) && clip_slot(tree, id).is_some_and(|(layer, kind)| queue_layer_patch(tree, layer, kind))
 }
 
-pub(super) fn arm_paint_slot_for_motion(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn arm_paint_slot_for_motion(tree: &mut Tree, id: NodeId) {
     if tree.layout.laid_out
         && tree.get(id).is_some_and(slot_compatible)
         && tree.scene.retained.paint_nodes.insert(id)
@@ -178,8 +178,8 @@ pub(super) fn parent_perspective(
     ))
 }
 
-pub(super) fn update_clip_path_slot(tree: &mut Tree, id: NodeId) -> bool {
-    tree.stage_repaint(id, super::super::RepaintReason::CLIP_OR_RADIUS);
+pub(in crate::tree) fn update_clip_path_slot(tree: &mut Tree, id: NodeId) -> bool {
+    crate::tree::repaint::stage_repaint(tree, id, super::super::RepaintReason::CLIP_OR_RADIUS);
     if subtree_has_platform_view(tree, id) {
         return false;
     }
@@ -199,8 +199,12 @@ pub(super) fn update_clip_path_slot(tree: &mut Tree, id: NodeId) -> bool {
     )
 }
 
-pub(super) fn update_transform_slot(tree: &mut Tree, id: NodeId) -> bool {
-    tree.stage_repaint(id, super::super::RepaintReason::TRANSFORM_OR_OPACITY);
+pub(in crate::tree) fn update_transform_slot(tree: &mut Tree, id: NodeId) -> bool {
+    crate::tree::repaint::stage_repaint(
+        tree,
+        id,
+        super::super::RepaintReason::TRANSFORM_OR_OPACITY,
+    );
     if subtree_has_platform_view(tree, id) {
         return false;
     }
@@ -253,8 +257,12 @@ pub(super) fn update_transform_slot(tree: &mut Tree, id: NodeId) -> bool {
     )
 }
 
-pub(super) fn update_opacity_slot(tree: &mut Tree, id: NodeId, alpha: u8) -> bool {
-    tree.stage_repaint(id, super::super::RepaintReason::TRANSFORM_OR_OPACITY);
+pub(in crate::tree) fn update_opacity_slot(tree: &mut Tree, id: NodeId, alpha: u8) -> bool {
+    crate::tree::repaint::stage_repaint(
+        tree,
+        id,
+        super::super::RepaintReason::TRANSFORM_OR_OPACITY,
+    );
     if subtree_has_platform_view(tree, id) {
         return false;
     }
@@ -277,7 +285,7 @@ pub(super) fn update_opacity_slot(tree: &mut Tree, id: NodeId, alpha: u8) -> boo
     )
 }
 
-pub(super) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bool {
+pub(in crate::tree) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bool {
     let Some(owner_rec) = tree.scene.retained.owners.get(&owner).copied() else {
         return false;
     };
@@ -307,13 +315,18 @@ pub(super) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bool {
     true
 }
 
-pub(super) fn queue_list_cell_picture_patch(tree: &mut Tree, cell: NodeId) -> bool {
+pub(in crate::tree) fn queue_list_cell_picture_patch(tree: &mut Tree, cell: NodeId) -> bool {
     tree.is_picture_owner(cell)
         && super::pictures::subtree_flat(tree, cell)
         && queue_picture_patch(tree, cell)
 }
 
-pub(super) fn queue_list_cell_origin_patch(tree: &mut Tree, cell: NodeId, x: f32, y: f32) -> bool {
+pub(in crate::tree) fn queue_list_cell_origin_patch(
+    tree: &mut Tree,
+    cell: NodeId,
+    x: f32,
+    y: f32,
+) -> bool {
     if !can_patch_scene(tree) || subtree_has_platform_view(tree, cell) {
         return false;
     }
@@ -343,7 +356,7 @@ pub(super) fn queue_list_cell_origin_patch(tree: &mut Tree, cell: NodeId, x: f32
     true
 }
 
-pub(super) fn queue_scroll_patch(tree: &mut Tree, id: NodeId) -> bool {
+pub(in crate::tree) fn queue_scroll_patch(tree: &mut Tree, id: NodeId) -> bool {
     if !can_patch_retained_geometry(tree)
         || tree.scene.pictures.contains_key(&id)
         || has_scroll_bindings_for(tree, id)
@@ -505,7 +518,8 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
             index: owner.picture,
             id: picture.id,
         });
-        tree.commit_picture_repaint(
+        crate::tree::repaint::commit_picture_repaint(
+            tree,
             node,
             super::super::PaintPath::PicturePatch,
             picture.id,
@@ -529,7 +543,13 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
             layer.kind = kind;
             changed_layers.push(id);
             if let Some(LayerKey::Node(node, _)) = tree.scene.retained.keys.get(id.0 as usize) {
-                tree.commit_repaint(*node, super::super::PaintPath::FastLayerPatch, None, 0);
+                crate::tree::repaint::commit_repaint(
+                    tree,
+                    *node,
+                    super::super::PaintPath::FastLayerPatch,
+                    None,
+                    0,
+                );
             }
         }
     }

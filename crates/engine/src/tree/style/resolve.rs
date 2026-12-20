@@ -398,7 +398,7 @@ fn apply_resolved_style(
     let transition = view.and_then(|v| v.transition.as_ref());
     let depends_on_size = view.is_some_and(projection::depends_on_size);
     let has_motion = tree.motion.motions.iter().any(|motion| motion.node == id);
-    let graph_props = tree.graph_bound_props(id);
+    let graph_props = tree.motion.graph_engine.graph_bound_props(id);
     if !slot.motion().is_empty() || has_motion || !graph_props.is_empty() || transition.is_some() {
         let live = Presentation::capture(node);
         let mut next = authored.clone();
@@ -481,7 +481,12 @@ pub(super) fn refresh_size_dependent_styles(tree: &mut Tree) -> Result<(), Error
                 .motions
                 .iter()
                 .any(|m| m.node == id && is_transform(m.prop))
-            && !tree.graph_bound_props(id).into_iter().any(is_transform)
+            && !tree
+                .motion
+                .graph_engine
+                .graph_bound_props(id)
+                .into_iter()
+                .any(is_transform)
         {
             next.transform = updated.transform;
         }

@@ -841,14 +841,14 @@ fn reordered_equal_z_index_cells_rebuild_layers_and_debug_probe() -> Result<(), 
     tree.set_cell_origin(cell_a, 0., 0.);
     tree.set_cell_origin(cell_b, 0., 0.);
     tree.layout()?;
-    tree.set_list_content_extent(view, content, 120., 80.);
+    crate::tree::scroll::set_list_content_extent(&mut tree, view, content, 120., 80.);
     tree.record_layers()?;
     let before = tree.layer_tree();
     let before_pair = [
         before.pictures[before.pictures.len() - 2].id,
         before.pictures[before.pictures.len() - 1].id,
     ];
-    assert!(tree.debug_probe_chain(10., 10.).contains(&cell_b));
+    assert!(crate::tree::debug::debug_probe_chain(&tree, 10., 10.).contains(&cell_b));
     tree.clear_paint();
 
     // Reorder overlapping equal-z_index cells while updating origin.
@@ -865,7 +865,7 @@ fn reordered_equal_z_index_cells_rebuild_layers_and_debug_probe() -> Result<(), 
         after.pictures[after.pictures.len() - 1].id,
     ];
     assert_eq!(after_pair, [before_pair[1], before_pair[0]]);
-    assert!(tree.debug_probe_chain(10., 10.).contains(&cell_a));
+    assert!(crate::tree::debug::debug_probe_chain(&tree, 10., 10.).contains(&cell_a));
     Ok(())
 }
 
@@ -946,7 +946,7 @@ fn overlapping_cells_paint_and_hit_in_logical_order_after_range_removal() -> Res
     let [(back, red_marker), (front, blue_marker)] = cells.as_slice() else {
         panic!("expected two cells");
     };
-    tree.set_list_container_extent(content, 100., 100.);
+    crate::tree::scroll::set_list_container_extent(&mut tree, content, 100., 100.);
     tree.layout()?;
     tree.set_list_child_order(content, vec![*back, *front]);
     let paint_colors = |tree: &mut Tree| -> Result<Vec<_>, crate::Error> {

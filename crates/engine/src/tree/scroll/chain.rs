@@ -4,7 +4,7 @@ use crate::tree::layout::finite_number;
 use crate::tree::node::Kind;
 use crate::tree::{NodeId, Tree};
 
-pub(super) fn chained_scroll_targets(tree: &Tree, id: NodeId) -> Vec<NodeId> {
+pub(in crate::tree) fn chained_scroll_targets(tree: &Tree, id: NodeId) -> Vec<NodeId> {
     let mut targets = vec![id];
     let mut current = id;
     while super::physics::chain_enabled(tree, current) {
@@ -17,8 +17,8 @@ pub(super) fn chained_scroll_targets(tree: &Tree, id: NodeId) -> Vec<NodeId> {
     targets
 }
 
-pub(super) fn has_pre_scroll_ancestor(tree: &Tree, id: NodeId) -> bool {
-    tree.chained_scroll_targets(id)
+pub(in crate::tree) fn has_pre_scroll_ancestor(tree: &Tree, id: NodeId) -> bool {
+    chained_scroll_targets(tree, id)
         .into_iter()
         .skip(1)
         .any(|ancestor| {
@@ -33,8 +33,8 @@ pub(super) fn has_pre_scroll_ancestor(tree: &Tree, id: NodeId) -> bool {
         })
 }
 
-pub(super) fn overscroll_target(tree: &Tree, id: NodeId) -> Option<NodeId> {
-    tree.chained_scroll_targets(id)
+pub(in crate::tree) fn overscroll_target(tree: &Tree, id: NodeId) -> Option<NodeId> {
+    chained_scroll_targets(tree, id)
         .into_iter()
         .rev()
         .find(|&node| {
@@ -43,25 +43,30 @@ pub(super) fn overscroll_target(tree: &Tree, id: NodeId) -> Option<NodeId> {
         })
 }
 
-pub(super) fn cancel_chained_scroll_motion(tree: &mut Tree, id: NodeId) {
-    for node in tree.chained_scroll_targets(id) {
-        tree.cancel_scroll_motion(node);
+pub(in crate::tree) fn cancel_chained_scroll_motion(tree: &mut Tree, id: NodeId) {
+    for node in chained_scroll_targets(tree, id) {
+        super::program::cancel_scroll_motion(tree, node);
     }
 }
 
-pub(super) fn arm_chained_overscroll_spring(tree: &mut Tree, id: NodeId, vx: f32, vy: f32) {
-    for node in tree.chained_scroll_targets(id) {
-        tree.arm_overscroll_spring(node, vx, vy);
-        tree.sync_scroll_phase(node);
+pub(in crate::tree) fn arm_chained_overscroll_spring(
+    tree: &mut Tree,
+    id: NodeId,
+    vx: f32,
+    vy: f32,
+) {
+    for node in chained_scroll_targets(tree, id) {
+        super::program::arm_overscroll_spring(tree, node, vx, vy);
+        super::tick::sync_scroll_phase(tree, node);
     }
 }
 
-pub(super) fn arm_chained_wheel_return(tree: &mut Tree, id: NodeId, vx: f32, vy: f32) {
-    for node in tree.chained_scroll_targets(id) {
-        if !tree.has_overscroll_motion(node) {
-            tree.arm_wheel_return(node, vx, vy);
+pub(in crate::tree) fn arm_chained_wheel_return(tree: &mut Tree, id: NodeId, vx: f32, vy: f32) {
+    for node in chained_scroll_targets(tree, id) {
+        if !super::physics::has_overscroll_motion(tree, node) {
+            super::program::arm_wheel_return(tree, node, vx, vy);
         }
-        tree.sync_scroll_phase(node);
+        super::tick::sync_scroll_phase(tree, node);
     }
 }
 
@@ -81,7 +86,7 @@ pub(super) fn apply_chained_delta(
     if tree.node(id)?.kind() != Kind::Scroll {
         return Err(Error::WrongKind);
     }
-    let chain = tree.chained_scroll_targets(id);
+    let chain = chained_scroll_targets(tree, id);
     let chain_ancestors = &chain[1..];
     let mut rem_x = dx;
     let mut rem_y = dy;
@@ -133,7 +138,7 @@ pub(super) fn apply_chained_delta(
     {
         let (ix, iy) = tree.scroll_offset(id)?;
         let (imax_x, imax_y) = tree.scroll_limits(id);
-        let (fx, fy) = tree.axis_of(id).filter(rem_x, rem_y);
+        let (fx, fy) = super::physics::axis_of(&tree.store, id).filter(rem_x, rem_y);
         let nx = (ix + fx).clamp(0.0, imax_x.max(0.0));
         let ny = (iy + fy).clamp(0.0, imax_y.max(0.0));
         if nx != ix || ny != iy {
@@ -171,15 +176,17 @@ pub(super) fn apply_chained_delta(
 
     // Phase 4: Overscroll only on the final receiver capable of handling remaining delta.
     if rem_x != 0.0 || rem_y != 0.0 {
-        let (fx, fy) = tree.axis_of(overscroll_receiver).filter(rem_x, rem_y);
+        let (fx, fy) =
+            super::physics::axis_of(&tree.store, overscroll_receiver).filter(rem_x, rem_y);
         if fx == 0.0 && fy == 0.0 {
             overscroll_receiver = id;
         }
-        let (rx, ry) = tree.axis_of(overscroll_receiver).filter(rem_x, rem_y);
+        let (rx, ry) =
+            super::physics::axis_of(&tree.store, overscroll_receiver).filter(rem_x, rem_y);
         if rx != 0.0 || ry != 0.0 {
-            let (ux, uy) = tree.unclamped_scroll_offset(overscroll_receiver);
+            let (ux, uy) = super::physics::unclamped_scroll_offset(tree, overscroll_receiver);
             let _ = tree.resolve_scroll(overscroll_receiver, ux + rx, uy + ry);
-            tree.note_overscroll_pull(overscroll_receiver);
+            super::pull::note_overscroll_pull(tree, overscroll_receiver);
         }
     }
 
@@ -282,7 +289,7 @@ pub(super) fn can_take_velocity(
     prop: crate::motion::AnimProp,
     sim_v: f32,
 ) -> bool {
-    if !tree.axis_of(id).allows(prop) || sim_v.abs() < 0.02 {
+    if !super::physics::axis_of(&tree.store, id).allows(prop) || sim_v.abs() < 0.02 {
         return false;
     }
     let Ok(node) = tree.node(id) else {
@@ -346,6 +353,6 @@ pub(super) fn handoff_fling(
     } else {
         (0.0, sim_v)
     };
-    tree.note_scroll_phase(owner, crate::motion::ScrollPhase::Coasting, vx, vy);
+    super::tick::note_scroll_phase(tree, owner, crate::motion::ScrollPhase::Coasting, vx, vy);
     true
 }

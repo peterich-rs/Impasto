@@ -8,67 +8,78 @@ use crate::scene::{Command, TextStyle};
 use crate::text::{Shaper, metrics_key};
 
 use super::Tree;
+use super::debug::DebugState;
 
 pub use crate::session::{DevErrorCategory, DevErrorOverlay};
 
-impl Tree {
-    pub fn set_dev_error(&mut self, mut overlay: Option<DevErrorOverlay>) -> bool {
+impl DebugState {
+    pub(in crate::tree) fn set_dev_error_state(
+        &mut self,
+        mut overlay: Option<DevErrorOverlay>,
+    ) -> bool {
         if let Some(next) = &mut overlay
-            && let Some(current) = &self.debug.dev_error
+            && let Some(current) = &self.dev_error
         {
             next.collapsed = current.collapsed;
             if next != current {
                 next.collapsed = false;
             }
         }
-        if self.debug.dev_error == overlay {
+        if self.dev_error == overlay {
             return false;
         }
-        self.debug.dev_error = overlay;
-        self.paint_layer_value();
+        self.dev_error = overlay;
         true
     }
+}
 
-    pub(super) fn dev_error_pointer(&mut self, event: PointerEvent) -> bool {
-        if self.debug.dev_error_pointer == Some(event.pointer) {
-            if matches!(event.phase, Phase::Up | Phase::Cancel) {
-                self.debug.dev_error_pointer = None;
-                if event.phase == Phase::Up
-                    && let Some(overlay) = &mut self.debug.dev_error
-                {
-                    overlay.collapsed = !overlay.collapsed;
-                    self.paint_layer_value();
-                }
-            }
-            return true;
-        }
-        let Some(overlay) = &self.debug.dev_error else {
-            return false;
-        };
-        if event.phase == Phase::Down
-            && let Some((width, height)) = self.viewport.viewport()
-            && {
-                let rect = button(panel(width, height, overlay.collapsed));
-                (rect.x..=rect.x + rect.w).contains(&event.x)
-                    && (rect.y..=rect.y + rect.h).contains(&event.y)
-            }
-        {
-            self.debug.dev_error_pointer = Some(event.pointer);
-            return true;
-        }
-        false
+pub(in crate::tree) fn set_dev_error(tree: &mut Tree, overlay: Option<DevErrorOverlay>) -> bool {
+    if !tree.debug.set_dev_error_state(overlay) {
+        return false;
     }
+    tree.paint_layer_value();
+    true
+}
 
-    pub(super) fn record_dev_error(&mut self, commands: &mut Vec<Command>) {
-        if let (Some(overlay), Some((width, height))) =
-            (&self.debug.dev_error, self.viewport.viewport())
-        {
-            overlay.record(
-                &mut *self.layout.shaper,
-                panel(width, height, overlay.collapsed),
-                commands,
-            );
+pub(in crate::tree) fn dev_error_pointer(tree: &mut Tree, event: PointerEvent) -> bool {
+    if tree.debug.dev_error_pointer == Some(event.pointer) {
+        if matches!(event.phase, Phase::Up | Phase::Cancel) {
+            tree.debug.dev_error_pointer = None;
+            if event.phase == Phase::Up
+                && let Some(overlay) = &mut tree.debug.dev_error
+            {
+                overlay.collapsed = !overlay.collapsed;
+                tree.paint_layer_value();
+            }
         }
+        return true;
+    }
+    let Some(overlay) = &tree.debug.dev_error else {
+        return false;
+    };
+    if event.phase == Phase::Down
+        && let Some((width, height)) = tree.viewport.viewport()
+        && {
+            let rect = button(panel(width, height, overlay.collapsed));
+            (rect.x..=rect.x + rect.w).contains(&event.x)
+                && (rect.y..=rect.y + rect.h).contains(&event.y)
+        }
+    {
+        tree.debug.dev_error_pointer = Some(event.pointer);
+        return true;
+    }
+    false
+}
+
+pub(in crate::tree) fn record_dev_error(tree: &mut Tree, commands: &mut Vec<Command>) {
+    if let (Some(overlay), Some((width, height))) =
+        (&tree.debug.dev_error, tree.viewport.viewport())
+    {
+        overlay.record(
+            &mut *tree.layout.shaper,
+            panel(width, height, overlay.collapsed),
+            commands,
+        );
     }
 }
 

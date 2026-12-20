@@ -6,7 +6,7 @@ pub(super) fn take_scroll_paint_updates(tree: &mut Tree) -> u32 {
     std::mem::take(&mut tree.motion.scroll_paint_updates)
 }
 
-pub(super) fn scroll_driver_epoch(tree: &Tree) -> (u64, u64) {
+pub(in crate::tree) fn scroll_driver_epoch(tree: &Tree) -> (u64, u64) {
     (
         tree.layout.geometry_epoch,
         tree.motion.scroll_geometry_epoch,
@@ -17,7 +17,7 @@ pub(super) fn mark_scroll_paint(tree: &mut Tree, id: NodeId) {
     tree.motion.bump_scroll_geometry_epoch();
     tree.motion.scroll_paint_updates = tree.motion.scroll_paint_updates.saturating_add(1);
     tree.canvas_geometry_changed();
-    if !tree.queue_scroll_patch(id) {
+    if !crate::tree::record::queue_scroll_patch(tree, id) {
         tree.scene.bump_layer_epoch();
         tree.mark_paint();
     }
@@ -35,10 +35,10 @@ pub(super) fn tick_fling(tree: &mut Tree, dt_ms: f64) -> bool {
 }
 
 /// Adds wheel speed into a coast already running on `id`.
-pub(super) fn merge_wheel(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) {
-    let (dx, dy) = tree.axis_of(id).filter(dx, dy);
-    tree.kick_scroll(id, crate::motion::AnimProp::ScrollX, dx);
-    tree.kick_scroll(id, crate::motion::AnimProp::ScrollY, dy);
+pub(in crate::tree) fn merge_wheel(tree: &mut Tree, id: NodeId, dx: f32, dy: f32) {
+    let (dx, dy) = super::physics::axis_of(&tree.store, id).filter(dx, dy);
+    kick_scroll(tree, id, crate::motion::AnimProp::ScrollX, dx);
+    kick_scroll(tree, id, crate::motion::AnimProp::ScrollY, dy);
 }
 
 pub(super) fn kick_scroll(tree: &mut Tree, id: NodeId, prop: crate::motion::AnimProp, delta: f32) {
@@ -107,13 +107,13 @@ pub(super) fn rebase_scroll(tree: &mut Tree, id: NodeId, x: f32, y: f32) {
     }
 }
 
-pub(super) fn apply_scroll(
+pub(in crate::tree) fn apply_scroll(
     tree: &mut Tree,
     id: NodeId,
     prop: crate::motion::AnimProp,
     value: f32,
 ) -> bool {
-    if !tree.axis_of(id).allows(prop) {
+    if !super::physics::axis_of(&tree.store, id).allows(prop) {
         return true;
     }
     let Ok((x, y)) = tree.scroll_offset(id) else {
@@ -159,13 +159,13 @@ pub(super) fn apply_scroll(
     hit
 }
 
-pub(super) fn apply_overscroll(
+pub(in crate::tree) fn apply_overscroll(
     tree: &mut Tree,
     id: NodeId,
     prop: crate::motion::AnimProp,
     value: f32,
 ) -> bool {
-    if !tree.axis_of(id).allows(prop) {
+    if !super::physics::axis_of(&tree.store, id).allows(prop) {
         return true;
     }
     {
@@ -193,7 +193,7 @@ pub(super) fn take_scroll_notices(tree: &mut Tree) -> Vec<Gesture> {
     std::mem::take(&mut tree.motion.scroll_notices)
 }
 
-pub(super) fn after_scroll_motion(
+pub(in crate::tree) fn after_scroll_motion(
     tree: &mut Tree,
     id: NodeId,
     prop: crate::motion::AnimProp,
@@ -206,17 +206,17 @@ pub(super) fn after_scroll_motion(
         && super::chain::can_take_velocity(tree, child, prop, velocity)
     {
         super::program::arm_scroll_axis(tree, child, prop, -velocity);
-        tree.sync_scroll_phase(child);
-        tree.note_scroll_phase(id, crate::motion::ScrollPhase::Idle, 0.0, 0.0);
+        sync_scroll_phase(tree, child);
+        note_scroll_phase(tree, id, crate::motion::ScrollPhase::Idle, 0.0, 0.0);
         return;
     }
     if !snap && velocity.abs() >= 0.02 && super::program::axis_blocked(tree, id, prop, velocity) {
         if super::chain::handoff_fling(tree, id, prop, velocity) {
-            tree.note_scroll_phase(id, crate::motion::ScrollPhase::Idle, 0.0, 0.0);
+            note_scroll_phase(tree, id, crate::motion::ScrollPhase::Idle, 0.0, 0.0);
             return;
         }
         if super::program::bounce_fling(tree, id, prop, velocity) {
-            tree.note_scroll_phase(id, crate::motion::ScrollPhase::Settling, 0.0, 0.0);
+            note_scroll_phase(tree, id, crate::motion::ScrollPhase::Settling, 0.0, 0.0);
             return;
         }
     }
@@ -236,14 +236,14 @@ pub(super) fn after_scroll_motion(
                 ),
                 true,
             );
-            tree.note_scroll_phase(id, crate::motion::ScrollPhase::Settling, 0.0, 0.0);
+            note_scroll_phase(tree, id, crate::motion::ScrollPhase::Settling, 0.0, 0.0);
             return;
         }
     }
-    tree.sync_scroll_phase(id);
+    sync_scroll_phase(tree, id);
 }
 
-pub(super) fn sync_scroll_phase(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn sync_scroll_phase(tree: &mut Tree, id: NodeId) {
     let coasting = tree.motion.motions.iter().any(|motion| {
         motion.node == id
             && matches!(
@@ -267,10 +267,10 @@ pub(super) fn sync_scroll_phase(tree: &mut Tree, id: NodeId) {
     } else {
         crate::motion::ScrollPhase::Idle
     };
-    tree.note_scroll_phase(id, phase, 0.0, 0.0);
+    note_scroll_phase(tree, id, phase, 0.0, 0.0);
 }
 
-pub(super) fn note_scroll_phase(
+pub(in crate::tree) fn note_scroll_phase(
     tree: &mut Tree,
     id: NodeId,
     phase: crate::motion::ScrollPhase,
@@ -323,7 +323,7 @@ pub(super) fn note_scroll_phase(
 /// Snap a scroll's offsets to whole device pixels after its motion ends.
 /// A no-op at the default pixel scale of one. Overscroll stays; a fling
 /// that just hit the wall still has leftover velocity to bounce.
-pub(super) fn settle_scroll_pixels(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn settle_scroll_pixels(tree: &mut Tree, id: NodeId) {
     if (tree.viewport.pixel_scale() - 1.0).abs() <= f32::EPSILON {
         return;
     }
@@ -331,7 +331,7 @@ pub(super) fn settle_scroll_pixels(tree: &mut Tree, id: NodeId) {
         return;
     };
     let (max_x, max_y) = tree.scroll_limits(id);
-    let axis = tree.axis_of(id);
+    let axis = super::physics::axis_of(&tree.store, id);
     let nx = if axis.allows_x() {
         tree.settle_pixels(x).clamp(0.0, max_x.max(0.0))
     } else {

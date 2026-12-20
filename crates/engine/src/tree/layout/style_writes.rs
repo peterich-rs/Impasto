@@ -45,7 +45,7 @@ pub(in crate::tree) fn set_color(tree: &mut Tree, id: NodeId, color: [u8; 4]) ->
         }
         tree.node_mut(id)?
             .write_paint(|paint| paint.fill = Some(color));
-        if !tree.update_rect_slot(id) {
+        if !crate::tree::record::update_rect_slot(tree, id) {
             tree.mark_repaint(id);
         }
         return Ok(());
@@ -346,7 +346,9 @@ pub(in crate::tree) fn set_radius(tree: &mut Tree, id: NodeId, radius: f32) -> R
     }
     node.write_paint(|paint| paint.corner_radius = radius);
     let _ = node;
-    if !tree.update_rect_slot(id) && !tree.update_clip_radius(id) {
+    if !crate::tree::record::update_rect_slot(tree, id)
+        && !crate::tree::record::update_clip_radius(tree, id)
+    {
         tree.mark_repaint(id);
     }
     Ok(())
@@ -399,7 +401,7 @@ pub(in crate::tree) fn write_alpha(tree: &mut Tree, id: NodeId, alpha: u8) -> Re
     }
     let next = alpha_bucket(tree.node(id)?.alpha());
     if previous == next {
-        if !tree.update_opacity_slot(id, alpha) {
+        if !crate::tree::record::update_opacity_slot(tree, id, alpha) {
             tree.paint_layer_value();
         }
     } else {

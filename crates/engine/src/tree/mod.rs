@@ -633,9 +633,19 @@ mod canvas_tests {
 
         tree.set_scroll_offset(outer, 0.0, 0.0)?;
         assert!(!tree.canvas_is_offscreen(canvas));
-        tree.apply_overscroll(inner, crate::motion::AnimProp::OverscrollY, -100.0);
+        super::scroll::apply_overscroll(
+            &mut tree,
+            inner,
+            crate::motion::AnimProp::OverscrollY,
+            -100.0,
+        );
         assert!(tree.canvas_is_offscreen(canvas));
-        tree.apply_overscroll(inner, crate::motion::AnimProp::OverscrollY, 0.0);
+        super::scroll::apply_overscroll(
+            &mut tree,
+            inner,
+            crate::motion::AnimProp::OverscrollY,
+            0.0,
+        );
         assert!(!tree.canvas_is_offscreen(canvas));
 
         tree.set_viewport(0.0, 0.0, 40.0, 8.0)?;

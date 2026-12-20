@@ -182,7 +182,7 @@ pub(super) fn reconcile_range(
             .insert(LayoutFlags::LAYOUT_DIRTY);
         tree.note_text_tree(child);
     }
-    tree.invalidate_subtree_layers(parent);
+    crate::tree::record::invalidate_subtree_layers(tree, parent);
     if logical_changed {
         tree.mark_layout_from(parent);
     }

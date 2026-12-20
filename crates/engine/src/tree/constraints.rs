@@ -191,6 +191,36 @@ impl Constraints {
         self.measured.remove(&node);
         self.observed.remove(&node);
     }
+
+    pub(in crate::tree) fn geometry_observer_below(
+        &self,
+        store: &super::store::NodeStore,
+        root: NodeId,
+    ) -> Option<NodeId> {
+        self.pagers
+            .values()
+            .filter(|(pager, targets)| {
+                store.nodes.contains(root, *pager)
+                    || targets.iter().any(|id| store.nodes.contains(root, *id))
+            })
+            .map(|(pager, _)| *pager)
+            .chain(
+                self.observed
+                    .keys()
+                    .copied()
+                    .filter(|id| store.nodes.contains(root, *id)),
+            )
+            .chain(self.entries.iter().filter_map(|(id, spec)| {
+                (store.nodes.contains(root, *id)
+                    || spec
+                        .dependencies()
+                        .into_iter()
+                        .flatten()
+                        .any(|dep| store.nodes.contains(root, dep)))
+                .then_some(*id)
+            }))
+            .min_by_key(|id| id.to_raw())
+    }
 }
 
 impl Tree {
@@ -612,36 +642,6 @@ impl Tree {
             return self.scene_rect(node);
         }
         Ok(self.viewport.anchor_boundary_rect(boundary))
-    }
-
-    pub(super) fn geometry_observer_below(&self, root: NodeId) -> Option<NodeId> {
-        self.constraints
-            .pagers
-            .values()
-            .filter(|(pager, targets)| {
-                self.store.nodes.contains(root, *pager)
-                    || targets
-                        .iter()
-                        .any(|id| self.store.nodes.contains(root, *id))
-            })
-            .map(|(pager, _)| *pager)
-            .chain(
-                self.constraints
-                    .observed
-                    .keys()
-                    .copied()
-                    .filter(|id| self.store.nodes.contains(root, *id)),
-            )
-            .chain(self.constraints.entries.iter().filter_map(|(id, spec)| {
-                (self.store.nodes.contains(root, *id)
-                    || spec
-                        .dependencies()
-                        .into_iter()
-                        .flatten()
-                        .any(|dep| self.store.nodes.contains(root, dep)))
-                .then_some(*id)
-            }))
-            .min_by_key(|id| id.to_raw())
     }
 
     pub fn observe_rect(&mut self, id: NodeId) -> Result<(), Error> {

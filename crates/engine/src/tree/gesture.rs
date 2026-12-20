@@ -435,10 +435,6 @@ impl Tree {
         self.interaction.window_drag_regions_enabled
     }
 
-    pub(super) fn drag_region_envelopes(&self) -> Vec<super::Rect> {
-        super::window_drag::drag_region_envelopes(self.window_drag_ctx())
-    }
-
     pub fn window_drag_regions(&self) -> Vec<super::window_drag::WindowDragRegion> {
         super::window_drag::window_drag_regions(self.window_drag_ctx())
     }
@@ -595,17 +591,16 @@ impl Tree {
                 (event.phase != Phase::Cancel).then_some((event.x, event.y));
         }
         #[cfg(debug_assertions)]
-        if self.dev_error_pointer(event) {
+        if super::dev_error::dev_error_pointer(self, event) {
             return Vec::new();
         }
-        if self.pick_remote_pointer(event) {
+        if super::repaint::pick_remote_pointer(self, event) {
             return Vec::new();
         }
         self.interaction.pointers.pointer = Some(event);
         let mut gestures = self.drain_pending();
-        if self.debug.pointer_trace {
-            self.note_pointer(event.x, event.y, phase_name(event.phase));
-        }
+        self.debug
+            .note_pointer(event.x, event.y, phase_name(event.phase));
         if !self.layout.laid_out {
             return self.finish_pointer(gestures);
         }
@@ -974,15 +969,15 @@ impl Tree {
         dy: f32,
         base: Option<(f32, f32)>,
     ) {
-        if self.has_pre_scroll_ancestor(scroll) {
+        if super::scroll::has_pre_scroll_ancestor(self, scroll) {
             if let Ok(sample) = self.apply_chained_delta(scroll, -dx, -dy) {
-                let (ux, uy) = self.unclamped_scroll_offset(scroll);
+                let (ux, uy) = super::scroll::unclamped_scroll_offset(self, scroll);
                 if let Some(drag) = route.drag.as_mut() {
                     drag.desired_x = ux;
                     drag.desired_y = uy;
                 }
-                self.note_edge_pull(scroll, uy, sample.offset_y);
-                self.note_overscroll_pull(scroll);
+                super::scroll::note_edge_pull(self, scroll, uy, sample.offset_y);
+                super::scroll::note_overscroll_pull(self, scroll);
             }
             return;
         }
@@ -995,9 +990,9 @@ impl Tree {
         };
         drag.desired_x = desired_x;
         drag.desired_y = desired_y;
-        if let Ok(sample) = self.apply_drag_desired(scroll, desired_x, desired_y) {
-            self.note_edge_pull(scroll, desired_y, sample.offset_y);
-            self.note_overscroll_pull(scroll);
+        if let Ok(sample) = super::scroll::apply_drag_desired(self, scroll, desired_x, desired_y) {
+            super::scroll::note_edge_pull(self, scroll, desired_y, sample.offset_y);
+            super::scroll::note_overscroll_pull(self, scroll);
         }
     }
 
@@ -1043,7 +1038,7 @@ impl Tree {
             watch.cancelled = true;
         }
         let (_, oy) = self.scroll_offset(scroll).unwrap_or((0.0, 0.0));
-        let (raw_x, raw_y) = self.unclamped_scroll_offset(scroll);
+        let (raw_x, raw_y) = super::scroll::unclamped_scroll_offset(self, scroll);
         let phase = self
             .scroll_phase(scroll)
             .map(|phase| phase.name())
@@ -1059,8 +1054,14 @@ impl Tree {
             "scroll locked"
         );
         self.apply_scroll_drag_step(route, scroll, dx, dy, Some((raw_x, raw_y)));
-        self.cancel_chained_scroll_motion(scroll);
-        self.note_scroll_phase(scroll, crate::motion::ScrollPhase::Dragging, 0.0, 0.0);
+        super::scroll::cancel_chained_scroll_motion(self, scroll);
+        super::scroll::note_scroll_phase(
+            self,
+            scroll,
+            crate::motion::ScrollPhase::Dragging,
+            0.0,
+            0.0,
+        );
         let mut gestures = Vec::new();
         if let Some(target) = route.pressed.take() {
             gestures.push(Gesture::Release(target));

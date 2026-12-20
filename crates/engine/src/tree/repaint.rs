@@ -267,188 +267,183 @@ impl RepaintTracker {
     }
 }
 
-impl Tree {
+impl super::debug::DebugState {
     /// Activates accounting at a UI frame boundary. Detached generations are discarded.
-    pub fn begin_repaint_frame(&mut self, enabled: bool, frame_number: u64) {
-        if enabled || self.debug.overlay.config.repaint_rainbow {
-            let tracker = self.debug.repaint.get_or_insert_with(Box::default);
+    pub(in crate::tree) fn begin_repaint_frame(&mut self, enabled: bool, frame_number: u64) {
+        if enabled || self.overlay.config.repaint_rainbow {
+            let tracker = self.repaint.get_or_insert_with(Box::default);
             tracker.frame = frame_number;
         } else {
-            self.debug.repaint = None;
+            self.repaint = None;
         }
-    }
-
-    pub(super) fn stage_repaint(&mut self, node: NodeId, reason: RepaintReason) {
-        if self.debug.repaint.is_none() || self.is_debug_owned(node) {
-            return;
-        }
-        if let Some(tracker) = self.debug.repaint.as_mut() {
-            tracker.stage(node, reason);
-        }
-    }
-
-    pub(super) fn commit_repaint(
-        &mut self,
-        node: NodeId,
-        path: PaintPath,
-        picture: Option<PictureId>,
-        commands: usize,
-    ) {
-        if self.debug.repaint.is_none() || self.is_debug_owned(node) {
-            return;
-        }
-        if let Some(tracker) = self.debug.repaint.as_mut() {
-            tracker.commit(node, path, picture, commands);
-        }
-    }
-
-    pub(super) fn commit_picture_repaint(
-        &mut self,
-        owner: NodeId,
-        path: PaintPath,
-        picture: PictureId,
-        commands: usize,
-    ) {
-        let Some(tracker) = self.debug.repaint.as_ref() else {
-            return;
-        };
-        let affected: Vec<_> = tracker
-            .staged
-            .keys()
-            .copied()
-            .filter(|node| *node != owner && self.recording_owner(*node) == Some(owner))
-            .collect();
-        self.commit_repaint(owner, path, Some(picture), commands);
-        for node in affected {
-            self.commit_repaint(node, path, Some(picture), commands);
-        }
-    }
-
-    fn recording_owner(&self, mut node: NodeId) -> Option<NodeId> {
-        loop {
-            let parent = self.get(node)?.parent();
-            if parent.is_none() || self.renders_layer_node(node) || self.is_picture_owner(node) {
-                return Some(node);
-            }
-            node = parent?;
-        }
-    }
-
-    pub(super) fn finish_repaints(&mut self) {
-        let Some(mut tracker) = self.debug.repaint.take() else {
-            return;
-        };
-        tracker.finish_batch(|node| {
-            let kind = self.get(node)?.kind_name();
-            Some((kind, self.scene_rect(node).ok()))
-        });
-        self.debug.repaint = Some(tracker);
     }
 
     /// Takes the completed recording batch for delivery to the host.
-    pub fn take_repaints(&mut self) -> Option<FrameRepaintBatch> {
-        self.debug.repaint.as_mut()?.take_batch()
+    pub(in crate::tree) fn take_repaints(&mut self) -> Option<FrameRepaintBatch> {
+        self.repaint.as_mut()?.take_batch()
     }
 
     /// Ranks live views by recent frequency, then lifetime frequency.
-    pub fn repaint_leaderboard(&self, limit: usize) -> Vec<NodeRepaintStats> {
-        self.debug
-            .repaint
+    pub(in crate::tree) fn repaint_leaderboard(&self, limit: usize) -> Vec<NodeRepaintStats> {
+        self.repaint
             .as_ref()
             .map_or_else(Vec::new, |tracker| tracker.leaderboard(limit))
     }
 
-    pub(super) fn repaint_stats(&self, node: NodeId) -> Option<&NodeRepaintStats> {
-        self.debug.repaint.as_ref()?.stats_of(node)
+    pub(in crate::tree) fn repaint_stats(&self, node: NodeId) -> Option<&NodeRepaintStats> {
+        self.repaint.as_ref()?.stats_of(node)
     }
 
-    /// Replaces the diagnostic controls and requests a fresh scene if needed.
-    pub fn set_remote_overlay(&mut self, config: RemoteOverlayConfig) {
-        let Some(previous) = self.debug.overlay.set_config(config) else {
-            return;
-        };
-        if previous.layout_scan != config.layout_scan {
-            self.scan_overflow();
-            if !self.debug_scan_enabled() {
-                self.debug.issues.clear();
-                self.debug.new_issues.clear();
-                self.debug.seen_issues.clear();
-            }
-        }
-        if previous.highlight != config.highlight
-            || previous.repaint_rainbow != config.repaint_rainbow
-        {
-            self.paint_layer_value();
-        }
-    }
-
-    pub(super) fn remote_scan_enabled(&self) -> bool {
-        self.debug.overlay.config.layout_scan
+    pub(in crate::tree) fn remote_scan_enabled(&self) -> bool {
+        self.overlay.config.layout_scan
     }
 
     /// True while diagnostic marks need a new opacity or removal frame.
-    pub fn overlay_animating(&self) -> bool {
-        self.debug.overlay.is_animating()
+    pub(in crate::tree) fn overlay_animating(&self) -> bool {
+        self.overlay.is_animating()
     }
 
-    #[doc(hidden)]
-    pub fn overlay_visible(&self) -> bool {
+    pub(in crate::tree) fn overlay_visible(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.debug.dev_error.is_some() {
+        if self.dev_error.is_some() {
             return true;
         }
-        self.debug.overlay.is_visible()
+        self.overlay.is_visible()
     }
 
-    pub fn advance_overlay(&mut self) {
-        if self.overlay_animating() {
-            self.paint_layer_value();
+    pub(in crate::tree) fn take_picked_view(&mut self) -> Option<PickedViewEvent> {
+        self.overlay.take_picked()
+    }
+}
+
+pub(in crate::tree) fn stage_repaint(tree: &mut Tree, node: NodeId, reason: RepaintReason) {
+    if tree.debug.repaint.is_none() || super::debug::is_debug_owned(tree, node) {
+        return;
+    }
+    if let Some(tracker) = tree.debug.repaint.as_mut() {
+        tracker.stage(node, reason);
+    }
+}
+
+pub(in crate::tree) fn commit_repaint(
+    tree: &mut Tree,
+    node: NodeId,
+    path: PaintPath,
+    picture: Option<PictureId>,
+    commands: usize,
+) {
+    if tree.debug.repaint.is_none() || super::debug::is_debug_owned(tree, node) {
+        return;
+    }
+    if let Some(tracker) = tree.debug.repaint.as_mut() {
+        tracker.commit(node, path, picture, commands);
+    }
+}
+
+pub(in crate::tree) fn commit_picture_repaint(
+    tree: &mut Tree,
+    owner: NodeId,
+    path: PaintPath,
+    picture: PictureId,
+    commands: usize,
+) {
+    let Some(tracker) = tree.debug.repaint.as_ref() else {
+        return;
+    };
+    let affected: Vec<_> = tracker
+        .staged
+        .keys()
+        .copied()
+        .filter(|node| *node != owner && recording_owner(tree, *node) == Some(owner))
+        .collect();
+    commit_repaint(tree, owner, path, Some(picture), commands);
+    for node in affected {
+        commit_repaint(tree, node, path, Some(picture), commands);
+    }
+}
+
+fn recording_owner(tree: &Tree, mut node: NodeId) -> Option<NodeId> {
+    loop {
+        let parent = tree.get(node)?.parent();
+        if parent.is_none() || tree.renders_layer_node(node) || tree.is_picture_owner(node) {
+            return Some(node);
+        }
+        node = parent?;
+    }
+}
+
+pub(in crate::tree) fn finish_repaints(tree: &mut Tree) {
+    let Some(mut tracker) = tree.debug.repaint.take() else {
+        return;
+    };
+    tracker.finish_batch(|node| {
+        let kind = tree.get(node)?.kind_name();
+        Some((kind, tree.scene_rect(node).ok()))
+    });
+    tree.debug.repaint = Some(tracker);
+}
+
+/// Replaces the diagnostic controls and requests a fresh scene if needed.
+pub(in crate::tree) fn set_remote_overlay(tree: &mut Tree, config: RemoteOverlayConfig) {
+    let Some(previous) = tree.debug.overlay.set_config(config) else {
+        return;
+    };
+    if previous.layout_scan != config.layout_scan {
+        super::debug::scan_overflow(tree);
+        if !tree.debug.debug_scan_enabled() {
+            tree.debug.clear_issues();
         }
     }
-
-    pub(super) fn pick_remote_pointer(&mut self, event: PointerEvent) -> bool {
-        if !self.debug.overlay.config.pick_mode {
-            return false;
-        }
-        if matches!(event.phase, Phase::Down | Phase::Move | Phase::Up) {
-            let chain = self.debug_probe_chain(event.x, event.y);
-            let next = RemoteOverlayConfig {
-                highlight: chain.last().copied(),
-                ..self.debug.overlay.config
-            };
-            self.set_remote_overlay(next);
-            self.debug.overlay.picked = Some(PickedViewEvent {
-                chain,
-                x: event.x,
-                y: event.y,
-                final_pick: event.phase == Phase::Up,
-            });
-        }
-        true
+    if previous.highlight != config.highlight || previous.repaint_rainbow != config.repaint_rainbow
+    {
+        tree.paint_layer_value();
     }
+}
 
-    pub fn take_picked_view(&mut self) -> Option<PickedViewEvent> {
-        self.debug.overlay.take_picked()
+pub(in crate::tree) fn advance_overlay(tree: &mut Tree) {
+    if tree.debug.overlay_animating() {
+        tree.paint_layer_value();
     }
+}
 
-    pub(super) fn overlay_commands(&mut self) -> Vec<Command> {
-        let highlight = self
-            .debug
-            .overlay
-            .config
-            .highlight
-            .filter(|node| !self.is_debug_owned(*node))
-            .and_then(|node| self.scene_rect(node).ok());
-        let batch = self
-            .debug
-            .repaint
-            .as_ref()
-            .and_then(|tracker| tracker.batch.as_ref());
-        let mut commands = self.debug.overlay.emit_commands(highlight, batch);
-        #[cfg(debug_assertions)]
-        self.record_dev_error(&mut commands);
-        commands
+pub(in crate::tree) fn pick_remote_pointer(tree: &mut Tree, event: PointerEvent) -> bool {
+    if !tree.debug.overlay.config.pick_mode {
+        return false;
     }
+    if matches!(event.phase, Phase::Down | Phase::Move | Phase::Up) {
+        let chain = super::debug::debug_probe_chain(tree, event.x, event.y);
+        let next = RemoteOverlayConfig {
+            highlight: chain.last().copied(),
+            ..tree.debug.overlay.config
+        };
+        set_remote_overlay(tree, next);
+        tree.debug.overlay.picked = Some(PickedViewEvent {
+            chain,
+            x: event.x,
+            y: event.y,
+            final_pick: event.phase == Phase::Up,
+        });
+    }
+    true
+}
+
+pub(in crate::tree) fn overlay_commands(tree: &mut Tree) -> Vec<Command> {
+    let highlight = tree
+        .debug
+        .overlay
+        .config
+        .highlight
+        .filter(|node| !super::debug::is_debug_owned(tree, *node))
+        .and_then(|node| tree.scene_rect(node).ok());
+    let batch = tree
+        .debug
+        .repaint
+        .as_ref()
+        .and_then(|tracker| tracker.batch.as_ref());
+    let mut commands = tree.debug.overlay.emit_commands(highlight, batch);
+    #[cfg(debug_assertions)]
+    super::dev_error::record_dev_error(tree, &mut commands);
+    commands
 }
 
 fn outline(rect: Rect, color: [u8; 4], stroke_color: [u8; 4]) -> Command {

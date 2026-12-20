@@ -31,6 +31,12 @@ mod tests;
 mod text_measure;
 
 pub(super) use metrics::LayoutMetrics;
+pub(in crate::tree) use motion::{
+    animate, animate_color, animate_snap, animate_timing, apply_motion, cancel_motion,
+    finish_motions, finish_motions_with, has_motion, motion_active, motion_position, motion_state,
+    set_motion_clock, set_transform, start_motion_entry, take_motion_end_events,
+    take_motion_end_ids, take_motion_ends, tick_motions,
+};
 pub(in crate::tree) use panel::layout_point;
 
 use text_measure::{MeasureEnv, leaf_output, measure_leaf};
@@ -284,7 +290,7 @@ impl Tree {
             self.sync_metrics();
             self.semantics_geometry_changed(Some(cell));
             self.canvas_geometry_changed();
-            if !self.queue_list_cell_picture_patch(cell) {
+            if !super::record::queue_list_cell_picture_patch(self, cell) {
                 self.mark_paint();
             }
         }
@@ -305,7 +311,7 @@ impl Tree {
             self.layout.bump_geometry_epoch();
             self.semantics_geometry_changed(Some(cell));
             if parent.is_some_and(|id| self.has_nonzero_child_z_index(id))
-                || !self.queue_list_cell_origin_patch(cell, x, y)
+                || !super::record::queue_list_cell_origin_patch(self, cell, x, y)
             {
                 if let Some(parent) = parent {
                     self.dirty_picture(parent);
@@ -474,8 +480,8 @@ impl Tree {
         self.layout
             .metrics
             .add_layout_work_ms(started.elapsed().as_secs_f64() * 1000.0);
-        if self.debug_scan_enabled() {
-            self.scan_overflow();
+        if self.debug.debug_scan_enabled() {
+            super::debug::scan_overflow(self);
         }
         Ok(())
     }
@@ -637,7 +643,7 @@ impl Tree {
                     .set(LayoutFlags::INLINE_HIDDEN, placed.is_none());
                 child = node.as_ref().next();
                 if hidden != placed.is_none() {
-                    self.invalidate_subtree_layers(current);
+                    super::record::invalidate_subtree_layers(self, current);
                     self.mark_semantics_chain(current);
                     if placed.is_none() {
                         let gestures = self.conceal(current);
@@ -746,7 +752,7 @@ impl Tree {
             self.constraints.resized_pages.insert(id, page);
         }
         self.layout.bump_geometry_epoch();
-        self.stage_repaint(id, super::RepaintReason::LAYOUT_GEOMETRY);
+        super::repaint::stage_repaint(self, id, super::RepaintReason::LAYOUT_GEOMETRY);
         self.dirty_picture(id);
         if (self.renders_layer_node(id) || self.is_picture_owner(id))
             && let Some(parent) = parent

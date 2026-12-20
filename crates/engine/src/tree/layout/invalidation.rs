@@ -6,19 +6,19 @@ pub(in crate::tree) fn mark_layout(tree: &mut Tree) {
 }
 
 pub(in crate::tree) fn mark_paint(tree: &mut Tree) {
-    tree.invalidate_layer_delta();
+    crate::tree::record::invalidate_layer_delta(tree);
     tree.scene.needs_paint = true;
 }
 
 /// Diries the picture that owns `id`. A layer also dirties its parent picture.
 pub(in crate::tree) fn mark_repaint(tree: &mut Tree, id: NodeId) {
-    tree.stage_repaint(id, super::super::RepaintReason::STYLE_PAINT);
+    crate::tree::repaint::stage_repaint(tree, id, super::super::RepaintReason::STYLE_PAINT);
     let owner = dirty_picture(tree, id);
     if renders_layer_node(tree, id) {
         if let Some(parent) = tree.get(id).and_then(|node| node.parent()) {
             dirty_picture(tree, parent);
         }
-    } else if owner.is_some_and(|owner| tree.queue_picture_patch(owner)) {
+    } else if owner.is_some_and(|owner| crate::tree::record::queue_picture_patch(tree, owner)) {
         return;
     }
     tree.scene.bump_layer_epoch();
@@ -37,10 +37,14 @@ pub(in crate::tree) fn paint_layer_value(tree: &mut Tree) {
 /// A clip's layer bit depends on descendants, so its summary is invalidated.
 pub(in crate::tree) fn repaint_ancestors(tree: &mut Tree, id: NodeId) {
     tree.canvas_geometry_changed();
-    tree.invalidate_subtree_layers(id);
+    crate::tree::record::invalidate_subtree_layers(tree, id);
     let mut current = Some(id);
     while let Some(node_id) = current {
-        tree.stage_repaint(node_id, super::super::RepaintReason::ANCESTOR_INVALIDATED);
+        crate::tree::repaint::stage_repaint(
+            tree,
+            node_id,
+            super::super::RepaintReason::ANCESTOR_INVALIDATED,
+        );
         mark_picture_dirty(tree, node_id);
         current = tree.get(node_id).and_then(|node| node.parent());
     }
@@ -107,7 +111,7 @@ pub(in crate::tree) fn set_transition_snapshot(
         tree.node_mut(id)?
             .paint_flags_mut()
             .set(PaintFlags::TRANSITION_SNAPSHOT, on);
-        tree.invalidate_subtree_layers(id);
+        crate::tree::record::invalidate_subtree_layers(tree, id);
         tree.scene.bump_layer_epoch();
         mark_paint(tree);
     }
@@ -119,7 +123,7 @@ fn set_picture_flag(tree: &mut Tree, id: NodeId, flag: PaintFlags, on: bool) -> 
         return Ok(());
     }
     tree.node_mut(id)?.paint_flags_mut().set(flag, on);
-    tree.invalidate_subtree_layers(id);
+    crate::tree::record::invalidate_subtree_layers(tree, id);
     dirty_picture(tree, id);
     if let Some(parent) = tree.get(id).and_then(|node| node.parent()) {
         dirty_picture(tree, parent);
@@ -153,7 +157,7 @@ pub(in crate::tree) fn set_canvas(
     tree.node_mut(id)?
         .paint_flags_mut()
         .set(PaintFlags::PICTURE_FROM_CANVAS, list.is_some());
-    tree.stage_repaint(id, super::super::RepaintReason::CANVAS_CALLBACK);
+    crate::tree::repaint::stage_repaint(tree, id, super::super::RepaintReason::CANVAS_CALLBACK);
     repaint_picture_owner(tree, id, was_owner);
     Ok(())
 }
@@ -162,7 +166,7 @@ pub(in crate::tree) fn repaint_picture_owner(tree: &mut Tree, id: NodeId, was_ow
     if was_owner == is_picture_owner(tree, id) {
         mark_repaint(tree, id);
     } else {
-        tree.invalidate_subtree_layers(id);
+        crate::tree::record::invalidate_subtree_layers(tree, id);
         dirty_picture(tree, id);
         if let Some(parent) = tree.get(id).and_then(|node| node.parent()) {
             dirty_picture(tree, parent);
@@ -190,7 +194,7 @@ pub(in crate::tree) fn renders_layer_node(tree: &Tree, id: NodeId) -> bool {
             || node
                 .paint_flags()
                 .contains(PaintFlags::PICTURE_FROM_BOUNDARY)
-    }) || tree.uses_paint_slot(id)
+    }) || crate::tree::record::uses_paint_slot(tree, id)
         || has_compositor_motion_layer(tree, id)
 }
 
@@ -221,7 +225,7 @@ pub(in crate::tree) fn dirty_every_picture(tree: &mut Tree) {
     let Some(root) = tree.store.root else {
         return;
     };
-    let _ = tree.sweep_subtree_layers(root);
+    let _ = crate::tree::record::sweep_subtree_layers(tree, root);
     for index in 0..tree.store.nodes.topo.len() {
         let slot = tree.store.nodes.topo[index];
         if !slot.is_live() {

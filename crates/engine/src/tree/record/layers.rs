@@ -566,7 +566,9 @@ pub(super) fn emit_layer(
     super::pictures::capture(tree, id, parent_abs, out, clip);
     if uniforms.iter().any(Option::is_some) {
         super::pictures::close_run(tree);
-        if let Some(layer) = tree.scroll_shader_layer(id) {
+        if let Some(layer) =
+            crate::tree::compositor_motion::CompositorCtx::from_tree(tree).scroll_shader_layer(id)
+        {
             tree.scene.layers.shader_uniforms.insert(layer, uniforms);
         }
     }
@@ -694,9 +696,9 @@ fn layer_paint(
     let corners = node.corners();
     let mut alpha = node.alpha();
     let scroll = node.scroll_paint();
-    let base = tree
-        .effective_transform(id)
-        .unwrap_or_else(|| node.transform());
+    let base =
+        crate::tree::scroll::effective_transform(&tree.store, &tree.layout, &tree.motion, id)
+            .unwrap_or_else(|| node.transform());
     effect.transform |= !base.is_identity();
     let geom = base.placed(abs.0, abs.1, w, h);
     let transform = Transform2D {
@@ -710,7 +712,7 @@ fn layer_paint(
     let mut backdrop = positive_sigma(node.backdrop());
     let mut fill = None;
     let mut uniforms = [None; MAX_SHADER_UNIFORM_BYTES / size_of::<f32>()];
-    for (prop, value) in tree.binding_values(id) {
+    for (prop, value) in crate::tree::scroll::binding_values(tree, id) {
         match (prop, value) {
             (ScrollTargetProp::Opacity, ScrollValue::Alpha(value)) => {
                 effect.opacity = true;
