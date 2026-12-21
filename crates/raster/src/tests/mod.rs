@@ -9,6 +9,7 @@ mod golden;
 mod harness;
 mod phase1_cache;
 mod phase2_partial;
+mod shaper_tree;
 
 use harness::{rect, tree};
 
