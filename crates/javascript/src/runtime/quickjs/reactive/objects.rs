@@ -346,21 +346,41 @@ pub(super) unsafe extern "C" fn signal_call(
         unsafe { node_of(cx, func, classes.signal).or_else(|| node_of(cx, func, classes.memo)) };
     match id {
         Some(id) => {
-            // If this memo is clean and holds a stored async rejection, re-throw it to the
-            // reader's ErrorBoundary without re-triggering the async fetcher (unless probing).
+            // If this memo holds a stored async rejection and its actual upstream dependencies
+            // are not invalidated, re-throw it to the reader's ErrorBoundary without re-triggering
+            // the async fetcher (unless probing pending state).
             // SAFETY: short borrow of the installed graph on `cx`.
-            let stored_err = unsafe {
+            let err_candidate = unsafe {
                 let g = graph(cx);
-                let outdated = g.kind(id) == Kind::Memo && g.outdated(id);
-                if !outdated && !g.is_probing_pending() {
+                if !g.is_probing_pending() && g.kind(id) == Kind::Memo {
                     let generation = g.generation(id);
                     g.data
                         .async_errors
-                        .get(&(id, generation))
-                        .map(|&e| crate::runtime::quickjs::ffi_counters::dup_value(cx, e))
+                        .contains_key(&(id, generation))
+                        .then_some(generation)
                 } else {
                     None
                 }
+            };
+            let stored_err = if let Some(generation) = err_candidate {
+                if !r::is_dependency_invalidated(JsHost(cx), id) {
+                    // SAFETY: re-borrow after `is_dependency_invalidated`, which may run upstream memos.
+                    unsafe {
+                        let g = graph(cx);
+                        if g.live(id, generation, GENERATION_MASK) {
+                            g.data
+                                .async_errors
+                                .get(&(id, generation))
+                                .map(|&e| crate::runtime::quickjs::ffi_counters::dup_value(cx, e))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
             };
             if let Some(err) = stored_err {
                 // Still track dependency so upstream writes wake the reader to recover,

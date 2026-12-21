@@ -615,4 +615,13 @@ mod tests {
             Ok(())
         })
     }
+
+    #[test]
+    #[ignore]
+    fn report_js_host_node_sizes() {
+        let (node, node_edges, edges_store, sched_state) = Graph::layout_sizes();
+        println!(
+            "JS_HOST_SIZES sched=direct_fifo edges=edges_arena node={node} node_edges={node_edges} edges_store={edges_store} sched_state={sched_state}"
+        );
+    }
 }
