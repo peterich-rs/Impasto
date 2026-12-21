@@ -8,7 +8,7 @@ use super::{
 
 type ProbeKey = (u32, bool);
 type ProbeOutput = (Size<f32>, Option<f32>);
-type ProvisionalMap = FxHashMap<usize, (f32, TextSize, f32)>;
+type ProvisionalMap = FxHashMap<usize, (f32, TextSize, f32, bool)>;
 
 /// Outcome of re-probing a changed text node against its saved Taffy constraints.
 enum TextChangeOutcome {
@@ -237,11 +237,12 @@ fn reusable_text_metrics(
         return None;
     }
     let old = f32::from_bits(key.max_width);
-    let size = metrics.size;
-    if key.max_width == max_width.to_bits() {
-        return Some(metrics);
-    }
-    if size.width + 0.5 < old && size.width <= max_width + 0.5 {
+    if crate::text::can_reuse_measurement(
+        metrics.single_unwrapped,
+        metrics.size.width,
+        old,
+        max_width,
+    ) {
         return Some(metrics);
     }
     None
@@ -278,8 +279,8 @@ pub(super) struct MeasureEnv<'a> {
     pub(super) text_scale: f32,
     pub(super) text_reused: &'a Cell<u32>,
     pub(super) text_shaped: &'a Cell<u32>,
-    /// Width, size, and first baseline already measured in this Taffy pass.
-    pub(super) provisional: FxHashMap<usize, (f32, TextSize, f32)>,
+    /// Width, size, first baseline, and `single_unwrapped` flag already measured in this Taffy pass.
+    pub(super) provisional: FxHashMap<usize, (f32, TextSize, f32, bool)>,
 }
 
 pub(super) fn leaf_output(
@@ -364,20 +365,26 @@ pub(super) fn measure_leaf(
                 font_size,
                 SINGLE_LINE_MAX,
             );
-            if let Some(&(_, size, first_baseline)) = env
-                .provisional
-                .get(&index)
-                .filter(|(measured_width, size, _)| size.width + 0.5 < *measured_width)
+            if let Some(&(_, size, first_baseline, _)) =
+                env.provisional
+                    .get(&index)
+                    .filter(|(measured_width, size, _, single_unwrapped)| {
+                        *single_unwrapped && size.width < *measured_width
+                    })
             {
                 let width = env.shaper.intrinsic_width(&key);
                 baseline = needs_baseline.then_some(first_baseline);
                 TextSize { width, ..size }
             } else {
-                let (width, size, first_baseline) = env.shaper.measure_min_content(&key);
+                let (width, size, first_baseline, single_unwrapped) =
+                    env.shaper.measure_min_content_probe(&key);
                 baseline = needs_baseline.then_some(first_baseline);
-                env.provisional
-                    .entry(index)
-                    .or_insert((SINGLE_LINE_MAX, size, first_baseline));
+                env.provisional.entry(index).or_insert((
+                    SINGLE_LINE_MAX,
+                    size,
+                    first_baseline,
+                    single_unwrapped,
+                ));
                 TextSize { width, ..size }
             }
         } else {
@@ -388,19 +395,40 @@ pub(super) fn measure_leaf(
                 env.text_reused.set(env.text_reused.get().saturating_add(1));
                 let cached = text.cached.as_ref();
                 let paints_at = cached.map(|key| key.max_width).unwrap_or(0);
-                if paints_at == width_bits {
-                    text.max_width.set(max_width);
+                if max_width != SINGLE_LINE_MAX {
+                    let old_max = f32::from_bits(paints_at);
+                    if !crate::text::can_reuse_frozen(
+                        &text.style,
+                        metrics.single_unwrapped,
+                        metrics.size.width,
+                        old_max,
+                        max_width,
+                    ) {
+                        text.max_width.set(max_width);
+                        measured.push(NodeId {
+                            index: crate::cast::u32_from_usize(index),
+                            generation: slot.generation,
+                        });
+                    } else if paints_at == width_bits {
+                        text.max_width.set(max_width);
+                    }
                 }
                 if let Some(cached) = cached {
                     env.shaper.touch(cached);
                 }
                 baseline = needs_baseline.then(|| metrics.first_baseline());
                 metrics.size
-            } else if let Some(&(_, size, first_baseline)) =
-                env.provisional.get(&index).filter(|(width, size, _)| {
-                    *width == max_width
-                        || (size.width + 0.5 < *width && size.width <= max_width + 0.5)
-                })
+            } else if let Some(&(_, size, first_baseline, _)) =
+                env.provisional
+                    .get(&index)
+                    .filter(|(width, size, _, single_unwrapped)| {
+                        crate::text::can_reuse_measurement(
+                            *single_unwrapped,
+                            size.width,
+                            *width,
+                            max_width,
+                        )
+                    })
             {
                 env.text_reused.set(env.text_reused.get().saturating_add(1));
                 if max_width != SINGLE_LINE_MAX && text.max_width.replace(max_width) != max_width {
@@ -428,10 +456,10 @@ pub(super) fn measure_leaf(
                     max_width,
                 );
                 env.text_shaped.set(env.text_shaped.get().saturating_add(1));
-                let (size, first_baseline) = env.shaper.measure_size(&key);
+                let (size, first_baseline, single_unwrapped) = env.shaper.measure_size_probe(&key);
                 baseline = needs_baseline.then_some(first_baseline);
                 env.provisional
-                    .insert(index, (max_width, size, first_baseline));
+                    .insert(index, (max_width, size, first_baseline, single_unwrapped));
                 size
             }
         }
@@ -694,28 +722,36 @@ fn short_line_reuses_a_wider_constraint() {
         16.0,
         200.0,
     ));
-    text.metrics = Some(Arc::new(crate::text::ParagraphMetrics::with_baseline(
-        TextSize {
-            width: 48.0,
-            height: 16.0,
-        },
-        Arc::from([]),
-        12.0,
-    )));
+    text.metrics = Some(Arc::new(
+        crate::text::ParagraphMetrics::with_baseline(
+            TextSize {
+                width: 48.0,
+                height: 16.0,
+            },
+            Arc::from([]),
+            12.0,
+        )
+        .with_single_unwrapped(true),
+    ));
     let exact = reusable_text_metrics(&text, 16.0, 200.0).expect("same width");
     assert_eq!(exact.size.width, 48.0);
     let wider = reusable_text_metrics(&text, 16.0, SINGLE_LINE_MAX).expect("max content");
     assert_eq!(wider.size.width, 48.0);
     assert!(reusable_text_metrics(&text, 16.0, 20.0).is_none());
+    // Strict: narrowing by 0.25pt below raw width must NOT reuse.
+    assert!(reusable_text_metrics(&text, 16.0, 47.75).is_none());
 
-    text.metrics = Some(Arc::new(crate::text::ParagraphMetrics::with_baseline(
-        TextSize {
-            width: 200.0,
-            height: 32.0,
-        },
-        Arc::from([]),
-        12.0,
-    )));
+    text.metrics = Some(Arc::new(
+        crate::text::ParagraphMetrics::with_baseline(
+            TextSize {
+                width: 200.0,
+                height: 32.0,
+            },
+            Arc::from([]),
+            12.0,
+        )
+        .with_single_unwrapped(false),
+    ));
     assert!(reusable_text_metrics(&text, 16.0, SINGLE_LINE_MAX).is_none());
     assert!(reusable_text_metrics(&text, 16.0, 200.0).is_some());
 }
