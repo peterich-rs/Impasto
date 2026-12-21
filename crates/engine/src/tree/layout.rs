@@ -39,7 +39,7 @@ pub(in crate::tree) use motion::{
 };
 pub(in crate::tree) use panel::layout_point;
 
-use text_measure::{MeasureEnv, leaf_output, measure_leaf};
+use text_measure::{MeasureEnv, TextProbeScratch, leaf_output, measure_leaf};
 
 /// Core layout arena, shaper handle, dirty/laid-out flags, text queues, and layout metrics.
 pub(super) struct LayoutEngine {
@@ -56,6 +56,7 @@ pub(super) struct LayoutEngine {
     /// Text nodes whose paint key must be retained before the next record.
     pub(super) pending_text: Vec<NodeId>,
     pub(super) changed_text: Vec<NodeId>,
+    probe_scratch: TextProbeScratch,
     pub(super) metrics: LayoutMetrics,
 }
 
@@ -70,6 +71,7 @@ impl LayoutEngine {
             geometry_epoch: 0,
             pending_text: Vec::new(),
             changed_text: Vec::new(),
+            probe_scratch: TextProbeScratch::default(),
             metrics: LayoutMetrics::new(),
         }
     }
@@ -255,7 +257,10 @@ impl Tree {
             },
         };
         self.open_measure();
-        let mut measured = Vec::new();
+        let mut measured = std::mem::take(&mut self.layout.probe_scratch.flow_measured);
+        measured.clear();
+        let mut provisional = std::mem::take(&mut self.layout.probe_scratch.provisional);
+        provisional.clear();
         let mut env = MeasureEnv {
             topo: &self.store.nodes.topo,
             contents: &self.store.nodes.contents,
@@ -263,9 +268,9 @@ impl Tree {
             text_scale: self.viewport.text_scale(),
             text_reused: &self.layout.metrics.text_reused,
             text_shaped: &self.layout.metrics.text_shaped,
-            provisional: FxHashMap::default(),
+            provisional,
         };
-        if self.layout.arena.compute_cell_layout(
+        let changed = self.layout.arena.compute_cell_layout(
             &self.store.nodes,
             cell_idx,
             available,
@@ -282,10 +287,17 @@ impl Tree {
                     )
                 })
             },
-        ) {
-            for id in measured {
+        );
+        self.layout
+            .probe_scratch
+            .restore_provisional(env.provisional);
+        if changed {
+            for &id in &measured {
                 self.note_text(id);
             }
+        }
+        self.layout.probe_scratch.restore_flow_measured(measured);
+        if changed {
             self.place_boundary_at(cell, Some(origin))?;
             self.sync_metrics();
             self.semantics_geometry_changed(Some(cell));
@@ -393,7 +405,6 @@ impl Tree {
             .ok_or(Error::NoRoot)?;
         let available = self.viewport.available_space();
         let started = Instant::now();
-        let mut measured = Vec::new();
         self.open_measure();
         {
             let _span =
@@ -401,8 +412,12 @@ impl Tree {
             text_measure::check_changed_text(self)?;
         }
         self.layout.arena.begin_layout();
+        let mut measured = std::mem::take(&mut self.layout.probe_scratch.flow_measured);
+        measured.clear();
+        let mut provisional = std::mem::take(&mut self.layout.probe_scratch.provisional);
+        provisional.clear();
         let taffy_started = Instant::now();
-        let (root_trigger, local) = {
+        let (root_trigger, local, provisional) = {
             let _span = tracing::debug_span!(target: "impasto::layout", "taffy_compute").entered();
             let mut env = MeasureEnv {
                 topo: &self.store.nodes.topo,
@@ -411,7 +426,7 @@ impl Tree {
                 text_scale: self.viewport.text_scale(),
                 text_reused: &self.layout.metrics.text_reused,
                 text_shaped: &self.layout.metrics.text_shaped,
-                provisional: FxHashMap::default(),
+                provisional,
             };
             let mut measure = |inputs,
                                context,
@@ -442,14 +457,16 @@ impl Tree {
                     &mut measure,
                 );
             }
-            (root_trigger, local)
+            (root_trigger, local, env.provisional)
         };
         self.layout
             .metrics
             .add_taffy_ms(taffy_started.elapsed().as_secs_f64() * 1000.0);
-        for id in measured {
+        self.layout.probe_scratch.restore_provisional(provisional);
+        for &id in &measured {
             self.note_text(id);
         }
+        self.layout.probe_scratch.restore_flow_measured(measured);
         {
             let _span = tracing::trace_span!(target: "impasto::layout", "place_boundary").entered();
             if let Some(trigger) = root_trigger {

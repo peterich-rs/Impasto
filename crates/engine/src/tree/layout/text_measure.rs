@@ -10,6 +10,47 @@ type ProbeKey = (u32, bool);
 type ProbeOutput = (Size<f32>, Option<f32>);
 type ProvisionalMap = FxHashMap<usize, (f32, TextSize, f32, bool)>;
 
+const SCRATCH_NODE_CAP: usize = 1024;
+const SCRATCH_PROBE_CAP: usize = 64;
+const SCRATCH_PROVISIONAL_CAP: usize = 1024;
+
+/// Reusable scratch buffers for text-change probing and layout measurement passes.
+#[derive(Default)]
+pub(super) struct TextProbeScratch {
+    pub(super) changed_text_work: Vec<NodeId>,
+    pub(super) measurements: Vec<(ProbeKey, ProbeOutput)>,
+    pub(super) provisional: ProvisionalMap,
+    pub(super) scratch_measured: Vec<NodeId>,
+    pub(super) invalidated: Vec<NodeId>,
+    pub(super) flow_measured: Vec<NodeId>,
+}
+
+impl TextProbeScratch {
+    pub(super) fn restore_provisional(&mut self, mut map: ProvisionalMap) {
+        clear_and_cap_map(&mut map, SCRATCH_PROVISIONAL_CAP);
+        self.provisional = map;
+    }
+
+    pub(super) fn restore_flow_measured(&mut self, mut buf: Vec<NodeId>) {
+        clear_and_cap_vec(&mut buf, SCRATCH_NODE_CAP);
+        self.flow_measured = buf;
+    }
+}
+
+fn clear_and_cap_vec<T>(buf: &mut Vec<T>, cap: usize) {
+    buf.clear();
+    if buf.capacity() > cap {
+        buf.shrink_to(cap);
+    }
+}
+
+fn clear_and_cap_map<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>, cap: usize) {
+    map.clear();
+    if map.capacity() > cap {
+        map.shrink_to(cap);
+    }
+}
+
 /// Outcome of re-probing a changed text node against its saved Taffy constraints.
 enum TextChangeOutcome {
     Reused(NodeId),
@@ -173,14 +214,17 @@ pub(in crate::tree) fn check_changed_text(tree: &mut Tree) -> Result<(), Error> 
     if tree.layout.changed_text.is_empty() {
         return Ok(());
     }
-    let changed = std::mem::take(&mut tree.layout.changed_text);
-    let mut invalidated = Vec::new();
+    let mut scratch = std::mem::take(&mut tree.layout.probe_scratch);
+    scratch.changed_text_work.clear();
+    std::mem::swap(
+        &mut tree.layout.changed_text,
+        &mut scratch.changed_text_work,
+    );
+    scratch.invalidated.clear();
     let started = tree.layout.metrics.trace_text_probes.then(Instant::now);
     let before = started.map(|_| tree.layout.shaper.measure_cache_counts());
-    let mut measurements = Vec::new();
-    let mut provisional = FxHashMap::default();
-    let mut scratch_measured = Vec::new();
-    for id in changed {
+    for i in 0..scratch.changed_text_work.len() {
+        let id = scratch.changed_text_work[i];
         if let Ok(mut node) = tree.node_mut(id) {
             node.layout_flags_mut().remove(LayoutFlags::CHANGED_TEXT);
         }
@@ -193,9 +237,9 @@ pub(in crate::tree) fn check_changed_text(tree: &mut Tree) -> Result<(), Error> 
             ctx.probe_changed_text_node(
                 id,
                 started,
-                &mut measurements,
-                &mut provisional,
-                &mut scratch_measured,
+                &mut scratch.measurements,
+                &mut scratch.provisional,
+                &mut scratch.scratch_measured,
             )
         };
         match outcome {
@@ -208,7 +252,7 @@ pub(in crate::tree) fn check_changed_text(tree: &mut Tree) -> Result<(), Error> 
                 }
             }
             Some(TextChangeOutcome::Invalidated(id)) => {
-                invalidated.push(id);
+                scratch.invalidated.push(id);
             }
             None => {}
         }
@@ -219,9 +263,23 @@ pub(in crate::tree) fn check_changed_text(tree: &mut Tree) -> Result<(), Error> 
         viewport: &tree.viewport,
     };
     ctx.finish_text_probe_trace(started, before);
-    for id in invalidated {
+    let mut invalidated = std::mem::take(&mut scratch.invalidated);
+    clear_and_cap_vec(&mut scratch.changed_text_work, SCRATCH_NODE_CAP);
+    if tree.layout.changed_text.is_empty() {
+        std::mem::swap(
+            &mut tree.layout.changed_text,
+            &mut scratch.changed_text_work,
+        );
+    }
+    clear_and_cap_vec(&mut scratch.measurements, SCRATCH_PROBE_CAP);
+    clear_and_cap_map(&mut scratch.provisional, SCRATCH_PROVISIONAL_CAP);
+    clear_and_cap_vec(&mut scratch.scratch_measured, SCRATCH_NODE_CAP);
+    tree.layout.probe_scratch = scratch;
+    for &id in &invalidated {
         super::invalidation::mark_layout_from(tree, id);
     }
+    clear_and_cap_vec(&mut invalidated, SCRATCH_NODE_CAP);
+    tree.layout.probe_scratch.invalidated = invalidated;
     Ok(())
 }
 
