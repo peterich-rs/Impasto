@@ -577,3 +577,223 @@ fn bench_text_playback() {
         println!("IMPASTO_BENCH_JSON {payload}");
     }
 }
+
+const TICKER_ROWS: usize = 40;
+const TICKER_COLS: usize = 5;
+const TICKER_CELLS: usize = TICKER_ROWS * TICKER_COLS;
+const TICKER_COUNTS: [usize; 5] = [1, 32, 64, 128, 200];
+
+struct TickerHarness {
+    tree: engine::tree::Tree,
+    shaper: std::rc::Rc<std::cell::RefCell<SkiaShaper>>,
+    cells: Vec<engine::NodeId>,
+}
+
+fn build_ticker_harness(mixed: bool) -> Result<TickerHarness, engine::Error> {
+    let fonts = FontLibrary::new();
+    let mut inner = SkiaShaper::new(fonts);
+    assert!(inner.register_shared("Sans", Arc::from(DEFAULT_SANS_FONT)));
+    let shaper = std::rc::Rc::new(std::cell::RefCell::new(inner));
+    let mut tree = engine::tree::Tree::new(std::rc::Rc::clone(&shaper));
+    tree.set_viewport(0.0, 0.0, 640.0, 1200.0)?;
+    let root = tree.column(2.0)?;
+    tree.set_size(root, 640.0, 1200.0)?;
+
+    let mut cells = Vec::with_capacity(TICKER_CELLS);
+    for r in 0..TICKER_ROWS {
+        let row = tree.row(4.0)?;
+        tree.set_size(row, 620.0, 24.0)?;
+        tree.add_child(root, row)?;
+        for c in 0..TICKER_COLS {
+            let cell = tree.column(0.0)?;
+            let col_w = if mixed && c == 3 { 84.0 } else { 120.0 };
+            tree.set_size(cell, col_w, 24.0)?;
+            tree.add_child(row, cell)?;
+            let initial = if mixed {
+                match c {
+                    0 => format!("股{r:02}🙂"),
+                    3 => format!("Long ticker quote {:.2}", 100.0 + r as f64),
+                    _ => format!("{:08.2}", 10000.0 + (r * 5 + c) as f64),
+                }
+            } else {
+                format!("{:08.2}", 10000.0 + (r * 5 + c) as f64)
+            };
+            let text = tree.text(initial, 16.0, [232, 238, 246, 255])?;
+            if mixed {
+                match c {
+                    1 => tree.set_text_align(text, engine::scene::TextAlign::Center)?,
+                    2 => tree.set_text_align(text, engine::scene::TextAlign::Right)?,
+                    3 => {
+                        tree.set_max_lines(text, Some(1))?;
+                        tree.set_overflow(text, engine::scene::TextOverflow::Ellipsis)?;
+                    }
+                    4 => tree.set_soft_wrap(text, true)?,
+                    _ => {}
+                }
+            }
+            tree.add_child(cell, text)?;
+            cells.push(text);
+        }
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    let _ = tree.take_layout_trace();
+    let _ = shaper.borrow_mut().take_shape_stats();
+    Ok(TickerHarness {
+        tree,
+        shaper,
+        cells,
+    })
+}
+
+fn format_ticker_price(tick: usize, idx: usize, unique: bool, mixed: bool) -> String {
+    if mixed && idx.is_multiple_of(TICKER_COLS) {
+        return format!("股{:02}🙂", (idx / TICKER_COLS + tick * TICKER_ROWS) % 100);
+    }
+    if mixed && idx % TICKER_COLS == 3 {
+        let base = if unique {
+            200.0 + (tick * TICKER_CELLS + idx) as f64 * 0.01
+        } else {
+            100.0 + (tick % 2) as f64 * 0.25
+        };
+        return format!("Long ticker quote {base:06.2}");
+    }
+    let val = if unique {
+        20000.0 + ((tick * TICKER_CELLS + idx) % 79999) as f64 * 0.01
+    } else if tick.is_multiple_of(2) {
+        12345.67
+    } else {
+        12345.89
+    };
+    format!("{val:08.2}")
+}
+
+fn run_ticker_timing_case(
+    case_name: &str,
+    count: usize,
+    unique: bool,
+    mixed: bool,
+) -> Result<(), engine::Error> {
+    let mut h = build_ticker_harness(mixed)?;
+    let mut write_ns = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut layout_ns = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut record_ns = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut total_ns = Vec::with_capacity(SAMPLE_FRAMES);
+
+    for iter in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
+        let t0 = Instant::now();
+        for i in 0..count {
+            let idx = (iter * count + i) % TICKER_CELLS;
+            let s = format_ticker_price(iter + 1, idx, unique, mixed);
+            h.tree.set_text(h.cells[idx], s)?;
+        }
+        let t1 = Instant::now();
+        h.tree.layout()?;
+        let t2 = Instant::now();
+        h.tree.record_layers()?;
+        let _ = h.tree.take_scene_delta();
+        let t3 = Instant::now();
+        if iter >= WARMUP_FRAMES {
+            write_ns.push((t1 - t0).as_secs_f64() * 1e9);
+            layout_ns.push((t2 - t1).as_secs_f64() * 1e9);
+            record_ns.push((t3 - t2).as_secs_f64() * 1e9);
+            total_ns.push((t3 - t0).as_secs_f64() * 1e9);
+        }
+    }
+
+    write_ns.sort_by(f64::total_cmp);
+    layout_ns.sort_by(f64::total_cmp);
+    record_ns.sort_by(f64::total_cmp);
+    total_ns.sort_by(f64::total_cmp);
+
+    let payload = serde_json::json!({
+        "suite": "text_shaping",
+        "case": case_name,
+        "count": count,
+        "write_p50_us": percentile_f64(&write_ns, 0.50) / 1000.0,
+        "write_p95_us": percentile_f64(&write_ns, 0.95) / 1000.0,
+        "layout_p50_us": percentile_f64(&layout_ns, 0.50) / 1000.0,
+        "layout_p95_us": percentile_f64(&layout_ns, 0.95) / 1000.0,
+        "record_p50_us": percentile_f64(&record_ns, 0.50) / 1000.0,
+        "record_p95_us": percentile_f64(&record_ns, 0.95) / 1000.0,
+        "total_p50_us": percentile_f64(&total_ns, 0.50) / 1000.0,
+        "total_p95_us": percentile_f64(&total_ns, 0.95) / 1000.0,
+    });
+    println!("IMPASTO_BENCH_JSON {payload}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "release benchmark"]
+fn bench_text_shaping() -> Result<(), engine::Error> {
+    for count in TICKER_COUNTS {
+        run_ticker_timing_case(&format!("ticker_unique_stream/{count}"), count, true, false)?;
+    }
+    for count in TICKER_COUNTS {
+        run_ticker_timing_case(
+            &format!("ticker_two_state_toggle/{count}"),
+            count,
+            false,
+            false,
+        )?;
+    }
+    run_ticker_timing_case("ticker_mixed_align_wrap_ellipsis", 200, true, true)
+}
+
+#[test]
+#[ignore = "release benchmark"]
+fn bench_text_shaping_counters() -> Result<(), engine::Error> {
+    for (case_name, count, unique, mixed, warm_iters) in [
+        ("ticker_unique_stream/200", 200, true, false, 0usize),
+        ("ticker_two_state_toggle/200", 200, false, false, 2usize),
+        ("ticker_mixed_align_wrap_ellipsis", 200, true, true, 0usize),
+    ] {
+        let mut h = build_ticker_harness(mixed)?;
+        for w in 0..warm_iters {
+            for i in 0..count {
+                let s = format_ticker_price(w + 1, i, unique, mixed);
+                h.tree.set_text(h.cells[i], s)?;
+            }
+            h.tree.layout()?;
+            h.tree.record_layers()?;
+            let _ = h.tree.take_scene_delta();
+        }
+        let _ = h.tree.take_layout_trace();
+        let _ = h.shaper.borrow_mut().take_shape_stats();
+
+        let tick = warm_iters + 1;
+        for i in 0..count {
+            let s = format_ticker_price(tick, i, unique, mixed);
+            h.tree.set_text(h.cells[i], s)?;
+        }
+        h.tree.layout()?;
+        h.tree.record_layers()?;
+        let delta = h.tree.take_scene_delta();
+        let trace = h.tree.take_layout_trace();
+        let stats = h.shaper.borrow_mut().take_shape_stats();
+        let payload = serde_json::json!({
+            "suite": "text_shaping_counters",
+            "case": case_name,
+            "built": stats.built,
+            "layout_calls": stats.layout_calls,
+            "freeze_calls": stats.freeze_calls,
+            "measure_hit": stats.measure_hit,
+            "measure_miss": stats.measure_miss,
+            "paint_hit": stats.paint_hit,
+            "paint_miss": stats.paint_miss,
+            "probe_cross_width_hits": stats.probe_cross_width_hits,
+            "frozen_cross_width_hits": stats.frozen_cross_width_hits,
+            "pending_paragraph_hits": stats.pending_paragraph_hits,
+            "evicted": stats.evicted,
+            "root_layouts": trace.root_layouts,
+            "local_layouts": trace.local_layouts,
+            "same_text_layouts": trace.same_text_layouts,
+            "scene_changes": delta.map(|d| format!("{:?}", d.changes)),
+            "layer_record_visits": h.tree.layer_record_visits(),
+            "picture_writes": h.tree.picture_writes(),
+        });
+        println!("IMPASTO_BENCH_JSON {payload}");
+    }
+    Ok(())
+}

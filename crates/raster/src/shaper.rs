@@ -219,6 +219,7 @@ impl SkiaShaper {
         let mut paragraph = builder.build();
         let layout_width = effective_layout_width(&key.style, max_width);
         paragraph.layout(layout_width);
+        self.stats.note_built();
         (paragraph, span_ranges, layout_width)
     }
 
@@ -295,6 +296,7 @@ impl SkiaShaper {
                 &key.inline_boxes,
                 &sk_line_y,
                 [width, height],
+                &mut self.stats,
             )
         });
         let shaped = shaped.flatten();
@@ -592,7 +594,9 @@ fn freeze_paragraph(
     inline_boxes: &[InlineBoxKey],
     sk_line_y: &[(f32, f32)],
     size: [f32; 2],
+    stats: &mut ShapeStats,
 ) -> Option<Arc<ShapedParagraph>> {
+    stats.note_freeze_call();
     struct CollectedRun {
         line_index: usize,
         face: Arc<FontFaceId>,
