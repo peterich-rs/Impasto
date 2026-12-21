@@ -170,45 +170,50 @@ pub(in crate::tree) fn check_changed_text(tree: &mut Tree) -> Result<(), Error> 
         return Ok(());
     }
     let changed = std::mem::take(&mut tree.layout.changed_text);
-    let mut outcomes = Vec::with_capacity(changed.len());
-    {
-        let mut ctx = TextProbeCtx {
-            store: &tree.store,
-            layout: &mut tree.layout,
-            viewport: &tree.viewport,
-        };
-        let started = ctx.layout.metrics.trace_text_probes.then(Instant::now);
-        let before = started.map(|_| ctx.layout.shaper.measure_cache_counts());
-        let mut measurements = Vec::new();
-        let mut provisional = FxHashMap::default();
-        let mut scratch_measured = Vec::new();
-        for id in changed {
-            if let Some(outcome) = ctx.probe_changed_text_node(
+    let mut invalidated = Vec::new();
+    let started = tree.layout.metrics.trace_text_probes.then(Instant::now);
+    let before = started.map(|_| tree.layout.shaper.measure_cache_counts());
+    let mut measurements = Vec::new();
+    let mut provisional = FxHashMap::default();
+    let mut scratch_measured = Vec::new();
+    for id in changed {
+        let outcome = {
+            let mut ctx = TextProbeCtx {
+                store: &tree.store,
+                layout: &mut tree.layout,
+                viewport: &tree.viewport,
+            };
+            ctx.probe_changed_text_node(
                 id,
                 started,
                 &mut measurements,
                 &mut provisional,
                 &mut scratch_measured,
-            ) {
-                outcomes.push(outcome);
-            }
-        }
-        ctx.finish_text_probe_trace(started, before);
-    }
-    for outcome in outcomes {
+            )
+        };
         match outcome {
-            TextChangeOutcome::Reused(id) => {
-                // The previous width is still committed once every probe agrees.
+            Some(TextChangeOutcome::Reused(id)) => {
+                // Immediately freeze while `pending_slot` still holds this node's Paragraph.
                 if tree.sync_metrics_one(id)
                     && let Ok(mut node) = tree.node_mut(id)
                 {
                     node.layout_flags_mut().remove(LayoutFlags::TEXT_DIRTY);
                 }
             }
-            TextChangeOutcome::Invalidated(id) => {
-                super::invalidation::mark_layout_from(tree, id);
+            Some(TextChangeOutcome::Invalidated(id)) => {
+                invalidated.push(id);
             }
+            None => {}
         }
+    }
+    let mut ctx = TextProbeCtx {
+        store: &tree.store,
+        layout: &mut tree.layout,
+        viewport: &tree.viewport,
+    };
+    ctx.finish_text_probe_trace(started, before);
+    for id in invalidated {
+        super::invalidation::mark_layout_from(tree, id);
     }
     Ok(())
 }
