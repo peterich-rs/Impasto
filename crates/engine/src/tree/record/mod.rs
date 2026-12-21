@@ -28,7 +28,7 @@ use paint_prep::{
 pub(in crate::tree) use pictures::{invalidate_subtree_layers, sweep_subtree_layers};
 use retained::{LayerKey, OwnerCommands};
 pub(in crate::tree) use retained::{
-    arm_paint_slot_for_motion, forget_paint_slot, invalidate_layer_delta,
+    arm_paint_slot_for_motion, begin_text_layout_delta, forget_paint_slot, invalidate_layer_delta,
     queue_list_cell_origin_patch, queue_list_cell_picture_patch, queue_picture_patch,
     queue_scroll_patch, update_clip_path_slot, update_clip_radius, update_opacity_slot,
     update_rect_slot, update_transform_slot, uses_paint_slot,
@@ -326,6 +326,33 @@ impl Tree {
         });
         layers::emit_node(self, root, &mut out, origin, (0.0, 0.0), None);
         pictures::close_run(self);
+        if out.0.is_none()
+            && !self.renders_layer_node(root)
+            && !self.is_picture_owner(root)
+            && self.scene.layers.pictures.len() == 1
+            && self.scene.layers.layers.len() == 1
+            && !retained::subtree_has_platform_view(self, root)
+            && pictures::subtree_flat(self, root)
+            && let Some(node) = self.get(root)
+            && node.paint_props().is_none()
+            && !paint_kind(node).clip
+            && (node.is_view() || node.is_stack())
+            && node.canvas().is_none()
+            && node.external().is_none()
+            && !self.scene.retained.owners.contains_key(&root)
+        {
+            let root_abs = (origin.0 + node.x(), origin.1 + node.y());
+            pictures::remember_owner(
+                self,
+                root,
+                OwnerCommands::Run {
+                    origin: root_abs,
+                    segment: 0,
+                },
+                0,
+                0,
+            );
+        }
         pictures::leave_owner(self, root);
         self.scene.scratch.run.scope = None;
         super::compositor_motion::finish_compositor_record(self);

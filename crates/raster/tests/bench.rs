@@ -817,3 +817,140 @@ fn bench_text_shaping_counters() -> Result<(), engine::Error> {
     }
     Ok(())
 }
+
+fn build_ticker_harness_partitioned(row_boundaries: bool) -> Result<TickerHarness, engine::Error> {
+    let fonts = FontLibrary::new();
+    let mut inner = SkiaShaper::new(fonts);
+    assert!(inner.register_shared("Sans", Arc::from(DEFAULT_SANS_FONT)));
+    let shaper = std::rc::Rc::new(std::cell::RefCell::new(inner));
+    let mut tree = engine::tree::Tree::new(std::rc::Rc::clone(&shaper));
+    tree.set_viewport(0.0, 0.0, 640.0, 1200.0)?;
+    let root = tree.column(2.0)?;
+    tree.set_size(root, 640.0, 1200.0)?;
+
+    let mut cells = Vec::with_capacity(TICKER_CELLS);
+    for r in 0..TICKER_ROWS {
+        let row = tree.row(4.0)?;
+        tree.set_size(row, 620.0, 24.0)?;
+        if row_boundaries {
+            tree.set_repaint_boundary(row, true)?;
+        }
+        tree.add_child(root, row)?;
+        for c in 0..TICKER_COLS {
+            let cell = tree.column(0.0)?;
+            tree.set_size(cell, 120.0, 24.0)?;
+            tree.add_child(row, cell)?;
+            let text = tree.text(
+                format!("{:08.2}", 10000.0 + (r * 5 + c) as f64),
+                16.0,
+                [232, 238, 246, 255],
+            )?;
+            tree.add_child(cell, text)?;
+            cells.push(text);
+        }
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    let _ = tree.take_layout_trace();
+    let _ = shaper.borrow_mut().take_shape_stats();
+    Ok(TickerHarness {
+        tree,
+        shaper,
+        cells,
+    })
+}
+
+/// B3 comparison: 1 shared root Picture vs 40 per-row `repaint_boundary` Pictures.
+#[test]
+#[ignore = "release benchmark"]
+fn bench_ticker_picture_partitioning() -> Result<(), engine::Error> {
+    let pixels = PixelSize::new(640, 1200);
+    let scale = 1.0_f32;
+    for (mode, row_boundaries) in [("shared_1_pic", false), ("row_40_pics", true)] {
+        for count in [1usize, 8, 32, 200] {
+            let mut h = build_ticker_harness_partitioned(row_boundaries)?;
+            let fonts = h.shaper.borrow().library();
+            let mut raster = Rasterizer::headless(RasterOptions::default(), fonts)
+                .unwrap_or_else(|err| panic!("Rasterizer::headless failed: {err:?}"));
+            let mut target: Option<HeadlessTarget> = None;
+            assert!(
+                raster
+                    .submit_shared_layers(Arc::new(h.tree.layer_tree()), scale, |_| None)
+                    .is_ok()
+            );
+            assert!(raster.render_offscreen(&mut target, pixels, false).is_ok());
+
+            let mut encode_ns = Vec::with_capacity(SAMPLE_FRAMES);
+            let mut last_changes = String::new();
+            let mut last_delta_applied = false;
+            let mut last_visits = 0u32;
+            let mut last_writes = 0usize;
+            let mut last_damage_pct = 0.0_f32;
+            let mut last_partial = false;
+            let mut last_full_reason = String::new();
+
+            for iter in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
+                for i in 0..count {
+                    let idx = (iter * count + i) % TICKER_CELLS;
+                    let s = format_ticker_price(iter + 1, idx, true, false);
+                    h.tree.set_text(h.cells[idx], s)?;
+                }
+                h.tree.layout()?;
+                h.tree.record_layers()?;
+                let delta = h.tree.take_scene_delta();
+                let tree_arc = Arc::new(h.tree.layer_tree());
+                let used_delta = if let Some(d) = delta.as_ref() {
+                    raster
+                        .submit_layer_delta(&tree_arc, scale, d)
+                        .expect("submit_layer_delta")
+                        .is_some()
+                } else {
+                    false
+                };
+                if !used_delta {
+                    assert!(
+                        raster
+                            .submit_scene(tree_arc, scale, delta.as_ref(), |_| None)
+                            .is_ok()
+                    );
+                }
+                assert!(raster.render_offscreen(&mut target, pixels, false).is_ok());
+                if iter >= WARMUP_FRAMES {
+                    let stats = raster.submit_stats();
+                    encode_ns.push(stats.encode.as_secs_f64() * 1e9);
+                    last_changes = delta.map_or_else(
+                        || "None".to_owned(),
+                        |d| match d.changes {
+                            SceneChanges::Pictures(u) => format!("Pictures({})", u.len()),
+                            other => format!("{other:?}"),
+                        },
+                    );
+                    last_delta_applied = stats.delta_applied;
+                    last_visits = h.tree.layer_record_visits();
+                    last_writes = h.tree.picture_writes();
+                    last_damage_pct = stats.render.damage_area_pct;
+                    last_partial = stats.render.partial_redraw;
+                    last_full_reason = format!("{:?}", stats.render.full_redraw_reason);
+                }
+            }
+            encode_ns.sort_by(f64::total_cmp);
+            let payload = serde_json::json!({
+                "suite": "ticker_partitioning",
+                "mode": mode,
+                "count": count,
+                "scene_changes": last_changes,
+                "delta_applied": last_delta_applied,
+                "layer_record_visits": last_visits,
+                "picture_writes": last_writes,
+                "damage_fraction": last_damage_pct / 100.0,
+                "partial_redraw": last_partial,
+                "full_redraw_reason": last_full_reason,
+                "encode_p50_us": percentile_f64(&encode_ns, 0.50) / 1000.0,
+                "encode_p95_us": percentile_f64(&encode_ns, 0.95) / 1000.0,
+            });
+            println!("IMPASTO_BENCH_JSON {payload}");
+        }
+    }
+    Ok(())
+}

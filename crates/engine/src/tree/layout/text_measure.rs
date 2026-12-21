@@ -156,11 +156,15 @@ pub(in crate::tree) fn queue_text_measure(tree: &mut Tree, id: NodeId) {
         let _ = tree.refresh_inline_layout(id);
     }
     tree.note_text(id);
-    if !tree.layout.changed_text.contains(&id) {
-        tree.layout.changed_text.push(id);
+    if let Ok(mut node) = tree.node_mut(id) {
+        let flags = node.layout_flags_mut();
+        if !flags.contains(LayoutFlags::CHANGED_TEXT) {
+            flags.insert(LayoutFlags::CHANGED_TEXT);
+            tree.layout.changed_text.push(id);
+        }
     }
     if tree.list_cell_ancestor(id).is_none() {
-        super::invalidation::mark_layout(tree);
+        super::invalidation::mark_text_layout(tree);
     }
     super::invalidation::mark_repaint(tree, id);
 }
@@ -177,6 +181,9 @@ pub(in crate::tree) fn check_changed_text(tree: &mut Tree) -> Result<(), Error> 
     let mut provisional = FxHashMap::default();
     let mut scratch_measured = Vec::new();
     for id in changed {
+        if let Ok(mut node) = tree.node_mut(id) {
+            node.layout_flags_mut().remove(LayoutFlags::CHANGED_TEXT);
+        }
         let outcome = {
             let mut ctx = TextProbeCtx {
                 store: &tree.store,

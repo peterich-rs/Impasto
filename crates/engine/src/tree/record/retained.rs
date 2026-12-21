@@ -11,20 +11,20 @@ pub(super) fn take_scene_delta(tree: &mut Tree) -> Option<crate::scene::SceneDel
     tree.scene.retained.delta.take()
 }
 
-pub(in crate::tree) fn invalidate_layer_delta(tree: &mut Tree) {
-    // queue_text_measure enqueues the text before invalidating layout. Its
-    // probe can reuse the previous boxes. A dirtied boundary invalidates
-    // again after draining changed_text, forcing a full record.
+pub(in crate::tree) fn begin_text_layout_delta(tree: &mut Tree) {
     if !tree.scene.retained.invalid
-        && tree.scene.retained.text_layout == TextLayout::None
-        && tree.needs_layout()
-        && tree.layout.metrics.pending_layout_cause == super::super::layout::LayoutCause::Text
-        && let [text] = tree.layout.changed_text.as_slice()
-        && tree.list_cell_ancestor(*text).is_none()
+        && matches!(
+            tree.scene.retained.text_layout,
+            TextLayout::None | TextLayout::BatchQueued
+        )
     {
         tree.scene.retained.text_layout = TextLayout::AwaitingPicture;
-        return;
+    } else {
+        invalidate_layer_delta(tree);
     }
+}
+
+pub(in crate::tree) fn invalidate_layer_delta(tree: &mut Tree) {
     tree.scene.retained.invalidate();
 }
 
@@ -291,7 +291,11 @@ pub(in crate::tree) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bo
     };
     if !can_patch_retained_values(tree)
         || !tree.motion.scroll_bindings.is_empty()
-        || (tree.needs_layout() && tree.scene.retained.text_layout != TextLayout::AwaitingPicture)
+        || (tree.needs_layout()
+            && !matches!(
+                tree.scene.retained.text_layout,
+                TextLayout::AwaitingPicture | TextLayout::BatchQueued
+            ))
         || subtree_has_platform_view(tree, owner)
         || tree
             .scene
@@ -306,8 +310,11 @@ pub(in crate::tree) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bo
     {
         return false;
     }
-    if tree.scene.retained.text_layout == TextLayout::AwaitingPicture {
-        tree.scene.retained.text_layout = TextLayout::PictureQueued;
+    if matches!(
+        tree.scene.retained.text_layout,
+        TextLayout::AwaitingPicture | TextLayout::BatchQueued
+    ) {
+        tree.scene.retained.text_layout = TextLayout::BatchQueued;
     }
     tree.scene.retained.picture_patches.insert(owner);
     tree.scene.bump_layer_epoch();
@@ -597,7 +604,7 @@ enum TextLayout {
     #[default]
     None,
     AwaitingPicture,
-    PictureQueued,
+    BatchQueued,
 }
 
 #[derive(Clone, Copy)]

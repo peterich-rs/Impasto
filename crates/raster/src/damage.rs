@@ -6,7 +6,7 @@ use engine::scene::{
     Command, DropShadow, Layer, LayerId, LayerKind, LayerTree, PaintBounds, Picture, PictureFlags,
     PictureId, SceneChanges, SceneDelta,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use skia_safe::Rect;
 
 use crate::{FullRedrawReason, PixelSize};
@@ -1059,9 +1059,19 @@ pub(crate) fn compute_scene_damage(
     if let SceneChanges::Pictures(updates) = &delta.changes
         && !updates.is_empty()
     {
+        let updated_set = (updates.len() > 8).then(|| {
+            updates
+                .iter()
+                .map(|u| u.id)
+                .collect::<FxHashSet<PictureId>>()
+        });
+        let is_updated = |picture: PictureId| match &updated_set {
+            Some(set) => set.contains(&picture),
+            None => updates.iter().any(|u| u.id == picture),
+        };
         for (idx, layer) in old_tree.layers.iter().enumerate() {
             if let LayerKind::Picture { picture } = layer.kind
-                && updates.iter().any(|u| u.id == picture)
+                && is_updated(picture)
                 && let Ok(raw) = u32::try_from(idx)
             {
                 let id = LayerId(raw);
@@ -1077,7 +1087,7 @@ pub(crate) fn compute_scene_damage(
         }
         for (idx, layer) in new_tree.layers.iter().enumerate() {
             if let LayerKind::Picture { picture } = layer.kind
-                && updates.iter().any(|u| u.id == picture)
+                && is_updated(picture)
                 && let Ok(raw) = u32::try_from(idx)
             {
                 let id = LayerId(raw);
