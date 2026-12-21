@@ -10,16 +10,19 @@ pub fn resolve_async<H: Host>(h: H, token: AsyncToken, value: H::Value) {
         h.free(value);
         return;
     }
-    let node = &mut graph.nodes[token.id as usize];
-    if node.disposed || node.async_epoch != token.epoch {
-        h.free(value);
-        return;
+    {
+        let node = &graph.nodes[token.id as usize];
+        if node.is_disposed() || node.async_epoch != token.epoch {
+            h.free(value);
+            return;
+        }
     }
-    let prev_async = std::mem::replace(&mut node.async_state, AsyncState::Ready);
-    let was_settled = std::mem::replace(&mut node.has_settled, true);
-    node.failed = false;
+    let prev_async = graph.set_async_state(token.id, AsyncState::Ready);
     let exec = graph.exec;
-    node.updated_at = Some(exec);
+    let node = &mut graph.nodes[token.id as usize];
+    let was_settled = node.swap_has_settled(true);
+    node.set_failed(false);
+    ActiveScheduler::set_updated_at(&mut node.sched, exec);
     if !was_settled || prev_async == AsyncState::PendingInitial {
         let old = std::mem::replace(&mut node.value, value);
         h.free(old);
@@ -49,14 +52,17 @@ pub fn reject_async<H: Host>(h: H, token: AsyncToken) -> bool {
     if !graph.live(token.id, token.generation, u32::MAX) {
         return false;
     }
-    let node = &mut graph.nodes[token.id as usize];
-    if node.disposed || node.async_epoch != token.epoch {
-        return false;
+    {
+        let node = &graph.nodes[token.id as usize];
+        if node.is_disposed() || node.async_epoch != token.epoch {
+            return false;
+        }
     }
-    node.async_state = AsyncState::Ready;
-    node.failed = true;
+    graph.set_async_state(token.id, AsyncState::Ready);
     let exec = graph.exec;
-    node.updated_at = Some(exec);
+    let node = &mut graph.nodes[token.id as usize];
+    node.set_failed(true);
+    ActiveScheduler::set_updated_at(&mut node.sched, exec);
     notify_all_observers(h, token.id);
     true
 }
@@ -102,6 +108,13 @@ pub(super) fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
 
 /// Writes the owned value `next`.
 pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
+    write_value(h, id, next, true);
+}
+
+/// Writes `next` into `id`; `bump_epoch` is `true` for root mutations (signals, async
+/// settlements, external writes, and failed-memo retries) and `false` for normal
+/// memo-to-observer output propagation within the same root epoch.
+pub(super) fn write_value<H: Host>(h: H, id: u32, next: H::Value, bump_epoch: bool) {
     let graph = g(h);
     if graph.painting && graph.nodes[id as usize].kind != Kind::Memo {
         graph.paint_blocked = true;
@@ -109,8 +122,25 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
         return;
     }
     let node = &graph.nodes[id as usize];
-    let (generation, run) = (node.generation, node.last_run);
+    let (generation, run, kind) = (node.generation, node.last_run, node.kind);
     if !changed(h, id, &next) {
+        #[cfg(test)]
+        if kind == Kind::Memo && !g(h).left(id, generation) {
+            scheduler::record_memo_value_unchanged();
+            let graph = g(h);
+            let mut skipped = 0_u64;
+            let mut cursor = Default::default();
+            while let Some((obs, confirmed)) =
+                graph
+                    .edges
+                    .next_observer(graph.nodes.as_slice(), id, &mut cursor)
+            {
+                if confirmed && !graph.nodes[obs as usize].is_disposed() {
+                    skipped += 1;
+                }
+            }
+            scheduler::record_skipped_downstream_nodes(skipped);
+        }
         h.free(next);
         return;
     }
@@ -121,12 +151,17 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
         return;
     }
     let node = &mut graph.nodes[id as usize];
-    if node.disposed || node.last_run != run {
+    if node.is_disposed() || node.last_run != run {
         h.free(next);
         return;
     }
+    #[cfg(test)]
+    if kind == Kind::Memo {
+        scheduler::record_memo_value_changed();
+    }
+    let _ = kind;
     let old = std::mem::replace(&mut node.value, next);
-    let observed = !node.observers.is_empty();
+    let observed = graph.edges.has_observers(graph.nodes.as_slice(), id);
     h.free(old);
     if !observed || g(h).left(id, generation) {
         return;
@@ -134,25 +169,12 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     let notify = {
         let graph = g(h);
         // Advance exec when writing outside a round or writing a signal so lazy
-        // memo reads before flush() see `updated_at < exec` in `look_upstream`.
-        if graph.updates.is_none() || graph.nodes[id as usize].kind == Kind::Signal {
+        // memo reads before flush() see `updated_at < exec` in `verify_upstream`.
+        let is_signal = graph.nodes[id as usize].kind == Kind::Signal;
+        if !graph.scheduler.in_round() || is_signal {
             graph.exec += 1;
         }
-        let mut i = 0;
-        while i < graph.nodes[id as usize].observers.len() {
-            let o = graph.nodes[id as usize].observers[i].0;
-            i += 1;
-            if graph.nodes[o as usize].disposed {
-                continue;
-            }
-            if graph.nodes[o as usize].state == CLEAN {
-                graph.queue_observer(o);
-                if !graph.nodes[o as usize].observers.is_empty() {
-                    graph.mark_downstream(o);
-                }
-            }
-            graph.nodes[o as usize].state = STALE;
-        }
+        propagate_direct_change(graph, id, bump_epoch || is_signal);
         graph.take_flush_trigger()
     };
     if notify {
@@ -160,37 +182,111 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     }
 }
 
+/// Reports whether memo `id`'s actual upstream dependencies have been invalidated.
+/// Verifies only `id`'s own upstream subgraph and never runs `id` itself.
+pub fn is_dependency_invalidated<H: Host>(h: H, id: u32) -> bool {
+    let (generation, need_verify) = {
+        let graph = g(h);
+        let n = &graph.nodes[id as usize];
+        if n.is_disposed() || n.kind != Kind::Memo {
+            return false;
+        }
+        match ActiveScheduler::dirty_state(&n.sched) {
+            DirtyState::Dirty => return true,
+            DirtyState::Clean => {
+                if !graph
+                    .scheduler
+                    .may_need_verification(&n.sched, n.is_active())
+                {
+                    return false;
+                }
+                (n.generation, true)
+            }
+        }
+    };
+    if need_verify {
+        verify_upstream(h, id, NONE);
+    }
+    let graph = g(h);
+    !graph.left(id, generation) && {
+        let n = &graph.nodes[id as usize];
+        !n.is_disposed() && ActiveScheduler::dirty_state(&n.sched) == DirtyState::Dirty
+    }
+}
+
 /// Brings a memo up to date without tracking a dependency edge.
 pub fn ensure_current<H: Host>(h: H, id: u32) {
-    let n = &g(h).nodes[id as usize];
-    if n.kind != Kind::Memo || n.disposed || (n.state == CLEAN && !n.failed) {
-        return;
-    }
-    let (generation, state, failed) = (n.generation, n.state, n.failed);
-    if state == STALE {
-        update_computation(h, id);
-    } else if state == PENDING {
-        look_upstream(h, id, NONE);
-        let should_run = {
+    let (generation, state, failed, need_verify) = {
+        let graph = g(h);
+        if !graph.needs_refresh(id) {
+            return;
+        }
+        let n = &graph.nodes[id as usize];
+        (
+            n.generation,
+            ActiveScheduler::dirty_state(&n.sched),
+            n.is_failed(),
+            graph
+                .scheduler
+                .may_need_verification(&n.sched, n.is_active()),
+        )
+    };
+    if state == DirtyState::Dirty {
+        let is_active = g(h).nodes[id as usize].is_active();
+        if is_active {
+            prepare_dirty_upstream(h, id);
+            let still_dirty = {
+                let graph = g(h);
+                !graph.left(id, generation) && {
+                    let n = &graph.nodes[id as usize];
+                    !n.is_disposed()
+                        && (ActiveScheduler::dirty_state(&n.sched) == DirtyState::Dirty
+                            || (failed && n.is_failed()))
+                }
+            };
+            if !still_dirty {
+                return;
+            }
+        }
+        let cause = if failed {
+            RunCause::FailedRetry
+        } else {
+            RunCause::Pull
+        };
+        update_computation_with_cause(h, id, cause);
+    } else if need_verify {
+        verify_upstream(h, id, NONE);
+        let run_cause = {
             let graph = g(h);
-            !graph.left(id, generation) && {
+            if graph.left(id, generation) {
+                None
+            } else {
                 let n = &graph.nodes[id as usize];
-                !n.disposed && (n.state == STALE || (failed && n.failed))
+                if n.is_disposed() {
+                    None
+                } else if failed && n.is_failed() {
+                    Some(RunCause::FailedRetry)
+                } else if ActiveScheduler::dirty_state(&n.sched) == DirtyState::Dirty {
+                    Some(RunCause::Pull)
+                } else {
+                    None
+                }
             }
         };
-        if should_run {
-            update_computation(h, id);
+        if let Some(cause) = run_cause {
+            update_computation_with_cause(h, id, cause);
         }
     } else if failed {
-        update_computation(h, id);
+        update_computation_with_cause(h, id, RunCause::FailedRetry);
     }
 }
 
 /// Brings a memo up to date, tracks, and returns either its value or [`ReadOutcome::Suspended`]
 /// when reading an unsettled (`PendingInitial`) async node outside [`probe_pending`].
 pub fn read_outcome<H: Host>(h: H, id: u32) -> ReadOutcome<H::Value> {
-    let n = &g(h).nodes[id as usize];
-    if n.kind == Kind::Memo && !n.disposed && (n.state != CLEAN || n.failed) {
+    let graph = g(h);
+    if graph.needs_refresh(id) {
+        let n = &graph.nodes[id as usize];
         let generation = n.generation;
         let last = h.dup(&n.value);
         ensure_current(h, id);
@@ -219,13 +315,13 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 
 pub(super) fn track_value_outcome<H: Host>(h: H, id: u32) -> ReadOutcome<H::Value> {
     let graph = g(h);
-    if !graph.nodes[id as usize].disposed {
+    if !graph.nodes[id as usize].is_disposed() {
         graph.track(id);
     }
     if graph.pending_probe.is_some() {
         let l = graph.listener;
         if is_node(l) {
-            graph.nodes[l as usize].tracks_pending = true;
+            graph.set_tracks_pending(l, true);
         }
         if graph.has_pending_in_subgraph(id) {
             graph.pending_probe = Some(true);

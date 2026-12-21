@@ -33,10 +33,6 @@ fn is_node(owner: u32) -> bool {
     owner < DISPOSED
 }
 
-const CLEAN: u8 = 0;
-const STALE: u8 = 1;
-const PENDING: u8 = 2;
-
 /// Runs of computations in one flush before it counts as an infinite loop.
 const MAX_RUNS: u64 = 1_000_000;
 
@@ -204,20 +200,65 @@ pub struct Frame<H: Host> {
     pub data: H::Context,
 }
 
+/// Compact bitflags for per-node lifecycle and async state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct NodeFlags(u16);
+
+impl NodeFlags {
+    pub(crate) const EMPTY: Self = Self(0);
+    /// Something outside the graph names the node (a JS object, a Rust
+    /// handle): its slot is freed when that goes ([`Graph::drop_handle`]).
+    pub(crate) const HANDLE: u16 = 1 << 0;
+    /// Disposed: runs no more (a memo keeps its value for its handle).
+    pub(crate) const DISPOSED: u16 = 1 << 1;
+    /// Being disposed (what it owns goes, its cleanups run): until that
+    /// ends, the node is the graph's, not its handle's.
+    pub(crate) const DISPOSING: u16 = 1 << 2;
+    /// Last run of this memo failed; orthogonal to `state` so upstream
+    /// invalidation still propagates through it while direct reads retry.
+    pub(crate) const FAILED: u16 = 1 << 3;
+    /// A root or native handle can outlive the run that obtained its owner.
+    pub(crate) const OWNER_EXPORTED: u16 = 1 << 4;
+    /// Whether this computation has ever produced a settled value.
+    pub(crate) const HAS_SETTLED: u16 = 1 << 5;
+    /// Whether this computation called [`probe_pending`] on its last run.
+    pub(crate) const TRACKS_PENDING: u16 = 1 << 6;
+    /// Whether this computation is currently suspended waiting on an unsettled upstream.
+    pub(crate) const SUSPENDED: u16 = 1 << 7;
+    /// Whether this node is currently on an active `verify_upstream` DFS path.
+    pub(crate) const VERIFYING: u16 = 1 << 8;
+
+    #[inline]
+    pub(crate) const fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, bit: u16, value: bool) {
+        if value {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn swap(&mut self, bit: u16, value: bool) -> bool {
+        let prev = self.has(bit);
+        self.set(bit, value);
+        prev
+    }
+}
+
 struct Node<H: Host> {
     kind: Kind,
     /// Bumped when the slot is reused: handles of the old node go stale.
     generation: u32,
-    state: u8,
+    sched: <ActiveScheduler as Scheduler>::NodeState,
     value: H::Value,
     func: Option<H::Func>,
     equals: Equals<H::Equals>,
-    /// The exec round of the last run (`None`: never ran).
-    updated_at: Option<u64>,
-    /// (source, its index in the source's observers)
-    sources: Vec<(u32, u32)>,
-    /// (observer, its index in the observer's sources)
-    observers: Vec<(u32, u32)>,
+    edges: <ActiveEdges as DependencyStorage>::NodeEdges,
     /// The owner (for a root, the one it was made under: context and
     /// `runTop` look through it, but it does not own the root).
     owner: u32,
@@ -229,68 +270,136 @@ struct Node<H: Host> {
     owned: Vec<u32>,
     cleanups: Vec<H::Cleanup>,
     context: Option<Rc<Frame<H>>>,
-    /// Something outside the graph names the node (a JS object, a Rust
-    /// handle): its slot is freed when that goes ([`Graph::drop_handle`]).
-    handle: bool,
-    /// Disposed: runs no more (a memo keeps its value for its handle).
-    disposed: bool,
-    /// Being disposed (what it owns goes, its cleanups run): until that
-    /// ends, the node is the graph's, not its handle's.
-    disposing: bool,
-    /// Last run of this memo failed; orthogonal to `state` so upstream
-    /// invalidation still propagates through it while direct reads retry.
-    failed: bool,
-    /// A root or native handle can outlive the run that obtained its owner.
-    owner_exported: bool,
+    /// Compact lifecycle and async bitflags.
+    flags: NodeFlags,
+    /// Asynchronous settlement state of this node.
+    async_state: AsyncState,
     /// Monotonic run token of the latest started execution of this node.
     last_run: u64,
     /// Number of active downstream observer edges keeping this node alive for push updates.
     active_observers: u32,
     /// Explicit external keep-alive pin count (e.g. selector drivers).
     active_pins: u32,
-    /// Asynchronous settlement state of this node.
-    async_state: AsyncState,
-    /// Whether this computation has ever produced a settled value.
-    has_settled: bool,
     /// Monotonic per-node epoch used to discard superseded async settlements.
     async_epoch: u64,
-    /// Whether this computation called [`probe_pending`] on its last run.
-    tracks_pending: bool,
-    /// Whether this computation is currently suspended waiting on an unsettled upstream.
-    suspended: bool,
+    /// Traversal visit stamp packed as `(epoch << 1) | result_bit` used with [`Graph::visit_epoch`].
+    visited_epoch: u32,
 }
 
 impl<H: Host> Node<H> {
-    fn new(kind: Kind, generation: u32) -> Self {
+    fn new(kind: Kind, generation: u32, sched: <ActiveScheduler as Scheduler>::NodeState) -> Self {
         Node {
             kind,
             generation,
-            state: CLEAN,
+            sched,
             value: H::empty(),
             func: None,
             equals: Equals::Default,
-            updated_at: None,
-            sources: Vec::new(),
-            observers: Vec::new(),
+            edges: ActiveEdges::new_node_edges(),
             owner: NONE,
             owner_generation: 0,
             owned: Vec::new(),
             cleanups: Vec::new(),
             context: None,
-            handle: false,
-            disposed: false,
-            disposing: false,
-            failed: false,
-            owner_exported: false,
+            flags: NodeFlags::EMPTY,
+            async_state: AsyncState::Ready,
             last_run: 0,
             active_observers: 0,
             active_pins: 0,
-            async_state: AsyncState::Ready,
-            has_settled: false,
             async_epoch: 0,
-            tracks_pending: false,
-            suspended: false,
+            visited_epoch: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_handle(&self) -> bool {
+        self.flags.has(NodeFlags::HANDLE)
+    }
+
+    #[inline]
+    pub(crate) fn set_handle(&mut self, value: bool) {
+        self.flags.set(NodeFlags::HANDLE, value);
+    }
+
+    #[inline]
+    pub(crate) fn is_disposed(&self) -> bool {
+        self.flags.has(NodeFlags::DISPOSED)
+    }
+
+    #[inline]
+    pub(crate) fn set_disposed(&mut self, value: bool) {
+        self.flags.set(NodeFlags::DISPOSED, value);
+    }
+
+    #[inline]
+    pub(crate) fn is_disposing(&self) -> bool {
+        self.flags.has(NodeFlags::DISPOSING)
+    }
+
+    #[inline]
+    pub(crate) fn set_disposing(&mut self, value: bool) {
+        self.flags.set(NodeFlags::DISPOSING, value);
+    }
+
+    #[inline]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.flags.has(NodeFlags::FAILED)
+    }
+
+    #[inline]
+    pub(crate) fn set_failed(&mut self, value: bool) {
+        self.flags.set(NodeFlags::FAILED, value);
+    }
+
+    #[inline]
+    pub(crate) fn is_owner_exported(&self) -> bool {
+        self.flags.has(NodeFlags::OWNER_EXPORTED)
+    }
+
+    #[inline]
+    pub(crate) fn set_owner_exported(&mut self, value: bool) {
+        self.flags.set(NodeFlags::OWNER_EXPORTED, value);
+    }
+
+    #[inline]
+    pub(crate) fn has_settled(&self) -> bool {
+        self.flags.has(NodeFlags::HAS_SETTLED)
+    }
+
+    #[inline]
+    pub(crate) fn set_has_settled(&mut self, value: bool) {
+        self.flags.set(NodeFlags::HAS_SETTLED, value);
+    }
+
+    #[inline]
+    pub(crate) fn swap_has_settled(&mut self, value: bool) -> bool {
+        self.flags.swap(NodeFlags::HAS_SETTLED, value)
+    }
+
+    #[inline]
+    pub(crate) fn tracks_pending(&self) -> bool {
+        self.flags.has(NodeFlags::TRACKS_PENDING)
+    }
+
+    #[inline]
+    pub(crate) fn swap_suspended(&mut self, value: bool) -> bool {
+        self.flags.swap(NodeFlags::SUSPENDED, value)
+    }
+
+    #[inline]
+    pub(crate) fn is_verifying(&self) -> bool {
+        self.flags.has(NodeFlags::VERIFYING)
+    }
+
+    #[inline]
+    pub(crate) fn set_verifying(&mut self, value: bool) {
+        self.flags.set(NodeFlags::VERIFYING, value);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn dirty_state(&self) -> DirtyState {
+        ActiveScheduler::dirty_state(&self.sched)
     }
 
     fn is_computation(&self) -> bool {
@@ -307,7 +416,7 @@ impl<H: Host> Node<H> {
 
     #[inline]
     fn is_active(&self) -> bool {
-        !self.disposed && (self.is_sink() || self.active_observers > 0 || self.active_pins > 0)
+        !self.is_disposed() && (self.is_sink() || self.active_observers > 0 || self.active_pins > 0)
     }
 }
 
@@ -348,26 +457,41 @@ pub struct SavedOwner {
     last_run: u64,
 }
 
+/// Per-propagation cache state for [`Graph::is_logically_active`].
+#[derive(Clone, Copy, Debug)]
+enum LogicalCache {
+    Inactive,
+    Armed,
+    Active(u32),
+}
+
 /// The nodes and the scheduler's state.
 pub struct Graph<H: Host> {
     nodes: Vec<Node<H>>,
     free: Vec<u32>,
     listener: u32,
     owner: u32,
-    /// Computations to run in this round (`None`: not
-    /// in a round).
-    updates: Option<Vec<u32>>,
-    effects: Option<Vec<u32>>,
-    /// Queued memo updates waiting for the next [`flush`].
-    pending_updates: Vec<(u32, u32)>,
+    scheduler: ActiveScheduler,
+    edges: ActiveEdges,
+    /// Effects to run in this round (`None`: not collecting effects).
+    effects: Option<Vec<NodeKey>>,
     /// Queued effects waiting for the next [`flush`].
-    pending_effects: Vec<(u32, u32)>,
+    pending_effects: Vec<NodeKey>,
     /// Update work waiting for an ancestor to settle in the paint phase.
     paint_deferred: Vec<(u32, u32)>,
     paints: Vec<(u32, u32)>,
     paint_nodes: u32,
     painting: bool,
     paint_blocked: bool,
+    /// Scratch stack for non-recursive `activate_upstream` / `deactivate_upstream` / `pin_active` / `unpin_active`.
+    activation_stack: Vec<u32>,
+    /// Recycled buffers for hot effect/traversal/paint paths.
+    effects_spare: Vec<NodeKey>,
+    effects_batch_spare: Vec<NodeKey>,
+    upstream_stack_spare: Vec<graph::UpstreamFrame>,
+    paints_spare: Vec<(u32, u32)>,
+    ancestors_spare: Vec<(u32, u32)>,
+    paint_to_verify_spare: Vec<(u32, u32)>,
     /// Whether [`Host::schedule_flush`] was already notified for the current pending work.
     flush_scheduled: bool,
     /// Non-empty outer flushes completed since the last [`Graph::take_flush_count`].
@@ -385,17 +509,42 @@ pub struct Graph<H: Host> {
     companions: rustc_hash::FxHashMap<u32, Vec<(u32, u32)>>,
     /// Active [`probe_pending`] state (`Some(saw_pending)` while probing).
     pending_probe: Option<bool>,
+    /// Number of active [`TrackingGuard`] frames with potential unconfirmed tails.
+    tracking_depth: u32,
+    /// Exact count of `Kind::Memo` edges currently sitting in unconfirmed tracking tails.
+    speculative_memo_edges: u32,
+    /// Monotonic 31-bit stamp for zero-allocation graph traversals.
+    visit_epoch: u32,
+    /// Exact count of nodes whose `async_state != AsyncState::Ready`.
+    pending_async_nodes: u32,
+    /// Exact count of nodes whose `TRACKS_PENDING` flag is set.
+    pending_trackers: u32,
+    /// Reusable DFS stack for zero-allocation subgraph traversals.
+    dfs_stack: Vec<u32>,
+    /// Scratch buffer for removed source IDs needing `deactivate_upstream` after `finish_tracking`.
+    removed_sources_spare: Vec<u32>,
+    /// Reusable buffer for two-phase `notify_pending_observers` invalidations.
+    pending_wake_buf: Vec<u32>,
+    /// Per-propagation memoization state for `has_logical_active_sink`.
+    logical_cache: LogicalCache,
+    /// Scratch stack of `(node_id, observer_cursor)` for iterative post-order `has_logical_active_sink`.
+    logical_stack: Vec<(u32, <ActiveEdges as DependencyStorage>::ObserverCursor)>,
     /// The host's own state.
     pub data: H::Data,
 }
 
 mod graph;
 
+#[cfg(test)]
+use graph::DirtyState;
+use graph::{ActiveEdges, ActiveScheduler, DependencyStorage, NodeKey, Scheduler};
+
 pub use graph::{
-    dispose, dispose_owner, dispose_with, effect, ensure_current, flush, flush_with, is_owner_live,
-    memo, paint_effect, probe_pending, propagate_async_error, read, read_outcome, reject_async,
-    render_binding, resolve_async, rollback_computation, run_paints, run_updates, untracked,
-    update_computation, with_owner, with_root, with_root_under, write,
+    dispose, dispose_owner, dispose_with, effect, ensure_current, flush, flush_with,
+    is_dependency_invalidated, is_owner_live, memo, paint_effect, probe_pending,
+    propagate_async_error, read, read_outcome, reject_async, render_binding, resolve_async,
+    rollback_computation, run_paints, run_updates, untracked, update_computation, with_owner,
+    with_root, with_root_under, write,
 };
 
 #[cfg(test)]

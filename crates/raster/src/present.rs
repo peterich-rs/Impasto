@@ -527,7 +527,9 @@ mod tests {
         raster.forget_texture("ext://video-1");
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+        // Poll until the background waiter has also flipped the retirement queue's
+        // completion flag (which runs immediately after `wait_fn` returns).
+        while raster.poll_retired_leases() && Instant::now() < deadline {
             std::thread::yield_now();
         }
         assert!(done.load(Ordering::Acquire));

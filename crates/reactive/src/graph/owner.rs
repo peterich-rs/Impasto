@@ -1,4 +1,4 @@
-//! Owner cleanup, disposal, reactive primitives, paint effects, and scoped execution.
+//! Owner cleanup, disposal, reactive primitives, and scoped execution.
 
 use super::*;
 
@@ -15,16 +15,24 @@ impl Cleaning {
         let was_active = graph.nodes[id as usize].is_active();
         let mut was_suspended = false;
         if disposing {
+            let key = NodeKey::new(id, generation);
+            graph.set_async_state(id, AsyncState::Ready);
+            graph.set_tracks_pending(id, false);
             let node = &mut graph.nodes[id as usize];
-            node.disposed = true;
-            node.disposing = true;
+            graph
+                .scheduler
+                .on_dispose(node.kind, key, was_active, &mut node.sched);
+            node.set_disposed(true);
+            node.set_disposing(true);
             node.async_epoch = node.async_epoch.wrapping_add(1);
-            was_suspended = std::mem::replace(&mut node.suspended, false);
+            was_suspended = node.swap_suspended(false);
             if graph.owner == id {
                 graph.owner = DISPOSED;
             }
+            graph.finish_tracking(id, true, was_active);
+        } else {
+            graph.enter_speculative_tracking(id);
         }
-        graph.unlink_sources_with_active(id, was_active);
         (
             Self {
                 id,
@@ -78,9 +86,13 @@ pub(super) fn clean_tree<H: Host>(h: H, id: u32, disposing: bool) {
                 h.run_cleanup(cleanup);
                 continue;
             }
-            node.state = CLEAN;
             if frame.disposing {
                 finish_disposal(h, id);
+            } else {
+                let active = node.is_active();
+                graph
+                    .scheduler
+                    .mark_clean(node.kind, active, &mut node.sched);
             }
         }
         let Some(parent) = parents.pop() else { break };
@@ -90,7 +102,12 @@ pub(super) fn clean_tree<H: Host>(h: H, id: u32, disposing: bool) {
 
 /// Disposes node `id`. A node with a handle keeps its value until the handle goes.
 pub fn dispose<H: Host>(h: H, id: u32) {
-    if is_node(id) && g(h).nodes.get(id as usize).is_some_and(|n| !n.disposed) {
+    if is_node(id)
+        && g(h)
+            .nodes
+            .get(id as usize)
+            .is_some_and(|n| !n.is_disposed())
+    {
         clean_tree(h, id, true);
     }
 }
@@ -99,8 +116,8 @@ pub(super) fn finish_disposal<H: Host>(h: H, id: u32) {
     let graph = g(h);
     graph.unlink_observers(id);
     let node = &mut graph.nodes[id as usize];
-    node.disposing = false;
-    if node.handle {
+    node.set_disposing(false);
+    if node.has_handle() {
         let func = node.func.take();
         let context = node.context.take();
         if let Some(func) = func {
@@ -137,20 +154,22 @@ pub fn render_binding<H: Host>(h: H, func: H::Func) {
     }
     let id = graph.computation(Kind::Effect, func, H::empty());
     let generation = graph.generation(id);
-    update_computation(h, id);
+    update_computation_with_cause(h, id, RunCause::Scheduled);
 
     let graph = g(h);
     if graph.left(id, generation) {
         return;
     }
     let node = &graph.nodes[id as usize];
-    if !node.sources.is_empty() || node.state != CLEAN {
+    if graph.edges.has_sources(graph.nodes.as_slice(), id)
+        || ActiveScheduler::dirty_state(&node.sched) != DirtyState::Clean
+    {
         return;
     }
     if node.owned.is_empty()
         && node.cleanups.is_empty()
-        && !node.owner_exported
-        && !node.handle
+        && !node.is_owner_exported()
+        && !node.has_handle()
         && !graph.companions.contains_key(&id)
     {
         rollback_computation(h, id);
@@ -175,7 +194,7 @@ pub fn memo<H: Host>(
     let gone = graph.owner == DISPOSED;
     let id = graph.computation(Kind::Memo, func, value);
     graph.nodes[id as usize].equals = equals;
-    graph.nodes[id as usize].handle = handle;
+    graph.nodes[id as usize].set_handle(handle);
     if gone {
         dispose(h, id);
     }
@@ -200,7 +219,7 @@ pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 
                 false
             } else {
                 let generation = graph.generation(id);
-                graph.pending_effects.push((id, generation));
+                graph.pending_effects.push(NodeKey::new(id, generation));
                 graph.take_flush_trigger()
             }
         };
@@ -208,121 +227,9 @@ pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 
             h.schedule_flush();
         }
     } else {
-        update_computation(h, id);
+        update_computation_with_cause(h, id, RunCause::Scheduled);
     }
     id
-}
-
-/// Queues a paint effect under the current owner.
-pub fn paint_effect<H: Host>(h: H, func: H::Func, value: H::Value) -> u32 {
-    let graph = g(h);
-    let gone = graph.owner == DISPOSED;
-    let id = graph.computation(Kind::Paint, func, value);
-    if gone {
-        dispose(h, id);
-    } else {
-        graph.paints.push((id, graph.generation(id)));
-    }
-    id
-}
-
-/// Runs the paints already queued. Work created during paint waits for the next call.
-pub fn run_paints<H: Host>(h: H) {
-    struct Painting<H: Host>(H);
-
-    impl<H: Host> Drop for Painting<H> {
-        fn drop(&mut self) {
-            g(self.0).painting = false;
-        }
-    }
-
-    let graph = g(h);
-    if graph.painting {
-        return;
-    }
-    graph.painting = true;
-    let _painting = Painting(h);
-    let mut taken = std::mem::take(&mut graph.paints);
-    let mut idx = 0;
-    while idx < taken.len() {
-        if h.should_abort() {
-            let mut rest = taken.split_off(idx);
-            let graph = g(h);
-            rest.append(&mut graph.paints);
-            graph.paints = rest;
-            break;
-        }
-        let (id, generation) = taken[idx];
-        idx += 1;
-        let graph = g(h);
-        if graph.left(id, generation) || graph.nodes[id as usize].disposed {
-            continue;
-        }
-        let mut owner = graph.owner_of(id);
-        while is_node(owner) && !graph.outdated(owner) {
-            owner = graph.owner_of(owner);
-        }
-        let node = &graph.nodes[id as usize];
-        let pending_sources = node.state == PENDING
-            && node
-                .sources
-                .iter()
-                .any(|&(source, _)| graph.outdated(source));
-        if is_node(owner) || pending_sources {
-            graph.paints.push((id, generation));
-        } else if node.state == PENDING {
-            // The update phase brought all its sources current without a change.
-            graph.nodes[id as usize].state = CLEAN;
-        } else if node.state == STALE {
-            update_computation(h, id);
-        }
-    }
-    let notify = {
-        let graph = g(h);
-        for (id, generation) in std::mem::take(&mut graph.paint_deferred) {
-            if graph.left(id, generation) || graph.nodes[id as usize].disposed {
-                continue;
-            }
-            let mut owner = graph.owner_of(id);
-            while is_node(owner) {
-                let n = &graph.nodes[owner as usize];
-                if n.kind == Kind::Paint && n.state != CLEAN && !n.disposed {
-                    break;
-                }
-                owner = graph.owner_of(owner);
-            }
-            let queue = if is_node(owner) {
-                &mut graph.paint_deferred
-            } else if graph.kind(id) == Kind::Memo {
-                &mut graph.pending_updates
-            } else {
-                &mut graph.pending_effects
-            };
-            queue.push((id, generation));
-        }
-        graph.take_flush_trigger()
-    };
-    if notify {
-        h.schedule_flush();
-    }
-}
-
-/// Drains pending memo updates and effects synchronously.
-pub fn flush<H: Host>(h: H) {
-    let graph = g(h);
-    if graph.updates.is_some() {
-        return;
-    }
-    if !graph.has_pending() {
-        graph.flush_scheduled = false;
-        return;
-    }
-    run_updates(h, false, || {});
-}
-
-/// Runs `f` with writes auto-batched, then drains pending updates and effects synchronously.
-pub fn flush_with<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
-    run_updates(h, false, f)
 }
 
 pub(super) struct Scope<H: Host> {

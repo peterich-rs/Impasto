@@ -1833,3 +1833,234 @@ fn store_draft_traps_enforce_revocation_notify_define_property_and_respect_freez
     );
     runtime.run_gc().expect("gc after draft tests");
 }
+
+#[test]
+fn unrelated_dirty_memo_does_not_retry_rejected_async_memo() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            globalThis.fetches = 0;
+            globalThis.resolvers = [];
+            N.root((dispose) => {
+                globalThis.dispose = dispose;
+                const userId = N.signal(1);
+                const price = N.signal(100);
+                globalThis.userId = userId;
+                globalThis.price = price;
+
+                const requestKey = N.computed(() => "user:" + userId());
+                const user = N.computed(() => {
+                    const key = requestKey();
+                    fetches++;
+                    return new Promise((resolve, reject) => {
+                        resolvers.push({ key, resolve, reject });
+                    });
+                });
+                const priceTag = N.computed(() => "$" + price());
+                globalThis.user = user;
+                globalThis.priceTag = priceTag;
+                globalThis.view = N.ErrorBoundary({
+                    fallback(err) { return "ERR:" + err.message; },
+                    children() {
+                        return N.Loading({
+                            fallback: "LOADING",
+                            children() { return user(); },
+                        });
+                    },
+                });
+                globalThis.readView = () => {
+                    let v = view();
+                    while (typeof v === "function") v = v();
+                    return v;
+                };
+                N.renderEffect(() => { readView(); });
+            });
+            "#,
+            "unrelated-dirty-setup.js",
+        )
+        .expect("setup");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+
+    runtime
+        .eval_script("resolvers[0].reject(new Error('offline'));", "reject.js")
+        .expect("reject");
+    runtime
+        .checkpoint(|ctx| panic!("checkpoint: {:?}", ctx.catch()))
+        .expect("checkpoint");
+    assert_eq!(eval::<String>(&runtime, "readView()"), "ERR:offline");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+
+    // Dirty an unrelated memo and read `user()` directly: must re-throw cached error, 0 retries.
+    runtime
+        .eval_script(
+            r#"
+            price.set(101);
+            let caught = null;
+            try { user(); } catch (e) { caught = e.message; }
+            globalThis.caughtMsg = caught;
+            "#,
+            "unrelated-dirty-read.js",
+        )
+        .expect("unrelated dirty read");
+    assert_eq!(eval::<String>(&runtime, "caughtMsg"), "offline");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+    assert_eq!(eval::<String>(&runtime, "readView()"), "ERR:offline");
+
+    runtime
+        .eval_script("dispose();", "dispose.js")
+        .expect("dispose");
+}
+
+#[test]
+fn unchanged_upstream_preserves_cached_async_rejection() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            globalThis.fetches = 0;
+            globalThis.resolvers = [];
+            N.root((dispose) => {
+                globalThis.dispose = dispose;
+                const raw = N.signal(0);
+                globalThis.raw = raw;
+
+                const parity = N.computed(() => raw() % 2);
+                const user = N.computed(() => {
+                    const p = parity();
+                    fetches++;
+                    return new Promise((resolve, reject) => {
+                        resolvers.push({ p, resolve, reject });
+                    });
+                });
+                globalThis.user = user;
+                globalThis.view = N.ErrorBoundary({
+                    fallback(err) { return "ERR:" + err.message; },
+                    children() {
+                        return N.Loading({
+                            fallback: "LOADING",
+                            children() { return user(); },
+                        });
+                    },
+                });
+                globalThis.readView = () => {
+                    let v = view();
+                    while (typeof v === "function") v = v();
+                    return v;
+                };
+                N.renderEffect(() => { readView(); });
+            });
+            "#,
+            "unchanged-upstream-setup.js",
+        )
+        .expect("setup");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+
+    runtime
+        .eval_script("resolvers[0].reject(new Error('gate-fail'));", "reject.js")
+        .expect("reject");
+    runtime
+        .checkpoint(|ctx| panic!("checkpoint: {:?}", ctx.catch()))
+        .expect("checkpoint");
+    assert_eq!(eval::<String>(&runtime, "readView()"), "ERR:gate-fail");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+
+    // Same parity (0 -> 2): upstream memo re-runs and returns the same value, so user() keeps cached rejection.
+    runtime
+        .eval_script(
+            r#"
+            raw.set(2);
+            let caught = null;
+            try { user(); } catch (e) { caught = e.message; }
+            globalThis.caughtMsg = caught;
+            "#,
+            "unchanged-upstream-read.js",
+        )
+        .expect("unchanged upstream read");
+    assert_eq!(eval::<String>(&runtime, "caughtMsg"), "gate-fail");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+    assert_eq!(eval::<String>(&runtime, "readView()"), "ERR:gate-fail");
+
+    runtime
+        .eval_script("dispose();", "dispose.js")
+        .expect("dispose");
+}
+
+#[test]
+fn changed_upstream_retries_rejected_async_memo() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            globalThis.fetches = 0;
+            globalThis.resolvers = [];
+            N.root((dispose) => {
+                globalThis.dispose = dispose;
+                const userId = N.signal(1);
+                globalThis.userId = userId;
+
+                const requestKey = N.computed(() => "user:" + userId());
+                const user = N.computed(() => {
+                    const key = requestKey();
+                    fetches++;
+                    return new Promise((resolve, reject) => {
+                        resolvers.push({ key, resolve, reject });
+                    });
+                });
+                globalThis.user = user;
+                globalThis.view = N.ErrorBoundary({
+                    fallback(err) { return "ERR:" + err.message; },
+                    children() {
+                        return N.Loading({
+                            fallback: "LOADING",
+                            children() { return user(); },
+                        });
+                    },
+                });
+                globalThis.readView = () => {
+                    let v = view();
+                    while (typeof v === "function") v = v();
+                    return v;
+                };
+                N.renderEffect(() => { readView(); });
+            });
+            "#,
+            "changed-upstream-setup.js",
+        )
+        .expect("setup");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+
+    runtime
+        .eval_script("resolvers[0].reject(new Error('first-fail'));", "reject.js")
+        .expect("reject");
+    runtime
+        .checkpoint(|ctx| panic!("checkpoint: {:?}", ctx.catch()))
+        .expect("checkpoint");
+    assert_eq!(eval::<String>(&runtime, "readView()"), "ERR:first-fail");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 1);
+
+    // Changing upstream clears the cached rejection and retries the fetcher.
+    runtime
+        .eval_script(
+            r#"
+            N.flush(() => userId.set(2));
+            try { user(); } catch (_) {}
+            "#,
+            "retry.js",
+        )
+        .expect("retry");
+    assert_eq!(eval::<i32>(&runtime, "fetches"), 2);
+    assert_eq!(eval::<String>(&runtime, "resolvers[1].key"), "user:2");
+
+    runtime
+        .eval_script("resolvers[1].resolve('recovered');", "resolve.js")
+        .expect("resolve");
+    runtime
+        .checkpoint(|ctx| panic!("checkpoint 2: {:?}", ctx.catch()))
+        .expect("checkpoint 2");
+    assert_eq!(eval::<String>(&runtime, "user()"), "recovered");
+
+    runtime
+        .eval_script("dispose();", "dispose.js")
+        .expect("dispose");
+}

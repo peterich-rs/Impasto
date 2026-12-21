@@ -1,4 +1,4 @@
-//! Arena slot allocation, compaction, handle ownership, and edge management.
+//! Arena slot allocation, compaction, handle ownership, and shared graph helpers.
 
 use super::*;
 
@@ -10,23 +10,40 @@ impl<H: Host> Graph<H> {
             free: Vec::new(),
             listener: NONE,
             owner: NONE,
-            updates: None,
+            scheduler: ActiveScheduler::new(),
+            edges: ActiveEdges::new(),
             effects: None,
-            pending_updates: Vec::new(),
             pending_effects: Vec::new(),
             paint_deferred: Vec::new(),
             paints: Vec::new(),
             paint_nodes: 0,
             painting: false,
             paint_blocked: false,
+            activation_stack: Vec::new(),
+            effects_spare: Vec::new(),
+            effects_batch_spare: Vec::new(),
+            upstream_stack_spare: Vec::new(),
+            paints_spare: Vec::new(),
+            ancestors_spare: Vec::new(),
+            paint_to_verify_spare: Vec::new(),
             flush_scheduled: false,
             flushes: 0,
-            exec: 0,
+            exec: 1,
             runs: 0,
             run_seq: 0,
             floor: 1,
             companions: rustc_hash::FxHashMap::default(),
             pending_probe: None,
+            tracking_depth: 0,
+            speculative_memo_edges: 0,
+            visit_epoch: 0,
+            pending_async_nodes: 0,
+            pending_trackers: 0,
+            dfs_stack: Vec::new(),
+            removed_sources_spare: Vec::new(),
+            pending_wake_buf: Vec::new(),
+            logical_cache: LogicalCache::Inactive,
+            logical_stack: Vec::new(),
             data,
         }
     }
@@ -35,23 +52,23 @@ impl<H: Host> Graph<H> {
         clippy::cast_possible_truncation,
         reason = "node indices fit in the graph ID space"
     )]
-    pub(super) fn alloc(&mut self, kind: Kind) -> u32 {
+    pub(super) fn alloc(&mut self, kind: Kind, initial_dirty: bool) -> u32 {
         if kind == Kind::Paint {
             self.paint_nodes += 1;
         }
+        let sched = self.scheduler.new_node_state(kind, initial_dirty);
         match self.free.pop() {
             Some(id) => {
+                debug_assert_eq!(self.nodes[id as usize].async_state, AsyncState::Ready);
+                debug_assert!(!self.nodes[id as usize].tracks_pending());
                 let generation = self.nodes[id as usize].generation.wrapping_add(1).max(1);
-                self.nodes[id as usize] = Node::new(kind, generation);
+                self.nodes[id as usize] = Node::new(kind, generation, sched);
                 id
             }
             None => {
                 let len = self.nodes.len();
-                assert!(
-                    len < DISPOSED as usize,
-                    "reactive arena exceeded its node ID space"
-                );
-                self.nodes.push(Node::new(kind, self.floor));
+                assert!(len < (1 << 31), "reactive arena exceeded its node ID space");
+                self.nodes.push(Node::new(kind, self.floor, sched));
                 len as u32
             }
         }
@@ -63,10 +80,10 @@ impl<H: Host> Graph<H> {
     /// near the end empty out and go at the next compaction. Call when no
     /// round runs (the engine does when it is idle); a no-op otherwise.
     pub fn compact(&mut self) {
-        if self.updates.is_some()
+        if self.scheduler.in_round()
             || self.effects.is_some()
             || self.painting
-            || !self.pending_updates.is_empty()
+            || self.scheduler.has_pending_work()
             || !self.pending_effects.is_empty()
             || self.free.is_empty()
         {
@@ -85,16 +102,43 @@ impl<H: Host> Graph<H> {
         self.free.sort_unstable_by(|a, b| b.cmp(a));
         shrink_spare(&mut self.nodes);
         shrink_spare(&mut self.free);
+        self.scheduler.compact();
+        self.edges.compact();
+        shrink_spare(&mut self.pending_effects);
+        shrink_spare(&mut self.paints);
+        shrink_spare(&mut self.paint_deferred);
+        shrink_spare(&mut self.activation_stack);
+        shrink_spare(&mut self.effects_spare);
+        shrink_spare(&mut self.effects_batch_spare);
+        shrink_spare(&mut self.upstream_stack_spare);
+        shrink_spare(&mut self.paints_spare);
+        shrink_spare(&mut self.ancestors_spare);
+        shrink_spare(&mut self.paint_to_verify_spare);
+        shrink_spare(&mut self.dfs_stack);
+        shrink_spare(&mut self.removed_sources_spare);
+        shrink_spare(&mut self.pending_wake_buf);
+        shrink_spare(&mut self.logical_stack);
+    }
+
+    /// Returns `(size_of::<Node<H>>(), size_of::<NodeEdges>(), size_of::<ActiveEdges>(), size_of::<NodeState>())`.
+    #[doc(hidden)]
+    pub const fn layout_sizes() -> (usize, usize, usize, usize) {
+        (
+            size_of::<Node<H>>(),
+            size_of::<<ActiveEdges as DependencyStorage>::NodeEdges>(),
+            size_of::<ActiveEdges>(),
+            size_of::<<ActiveScheduler as Scheduler>::NodeState>(),
+        )
     }
 
     /// A new signal holding `value` (owned), compared by `equals`, named by
     /// a handle (freed with [`Graph::drop_handle`]).
     pub fn signal(&mut self, value: H::Value, equals: Equals<H::Equals>) -> u32 {
-        let id = self.alloc(Kind::Signal);
+        let id = self.alloc(Kind::Signal, false);
         let n = &mut self.nodes[id as usize];
         let old = std::mem::replace(&mut n.value, value);
         n.equals = equals;
-        n.handle = true;
+        n.set_handle(true);
         // A new node's value is empty: nothing to release.
         drop(old);
         id
@@ -104,7 +148,7 @@ impl<H: Host> Graph<H> {
     /// the current owner: disposed with it (with no owner, it lives as long
     /// as the graph).
     pub fn owned_signal(&mut self, value: H::Value, equals: Equals<H::Equals>) -> u32 {
-        let id = self.alloc(Kind::Signal);
+        let id = self.alloc(Kind::Signal, false);
         let owner = self.owner;
         let n = &mut self.nodes[id as usize];
         let old = std::mem::replace(&mut n.value, value);
@@ -121,14 +165,13 @@ impl<H: Host> Graph<H> {
     /// Makes a computation running `func` under the current owner, with
     /// first value `value`; it has not run yet ([`update_computation`]).
     pub fn computation(&mut self, kind: Kind, func: H::Func, value: H::Value) -> u32 {
-        let id = self.alloc(kind);
+        let id = self.alloc(kind, true);
         let owner = self.owner;
         let context = self.context_of(owner);
         let n = &mut self.nodes[id as usize];
         n.func = Some(func);
         let old = std::mem::replace(&mut n.value, value);
         drop(old);
-        n.state = STALE;
         n.owner = if is_node(owner) { owner } else { NONE };
         n.context = context;
         if is_node(owner) {
@@ -142,7 +185,7 @@ impl<H: Host> Graph<H> {
     /// it; the current owner does not own it).
     pub fn root(&mut self) -> u32 {
         let current = self.export_owner();
-        let id = self.alloc(Kind::Root);
+        let id = self.alloc(Kind::Root, false);
         let context = self.context_of(current);
         let n = &mut self.nodes[id as usize];
         n.owner = if current == DISPOSED { NONE } else { current };
@@ -230,13 +273,73 @@ impl<H: Host> Graph<H> {
 
     /// Whether node `id` was disposed.
     pub fn disposed(&self, id: u32) -> bool {
-        self.nodes[id as usize].disposed
+        self.nodes[id as usize].is_disposed()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn dirty_state(&self, id: u32) -> DirtyState {
+        self.nodes[id as usize].dirty_state()
+    }
+
+    #[inline]
+    pub(crate) fn needs_refresh(&self, id: u32) -> bool {
+        let n = &self.nodes[id as usize];
+        n.kind == Kind::Memo
+            && !n.is_disposed()
+            && (n.is_failed()
+                || ActiveScheduler::dirty_state(&n.sched) != DirtyState::Clean
+                || self
+                    .scheduler
+                    .may_need_verification(&n.sched, n.is_active()))
     }
 
     /// Whether computation `id` is to run again before its value is
     /// current (what it reads changed, here or upstream).
     pub fn outdated(&self, id: u32) -> bool {
-        self.nodes[id as usize].state != CLEAN
+        let n = &self.nodes[id as usize];
+        if ActiveScheduler::dirty_state(&n.sched) != DirtyState::Clean {
+            return true;
+        }
+        if !self
+            .scheduler
+            .may_need_verification(&n.sched, n.is_active())
+        {
+            return false;
+        }
+        self.has_dirty_upstream(id)
+    }
+
+    fn has_dirty_upstream(&self, root: u32) -> bool {
+        let mut stack = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        self.edges
+            .for_each_confirmed_source(self.nodes.as_slice(), root, |src| {
+                if visited.insert(src) {
+                    stack.push(src);
+                }
+            });
+        while let Some(curr) = stack.pop() {
+            let entry = &self.nodes[curr as usize];
+            if entry.is_disposed() || entry.kind != Kind::Memo {
+                continue;
+            }
+            if ActiveScheduler::dirty_state(&entry.sched) != DirtyState::Clean {
+                return true;
+            }
+            if self
+                .scheduler
+                .may_need_verification(&entry.sched, entry.is_active())
+            {
+                self.edges
+                    .for_each_confirmed_source(self.nodes.as_slice(), curr, |src| {
+                        if visited.insert(src) {
+                            stack.push(src);
+                        }
+                    });
+            }
+        }
+        false
     }
 
     /// Whether slot `id` no longer holds the node of generation
@@ -271,7 +374,61 @@ impl<H: Host> Graph<H> {
 
     /// Marks node `id` as already having a settled initial value (e.g. `initialValue`).
     pub fn mark_settled(&mut self, id: u32) {
-        self.nodes[id as usize].has_settled = true;
+        self.nodes[id as usize].set_has_settled(true);
+    }
+
+    /// Centralized `async_state` transition keeping `pending_async_nodes` exact.
+    #[inline]
+    pub(super) fn set_async_state(&mut self, id: u32, next: AsyncState) -> AsyncState {
+        let prev = std::mem::replace(&mut self.nodes[id as usize].async_state, next);
+        let was_pending = prev != AsyncState::Ready;
+        let is_pending = next != AsyncState::Ready;
+        if was_pending && !is_pending {
+            #[cfg(any(test, debug_assertions))]
+            {
+                assert!(
+                    self.pending_async_nodes > 0,
+                    "pending_async_nodes underflow"
+                );
+                self.pending_async_nodes -= 1;
+            }
+            #[cfg(not(any(test, debug_assertions)))]
+            {
+                self.pending_async_nodes = self.pending_async_nodes.saturating_sub(1);
+            }
+        } else if !was_pending && is_pending {
+            debug_assert!(
+                self.pending_async_nodes < u32::MAX,
+                "pending_async_nodes overflow"
+            );
+            self.pending_async_nodes = self.pending_async_nodes.saturating_add(1);
+        }
+        prev
+    }
+
+    /// Centralized `TRACKS_PENDING` transition keeping `pending_trackers` exact.
+    #[inline]
+    pub(super) fn set_tracks_pending(&mut self, id: u32, tracks: bool) {
+        let prev = self.nodes[id as usize]
+            .flags
+            .swap(NodeFlags::TRACKS_PENDING, tracks);
+        if prev && !tracks {
+            #[cfg(any(test, debug_assertions))]
+            {
+                assert!(self.pending_trackers > 0, "pending_trackers underflow");
+                self.pending_trackers -= 1;
+            }
+            #[cfg(not(any(test, debug_assertions)))]
+            {
+                self.pending_trackers = self.pending_trackers.saturating_sub(1);
+            }
+        } else if !prev && tracks {
+            debug_assert!(
+                self.pending_trackers < u32::MAX,
+                "pending_trackers overflow"
+            );
+            self.pending_trackers = self.pending_trackers.saturating_add(1);
+        }
     }
 
     /// Whether a [`probe_pending`] call is currently active on the graph.
@@ -288,13 +445,21 @@ impl<H: Host> Graph<H> {
     pub fn is_async_token_live(&self, token: AsyncToken) -> bool {
         self.live(token.id, token.generation, u32::MAX) && {
             let n = &self.nodes[token.id as usize];
-            !n.disposed && n.async_epoch == token.epoch
+            !n.is_disposed() && n.async_epoch == token.epoch
         }
     }
 
     /// Tracks `id` into the current listener without re-running `id`.
     pub fn track_node(&mut self, id: u32) {
-        if !self.nodes[id as usize].disposed {
+        if !self.nodes[id as usize].is_disposed() {
+            let n = &self.nodes[id as usize];
+            let unverified = ActiveScheduler::dirty_state(&n.sched) != DirtyState::Clean
+                || self
+                    .scheduler
+                    .may_need_verification(&n.sched, n.is_active());
+            if unverified {
+                self.scheduler.bump_epoch();
+            }
             self.track(id);
         }
     }
@@ -303,37 +468,73 @@ impl<H: Host> Graph<H> {
     pub fn is_memo_with_observers(&self, id: u32, generation: u32) -> bool {
         self.live(id, generation, u32::MAX) && {
             let n = &self.nodes[id as usize];
-            !n.disposed && n.kind == Kind::Memo && !n.observers.is_empty()
+            if n.is_disposed() || n.kind != Kind::Memo {
+                return false;
+            }
+            if self.tracking_depth == 0 {
+                return self.edges.has_observers(self.nodes.as_slice(), id);
+            }
+            let mut cursor = Default::default();
+            while let Some((o, confirmed)) =
+                self.edges
+                    .next_observer(self.nodes.as_slice(), id, &mut cursor)
+            {
+                if confirmed && !self.nodes[o as usize].is_disposed() {
+                    return true;
+                }
+            }
+            false
         }
     }
 
-    /// Whether `id` or any transitive source computation is currently pending.
-    pub(super) fn has_pending_in_subgraph(&self, root: u32) -> bool {
-        if self.nodes[root as usize].async_state != AsyncState::Ready {
+    /// Whether `root` or any transitive source computation is currently pending.
+    pub(super) fn has_pending_in_subgraph(&mut self, root: u32) -> bool {
+        if self.pending_async_nodes == 0 {
+            return false;
+        }
+        let root_node = &self.nodes[root as usize];
+        if root_node.async_state != AsyncState::Ready {
             return true;
         }
-        let mut stack = vec![root];
-        let mut visited = rustc_hash::FxHashSet::default();
-        visited.insert(root);
-        while let Some(node_id) = stack.pop() {
+        if root_node.kind == Kind::Signal || root_node.is_disposed() || root_node.kind == Kind::Free
+        {
+            return false;
+        }
+        let epoch = self.next_visit_epoch();
+        let mark = epoch << 1;
+        self.dfs_stack.clear();
+        self.nodes[root as usize].visited_epoch = mark;
+        self.dfs_stack.push(root);
+        while let Some(node_id) = self.dfs_stack.pop() {
             let entry = &self.nodes[node_id as usize];
-            if entry.disposed || entry.kind == Kind::Free {
+            if entry.is_disposed() || entry.kind == Kind::Free {
                 continue;
             }
-            for &(src, _) in &entry.sources {
-                if !visited.insert(src) {
+            let mut found_pending = false;
+            let mut cursor = Default::default();
+            while let Some(src) =
+                self.edges
+                    .next_confirmed_source(self.nodes.as_slice(), node_id, &mut cursor)
+            {
+                let s = &mut self.nodes[src as usize];
+                if (s.visited_epoch >> 1) == epoch {
                     continue;
                 }
-                let s = &self.nodes[src as usize];
-                if s.disposed || s.kind == Kind::Free {
+                s.visited_epoch = mark;
+                if s.is_disposed() || s.kind == Kind::Free {
                     continue;
                 }
                 if s.async_state != AsyncState::Ready {
-                    return true;
+                    found_pending = true;
+                    break;
                 }
                 if s.kind == Kind::Memo {
-                    stack.push(src);
+                    self.dfs_stack.push(src);
                 }
+            }
+            if found_pending {
+                self.dfs_stack.clear();
+                return true;
             }
         }
         false
@@ -341,7 +542,7 @@ impl<H: Host> Graph<H> {
 
     /// Marks node `id` as named by a handle.
     pub fn set_handle(&mut self, id: u32) {
-        self.nodes[id as usize].handle = true;
+        self.nodes[id as usize].set_handle(true);
     }
 
     /// Whether node `id`'s handle owns what the node holds: it is freed with
@@ -352,14 +553,14 @@ impl<H: Host> Graph<H> {
     /// disposed, until that ends ([`dispose`] frees it then).
     pub fn held_by_handle(&self, id: u32) -> bool {
         let n = &self.nodes[id as usize];
-        n.kind == Kind::Signal || (n.disposed && !n.disposing)
+        n.kind == Kind::Signal || (n.is_disposed() && !n.is_disposing())
     }
 
     /// The handle of node `id` went: a signal, or a disposed computation,
     /// is freed now (what it held comes back, to free once the graph is no
     /// longer borrowed).
     pub fn drop_handle(&mut self, id: u32) -> Option<Held<H>> {
-        self.nodes[id as usize].handle = false;
+        self.nodes[id as usize].set_handle(false);
         if self.held_by_handle(id) {
             self.unlink_observers(id);
             Some(self.release(id))
@@ -377,7 +578,7 @@ impl<H: Host> Graph<H> {
     pub fn export_owner(&mut self) -> u32 {
         let owner = self.owner;
         if is_node(owner) {
-            self.nodes[owner as usize].owner_exported = true;
+            self.nodes[owner as usize].set_owner_exported(true);
         }
         owner
     }
@@ -423,7 +624,7 @@ impl<H: Host> Graph<H> {
             return saved.id;
         }
         let n = &self.nodes[saved.id as usize];
-        if n.generation == saved.generation && !n.disposed && n.last_run == saved.last_run {
+        if n.generation == saved.generation && !n.is_disposed() && n.last_run == saved.last_run {
             saved.id
         } else {
             gone
@@ -465,7 +666,7 @@ impl<H: Host> Graph<H> {
             && self
                 .nodes
                 .get(id as usize)
-                .is_some_and(|n| n.kind != Kind::Free && !n.disposed)
+                .is_some_and(|n| n.kind != Kind::Free && !n.is_disposed())
     }
 
     /// Adds cleanup `f` to the current owner; gives it back without one
@@ -495,7 +696,7 @@ impl<H: Host> Graph<H> {
 
     /// Whether a round is running (its end reports errors).
     pub fn in_round(&self) -> bool {
-        self.updates.is_some()
+        self.scheduler.in_round()
     }
 
     /// Whether effects are being collected (a new user effect waits for
@@ -511,9 +712,14 @@ impl<H: Host> Graph<H> {
 
     /// Queues user effect `id` after the render effects of the round.
     pub fn queue_effect(&mut self, id: u32) {
+        let key = NodeKey::new(id, self.generation(id));
         match &mut self.effects {
-            Some(q) => q.push(id),
-            None => self.effects = Some(vec![id]),
+            Some(q) => q.push(key),
+            None => {
+                let mut q = take_buf(&mut self.effects_spare);
+                q.push(key);
+                self.effects = Some(q);
+            }
         }
     }
 
@@ -524,7 +730,7 @@ impl<H: Host> Graph<H> {
 
     /// Whether updates or effects are queued for the next [`flush`].
     pub fn has_pending(&self) -> bool {
-        !self.pending_updates.is_empty() || !self.pending_effects.is_empty()
+        self.scheduler.has_pending_work() || !self.pending_effects.is_empty()
     }
 
     /// Whether updates, effects, or paint-blocked work remain deferred.
@@ -538,7 +744,7 @@ impl<H: Host> Graph<H> {
     }
 
     pub(super) fn take_flush_trigger(&mut self) -> bool {
-        if self.updates.is_none() && self.has_pending() && !self.flush_scheduled {
+        if !self.scheduler.in_round() && self.has_pending() && !self.flush_scheduled {
             self.flush_scheduled = true;
             true
         } else {
@@ -556,162 +762,25 @@ impl<H: Host> Graph<H> {
         std::mem::take(&mut self.paint_blocked)
     }
 
-    pub(super) fn queue_observer(&mut self, id: u32) {
-        let node = &self.nodes[id as usize];
-        if node.kind == Kind::Memo && !node.is_active() {
-            return;
-        }
-        if self.updates.is_some() {
-            match self.kind(id) {
-                Kind::Memo => self.queue_update(id),
-                Kind::Paint => self.paints.push((id, self.generation(id))),
-                _ => self.queue_effect(id),
+    pub(super) fn next_visit_epoch(&mut self) -> u32 {
+        let next = self.visit_epoch.wrapping_add(1) & 0x7fff_ffff;
+        if next == 0 {
+            for node in &mut self.nodes {
+                node.visited_epoch = 0;
             }
+            self.visit_epoch = 1;
+            1
         } else {
-            let generation = self.generation(id);
-            match self.kind(id) {
-                Kind::Memo => self.pending_updates.push((id, generation)),
-                Kind::Paint => self.paints.push((id, generation)),
-                _ => self.pending_effects.push((id, generation)),
-            }
-        }
-    }
-
-    pub(super) fn activate_upstream(&mut self, source: u32) {
-        let mut stack = vec![source];
-        while let Some(id) = stack.pop() {
-            let node = &mut self.nodes[id as usize];
-            if node.disposed || node.kind == Kind::Free {
-                continue;
-            }
-            let was_active = node.is_active();
-            node.active_observers = node.active_observers.saturating_add(1);
-            if !was_active && node.kind == Kind::Memo {
-                stack.extend(node.sources.iter().map(|&(src, _)| src));
-            }
-        }
-    }
-
-    pub(super) fn deactivate_upstream(&mut self, source: u32) {
-        let mut stack = vec![source];
-        while let Some(id) = stack.pop() {
-            let node = &mut self.nodes[id as usize];
-            if node.kind == Kind::Free {
-                continue;
-            }
-            let was_active = node.is_active();
-            node.active_observers = node.active_observers.saturating_sub(1);
-            if was_active && !node.is_active() && node.kind == Kind::Memo {
-                stack.extend(node.sources.iter().map(|&(src, _)| src));
-            }
-        }
-    }
-
-    /// Pins node `id` as active so push updates schedule it even without downstream sinks.
-    pub fn pin_active(&mut self, id: u32) {
-        let node = &mut self.nodes[id as usize];
-        if node.disposed || node.kind == Kind::Free {
-            return;
-        }
-        let was_active = node.is_active();
-        node.active_pins = node.active_pins.saturating_add(1);
-        if !was_active && node.kind == Kind::Memo {
-            let sources: Vec<u32> = node.sources.iter().map(|&(src, _)| src).collect();
-            for src in sources {
-                self.activate_upstream(src);
-            }
-        }
-    }
-
-    /// Releases a keep-alive pin acquired with [`Self::pin_active`].
-    pub fn unpin_active(&mut self, id: u32) {
-        let node = &mut self.nodes[id as usize];
-        if node.kind == Kind::Free {
-            return;
-        }
-        let was_active = node.is_active();
-        node.active_pins = node.active_pins.saturating_sub(1);
-        if was_active && !node.is_active() && node.kind == Kind::Memo {
-            let sources: Vec<u32> = node.sources.iter().map(|&(src, _)| src).collect();
-            for src in sources {
-                self.deactivate_upstream(src);
-            }
-        }
-    }
-
-    pub(super) fn queue_update(&mut self, id: u32) {
-        match &mut self.updates {
-            Some(q) => q.push(id),
-            None => self.updates = Some(vec![id]),
-        }
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "reverse edge indices fit in the graph ID space"
-    )]
-    pub(super) fn track(&mut self, id: u32) {
-        let l = self.listener;
-        if l == NONE || l == UNOWNED {
-            return;
-        }
-        // Only a live computation takes sources: it unlinks them before its
-        // slot is freed (when it runs again or is disposed). One disposed
-        // during its own run stays the listener until the run returns; one
-        // disposed in a nested run is not put back (`leave_listener`), as
-        // its slot may hold another node by then.
-        let n = &self.nodes[l as usize];
-        if n.disposed || !n.is_computation() {
-            return;
-        }
-        // Repeated reads of the same source make one edge.
-        let observers = &self.nodes[id as usize].observers;
-        let repeated = if n.sources.len() <= observers.len() {
-            n.sources.iter().any(|&(source, _)| source == id)
-        } else {
-            observers.iter().any(|&(observer, _)| observer == l)
-        };
-        if repeated {
-            return;
-        }
-        let slot = observers.len() as u32;
-        let back = self.nodes[l as usize].sources.len() as u32;
-        self.nodes[l as usize].sources.push((id, slot));
-        self.nodes[id as usize].observers.push((l, back));
-        if self.nodes[l as usize].is_active() {
-            self.activate_upstream(id);
-        }
-    }
-
-    pub(super) fn unlink_sources_with_active(&mut self, id: u32, was_active: bool) {
-        while let Some((src, slot)) = self.nodes[id as usize].sources.pop() {
-            let obs = &mut self.nodes[src as usize].observers;
-            let Some(last) = obs.pop() else { continue };
-            if (slot as usize) < obs.len() {
-                obs[slot as usize] = last;
-                self.nodes[last.0 as usize].sources[last.1 as usize].1 = slot;
-            }
-            if was_active {
-                self.deactivate_upstream(src);
-            }
-        }
-    }
-
-    pub(super) fn unlink_observers(&mut self, id: u32) {
-        self.nodes[id as usize].active_observers = 0;
-        while let Some((o, slot)) = self.nodes[id as usize].observers.pop() {
-            let srcs = &mut self.nodes[o as usize].sources;
-            let Some(last) = srcs.pop() else { continue };
-            if (slot as usize) < srcs.len() {
-                srcs[slot as usize] = last;
-                self.nodes[last.0 as usize].observers[last.1 as usize].1 = slot;
-            }
+            self.visit_epoch = next;
+            next
         }
     }
 
     /// Frees slot `id`: what it held, to be freed by the caller once no
     /// borrow of the graph is live.
     pub(super) fn release(&mut self, id: u32) -> Held<H> {
+        self.set_async_state(id, AsyncState::Ready);
+        self.set_tracks_pending(id, false);
         let n = &mut self.nodes[id as usize];
         if n.kind == Kind::Paint {
             self.paint_nodes = self.paint_nodes.saturating_sub(1);
@@ -726,33 +795,10 @@ impl<H: Host> Graph<H> {
             context: n.context.take(),
         };
         n.kind = Kind::Free;
-        n.handle = false;
-        n.disposed = true;
+        n.set_handle(false);
+        n.set_disposed(true);
         self.free.push(id);
         held
-    }
-
-    pub(super) fn mark_downstream(&mut self, id: u32) {
-        let mut stack = Vec::new();
-        let (mut source, mut index) = (id, 0);
-        loop {
-            let Some(&(observer, _)) = self.nodes[source as usize].observers.get(index) else {
-                let Some(parent) = stack.pop() else { break };
-                (source, index) = parent;
-                continue;
-            };
-            index += 1;
-            let node = &mut self.nodes[observer as usize];
-            if node.state == CLEAN && !node.disposed {
-                node.state = PENDING;
-                let downstream = !node.observers.is_empty();
-                self.queue_observer(observer);
-                if downstream {
-                    stack.push((source, index));
-                    (source, index) = (observer, 0);
-                }
-            }
-        }
     }
 
     /// Frees every value the graph holds, for a teardown (no host code runs
@@ -773,13 +819,32 @@ impl<H: Host> Graph<H> {
                 h.free_cleanup(f);
             }
             n.context = None;
+            n.edges = ActiveEdges::new_node_edges();
+            n.async_state = AsyncState::Ready;
+            n.flags.set(NodeFlags::TRACKS_PENDING, false);
             n.kind = Kind::Free;
         }
+        self.scheduler.clear_all();
+        self.edges.clear_all();
         self.paints.clear();
         self.paint_nodes = 0;
-        self.pending_updates.clear();
         self.pending_effects.clear();
         self.paint_deferred.clear();
+        self.activation_stack.clear();
+        self.effects_spare.clear();
+        self.effects_batch_spare.clear();
+        self.upstream_stack_spare.clear();
+        self.paints_spare.clear();
+        self.ancestors_spare.clear();
+        self.paint_to_verify_spare.clear();
+        self.pending_async_nodes = 0;
+        self.pending_trackers = 0;
+        self.dfs_stack.clear();
+        self.removed_sources_spare.clear();
+        self.pending_wake_buf.clear();
+        self.speculative_memo_edges = 0;
+        self.logical_cache = LogicalCache::Inactive;
+        self.logical_stack.clear();
         self.flush_scheduled = false;
         self.flushes = 0;
         self.companions.clear();
@@ -797,11 +862,26 @@ impl<H: Host> Graph<H> {
             let nodes = &self.nodes;
             list.retain(|&(id, generation)| {
                 nodes.get(id as usize).is_some_and(|n| {
-                    n.kind != Kind::Free && n.generation == generation && !n.disposed
+                    n.kind != Kind::Free && n.generation == generation && !n.is_disposed()
                 })
             });
         }
         list.push(entry);
+    }
+}
+
+#[inline]
+pub(super) fn take_buf<T>(slot: &mut Vec<T>) -> Vec<T> {
+    let mut buf = std::mem::take(slot);
+    buf.clear();
+    buf
+}
+
+#[inline]
+pub(super) fn recycle_buf<T>(slot: &mut Vec<T>, mut buf: Vec<T>) {
+    buf.clear();
+    if buf.capacity() > slot.capacity() {
+        *slot = buf;
     }
 }
 
