@@ -589,7 +589,10 @@ struct TickerHarness {
     cells: Vec<engine::NodeId>,
 }
 
-fn build_ticker_harness(mixed: bool) -> Result<TickerHarness, engine::Error> {
+fn build_ticker_harness_opts(
+    mixed: bool,
+    auto_flex_row: bool,
+) -> Result<TickerHarness, engine::Error> {
     let fonts = FontLibrary::new();
     let mut inner = SkiaShaper::new(fonts);
     assert!(inner.register_shared("Sans", Arc::from(DEFAULT_SANS_FONT)));
@@ -605,10 +608,6 @@ fn build_ticker_harness(mixed: bool) -> Result<TickerHarness, engine::Error> {
         tree.set_size(row, 620.0, 24.0)?;
         tree.add_child(root, row)?;
         for c in 0..TICKER_COLS {
-            let cell = tree.column(0.0)?;
-            let col_w = if mixed && c == 3 { 84.0 } else { 120.0 };
-            tree.set_size(cell, col_w, 24.0)?;
-            tree.add_child(row, cell)?;
             let initial = if mixed {
                 match c {
                     0 => format!("股{r:02}🙂"),
@@ -631,7 +630,15 @@ fn build_ticker_harness(mixed: bool) -> Result<TickerHarness, engine::Error> {
                     _ => {}
                 }
             }
-            tree.add_child(cell, text)?;
+            if auto_flex_row {
+                tree.add_child(row, text)?;
+            } else {
+                let cell = tree.column(0.0)?;
+                let col_w = if mixed && c == 3 { 84.0 } else { 120.0 };
+                tree.set_size(cell, col_w, 24.0)?;
+                tree.add_child(row, cell)?;
+                tree.add_child(cell, text)?;
+            }
             cells.push(text);
         }
     }
@@ -647,6 +654,10 @@ fn build_ticker_harness(mixed: bool) -> Result<TickerHarness, engine::Error> {
     })
 }
 
+fn build_ticker_harness(mixed: bool) -> Result<TickerHarness, engine::Error> {
+    build_ticker_harness_opts(mixed, false)
+}
+
 fn format_ticker_price(tick: usize, idx: usize, unique: bool, mixed: bool) -> String {
     if mixed && idx.is_multiple_of(TICKER_COLS) {
         return format!("股{:02}🙂", (idx / TICKER_COLS + tick * TICKER_ROWS) % 100);
@@ -655,16 +666,15 @@ fn format_ticker_price(tick: usize, idx: usize, unique: bool, mixed: bool) -> St
         let base = if unique {
             200.0 + (tick * TICKER_CELLS + idx) as f64 * 0.01
         } else {
-            100.0 + (tick % 2) as f64 * 0.25
+            100.0 + (idx * 2 + (tick % 2)) as f64 * 0.25
         };
         return format!("Long ticker quote {base:06.2}");
     }
     let val = if unique {
         20000.0 + ((tick * TICKER_CELLS + idx) % 79999) as f64 * 0.01
-    } else if tick.is_multiple_of(2) {
-        12345.67
     } else {
-        12345.89
+        // Distinct pair of prices per cell so 200 cells produce 400 unique strings.
+        20000.0 + idx as f64 * 1.11 + (tick % 2) as f64 * 0.25
     };
     format!("{val:08.2}")
 }
@@ -674,8 +684,9 @@ fn run_ticker_timing_case(
     count: usize,
     unique: bool,
     mixed: bool,
+    auto_flex_row: bool,
 ) -> Result<(), engine::Error> {
-    let mut h = build_ticker_harness(mixed)?;
+    let mut h = build_ticker_harness_opts(mixed, auto_flex_row)?;
     let mut write_ns = Vec::with_capacity(SAMPLE_FRAMES);
     let mut layout_ns = Vec::with_capacity(SAMPLE_FRAMES);
     let mut record_ns = Vec::with_capacity(SAMPLE_FRAMES);
@@ -728,7 +739,13 @@ fn run_ticker_timing_case(
 #[ignore = "release benchmark"]
 fn bench_text_shaping() -> Result<(), engine::Error> {
     for count in TICKER_COUNTS {
-        run_ticker_timing_case(&format!("ticker_unique_stream/{count}"), count, true, false)?;
+        run_ticker_timing_case(
+            &format!("ticker_unique_stream/{count}"),
+            count,
+            true,
+            false,
+            false,
+        )?;
     }
     for count in TICKER_COUNTS {
         run_ticker_timing_case(
@@ -736,9 +753,12 @@ fn bench_text_shaping() -> Result<(), engine::Error> {
             count,
             false,
             false,
+            false,
         )?;
     }
-    run_ticker_timing_case("ticker_mixed_align_wrap_ellipsis", 200, true, true)
+    run_ticker_timing_case("ticker_flex_row_unique/200", 200, true, false, true)?;
+    run_ticker_timing_case("ticker_flex_row_toggle/200", 200, false, false, true)?;
+    run_ticker_timing_case("ticker_mixed_align_wrap_ellipsis", 200, true, true, false)
 }
 
 #[test]
