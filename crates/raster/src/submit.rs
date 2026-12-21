@@ -19,8 +19,8 @@ use rustc_hash::FxHashSet;
 use crate::pipeline_cache::PipelineCacheStats;
 use crate::{
     DamageRect, Frame, FullRedrawReason, GpuImage, ImagePixels, ImageUploadStats, PixelSize,
-    Rasterizer, RenderStats, Status, SubmitInfo, SubmitStats, canvas2d, damage, inline_image,
-    picture_cache, playback, retire, textures,
+    Rasterizer, RenderStats, Status, SubmitInfo, SubmitStats, TextureMutation, canvas2d, damage,
+    inline_image, picture_cache, playback, retire, textures,
 };
 
 pub(crate) static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
@@ -333,61 +333,63 @@ impl Rasterizer {
         let started = Instant::now();
         let generation = self.ensure_device();
         let gpu_views = &self.gpu_views;
-        let device = self.device.as_mut().ok_or(Status::NotReady)?;
-        let mut uploaded_any_texture = false;
-
-        for picture in &tree.pictures {
-            for (source, required) in picture.images() {
-                if source.starts_with(OFFSCREEN_TEXTURE_PREFIX) {
-                    continue;
-                }
-                if source.starts_with(GPU_VIEW_TEXTURE_PREFIX) {
-                    if *required && !gpu_views.contains(source) {
-                        return Err(Status::NotReady);
+        let mut uploaded_sources: Vec<Arc<str>> = Vec::new();
+        let upload_res: Result<(ImageUploadStats, u32), Status> = (|| {
+            let device = self.device.as_mut().ok_or(Status::NotReady)?;
+            for picture in &tree.pictures {
+                for (source, required) in picture.images() {
+                    if source.starts_with(OFFSCREEN_TEXTURE_PREFIX) {
+                        continue;
                     }
-                    continue;
-                }
-                if device.textures.entries.contains_key(source.as_ref()) {
-                    continue;
-                }
-                if is_inline_source(source) {
-                    if let Some(img) = inline_image::decode(generation, source) {
-                        device.textures.pending_upload.accumulate(img.upload);
-                        let mut cached = img;
-                        cached.upload = ImageUploadStats::default();
-                        device.textures.entries.insert(Arc::clone(source), cached);
-                        uploaded_any_texture = true;
+                    if source.starts_with(GPU_VIEW_TEXTURE_PREFIX) {
+                        if *required && !gpu_views.contains(source) {
+                            return Err(Status::NotReady);
+                        }
+                        continue;
+                    }
+                    if device.textures.entries.contains_key(source.as_ref()) {
+                        continue;
+                    }
+                    if is_inline_source(source) {
+                        if let Some(img) = inline_image::decode(generation, source) {
+                            device.textures.pending_upload.accumulate(img.upload);
+                            let mut cached = img;
+                            cached.upload = ImageUploadStats::default();
+                            device.textures.entries.insert(Arc::clone(source), cached);
+                            uploaded_sources.push(Arc::clone(source));
+                        } else if *required {
+                            return Err(Status::NotReady);
+                        }
+                        continue;
+                    }
+                    if let Some(pixels) = resolve(source) {
+                        device
+                            .textures
+                            .upload_from_pixels(generation, source, pixels)?;
+                        uploaded_sources.push(Arc::clone(source));
+                    } else if source.starts_with(inline_image::DATA_IMAGE_PREFIX) {
+                        if let Some(img) = inline_image::decode_data_uri(generation, source) {
+                            device.textures.pending_upload.accumulate(img.upload);
+                            let mut cached = img;
+                            cached.upload = ImageUploadStats::default();
+                            device.textures.entries.insert(Arc::clone(source), cached);
+                            uploaded_sources.push(Arc::clone(source));
+                        } else if *required {
+                            return Err(Status::NotReady);
+                        }
                     } else if *required {
                         return Err(Status::NotReady);
                     }
-                    continue;
-                }
-                if let Some(pixels) = resolve(source) {
-                    device
-                        .textures
-                        .upload_from_pixels(generation, source, pixels)?;
-                    uploaded_any_texture = true;
-                } else if source.starts_with(inline_image::DATA_IMAGE_PREFIX) {
-                    if let Some(img) = inline_image::decode_data_uri(generation, source) {
-                        device.textures.pending_upload.accumulate(img.upload);
-                        let mut cached = img;
-                        cached.upload = ImageUploadStats::default();
-                        device.textures.entries.insert(Arc::clone(source), cached);
-                        uploaded_any_texture = true;
-                    } else if *required {
-                        return Err(Status::NotReady);
-                    }
-                } else if *required {
-                    return Err(Status::NotReady);
                 }
             }
+            let image_upload = device.textures.take_upload_stats();
+            let texture_count = u32::try_from(device.textures.entries.len()).unwrap_or(u32::MAX);
+            Ok((image_upload, texture_count))
+        })();
+        for source in uploaded_sources {
+            self.bump_texture_epoch_for(TextureMutation::Source(source));
         }
-
-        let image_upload = device.textures.take_upload_stats();
-        let texture_count = u32::try_from(device.textures.entries.len()).unwrap_or(u32::MAX);
-        if uploaded_any_texture {
-            self.bump_texture_epoch();
-        }
+        let (image_upload, texture_count) = upload_res?;
 
         let next_rev = self.next_revision();
         let views: Vec<u64> = tree
@@ -404,14 +406,12 @@ impl Rasterizer {
                 .iter()
                 .any(|(source, _)| self.gpu_views.contains(source))
         });
-        let has_animated_shaders = tree
-            .shader_programs
-            .iter()
-            .any(|shader| shader.animated || shader.source.contains("iTime"));
         let views: Arc<[u64]> = Arc::from(views);
         let picture_index = build_picture_index(&tree);
         let empty_overrides = HashMap::new();
         let new_bounds = damage::compute_layer_bounds(&tree, &picture_index, &empty_overrides);
+        let (animated_shader_damage, animated_shader_reason) =
+            damage::compute_animated_shader_damage(&tree, &empty_overrides, &new_bounds);
 
         // Evict stale or removed pictures from PictureCache across full/topology submissions.
         if let (Some(prev), Some(device)) = (self.frame.as_ref(), self.device.as_ref()) {
@@ -429,13 +429,7 @@ impl Rasterizer {
 
         let (previous_revision, logical_damage, full_redraw_reason) =
             if let Some(prev) = self.frame.as_ref() {
-                if has_animated_shaders || has_gpu_views || uploaded_any_texture {
-                    (
-                        prev.revision,
-                        damage::LogicalDamage::Full,
-                        FullRedrawReason::DynamicContent,
-                    )
-                } else if (prev.scale - point_scale).abs() > 1e-4 {
+                if (prev.scale - point_scale).abs() > 1e-4 {
                     (
                         prev.revision,
                         damage::LogicalDamage::Full,
@@ -492,7 +486,8 @@ impl Rasterizer {
             previous_revision,
             revision: next_rev,
             has_gpu_views,
-            has_animated_shaders,
+            animated_shader_damage,
+            animated_shader_reason,
             logical_damage,
             damage: damage_rect,
             full_redraw_reason,
@@ -544,29 +539,20 @@ impl Rasterizer {
         let picture_index = build_picture_index(tree);
         let empty_overrides = HashMap::new();
         let new_bounds = damage::compute_layer_bounds(tree, &picture_index, &empty_overrides);
-        let has_animated_shaders = tree
-            .shader_programs
-            .iter()
-            .any(|shader| shader.animated || shader.source.contains("iTime"));
+        let (animated_shader_damage, animated_shader_reason) =
+            damage::compute_animated_shader_damage(tree, &empty_overrides, &new_bounds);
 
         let frame = self.frame.as_mut().ok_or(Status::NotReady)?;
-        let (logical_damage, full_redraw_reason) = if has_animated_shaders || frame.has_gpu_views {
-            (
-                damage::LogicalDamage::Full,
-                FullRedrawReason::DynamicContent,
-            )
-        } else {
-            damage::compute_scene_damage(
-                &frame.tree,
-                &frame.bounds,
-                &frame.compositor_overrides,
-                &frame.shader_uniform_overrides,
-                tree,
-                &new_bounds,
-                &empty_overrides,
-                delta,
-            )
-        };
+        let (logical_damage, full_redraw_reason) = damage::compute_scene_damage(
+            &frame.tree,
+            &frame.bounds,
+            &frame.compositor_overrides,
+            &frame.shader_uniform_overrides,
+            tree,
+            &new_bounds,
+            &empty_overrides,
+            delta,
+        );
         let damage_rect = logical_damage.to_unclamped_physical(scale);
 
         frame.previous_revision = frame.revision;
@@ -579,7 +565,8 @@ impl Rasterizer {
         frame.picture_index = picture_index;
         frame.bounds = new_bounds;
         frame.scale = scale;
-        frame.has_animated_shaders = has_animated_shaders;
+        frame.animated_shader_damage = animated_shader_damage;
+        frame.animated_shader_reason = animated_shader_reason;
         frame.compositor_overrides.clear();
         frame.shader_uniform_overrides.clear();
         frame.program_runners = tree
@@ -679,24 +666,20 @@ impl Rasterizer {
             }
             let new_bounds =
                 damage::compute_layer_bounds(&frame.tree, &frame.picture_index, &new_overrides);
-            let (logical_damage, full_redraw_reason) =
-                if frame.has_animated_shaders || frame.has_gpu_views {
-                    (
-                        damage::LogicalDamage::Full,
-                        FullRedrawReason::DynamicContent,
-                    )
-                } else {
-                    damage::compute_compositor_override_damage(
-                        &frame.tree,
-                        &frame.bounds,
-                        &frame.compositor_overrides,
-                        &frame.shader_uniform_overrides,
-                        &new_bounds,
-                        &new_overrides,
-                        &new_uniforms,
-                    )
-                };
+            let (animated_shader_damage, animated_shader_reason) =
+                damage::compute_animated_shader_damage(&frame.tree, &new_overrides, &new_bounds);
+            let (logical_damage, full_redraw_reason) = damage::compute_compositor_override_damage(
+                &frame.tree,
+                &frame.bounds,
+                &frame.compositor_overrides,
+                &frame.shader_uniform_overrides,
+                &new_bounds,
+                &new_overrides,
+                &new_uniforms,
+            );
             frame.bounds = new_bounds;
+            frame.animated_shader_damage = animated_shader_damage;
+            frame.animated_shader_reason = animated_shader_reason;
             frame.compositor_overrides = new_overrides;
             frame.shader_uniform_overrides = new_uniforms;
             frame.logical_damage = logical_damage;
@@ -750,12 +733,13 @@ impl Rasterizer {
         let rendered =
             self.gpu_views
                 .render_requested(device.generation, self.render_time_ms, &requests);
-        let updated = !rendered.is_empty();
+        let mut updated_sources = Vec::with_capacity(rendered.len());
         for (source, img) in rendered {
             device.install_texture(&source, img);
+            updated_sources.push(source);
         }
-        if updated {
-            self.bump_texture_epoch();
+        for source in updated_sources {
+            self.bump_texture_epoch_for(TextureMutation::Source(source));
         }
     }
 
@@ -763,7 +747,7 @@ impl Rasterizer {
         let (Some(device), Some(frame)) = (self.device.as_mut(), self.frame.as_ref()) else {
             return;
         };
-        let mut mutated = false;
+        let mut mutated_sources: Vec<Arc<str>> = Vec::new();
         let specs = &frame.tree.offscreen_canvases;
         let stale: Vec<Arc<str>> = device
             .offscreen_generations
@@ -774,11 +758,11 @@ impl Rasterizer {
         for id in stale {
             device.offscreen_generations.remove(&id);
             device.forget_texture(&id);
-            mutated = true;
+            mutated_sources.push(id);
         }
         if specs.is_empty() {
-            if mutated {
-                self.bump_texture_epoch();
+            for id in mutated_sources {
+                self.bump_texture_epoch_for(TextureMutation::Source(id));
             }
             return;
         }
@@ -852,14 +836,16 @@ impl Rasterizer {
                 Arc::clone(&spec.id),
                 (spec.generation, spec.width, spec.height),
             );
-            mutated = true;
+            mutated_sources.push(Arc::clone(&spec.id));
         }
         drop(gpu_ref);
-        if mutated {
+        if !mutated_sources.is_empty() {
             if let Some(device) = self.device.as_mut() {
                 device.flush_evicted_leases();
             }
-            self.bump_texture_epoch();
+            for id in mutated_sources {
+                self.bump_texture_epoch_for(TextureMutation::Source(id));
+            }
         }
     }
 }

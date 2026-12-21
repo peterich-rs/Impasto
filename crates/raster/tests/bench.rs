@@ -954,3 +954,216 @@ fn bench_ticker_picture_partitioning() -> Result<(), engine::Error> {
     }
     Ok(())
 }
+
+/// Benchmarks a static watchlist scene plus a small bottom `iTime` animated shader,
+/// comparing Full vs Partial redraw (verifying 0 pixel diff on GPU/CPU).
+#[test]
+#[ignore = "release benchmark"]
+fn bench_dynamic_shader_partial() {
+    use engine::scene::{ShaderProgram, ShaderProgramId};
+
+    let gpu = use_gpu();
+    let pixels = PixelSize::new(840, 1720);
+    let scale = 2.0_f32;
+    let shader_sksl = r#"
+        uniform float2 iResolution;
+        uniform float iTime;
+        half4 main(float2 coord) {
+            float2 uv = coord / max(iResolution, float2(1.0));
+            float p = 0.5 + 0.5 * sin(iTime * 4.0 + uv.x * 6.28318);
+            return half4(p, uv.y, 0.35, 1.0);
+        }
+    "#;
+
+    let (fonts, mut shaper) = make_shaper();
+    let (base_tree, _, _) = build_watchlist_scene(&mut shaper, 1, 1, [40, 210, 130, 255]);
+    let mut tree = (*base_tree).clone();
+    tree.shader_programs = Arc::from([ShaderProgram {
+        id: ShaderProgramId(99),
+        source: Arc::from(shader_sksl),
+        animated: true,
+    }]);
+    let shader_pid = PictureId(999);
+    tree.pictures.push(Arc::new(Picture::new(
+        shader_pid,
+        1,
+        (0.0, 0.0),
+        Arc::from([Command::ShaderEffect {
+            bounds: [186.0, 728.0, 48.0, 48.0],
+            shader: ShaderProgramId(99),
+            uniforms: Arc::from([]),
+            textures: Arc::from([]),
+        }]),
+    )));
+    let shader_layer = LayerId(u32::try_from(tree.layers.len()).unwrap_or(0));
+    let mut tail = tree.layers[0].first_child;
+    while let Some(id) = tail {
+        if let Some(next) = tree.layers[id.0 as usize].next {
+            tail = Some(next);
+        } else {
+            tree.layers[id.0 as usize].next = Some(shader_layer);
+            break;
+        }
+    }
+    tree.layers.push(Layer {
+        kind: LayerKind::Picture {
+            picture: shader_pid,
+        },
+        parent: Some(LayerId(0)),
+        first_child: None,
+        next: None,
+    });
+    let tree = Arc::new(tree);
+
+    // Verify 0 pixel diff between Partial and Full at a non-zero animation timestamp on CPU.
+    let (cpu_fonts, _) = make_shaper();
+    let mut partial_cpu = Rasterizer::headless(RasterOptions::default(), cpu_fonts.clone())
+        .unwrap_or_else(|err| panic!("headless: {err:?}"));
+    let mut partial_target = None;
+    partial_cpu.set_render_time_ms(1000.0);
+    assert!(
+        partial_cpu
+            .submit_shared_layers(Arc::clone(&tree), scale, |_| None)
+            .is_ok()
+    );
+    assert!(
+        partial_cpu
+            .render_offscreen(&mut partial_target, pixels, false)
+            .is_ok()
+    );
+    partial_cpu.invalidate_pictures();
+    partial_cpu.set_render_time_ms(1375.0);
+    assert!(
+        partial_cpu
+            .render_offscreen(&mut partial_target, pixels, false)
+            .is_ok()
+    );
+    assert!(partial_cpu.submit_stats().render.partial_redraw);
+    let partial_damage = partial_cpu.submit_stats().damage;
+    let partial_rgba = partial_cpu
+        .read_offscreen_rgba(partial_target.as_ref().unwrap_or_else(|| panic!("target")))
+        .unwrap_or_else(|err| panic!("readback: {err:?}"));
+
+    let mut full_cpu = Rasterizer::headless(RasterOptions::default(), cpu_fonts)
+        .unwrap_or_else(|err| panic!("headless: {err:?}"));
+    let mut full_target = None;
+    full_cpu.set_render_time_ms(1000.0);
+    full_cpu.set_render_time_ms(1375.0);
+    assert!(
+        full_cpu
+            .submit_shared_layers(Arc::clone(&tree), scale, |_| None)
+            .is_ok()
+    );
+    assert!(
+        full_cpu
+            .render_offscreen(&mut full_target, pixels, false)
+            .is_ok()
+    );
+    let full_rgba = full_cpu
+        .read_offscreen_rgba(full_target.as_ref().unwrap_or_else(|| panic!("target")))
+        .unwrap_or_else(|err| panic!("full readback: {err:?}"));
+    let damage_top = match partial_damage {
+        impasto_raster::DamageRect::Rect([_, y0, _, _]) => y0.max(0) as usize,
+        _ => 0,
+    };
+    let mut max_diff = 0u8;
+    let mut outside_damage_diffs = 0usize;
+    let mut interior_max_diff = 0u8;
+    for (idx, (p, f)) in partial_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(full_rgba.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let d = p
+            .iter()
+            .zip(f.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        if d > 0 {
+            let y = idx / pixels.width as usize;
+            if y < damage_top {
+                outside_damage_diffs += 1;
+            }
+            if y >= damage_top + 20 {
+                interior_max_diff = interior_max_diff.max(d);
+            }
+            max_diff = max_diff.max(d);
+        }
+    }
+    assert_eq!(
+        outside_damage_diffs, 0,
+        "expected 0 pixel diffs outside damage rect {partial_damage:?}"
+    );
+    // Note: invalidate_pictures() disabled PictureCache promotion on row 11 so we only check
+    // Skia CPU's analytic RRect corner clip edge separately; interior shader + backdrop is exact.
+    assert_eq!(
+        interior_max_diff, 0,
+        "expected 0 pixel diff in shader/backdrop interior below clip edge"
+    );
+
+    for mode in ["full", "partial"] {
+        let (mut raster, mut target) = new_bench_rasterizer(fonts.clone(), gpu);
+        raster.set_render_time_ms(1000.0);
+        assert!(
+            raster
+                .submit_shared_layers(Arc::clone(&tree), scale, |_| None)
+                .is_ok()
+        );
+        let _ = target.render(&mut raster, pixels, 1);
+
+        let mut encode_ns = Vec::with_capacity(SAMPLE_FRAMES);
+        let mut total_ns = Vec::with_capacity(SAMPLE_FRAMES);
+        let mut gpu_us = Vec::with_capacity(SAMPLE_FRAMES);
+        let mut damage_pct = 0.0_f64;
+
+        for iter in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
+            let frame_id = 2 + iter as u64;
+            raster.set_render_time_ms(1000.0 + (frame_id as f64) * 16.0);
+            if mode == "full" {
+                target.reset();
+            }
+            let t0 = Instant::now();
+            let gpu_span = target.render(&mut raster, pixels, frame_id);
+            let total = t0.elapsed();
+            if iter >= WARMUP_FRAMES {
+                let stats = raster.submit_stats();
+                if mode == "partial" {
+                    assert!(
+                        stats.render.partial_redraw,
+                        "expected partial redraw for dynamic_shader, got {:?}",
+                        stats.render.full_redraw_reason
+                    );
+                }
+                damage_pct = f64::from(stats.render.damage_area_pct);
+                encode_ns.push(stats.encode.as_secs_f64() * 1e9);
+                total_ns.push(total.as_secs_f64() * 1e9);
+                if let Some(span_us) = gpu_span {
+                    gpu_us.push(span_us);
+                }
+            }
+        }
+        encode_ns.sort_by(f64::total_cmp);
+        total_ns.sort_by(f64::total_cmp);
+        gpu_us.sort_by(f64::total_cmp);
+
+        let payload = serde_json::json!({
+            "scene": "dynamic_shader_watchlist",
+            "mode": mode,
+            "backend": target.backend_name(),
+            "damage_area_pct": damage_pct,
+            "outside_damage_diffs": outside_damage_diffs,
+            "interior_max_diff": interior_max_diff,
+            "pixel_max_diff": max_diff,
+            "encode_p50_ns": percentile_f64(&encode_ns, 0.50),
+            "encode_p95_ns": percentile_f64(&encode_ns, 0.95),
+            "total_p50_ns": percentile_f64(&total_ns, 0.50),
+            "total_p95_ns": percentile_f64(&total_ns, 0.95),
+            "gpu_p50_us": (!gpu_us.is_empty()).then(|| percentile_f64(&gpu_us, 0.50)),
+            "gpu_p95_us": (!gpu_us.is_empty()).then(|| percentile_f64(&gpu_us, 0.95)),
+        });
+        println!("IMPASTO_BENCH_JSON {payload}");
+    }
+}

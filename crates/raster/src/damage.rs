@@ -1,10 +1,11 @@
 //! Conservative frame-to-frame damage in logical points and physical pixels.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use engine::scene::{
     Command, DropShadow, Layer, LayerId, LayerKind, LayerTree, PaintBounds, Picture, PictureFlags,
-    PictureId, SceneChanges, SceneDelta,
+    PictureId, SceneChanges, SceneDelta, ShaderProgramId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use skia_safe::Rect;
@@ -221,6 +222,13 @@ pub(crate) struct BackdropRegion {
     pub(crate) input_sample_bounds: PaintBounds,
 }
 
+/// Precomputed world-space output bounds for a dynamic shader or texture consumer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DynamicRegion {
+    pub(crate) layer: LayerId,
+    pub(crate) bounds: PaintBounds,
+}
+
 /// Cached world-space bounds and filter/backdrop metadata for an installed [`LayerTree`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LayerBoundsCache {
@@ -234,6 +242,12 @@ pub(crate) struct LayerBoundsCache {
     pub(crate) backdrops: Vec<BackdropRegion>,
     /// True if any backdrop-reading effect cannot be bounded reliably.
     pub(crate) has_unbounded_backdrop: bool,
+    /// Animated / `iTime`-dependent shader regions in logical world space.
+    pub(crate) animated_shaders: Vec<DynamicRegion>,
+    /// Texture consumers indexed by source URI/id (`Image`, `Canvas`, `ShaderEffect`, `PlatformView`).
+    pub(crate) texture_consumers: FxHashMap<Arc<str>, Vec<DynamicRegion>>,
+    /// True if any dynamic/texture region cannot be bounded reliably.
+    pub(crate) has_unbounded_dynamic: bool,
 }
 
 impl LayerBoundsCache {
@@ -374,10 +388,10 @@ fn picture_ref<'a>(
     picture_index
         .get(&id)
         .and_then(|&slot| tree.pictures.get(slot))
-        .map(std::sync::Arc::as_ref)
+        .map(Arc::as_ref)
 }
 
-/// Computes conservative world-space subtree bounds and backdrop regions for every layer.
+/// Computes conservative world-space subtree bounds and backdrop/dynamic regions for every layer.
 pub(crate) fn compute_layer_bounds(
     tree: &LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
@@ -388,15 +402,24 @@ pub(crate) fn compute_layer_bounds(
         occluded_clips: vec![0; tree.layers.len()],
         backdrops: Vec::new(),
         has_unbounded_backdrop: false,
+        animated_shaders: Vec::new(),
+        texture_consumers: FxHashMap::default(),
+        has_unbounded_dynamic: false,
     };
     if tree.layers.is_empty() {
         return cache;
     }
 
-    let shader_reads_backdrop: FxHashMap<engine::scene::ShaderProgramId, bool> = tree
+    let shader_reads_backdrop: FxHashMap<ShaderProgramId, bool> = tree
         .shader_programs
         .iter()
         .map(|s| (s.id, s.source.contains("iBackdrop")))
+        .collect();
+    let animated_shader_ids: FxHashSet<ShaderProgramId> = tree
+        .shader_programs
+        .iter()
+        .filter(|s| s.animated || s.source.contains("iTime"))
+        .map(|s| s.id)
         .collect();
 
     let mut current = Some(tree.root);
@@ -411,6 +434,7 @@ pub(crate) fn compute_layer_bounds(
             picture_index,
             overrides,
             &shader_reads_backdrop,
+            &animated_shader_ids,
             id,
             Affine2D::IDENTITY,
             PaintBounds::Unbounded,
@@ -430,7 +454,8 @@ fn compute_subtree_bounds(
     tree: &LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
     overrides: &HashMap<LayerId, Layer>,
-    shader_reads_backdrop: &FxHashMap<engine::scene::ShaderProgramId, bool>,
+    shader_reads_backdrop: &FxHashMap<ShaderProgramId, bool>,
+    animated_shader_ids: &FxHashSet<ShaderProgramId>,
     id: LayerId,
     ctm: Affine2D,
     active_clip_world: PaintBounds,
@@ -510,7 +535,16 @@ fn compute_subtree_bounds(
         LayerKind::Fill { bounds, .. } => {
             ctm.map_bounds(PaintBounds::from_rect(*bounds).expand(1.0))
         }
-        LayerKind::PlatformView { bounds, .. } => ctm.map_bounds(PaintBounds::from_rect(*bounds)),
+        LayerKind::PlatformView { node, bounds } => {
+            let world = ctm.map_bounds(PaintBounds::from_rect(*bounds));
+            let key: Arc<str> = Arc::from(format!(
+                "{}platform-view-{node}",
+                engine::scene::image::EXTERNAL_TEXTURE_PREFIX
+            ));
+            let consumer_bounds = world.expand(FILTER_AA_PAD).intersect(active_clip_world);
+            register_texture_consumer(cache, key, id, consumer_bounds);
+            world
+        }
         LayerKind::BackdropBlur { x, y, w, h, sigma } => {
             let local = PaintBounds::from_rect([*x, *y, *w, *h]);
             let output = ctm.map_bounds(local).expand(FILTER_AA_PAD);
@@ -565,13 +599,16 @@ fn compute_subtree_bounds(
                 let meta = pic.cache_meta();
                 if meta.flags.contains(PictureFlags::READS_BACKDROP)
                     || meta.flags.contains(PictureFlags::HAS_SHADER)
+                    || meta.flags.contains(PictureFlags::HAS_IMAGES)
+                    || !pic.images().is_empty()
                 {
-                    collect_picture_backdrops(
+                    collect_picture_effects_and_dynamic(
                         pic,
                         id,
                         pic_ctm,
                         active_clip_world,
                         shader_reads_backdrop,
+                        animated_shader_ids,
                         cache,
                     );
                 }
@@ -597,6 +634,7 @@ fn compute_subtree_bounds(
             picture_index,
             overrides,
             shader_reads_backdrop,
+            animated_shader_ids,
             child_id,
             child_ctm,
             child_clip,
@@ -732,15 +770,68 @@ fn expand_world_bounds_by_drop_shadows(
     out
 }
 
-fn collect_picture_backdrops(
+fn register_animated_shader(cache: &mut LayerBoundsCache, layer: LayerId, bounds: PaintBounds) {
+    if matches!(bounds, PaintBounds::Empty) {
+        return;
+    }
+    if matches!(bounds, PaintBounds::Unbounded) {
+        cache.has_unbounded_dynamic = true;
+    }
+    cache.animated_shaders.push(DynamicRegion { layer, bounds });
+}
+
+fn register_texture_consumer(
+    cache: &mut LayerBoundsCache,
+    source: Arc<str>,
+    layer: LayerId,
+    bounds: PaintBounds,
+) {
+    if matches!(bounds, PaintBounds::Empty) {
+        return;
+    }
+    if matches!(bounds, PaintBounds::Unbounded) {
+        cache.has_unbounded_dynamic = true;
+    }
+    cache
+        .texture_consumers
+        .entry(source)
+        .or_default()
+        .push(DynamicRegion { layer, bounds });
+}
+
+fn command_dynamic_bounds(
+    local_rect: [f32; 4],
+    cur: Affine2D,
+    active_clip_world: PaintBounds,
+    filter_depth: u32,
+    pic_world_bounds: PaintBounds,
+) -> PaintBounds {
+    if filter_depth > 0 {
+        pic_world_bounds
+    } else {
+        cur.map_bounds(PaintBounds::from_rect(local_rect))
+            .expand(FILTER_AA_PAD)
+            .intersect(active_clip_world)
+    }
+}
+
+fn collect_picture_effects_and_dynamic(
     pic: &Picture,
     layer_id: LayerId,
     pic_ctm: Affine2D,
     active_clip_world: PaintBounds,
-    shader_reads_backdrop: &FxHashMap<engine::scene::ShaderProgramId, bool>,
+    shader_reads_backdrop: &FxHashMap<ShaderProgramId, bool>,
+    animated_shader_ids: &FxHashSet<ShaderProgramId>,
     cache: &mut LayerBoundsCache,
 ) {
+    let pic_world_bounds = pic_ctm
+        .map_bounds(pic.cache_meta().bounds)
+        .expand(FILTER_AA_PAD)
+        .intersect(active_clip_world);
     let mut ctm_stack = vec![pic_ctm];
+    let mut filter_stack = vec![false];
+    let mut filter_depth: u32 = 0;
+
     for cmd in pic.commands().iter() {
         let cur = *ctm_stack.last().unwrap_or(&pic_ctm);
         match cmd {
@@ -758,28 +849,48 @@ fn collect_picture_backdrops(
                     *scale_x,
                     *scale_y,
                 )));
+                filter_stack.push(false);
             }
             Command::PushTransformMatrix { matrix, .. } => {
                 ctm_stack.push(cur.concat(Affine2D::from_m44(matrix)));
+                filter_stack.push(false);
             }
             Command::PushClip { .. }
             | Command::PushCornerClip { .. }
             | Command::PushClipPath { .. }
             | Command::PushPathClip { .. }
             | Command::PushOpacity { .. }
-            | Command::PushColorFilter { .. }
-            | Command::PushMask { .. }
-            | Command::PushDropShadow { .. } => {
+            | Command::PushMask { .. } => {
                 ctm_stack.push(cur);
+                filter_stack.push(false);
+            }
+            Command::PushColorFilter { matrix } => {
+                let is_filter = matrix[3][4].abs() > 1e-6;
+                ctm_stack.push(cur);
+                filter_stack.push(is_filter);
+                if is_filter {
+                    filter_depth = filter_depth.saturating_add(1);
+                }
+            }
+            Command::PushDropShadow { shadows, .. } => {
+                let is_filter = !shadows.is_empty();
+                ctm_stack.push(cur);
+                filter_stack.push(is_filter);
+                if is_filter {
+                    filter_depth = filter_depth.saturating_add(1);
+                }
             }
             Command::PushBlur { sigma, .. } => {
                 if sigma.is_finite() && *sigma > 0.0 {
                     ctm_stack.push(cur);
+                    filter_stack.push(true);
+                    filter_depth = filter_depth.saturating_add(1);
                 }
             }
             Command::PushBlend { mode, .. } => {
                 if *mode != engine::scene::BlendMode::SrcOver {
                     ctm_stack.push(cur);
+                    filter_stack.push(false);
                 }
             }
             Command::PushBackdropBlur { x, y, w, h, sigma } => {
@@ -804,6 +915,7 @@ fn collect_picture_backdrops(
                     }
                 }
                 ctm_stack.push(cur);
+                filter_stack.push(false);
             }
             Command::PushBackdropMaterial {
                 bounds, material, ..
@@ -833,10 +945,36 @@ fn collect_picture_backdrops(
                     }
                 }
                 ctm_stack.push(cur);
+                filter_stack.push(false);
             }
             Command::Pop => {
                 if ctm_stack.len() > 1 {
                     let _ = ctm_stack.pop();
+                    if filter_stack.pop().unwrap_or(false) {
+                        filter_depth = filter_depth.saturating_sub(1);
+                    }
+                }
+            }
+            Command::Image {
+                x, y, w, h, source, ..
+            } => {
+                let region_bounds = command_dynamic_bounds(
+                    [*x, *y, *w, *h],
+                    cur,
+                    active_clip_world,
+                    filter_depth,
+                    pic_world_bounds,
+                );
+                register_texture_consumer(cache, Arc::clone(source), layer_id, region_bounds);
+            }
+            Command::Canvas { list, .. } => {
+                for image_ref in list.images() {
+                    register_texture_consumer(
+                        cache,
+                        Arc::clone(&image_ref.source),
+                        layer_id,
+                        pic_world_bounds,
+                    );
                 }
             }
             Command::ShaderEffect {
@@ -845,10 +983,25 @@ fn collect_picture_backdrops(
                 textures,
                 ..
             } => {
-                let reads_backdrop = textures
-                    .iter()
-                    .any(|t| t.as_ref() == engine::scene::BACKDROP_TEXTURE)
-                    || shader_reads_backdrop.get(shader).copied().unwrap_or(false);
+                let region_bounds = command_dynamic_bounds(
+                    *bounds,
+                    cur,
+                    active_clip_world,
+                    filter_depth,
+                    pic_world_bounds,
+                );
+                let mut reads_backdrop =
+                    shader_reads_backdrop.get(shader).copied().unwrap_or(false);
+                for tex in textures.iter() {
+                    if tex.as_ref() == engine::scene::BACKDROP_TEXTURE {
+                        reads_backdrop = true;
+                    } else {
+                        register_texture_consumer(cache, Arc::clone(tex), layer_id, region_bounds);
+                    }
+                }
+                if animated_shader_ids.contains(shader) {
+                    register_animated_shader(cache, layer_id, region_bounds);
+                }
                 if reads_backdrop {
                     let local = PaintBounds::from_rect(*bounds);
                     let output = cur
@@ -997,6 +1150,86 @@ fn propagate_backdrops_fixed_point(
         PaintBounds::Finite(r) => (LogicalDamage::Rect(r), FullRedrawReason::None),
         PaintBounds::Unbounded => (LogicalDamage::Full, FullRedrawReason::UnboundedDamage),
     }
+}
+
+/// Computes conservative logical-space damage for all animated shaders in `bounds`.
+pub(crate) fn compute_animated_shader_damage(
+    tree: &LayerTree,
+    overrides: &HashMap<LayerId, Layer>,
+    bounds: &LayerBoundsCache,
+) -> (LogicalDamage, FullRedrawReason) {
+    if bounds.animated_shaders.is_empty() {
+        return (LogicalDamage::Empty, FullRedrawReason::None);
+    }
+    let mut damage = PaintBounds::Empty;
+    for region in &bounds.animated_shaders {
+        let propagated =
+            propagate_through_ancestors(tree, overrides, bounds, region.layer, region.bounds);
+        if matches!(propagated, PaintBounds::Unbounded) {
+            return (LogicalDamage::Full, FullRedrawReason::DynamicContent);
+        }
+        damage = damage.union(propagated);
+    }
+    propagate_backdrops_fixed_point(tree, overrides, bounds, damage)
+}
+
+/// Computes conservative logical-space damage for all consumers of `sources`.
+pub(crate) fn compute_texture_damage_bounds(
+    tree: &LayerTree,
+    overrides: &HashMap<LayerId, Layer>,
+    bounds: &LayerBoundsCache,
+    sources: &FxHashSet<Arc<str>>,
+) -> PaintBounds {
+    let mut damage = PaintBounds::Empty;
+    for source in sources {
+        let Some(regions) = bounds.texture_consumers.get(source) else {
+            continue;
+        };
+        for region in regions {
+            let propagated =
+                propagate_through_ancestors(tree, overrides, bounds, region.layer, region.bounds);
+            if matches!(propagated, PaintBounds::Unbounded) {
+                return PaintBounds::Unbounded;
+            }
+            damage = damage.union(propagated);
+        }
+    }
+    damage
+}
+
+/// Merges two logical damage regions plus an extra bounds rect and runs fixed-point backdrop propagation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "merges scene, animated-shader, and texture damage with explicit fallback reasons"
+)]
+pub(crate) fn merge_and_propagate_logical_damage(
+    tree: &LayerTree,
+    overrides: &HashMap<LayerId, Layer>,
+    bounds: &LayerBoundsCache,
+    a: LogicalDamage,
+    a_reason: FullRedrawReason,
+    b: LogicalDamage,
+    b_reason: FullRedrawReason,
+    extra: PaintBounds,
+    extra_reason: FullRedrawReason,
+) -> (LogicalDamage, FullRedrawReason) {
+    if matches!(a, LogicalDamage::Full) {
+        return (LogicalDamage::Full, a_reason);
+    }
+    if matches!(b, LogicalDamage::Full) {
+        return (LogicalDamage::Full, b_reason);
+    }
+    if matches!(extra, PaintBounds::Unbounded) {
+        return (LogicalDamage::Full, extra_reason);
+    }
+    let mut merged = extra;
+    if let LogicalDamage::Rect(r) = a {
+        merged = merged.union(PaintBounds::Finite(r));
+    }
+    if let LogicalDamage::Rect(r) = b {
+        merged = merged.union(PaintBounds::Finite(r));
+    }
+    propagate_backdrops_fixed_point(tree, overrides, bounds, merged)
 }
 
 /// Computes conservative logical-space damage for a [`SceneDelta`] transition from `old` to `new`.

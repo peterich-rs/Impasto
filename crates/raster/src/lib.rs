@@ -29,16 +29,14 @@ mod textures;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::scene::{CompositorProgramRunner, Layer, LayerId, LayerTree, PictureId};
-use rustc_hash::FxHashMap;
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) use submit::DeviceState;
 #[cfg(all(test, target_os = "macos"))]
@@ -225,6 +223,23 @@ pub struct SubmitInfo {
     pub platform_views: Arc<[u64]>,
 }
 
+const MAX_TEXTURE_LOG: usize = 128;
+
+/// Tracks what changed in a texture mutation event for bounded per-backing invalidation.
+#[derive(Clone, Debug)]
+pub(crate) enum TextureMutation {
+    Source(Arc<str>),
+    Unknown,
+}
+
+/// Aggregated texture mutations observed since a retained backing's `valid_texture_epoch`.
+#[derive(Clone, Debug)]
+pub(crate) enum TextureDamage {
+    None,
+    Sources(FxHashSet<Arc<str>>),
+    Unknown,
+}
+
 pub(crate) struct Frame {
     pub(crate) tree: Arc<LayerTree>,
     pub(crate) picture_index: FxHashMap<PictureId, usize>,
@@ -236,7 +251,8 @@ pub(crate) struct Frame {
     pub(crate) previous_revision: u64,
     pub(crate) revision: u64,
     pub(crate) has_gpu_views: bool,
-    pub(crate) has_animated_shaders: bool,
+    pub(crate) animated_shader_damage: damage::LogicalDamage,
+    pub(crate) animated_shader_reason: FullRedrawReason,
     pub(crate) logical_damage: damage::LogicalDamage,
     pub(crate) damage: DamageRect,
     pub(crate) full_redraw_reason: FullRedrawReason,
@@ -258,10 +274,11 @@ pub struct Rasterizer {
     pub(crate) effect_failures: Vec<EffectFailure>,
     pub(crate) revision_counter: u64,
     pub(crate) texture_mutation_epoch: u64,
+    pub(crate) texture_log: VecDeque<(u64, TextureMutation)>,
     gpu_frame: Option<u64>,
     gpu_sample: GpuSample,
     gpu_timing_sink: Option<Arc<dyn Fn(GpuTimingUpdate) + Send + Sync>>,
-    gpu_timing_updates: Arc<std::sync::Mutex<std::collections::VecDeque<GpuTimingUpdate>>>,
+    gpu_timing_updates: Arc<std::sync::Mutex<VecDeque<GpuTimingUpdate>>>,
     pub(crate) render_time_ms: f64,
     first_render_ms: Option<f64>,
     pub(crate) retirement_wakeup: Option<retire::Wakeup>,
@@ -285,10 +302,11 @@ impl Rasterizer {
             effect_failures: Vec::new(),
             revision_counter: 0,
             texture_mutation_epoch: 1,
+            texture_log: VecDeque::new(),
             gpu_frame: None,
             gpu_sample: GpuSample::default(),
             gpu_timing_sink: None,
-            gpu_timing_updates: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            gpu_timing_updates: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             render_time_ms: 0.0,
             first_render_ms: None,
             retirement_wakeup: None,
@@ -428,6 +446,7 @@ impl Rasterizer {
         self.text_cache.clear_blobs();
         self.device = None;
         self.frame = None;
+        self.bump_texture_epoch();
     }
 
     pub fn begin_gpu_frame(&mut self, frame_id: Option<u64>) {
@@ -461,10 +480,50 @@ impl Rasterizer {
             .map(|device| TextureFactory::new(device.generation))
     }
 
-    pub(crate) fn bump_texture_epoch(&mut self) {
+    pub(crate) fn bump_texture_epoch_for(&mut self, mutation: TextureMutation) {
         self.texture_mutation_epoch = self.texture_mutation_epoch.wrapping_add(1);
         if self.texture_mutation_epoch == 0 {
             self.texture_mutation_epoch = 1;
+        }
+        self.texture_log
+            .push_back((self.texture_mutation_epoch, mutation));
+        if self.texture_log.len() > MAX_TEXTURE_LOG {
+            let _ = self.texture_log.pop_front();
+        }
+    }
+
+    pub(crate) fn bump_texture_epoch(&mut self) {
+        self.bump_texture_epoch_for(TextureMutation::Unknown);
+    }
+
+    pub(crate) fn texture_damage_since(&self, backing_epoch: u64) -> TextureDamage {
+        if backing_epoch == self.texture_mutation_epoch {
+            return TextureDamage::None;
+        }
+        let Some(&(oldest_epoch, _)) = self.texture_log.front() else {
+            return TextureDamage::Unknown;
+        };
+        if backing_epoch > self.texture_mutation_epoch
+            || backing_epoch.saturating_add(1) < oldest_epoch
+        {
+            return TextureDamage::Unknown;
+        }
+        let mut sources = FxHashSet::default();
+        for (epoch, mutation) in &self.texture_log {
+            if *epoch <= backing_epoch {
+                continue;
+            }
+            match mutation {
+                TextureMutation::Unknown => return TextureDamage::Unknown,
+                TextureMutation::Source(src) => {
+                    sources.insert(Arc::clone(src));
+                }
+            }
+        }
+        if sources.is_empty() {
+            TextureDamage::None
+        } else {
+            TextureDamage::Sources(sources)
         }
     }
 
@@ -478,24 +537,30 @@ impl Rasterizer {
             .as_mut()
             .is_some_and(|device| device.textures.update_geometry(source, geometry));
         if updated {
-            self.bump_texture_epoch();
+            self.bump_texture_epoch_for(TextureMutation::Source(Arc::from(source)));
         }
         updated
     }
 
     pub fn install_texture_alias(&mut self, source: &str, image: &GpuImage) {
-        if let Some(device) = self.device.as_mut() {
+        let installed = if let Some(device) = self.device.as_mut() {
             if let Some(existing) = device.textures.entries.get(source)
                 && existing.device == image.device
                 && existing.revision == image.revision
                 && existing.geometry == image.geometry
             {
-                return;
+                false
+            } else {
+                let mut shared = image.clone();
+                shared.upload = ImageUploadStats::default();
+                device.install_texture(source, shared);
+                true
             }
-            let mut shared = image.clone();
-            shared.upload = ImageUploadStats::default();
-            device.install_texture(source, shared);
-            self.bump_texture_epoch();
+        } else {
+            false
+        };
+        if installed {
+            self.bump_texture_epoch_for(TextureMutation::Source(Arc::from(source)));
         }
     }
 
@@ -512,23 +577,34 @@ impl Rasterizer {
     }
 
     pub fn install_uploaded(&mut self, source: &str, image: &GpuImage) {
-        if let Some(device) = self.device.as_mut() {
+        let installed = if let Some(device) = self.device.as_mut() {
             if let Some(existing) = device.textures.entries.get(source)
                 && existing.device == image.device
                 && existing.revision == image.revision
                 && existing.geometry == image.geometry
             {
-                return;
+                false
+            } else {
+                device.install_texture(source, image.clone());
+                true
             }
-            device.install_texture(source, image.clone());
-            self.bump_texture_epoch();
+        } else {
+            false
+        };
+        if installed {
+            self.bump_texture_epoch_for(TextureMutation::Source(Arc::from(source)));
         }
     }
 
     pub fn forget_texture(&mut self, source: &str) {
-        if let Some(device) = self.device.as_mut() {
+        let forgot = if let Some(device) = self.device.as_mut() {
             device.forget_texture(source);
-            self.bump_texture_epoch();
+            true
+        } else {
+            false
+        };
+        if forgot {
+            self.bump_texture_epoch_for(TextureMutation::Source(Arc::from(source)));
         }
     }
 
