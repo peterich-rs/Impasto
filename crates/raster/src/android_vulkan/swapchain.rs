@@ -6,12 +6,13 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use ash::vk;
-use skia_safe::ColorType;
+use skia_safe::{ColorType, Surface};
 
 use super::{
     VulkanContext, VulkanCore, build_vulkan_context, create_android_instance,
     select_physical_device,
 };
+use crate::present::RetainedBackingState;
 use crate::{PixelSize, RasterBackend, Status};
 
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -30,9 +31,19 @@ pub(super) struct AcquiredFrame {
     pub(super) vk_image: vk::Image,
 }
 
+/// Persistent Ganesh offscreen surface backing retained partial redraws across swapchain frames.
+pub(super) struct VulkanBackingSurface {
+    pub(super) surface: Surface,
+    pub(super) pixels: PixelSize,
+    pub(super) color_type: ColorType,
+    pub(super) device_generation: u64,
+    pub(super) state: RetainedBackingState,
+}
+
 /// Swapchain-backed Vulkan window target for one `ANativeWindow`.
 pub(crate) struct VulkanWindowSurface {
     core: Arc<VulkanCore>,
+    backing: Option<VulkanBackingSurface>,
     surface: vk::SurfaceKHR,
     pub(super) swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -57,6 +68,8 @@ impl Drop for VulkanWindowSurface {
         // SAFETY: `self.core` retains the `vk::Device` and `vk::Instance` until after this runs.
         unsafe {
             let _ = self.core.device.device_wait_idle();
+            // Drop retained backing while device is idle and before destroying swapchain/surface.
+            self.backing = None;
             for &sem in &self.image_available {
                 if sem != vk::Semaphore::null() {
                     self.core.device.destroy_semaphore(sem, None);
@@ -515,6 +528,7 @@ impl VulkanWindowSurface {
         }
         Ok(Self {
             core: Arc::clone(core),
+            backing: None,
             surface: vk_surface,
             swapchain: sc.swapchain,
             images: sc.images,
@@ -531,6 +545,18 @@ impl VulkanWindowSurface {
         })
     }
 
+    pub(super) fn take_backing(&mut self) -> Option<VulkanBackingSurface> {
+        self.backing.take()
+    }
+
+    pub(super) fn set_backing(&mut self, backing: Option<VulkanBackingSurface>) {
+        self.backing = backing;
+    }
+
+    pub(super) fn clear_backing(&mut self) {
+        self.backing = None;
+    }
+
     fn recreate_swapchain(&mut self, pixels: PixelSize) -> Result<(), Status> {
         #[expect(
             unsafe_code,
@@ -539,6 +565,7 @@ impl VulkanWindowSurface {
         // SAFETY: wait for device idle before tearing down the old swapchain.
         unsafe {
             let _ = self.core.device.device_wait_idle();
+            self.backing = None;
             let old = self.swapchain;
             let sc = create_swapchain(&self.core, self.surface, pixels, old)?;
             if old != vk::SwapchainKHR::null() {
