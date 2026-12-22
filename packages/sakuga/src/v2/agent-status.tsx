@@ -13,9 +13,10 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
+  SakugaLayerHost,
+  type SakugaPad,
   animeBolt,
-  at,
+  atInLayer,
   auraSwirl,
   hollow,
   kira,
@@ -28,11 +29,13 @@ import {
   sfx,
   shards,
   triggerHaptic,
-  useSakugaBackLayer,
   useSakugaFrame,
+  useSakugaLayers,
   useSquashy,
 } from "../core/index.ts";
 import { useScrollVisibility } from "../core/visibility.ts";
+
+const AGENT_STATUS_PAD: SakugaPad = { top: 200, right: 210, bottom: 210, left: 210 };
 
 export type SakugaAgentPhase = "idle" | "thinking" | "tool" | "streaming" | "done";
 
@@ -61,7 +64,7 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
   );
   const current = () => (props.state !== undefined ? props.state : internal());
   const pillNode = signal<Node | null>(null);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
   const visible = useScrollVisibility(pillNode, () => props.scrollController, 0);
 
   const sq = useSquashy({ k: 440, d: 15, wide: 0.25 });
@@ -81,8 +84,8 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
     auraAcc += dt;
     if (auraAcc > 0.24) {
       auraAcc = 0;
-      const c = at(pillNode());
-      if (c.w > 0) {
+      const c = atInLayer(pillNode(), front);
+      if (c.valid && c.w > 0) {
         pebble(c.x + rnd(-72, 72), c.y + 28, {
           size: rnd(6.4, 9.2),
           vy: -rnd(20, 36),
@@ -105,7 +108,7 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
     internal.set(st);
     props.onStateChange?.(st);
     if (!visible()) return;
-    const c = at(pillNode());
+    const c = atInLayer(pillNode(), front);
     sq.squash.to(1, { from: 0.84 });
     sq.pop.to(1, { from: 1.12, stiffness: 320, damping: 13 });
     sq.tilt.to(0, {
@@ -113,6 +116,8 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
       stiffness: 260,
       damping: 12,
     });
+
+    if (!c.valid) return;
 
     if (st === "thinking") {
       auraSwirl(c.x, c.y + 12, c.w * 0.54, { life: 0.72, layer: back });
@@ -122,33 +127,33 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
           vy: -rnd(18, 36),
           life: rnd(0.54, 0.72),
           drift: 6,
-          layer: i % 2 === 0 ? back : undefined,
+          layer: i % 2 === 0 ? back : front,
         });
       }
-      puff(c.x - 66, c.y + 26, { size: 8.5, n: 3, vx: -18, vy: -2, life: 0.56 });
-      puff(c.x + 66, c.y + 26, { size: 8.5, n: 3, vx: 18, vy: -2, life: 0.56 });
+      puff(c.x - 66, c.y + 26, { size: 8.5, n: 3, vx: -18, vy: -2, life: 0.56, layer: front });
+      puff(c.x + 66, c.y + 26, { size: 8.5, n: 3, vx: 18, vy: -2, life: 0.56, layer: front });
       lines(c.x, c.y + 6, { n: 7, dir: -Math.PI / 2, len: 64, spread: 88, life: 0.52, col: P.shade, layer: back });
-      lines(c.x, c.y - 44, { n: 5, dir: -Math.PI / 2, len: 34, spread: 78, life: 0.46, col: P.shade });
-      sfx("gogo", c.x + 6, c.y - 84, { size: 118, rot: -0.06, life: 0.64 });
+      lines(c.x, c.y - 44, { n: 5, dir: -Math.PI / 2, len: 34, spread: 78, life: 0.46, col: P.shade, layer: front });
+      sfx("gogo", c.x + 6, c.y - 84, { size: 118, rot: -0.06, life: 0.64, layer: front });
       triggerHaptic("light");
     } else if (st === "tool") {
-      animeBolt(c.x + 12, c.y - 26, c.x + 88, c.y - 108, { width: 15, color: "lav", life: 0.44 });
-      animeBolt(c.x - 10, c.y + 26, c.x - 78, c.y + 94, { width: 14, color: "lav", life: 0.42 });
-      sfx("bachi", c.x - 38, c.y - 68, { size: 116, rot: -0.14, life: 0.56 });
+      animeBolt(c.x + 12, c.y - 26, c.x + 88, c.y - 108, { width: 15, color: "lav", life: 0.44, layer: front });
+      animeBolt(c.x - 10, c.y + 26, c.x - 78, c.y + 94, { width: 14, color: "lav", life: 0.42, layer: front });
+      sfx("bachi", c.x - 38, c.y - 68, { size: 116, rot: -0.14, life: 0.56, layer: front });
       triggerHaptic("medium");
     } else if (st === "streaming") {
-      lines(c.x - 108, c.y + 4, { n: 8, dir: -0.17, len: 64, spread: 26, life: 0.36 });
-      lines(c.x - 8, c.y - 34, { n: 3, dir: -0.17, len: 74, spread: 8, life: 0.36 });
-      lines(c.x - 8, c.y + 34, { n: 3, dir: -0.17, len: 74, spread: 8, life: 0.36 });
-      shards(c.x - 96, c.y + 22, { n: 3, speed: 125, size: 5.5, dir: Math.PI - 0.18, arc: 0.62, grav: 36, life: 0.44 });
-      sfx("shubaba", c.x - 4, c.y - 72, { size: 122, rot: -0.15, life: 0.58 });
+      lines(c.x - 108, c.y + 4, { n: 8, dir: -0.17, len: 64, spread: 26, life: 0.36, layer: front });
+      lines(c.x - 8, c.y - 34, { n: 3, dir: -0.17, len: 74, spread: 8, life: 0.36, layer: front });
+      lines(c.x - 8, c.y + 34, { n: 3, dir: -0.17, len: 74, spread: 8, life: 0.36, layer: front });
+      shards(c.x - 96, c.y + 22, { n: 3, speed: 125, size: 5.5, dir: Math.PI - 0.18, arc: 0.62, grav: 36, life: 0.44, layer: front });
+      sfx("shubaba", c.x - 4, c.y - 72, { size: 122, rot: -0.15, life: 0.58, layer: front });
       triggerHaptic("light");
     } else if (st === "done") {
       puff(c.x - 58, c.y + 38, { size: 10.5, n: 4, vx: -12, vy: 6, life: 0.76, layer: back });
       later(60, () => puff(c.x - 82, c.y + 52, { size: 6.2, n: 3, vx: -10, vy: 8, life: 0.64, layer: back }));
-      kira(c.x + 82, c.y - 20, { r: 28, life: 0.98 });
-      later(55, () => kira(c.x + 48, c.y - 36, { r: 11, life: 0.74 }));
-      sfx("kira", c.x - 6, c.y - 68, { size: 122, rot: -0.1, life: 0.88, ...hollow() });
+      kira(c.x + 82, c.y - 20, { r: 28, life: 0.98, layer: front });
+      later(55, () => kira(c.x + 48, c.y - 36, { r: 11, life: 0.74, layer: front }));
+      sfx("kira", c.x - 6, c.y - 68, { size: 122, rot: -0.1, life: 0.88, ...hollow(), layer: front });
       triggerHaptic("heavy");
     }
   };
@@ -176,7 +181,7 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={AGENT_STATUS_PAD} style={props.style}>
       <View style={{ alignItems: "center", gap: 10 }} testID={props.testID}>
         <View
           ref={pillNode}
@@ -242,6 +247,6 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
           />
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

@@ -13,8 +13,9 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
-  at,
+  SakugaLayerHost,
+  type SakugaPad,
+  atInLayer,
   createSakugaSpring,
   dryBrushFangs,
   later,
@@ -24,9 +25,11 @@ import {
   sfx,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
+  useSakugaLayers,
   windRibbon,
 } from "../core/index.ts";
+
+const SWIPE_DECK_PAD: SakugaPad = { top: 200, right: 240, bottom: 210, left: 240 };
 
 export interface SakugaSwipeCard {
   id: string;
@@ -55,7 +58,7 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
   const index = signal(0);
   const topNode = signal<Node | null>(null);
   const underNode = signal<Node | null>(null);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const xSp = createSakugaSpring(0, 340, 18);
   const scSp = createSakugaSpring(1, 380, 15);
@@ -103,15 +106,16 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
   const throwCard = (dir: -1 | 1) => {
     const list = deck();
     const card = list[index() % list.length];
-    const c = at(topNode());
-    if (c.w > 0) {
-      dryBrushFangs(c.x - dir * (c.w * 0.32), c.y, c.h * 0.92, { dir, len: 148, life: 0.24 });
+    const c = atInLayer(topNode(), front);
+    if (c.valid && c.w > 0) {
+      dryBrushFangs(c.x - dir * (c.w * 0.32), c.y, c.h * 0.92, { dir, len: 148, life: 0.24, layer: front });
       windRibbon(c.x + dir * (c.w * 0.34), c.y + 34, {
         len: 138,
         ang: dir > 0 ? -0.18 : Math.PI + 0.18,
         curl: dir,
         thick: 11,
         life: 0.38,
+        layer: front,
       });
       windRibbon(c.x - dir * (c.w * 0.56), c.y - 34, {
         len: 86,
@@ -127,6 +131,7 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
         r: 6,
         len: 14,
         life: 0.3,
+        layer: front,
       });
       ticks(c.x + dir * (c.w * 0.62), c.y + c.h * 0.44, {
         dir: dir > 0 ? 0.55 : 2.6,
@@ -134,11 +139,13 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
         r: 6,
         len: 12,
         life: 0.28,
+        layer: front,
       });
       sfx("hyun", c.x + dir * 20, c.y - c.h / 2 - 46, {
         size: 128,
         rot: dir > 0 ? -0.14 : 0.14,
         life: 0.38,
+        layer: front,
       });
     }
     xSp.to(dir * 240);
@@ -149,14 +156,15 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
       index.update((i) => (i + 1) % list.length);
       xSp.snap(0);
       scSp.to(1, { from: 0.88 });
-      const nc = at(topNode());
-      if (nc.w > 0) {
+      const nc = atInLayer(topNode(), front);
+      if (nc.valid && nc.w > 0) {
         puff(nc.x - dir * (nc.w * 0.42), nc.y + nc.h * 0.42, {
           size: 8,
           n: 3,
           vx: -dir * 18,
           vy: 8,
           life: 0.55,
+          layer: front,
         });
       }
     });
@@ -166,7 +174,7 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
   const nextCard = () => deck()[(index() + 1) % deck().length];
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={SWIPE_DECK_PAD} style={props.style}>
       <View style={{ alignItems: "center", gap: 10 }} testID={props.testID}>
         <View style={{ position: "relative", width: 220, height: 136 }}>
           {/* Underneath card */}
@@ -213,15 +221,18 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
               const dx = e.sceneX - startX;
               xSp.snap(dx);
               if (Math.abs(dx) > 40 && Math.random() < 0.25) {
-                const c = at(topNode());
-                const d = Math.sign(dx);
-                lines(c.x - d * c.w * 0.45, c.y, {
-                  n: 2,
-                  dir: d > 0 ? Math.PI : 0,
-                  len: 52,
-                  spread: 42,
-                  life: 0.2,
-                });
+                const c = atInLayer(topNode(), front);
+                if (c.valid) {
+                  const d = Math.sign(dx);
+                  lines(c.x - d * c.w * 0.45, c.y, {
+                    n: 2,
+                    dir: d > 0 ? Math.PI : 0,
+                    len: 52,
+                    spread: 42,
+                    life: 0.2,
+                    layer: front,
+                  });
+                }
               }
             }}
             onDragEnd={() => {
@@ -326,6 +337,6 @@ export function SakugaSwipeDeck(props: SakugaSwipeDeckProps): Child {
           </View>
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

@@ -11,10 +11,11 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
   SakugaIcon,
+  SakugaLayerHost,
+  type SakugaPad,
   Spring,
-  at,
+  atInLayer,
   beamJet,
   createSakugaSpring,
   ignitionFlare,
@@ -25,11 +26,13 @@ import {
   sfx,
   smokeRingWisp,
   triggerHaptic,
-  useSakugaBackLayer,
   skTransform,
   useSakugaFrame,
+  useSakugaLayers,
   yutaponCubes,
 } from "../core/index.ts";
+
+const COMPOSER_PAD: SakugaPad = { top: 240, right: 200, bottom: 200, left: 200 };
 
 export interface SakugaComposerProps {
   placeholder?: string;
@@ -44,7 +47,7 @@ export function SakugaComposer(props: SakugaComposerProps): Child {
   const boxNode = signal<Node | null>(null);
   const orbNode = signal<Node | null>(null);
   const boxTransform = signal<string | undefined>(undefined);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const sy = new Spring(1, 520, 15);
   const rx = new Spring(0, 320, 13);
@@ -80,24 +83,28 @@ export function SakugaComposer(props: SakugaComposerProps): Child {
     sy.x = 0.975;
     orbSc.to(1, { from: 1.08 });
     wake();
-    const c = at(boxNode());
-    puff(c.x + rnd(-50, 40), c.y + 18, { size: 5.5, n: 2, vy: -18, life: 0.34 });
-    if (elapsed - lastClack > 0.65 && val.length > 0) {
-      lastClack = elapsed;
-      sfx("katakata", c.x - 16, c.y - 54, { size: 96, rot: -0.06, life: 0.45 });
+    const c = atInLayer(boxNode(), front);
+    if (c.valid) {
+      puff(c.x + rnd(-50, 40), c.y + 18, { size: 5.5, n: 2, vy: -18, life: 0.34, layer: front });
+      if (elapsed - lastClack > 0.65 && val.length > 0) {
+        lastClack = elapsed;
+        sfx("katakata", c.x - 16, c.y - 54, { size: 96, rot: -0.06, life: 0.45, layer: front });
+      }
     }
   };
 
   const launch = () => {
     const payload = text().trim() || "Generate Sakuga cut";
     const n = ++seq;
-    const s = at(orbNode());
+    const s = atInLayer(orbNode(), front);
     launching.set(true);
     sy.x = 0.86;
     rx.x = 10;
     orbSc.to(1, { from: 0.65 });
     wake();
-    ignitionFlare(s.x, s.y, { r: 74, life: 0.22 });
+    if (s.valid) {
+      ignitionFlare(s.x, s.y, { r: 74, life: 0.22, layer: front });
+    }
     triggerHaptic("medium");
 
     later(120, () => {
@@ -106,19 +113,21 @@ export function SakugaComposer(props: SakugaComposerProps): Child {
       rx.x = -8;
       orbSc.to(0);
       wake();
-      beamJet(s.x, s.y, { height: 152, width: 34, life: 0.48, drawOrb: true });
-      yutaponCubes(s.x, s.y - 10, {
-        n: 4,
-        speed: 165,
-        size: 12.5,
-        life: 0.54,
-        grav: 140,
-        spread: 34,
-        dir: -0.59,
-        arc: 1.4,
-        layer: back,
-      });
-      sfx("doon", s.x - 2, s.y - 218, { size: 144, rot: -0.05, life: 0.46 });
+      if (s.valid) {
+        beamJet(s.x, s.y, { height: 152, width: 34, life: 0.48, drawOrb: true, layer: front });
+        yutaponCubes(s.x, s.y - 10, {
+          n: 4,
+          speed: 165,
+          size: 12.5,
+          life: 0.54,
+          grav: 140,
+          spread: 34,
+          dir: -0.59,
+          arc: 1.4,
+          layer: back,
+        });
+        sfx("doon", s.x - 2, s.y - 218, { size: 144, rot: -0.05, life: 0.46, layer: front });
+      }
       triggerHaptic("heavy");
       props.onSend?.(payload);
     });
@@ -128,12 +137,14 @@ export function SakugaComposer(props: SakugaComposerProps): Child {
       text.set("");
       launching.set(false);
       orbSc.to(1, { from: 0.35 });
-      smokeRingWisp(s.x, s.y - 12, { r: 30, life: 0.96 });
+      if (s.valid) {
+        smokeRingWisp(s.x, s.y - 12, { r: 30, life: 0.96, layer: front });
+      }
     });
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={COMPOSER_PAD} style={props.style}>
       <View
         ref={boxNode}
         testID={props.testID}
@@ -189,6 +200,6 @@ export function SakugaComposer(props: SakugaComposerProps): Child {
           <SakugaIcon name="arrowUp" size={18} color="#ffffff" strokeWidth={3} />
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

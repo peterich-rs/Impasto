@@ -25,11 +25,12 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
+  SakugaLayerHost,
+  type SakugaPad,
   Spring,
   TAU,
   animeBolt,
-  at,
+  atInLayer,
   clamp,
   dialBackfire,
   inkBurst,
@@ -42,12 +43,14 @@ import {
   sfx,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
   useSakugaFrame,
+  useSakugaLayers,
   useSquashy,
   yutaponCubes,
 } from "../core/index.ts";
 import { useScrollVisibility } from "../core/visibility.ts";
+
+const DIAL_PAD: SakugaPad = { top: 210, right: 220, bottom: 240, left: 220 };
 
 const MIN_ANG = -124;
 const MAX_ANG = 124;
@@ -123,7 +126,7 @@ export function SakugaDial(props: SakugaDialProps): Child {
 
   const gaugeNode = signal<Node | null>(null);
   const dialCanvasNode = signal<Node | null>(null);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
   const visible = useScrollVisibility(gaugeNode, () => props.scrollController, 0);
 
   const ang = new Spring(valToAng(initialVal), 260, 14);
@@ -241,20 +244,21 @@ export function SakugaDial(props: SakugaDialProps): Child {
       fxAcc += dt * (v >= 1.95 ? 7.5 : 3.2);
       if (fxAcc >= 1) {
         fxAcc -= 1;
-        const c = at(gaugeNode());
-        if (c.w > 0) {
+        const c = atInLayer(gaugeNode(), front);
+        if (c.valid && c.w > 0) {
           const rad = degToRad(a);
           const tipX = c.x + Math.cos(rad) * 58;
           const tipY = c.y + 14 + Math.sin(rad) * 58;
-          ticks(tipX, tipY, { dir: rad, n: 2, r: 8, len: 14, life: 0.2 });
+          ticks(tipX, tipY, { dir: rad, n: 2, r: 8, len: 14, life: 0.2, layer: front });
           if (v >= 1.9) {
             animeBolt(tipX, tipY, tipX + rnd(-55, 55), tipY - rnd(20, 65), {
               width: 9,
               color: "pink",
               life: 0.22,
+              layer: front,
             });
           } else {
-            puff(c.x + rnd(-64, 64), c.y - 42, { size: 7, n: 2, vy: -24, life: 0.34 });
+            puff(c.x + rnd(-64, 64), c.y - 42, { size: 7, n: 2, vy: -24, life: 0.34, layer: front });
           }
         }
       }
@@ -284,12 +288,12 @@ export function SakugaDial(props: SakugaDialProps): Child {
     gaugeSq.squash.to(1, { from: 0.78 });
     gaugeSq.pop.to(1, { from: 1.16, stiffness: 360, damping: 13 });
     wake();
-    const c = at(gaugeNode());
-    if (c.w > 0) {
+    const c = atInLayer(gaugeNode(), front);
+    if (c.valid && c.w > 0) {
       inkBurst(c.x, c.y + 8, { r: 126, spikes: 16, life: 0.42, doubleLayer: true, layer: back });
-      dialBackfire(c.x, c.y + 8, 74, { life: 0.44, big: true });
-      yutaponCubes(c.x, c.y + 8, { n: 8, speed: 240, size: 12.5, life: 0.52 });
-      sfx("dododo", c.x, c.y - 84, { size: 152, rot: -0.08, life: 0.62 });
+      dialBackfire(c.x, c.y + 8, 74, { life: 0.44, big: true, layer: front });
+      yutaponCubes(c.x, c.y + 8, { n: 8, speed: 240, size: 12.5, life: 0.52, layer: front });
+      sfx("dododo", c.x, c.y - 84, { size: 152, rot: -0.08, life: 0.62, layer: front });
     }
     triggerHaptic("heavy");
   };
@@ -304,14 +308,14 @@ export function SakugaDial(props: SakugaDialProps): Child {
     if (!visible()) return;
     redrawDial();
 
-    const c = at(gaugeNode());
+    const c = atInLayer(gaugeNode(), front);
     if (next >= 2.0 && prev < 2.0) {
       fireOverdriveBurst();
-    } else if (next >= 1.6 && prev < 1.6 && c.w > 0) {
-      sfx("buon", c.x + 12, c.y - 72, { size: 118, rot: -0.08, life: 0.44 });
+    } else if (next >= 1.6 && prev < 1.6 && c.valid && c.w > 0) {
+      sfx("buon", c.x + 12, c.y - 72, { size: 118, rot: -0.08, life: 0.44, layer: front });
       triggerHaptic("medium");
-    } else if (Math.abs(next - prev) >= 0.4 && c.w > 0) {
-      sfx("byun", c.x - 10, c.y - 68, { size: 96, rot: -0.1, life: 0.34 });
+    } else if (Math.abs(next - prev) >= 0.4 && c.valid && c.w > 0) {
+      sfx("byun", c.x - 10, c.y - 68, { size: 96, rot: -0.1, life: 0.34, layer: front });
       triggerHaptic("light");
     }
   };
@@ -348,7 +352,7 @@ export function SakugaDial(props: SakugaDialProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={DIAL_PAD} style={props.style}>
       <View style={{ width: 210, alignItems: "center", gap: 10 }} testID={props.testID}>
         <View
           ref={gaugeNode}
@@ -569,6 +573,6 @@ export function SakugaDial(props: SakugaDialProps): Child {
           </View>
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

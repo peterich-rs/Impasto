@@ -10,10 +10,12 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
   SakugaIcon,
-  at,
+  SakugaLayerHost,
+  type SakugaPad,
+  atInLayer,
   clamp,
+  createLayerAnchor,
   createSakugaSpring,
   kira,
   later,
@@ -23,11 +25,13 @@ import {
   shards,
   starNova,
   triggerHaptic,
-  useSakugaBackLayer,
+  useSakugaLayers,
   useSquashy,
   windRibbon,
   zSlash,
 } from "../core/index.ts";
+
+const STAR_RATING_PAD: SakugaPad = { top: 190, right: 200, bottom: 230, left: 200 };
 
 export interface SakugaStarRatingProps {
   value?: number;
@@ -45,7 +49,7 @@ export function SakugaStarRating(props: SakugaStarRatingProps): Child {
   const hovered = signal(0);
   const rowNode = signal<Node | null>(null);
   const starNodes: (Node | null)[] = [null, null, null, null, null];
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const rowSq = useSquashy({ k: 500, d: 15, wide: 0.2 });
   const starSc = STARS.map(() => createSakugaSpring(1, 520, 13));
@@ -61,42 +65,53 @@ export function SakugaStarRating(props: SakugaStarRatingProps): Child {
     const id = ++seq;
     internal.set(n);
     props.onChange?.(n);
-    const c = at(rowNode());
-    const tip = at(starNodes[Math.max(0, n - 1)]);
+    const anchor = createLayerAnchor(front);
+    const c = anchor.point(rowNode());
+    const tip = anchor.point(starNodes[Math.max(0, n - 1)]);
     rowSq.squash.to(1, { from: 0.82 });
     rowSq.pop.to(1, { from: 1.12, stiffness: 360, damping: 13 });
     for (let i = 0; i < n; i++) {
       starSc[i].to(1, { from: 0.48 });
     }
 
-    zSlash(c.x, c.y, c.w, c.h, { life: 0.22 });
-    sfx("shakin", c.x + 2, c.y - 68, { size: 122, rot: -0.09, life: 0.22 });
+    if (c.valid) {
+      zSlash(c.x, c.y, c.w, c.h, { life: 0.22, layer: front });
+      sfx("shakin", c.x + 2, c.y - 68, { size: 122, rot: -0.09, life: 0.22, layer: front });
+    }
     triggerHaptic("medium");
 
     if (n === 5) {
       later(210, () => {
         if (id !== seq) return;
-        starNova(tip.x + 6, tip.y, { r: 84, life: 0.34 });
-        puff(c.x - c.w * 0.44, c.y + 32, { size: 15, n: 4, vx: -26, vy: 10, life: 0.32 });
-        puff(c.x - c.w * 0.42, c.y - 32, { size: 9, n: 3, vx: -14, vy: -8, life: 0.28, layer: back });
-        puff(c.x + c.w * 0.48, c.y - 34, { size: 14, n: 4, vx: 24, vy: -12, life: 0.32, layer: back });
-        puff(c.x + c.w * 0.46, c.y + 32, { size: 9, n: 3, vx: 18, vy: 8, life: 0.28 });
-        shards(c.x, c.y + 24, { n: 4, speed: 125, size: 5.5, dir: Math.PI / 2, arc: 1.6, grav: 120, life: 0.3 });
-        sfx("kiraan", c.x - 4, c.y - 72, { size: 132, rot: -0.08, life: 0.32 });
-        kira(tip.x + 12, tip.y - 16, { r: 24, life: 0.42 });
+        if (tip.valid) {
+          starNova(tip.x + 6, tip.y, { r: 84, life: 0.34, layer: front });
+        }
+        if (c.valid) {
+          puff(c.x - c.w * 0.44, c.y + 32, { size: 15, n: 4, vx: -26, vy: 10, life: 0.32, layer: front });
+          puff(c.x - c.w * 0.42, c.y - 32, { size: 9, n: 3, vx: -14, vy: -8, life: 0.28, layer: back });
+          puff(c.x + c.w * 0.48, c.y - 34, { size: 14, n: 4, vx: 24, vy: -12, life: 0.32, layer: back });
+          puff(c.x + c.w * 0.46, c.y + 32, { size: 9, n: 3, vx: 18, vy: 8, life: 0.28, layer: front });
+          shards(c.x, c.y + 24, { n: 4, speed: 125, size: 5.5, dir: Math.PI / 2, arc: 1.6, grav: 120, life: 0.3, layer: front });
+          sfx("kiraan", c.x - 4, c.y - 72, { size: 132, rot: -0.08, life: 0.32, layer: front });
+        }
+        if (tip.valid) {
+          kira(tip.x + 12, tip.y - 16, { r: 24, life: 0.42, layer: front });
+        }
         triggerHaptic("heavy");
       });
       later(420, () => {
         if (id !== seq) return;
-        const tr = at(rowNode(), 1, 0);
-        kira(tr.x - 4, tr.y - 14, { r: 14, life: 0.8 });
-        later(55, () => kira(tr.x + 12, tr.y - 2, { r: 8.5, life: 0.65 }));
+        const tr = atInLayer(rowNode(), front, 1, 0);
+        if (tr.valid) {
+          kira(tr.x - 4, tr.y - 14, { r: 14, life: 0.8, layer: front });
+          later(55, () => kira(tr.x + 12, tr.y - 2, { r: 8.5, life: 0.65, layer: front }));
+        }
       });
     }
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={STAR_RATING_PAD} style={props.style}>
       <View
         ref={rowNode}
         role="radiogroup"
@@ -135,8 +150,10 @@ export function SakugaStarRating(props: SakugaStarRatingProps): Child {
                 accessibilityLabel={`${n} stars`}
                 onPointerEnter={() => {
                   hovered.set(n);
-                  const c = at(starNodes[idx]);
-                  windRibbon(c.x, c.y, { len: 62, ang: -0.25, thick: 6, life: 0.22, layer: back });
+                  const c = atInLayer(starNodes[idx], front);
+                  if (c.valid) {
+                    windRibbon(c.x, c.y, { len: 62, ang: -0.25, thick: 6, life: 0.22, layer: back });
+                  }
                 }}
                 onClick={() => rate(n)}
                 style={{
@@ -165,6 +182,6 @@ export function SakugaStarRating(props: SakugaStarRatingProps): Child {
           }}
         </Each>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }
