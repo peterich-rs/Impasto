@@ -1,7 +1,8 @@
-import { screen, test } from "impasto:test";
-import { Canvas, Text, View, type CanvasRenderingContext2D } from "impasto";
+import { fire, screen, test } from "impasto:test";
+import { Canvas, Scroll, Text, View, type CanvasRenderingContext2D } from "impasto";
 import {
   SakugaButton,
+  SakugaCopy,
   SakugaDial,
   SakugaHoldButton,
   SakugaProvider,
@@ -225,6 +226,87 @@ test("GPU snapshot: Brushed & Potrace-traced Katakana SFX specimen sheet", async
 
       await screen.advanceFrames(2);
       await screen.snapshot("sakuga_katakana_specimen");
+    } finally {
+      clearAllFx();
+      resumeClock();
+      resetSakugaTune();
+    }
+  });
+});
+
+test("GPU snapshot: SakugaCopy pill containment + scrolled local-Canvas interaction VFX", async () => {
+  await withSeededRandom(0x5a60_2026, async () => {
+    resetSakugaTune();
+    clearAllFx();
+    pauseClock();
+    try {
+      await screen.viewport(820, 480);
+      await screen.mount(() => (
+        <SakugaProvider>
+          <View
+            style={{
+              width: 820,
+              height: 480,
+              backgroundColor: sakugaTokens().paper,
+              padding: 24,
+              flexDirection: "row",
+              gap: 24,
+            }}
+          >
+            <View
+              style={{
+                width: 368,
+                padding: 18,
+                borderWidth: 1.5,
+                borderColor: sakugaTokens().soft,
+                borderRadius: 18,
+                backgroundColor: sakugaTokens().card,
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 16,
+              }}
+            >
+              <Text
+                style={{ fontSize: 16, fontWeight: 800, color: sakugaTokens().ink }}
+                value="Impact Copy Pill"
+              />
+              <SakugaCopy value="impasto add @impasto/sakuga" />
+            </View>
+
+            <Scroll
+              style={{
+                width: 380,
+                height: 432,
+                borderWidth: 1.5,
+                borderColor: sakugaTokens().soft,
+                borderRadius: 18,
+                backgroundColor: sakugaTokens().card,
+              }}
+            >
+              <View style={{ padding: 28, height: 900, alignItems: "center", gap: 36 }}>
+                <View style={{ height: 110 }} />
+                <SakugaButton label="Launch Rocket" />
+                <SakugaStepper defaultValue={4} />
+              </View>
+            </Scroll>
+          </View>
+        </SakugaProvider>
+      ));
+
+      await screen.advanceFrames(3, 16);
+
+      // Click button and stepper to spawn real local-Canvas VFX, then scroll 120px and advance clock.
+      const btn = await screen.byRole("button", { name: "Launch Rocket" });
+      const plus = await screen.byRole("button", { name: "Increase" });
+      const scroll = await screen.byRole("scroll");
+      await fire.click(btn);
+      await fire.click(plus);
+      await fire.wheel(scroll, 0, 120);
+      await screen.advanceFrames(2, 16);
+      advanceClock(0.1);
+      await screen.advanceFrames(2, 16);
+
+      await screen.snapshot("sakuga_copy_and_scrolled_local_vfx");
     } finally {
       clearAllFx();
       resumeClock();

@@ -67,7 +67,12 @@ const TABS_PAD: SakugaPad = { top: 150, right: 170, bottom: 130, left: 170 };
 export function SakugaTabs(props: SakugaTabsProps): Child {
   const items = () => props.items ?? DEFAULT_TABS;
   const internal = signal(untracked(() => props.defaultSelected ?? props.selected ?? 0));
-  const selectedIdx = () => (props.selected !== undefined ? props.selected : internal());
+  const selectedIdx = () => {
+    const list = items();
+    if (list.length === 0) return 0;
+    const raw = props.selected !== undefined ? props.selected : internal();
+    return Math.max(0, Math.min(list.length - 1, raw));
+  };
 
   const front = useSakugaFrontLayer();
   const barNode = signal<Node | null>(null);
@@ -307,31 +312,22 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
     up.to(0, { from: -5 });
   };
 
-  effect(() => {
-    const ext = props.selected;
-    if (ext === undefined || !initialized()) return;
-    const list = items();
-    const clamped = Math.max(0, Math.min(list.length - 1, ext));
-    if (clamped === lastIdx) return;
-    animateTo(clamped);
-  });
-
   const go = (i: number) => {
     const list = items();
+    if (list.length === 0) return;
     const clamped = Math.max(0, Math.min(list.length - 1, i));
     if (clamped === selectedIdx()) return;
     syncInitialTab();
     if (props.selected === undefined) {
       internal.set(clamped);
-      flush();
     }
-    animateTo(clamped);
     props.onChange?.(clamped, list[clamped]);
+    flush();
   };
 
   const bw = () => sakugaTokens().borderWidth;
 
-  return (
+  const view = (
     <View
       ref={barNode}
       role="tablist"
@@ -474,4 +470,15 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
       <SakugaLocalCanvas layer={front} pad={TABS_PAD} />
     </View>
   );
+
+  // Registered after JSX so tab borderLeftWidth/fontWeight DOM updates flush before measureTab().
+  effect(() => {
+    const list = items();
+    if (!initialized() || list.length === 0) return;
+    const clamped = selectedIdx();
+    if (clamped === lastIdx) return;
+    animateTo(clamped);
+  });
+
+  return view;
 }

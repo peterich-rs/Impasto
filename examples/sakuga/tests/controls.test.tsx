@@ -1,5 +1,5 @@
 import { assert, clock, fire, screen, test, trace } from "impasto:test";
-import { Scroll, View, type Node } from "impasto";
+import { Scroll, View, signal, type Node } from "impasto";
 import {
   SAKUGA_WORD_NAMES,
   SakugaAccordion,
@@ -40,6 +40,7 @@ import {
   atInLayer,
   attachSakugaLayerCanvas,
   clearAllFx,
+  createLayerAnchor,
   createSakugaLayer,
   disposeSakugaLayer,
   estimateSpringArrivalMs,
@@ -53,6 +54,7 @@ import {
   paintWord,
   pauseClock,
   resetSakugaTune,
+  resolveLayerCanvas,
   resumeClock,
   sakugaTokens,
   sakugaTune,
@@ -697,41 +699,105 @@ test("SakugaButton done() animates natively with zero layout passes and stays an
     );
   assert.ok(checkMatches.length >= 1, "expected settled checkmark View rect inside button");
 
-  // Click Confirm, immediately scroll 120px, and advance past delayed 200ms burst under paused clock.
+  // Click Confirm, capture pre-scroll local particle anchor, scroll 120px, and advance past delayed 200ms burst.
   const scroll = await screen.byRole("scroll");
   pauseClock();
   try {
+    assert.ok(probeLayer && probeTarget);
+    const liveProbeLayer = probeLayer as SakugaLayer;
+    const liveProbeTarget = probeTarget as Node;
+
+    // 1. Capture local anchor BEFORE scrolling (represents an already-spawned particle's locked coords).
+    const targetRectBefore = liveProbeTarget.sceneRect();
+    const preScrollAnchor = atInLayer(liveProbeTarget, liveProbeLayer);
+    assert.ok(targetRectBefore && preScrollAnchor.valid, "expected valid pre-scroll local anchor");
+
+    // Spawn an immediate particle at preScrollAnchor and schedule a delayed 200ms particle that
+    // re-queries atInLayer() after the scroll happens.
+    let drawnCalls = 0;
+    add(1.0, () => {
+      drawnCalls += 1;
+    }, liveProbeLayer);
+    const delayedPoint: { current: ReturnType<typeof atInLayer> | null } = { current: null };
+    later(200, () => {
+      delayedPoint.current = atInLayer(liveProbeTarget, liveProbeLayer);
+      add(0.5, () => {}, liveProbeLayer);
+    });
+
     await fire.click(btnId);
     assert.equal(frontLayer.live.length, 0, "button impact() must not spawn on global frontLayer");
     await fire.wheel(scroll, 0, 120);
     await screen.advanceFrames(2, 16);
+
+    const targetRectAfter = liveProbeTarget.sceneRect();
+    assert.ok(targetRectAfter, "expected scrolled target rect");
+    const scrolledDeltaY = targetRectAfter.y - targetRectBefore.y;
+    assert.ok(
+      Math.abs(scrolledDeltaY + 120) <= 2,
+      `expected scroll to move probe target by -120px, got ${scrolledDeltaY}`,
+    );
+
     advanceClock(0.25);
     await screen.advanceFrames(2, 16);
     assert.equal(frontLayer.live.length, 0, "delayed button VFX must stay off global frontLayer");
+    assert.ok(drawnCalls > 0, "expected pre-scroll local particle to render");
 
-    // Verify local-space coordinate anchor stays locked to scrolled target screen position (±1px).
-    assert.ok(probeLayer && probeTarget);
-    const pt = atInLayer(probeTarget, probeLayer);
-    assert.ok(pt.valid, "expected valid local anchor inside scrolled container");
-    const [canvasNode] = (probeLayer as SakugaLayer).canvases;
-    assert.ok(canvasNode);
-    const canvasRect = canvasNode.sceneRect();
-    const targetRect = (probeTarget as Node).sceneRect();
-    assert.ok(canvasRect && targetRect);
-    const drawnScreenX = canvasRect.x + pt.x;
-    const drawnScreenY = canvasRect.y + pt.y;
-    const targetCenterX = targetRect.x + targetRect.width * 0.5;
-    const targetCenterY = targetRect.y + targetRect.height * 0.5;
+    // 2. Reuse PRE-SCROLL local coordinates against the POST-SCROLL canvas position + padding offset.
+    const attached = resolveLayerCanvas(liveProbeLayer);
+    assert.ok(attached, "expected attached local canvas");
+    const canvasRectAfter = attached.node.sceneRect();
+    assert.ok(canvasRectAfter, "expected post-scroll canvas rect");
+    const targetCenterX = targetRectAfter.x + targetRectAfter.width * 0.5;
+    const targetCenterY = targetRectAfter.y + targetRectAfter.height * 0.5;
+
+    const existingScreenX = canvasRectAfter.x + attached.offsetX + preScrollAnchor.x;
+    const existingScreenY = canvasRectAfter.y + attached.offsetY + preScrollAnchor.y;
     assert.ok(
-      Math.abs(drawnScreenX - targetCenterX) <= 1,
-      `expected drawnScreenX (${drawnScreenX}) ≈ targetCenterX (${targetCenterX})`,
+      Math.abs(existingScreenX - targetCenterX) <= 1,
+      `pre-scroll particle drifted X: drawn=${existingScreenX}, target=${targetCenterX}`,
     );
     assert.ok(
-      Math.abs(drawnScreenY - targetCenterY) <= 1,
-      `expected drawnScreenY (${drawnScreenY}) ≈ targetCenterY (${targetCenterY})`,
+      Math.abs(existingScreenY - targetCenterY) <= 1,
+      `pre-scroll particle drifted Y: drawn=${existingScreenY}, target=${targetCenterY}`,
+    );
+
+    // 3. Delayed particle spawned AFTER scrolling must also land on the scrolled target (±1px).
+    assert.ok(delayedPoint.current && delayedPoint.current.valid, "expected delayed particle anchor after scroll");
+    const delayedScreenX = canvasRectAfter.x + attached.offsetX + delayedPoint.current.x;
+    const delayedScreenY = canvasRectAfter.y + attached.offsetY + delayedPoint.current.y;
+    assert.ok(
+      Math.abs(delayedScreenX - targetCenterX) <= 1,
+      `delayed particle drifted X: drawn=${delayedScreenX}, target=${targetCenterX}`,
+    );
+    assert.ok(
+      Math.abs(delayedScreenY - targetCenterY) <= 1,
+      `delayed particle drifted Y: drawn=${delayedScreenY}, target=${targetCenterY}`,
+    );
+
+    // 4. Changing fxScale while particles are alive expands canvas padding without shifting particles.
+    setSakugaTune({ fxScale: 1.5 });
+    await screen.advanceFrames(2, 16);
+    const attachedScaled = resolveLayerCanvas(liveProbeLayer);
+    assert.ok(attachedScaled, "expected attached canvas after fxScale change");
+    assert.ok(
+      attachedScaled.offsetX > attached.offsetX,
+      `expected pad offset to grow on fxScale=1.5 (${attached.offsetX} -> ${attachedScaled.offsetX})`,
+    );
+    const canvasRectScaled = attachedScaled.node.sceneRect();
+    assert.ok(canvasRectScaled);
+    const scaledScreenX = canvasRectScaled.x + attachedScaled.offsetX + preScrollAnchor.x;
+    const scaledScreenY = canvasRectScaled.y + attachedScaled.offsetY + preScrollAnchor.y;
+    assert.ok(
+      Math.abs(scaledScreenX - targetCenterX) <= 1,
+      `fxScale pad change shifted live particle X: drawn=${scaledScreenX}, target=${targetCenterX}`,
+    );
+    assert.ok(
+      Math.abs(scaledScreenY - targetCenterY) <= 1,
+      `fxScale pad change shifted live particle Y: drawn=${scaledScreenY}, target=${targetCenterY}`,
     );
   } finally {
     clearAllFx();
+    resetSakugaTune();
     resumeClock();
   }
 });
@@ -1521,6 +1587,384 @@ test("All 29 FX-bearing Sakuga controls route VFX to local layers (only allowlis
     assert.ok(await fire.back());
     await pump(80);
     assertGlobalClean("SakugaCommand close");
+  } finally {
+    clearAllFx();
+    resetSakugaTune();
+    resumeClock();
+  }
+});
+
+test("SakugaCopy pill wraps command text and Copy button cleanly without overflow", async () => {
+  resetSakugaTune();
+  await screen.viewport(800, 500);
+
+  await screen.mount(() => (
+    <SakugaProvider>
+      <View
+        style={{
+          width: 368,
+          paddingLeft: 16,
+          paddingRight: 16,
+          paddingTop: 24,
+          paddingBottom: 24,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <SakugaCopy testID="copy-pill" value="impasto add @impasto/sakuga" />
+      </View>
+    </SakugaProvider>
+  ));
+
+  await screen.advanceFrames(4);
+
+  const pillId = await screen.byRole("button", { name: "Copy impasto add @impasto/sakuga" });
+  const cmdId = await screen.byText("impasto add @impasto/sakuga");
+  const copyLabelId = await screen.byText("Copy");
+  const pillRect = screen.rect(pillId);
+  const cmdRect = screen.rect(cmdId);
+  const copyRect = screen.rect(copyLabelId);
+  assert.ok(pillRect && cmdRect && copyRect);
+
+  assert.ok(
+    cmdRect.x >= pillRect.x && cmdRect.x + cmdRect.w <= pillRect.x + pillRect.w,
+    `command text (${JSON.stringify(cmdRect)}) overflowed pill (${JSON.stringify(pillRect)})`,
+  );
+  assert.ok(
+    copyRect.x >= pillRect.x && copyRect.x + copyRect.w <= pillRect.x + pillRect.w,
+    `Copy button (${JSON.stringify(copyRect)}) overflowed pill (${JSON.stringify(pillRect)})`,
+  );
+  assert.ok(
+    copyRect.x >= cmdRect.x + cmdRect.w,
+    `Copy button (${copyRect.x}) overlapped command text right (${cmdRect.x + cmdRect.w})`,
+  );
+});
+
+test("SakugaProgress does not fire onDone below 100% and completes cleanly at 1.0", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  pauseClock();
+  try {
+    await screen.viewport(800, 400);
+    const val = signal(0.9995);
+    let doneCount = 0;
+
+    await screen.mount(() => (
+      <SakugaProvider>
+        <View style={{ padding: 40, alignItems: "flex-start" }}>
+          <SakugaProgress
+            value={val()}
+            onDone={() => {
+              doneCount += 1;
+            }}
+          />
+        </View>
+      </SakugaProvider>
+    ));
+
+    for (let i = 0; i < 110; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    assert.equal(doneCount, 0, `expected onDone not to fire for value=0.9995, got ${doneCount}`);
+    await screen.byText("99%");
+
+    // Reaching 1.0 must fire onDone exactly once and show Complete ✓.
+    val.set(1);
+    for (let i = 0; i < 20; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    assert.equal(doneCount, 1, `expected onDone to fire once at value=1, got ${doneCount}`);
+    await screen.byText("Complete ✓");
+
+    // Extra frames must not re-fire onDone.
+    for (let i = 0; i < 20; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    assert.equal(doneCount, 1, "onDone must fire at most once per completion");
+  } finally {
+    clearAllFx();
+    resetSakugaTune();
+    resumeClock();
+  }
+});
+
+test("SakugaInput supports percentage width, parent resize, flex sizing, and default width", async () => {
+  resetSakugaTune();
+  await screen.viewport(1000, 600);
+  const parentWidth = signal(500);
+
+  await screen.mount(() => (
+    <SakugaProvider>
+      <View style={{ padding: 20, gap: 16 }}>
+        <View style={{ width: parentWidth() }}>
+          <SakugaInput label="Pct Input" style={{ width: "100%" }} />
+        </View>
+        <View style={{ width: 500, flexDirection: "row" }}>
+          <SakugaInput label="Flex Input" style={{ flexGrow: 1 }} />
+          <View style={{ width: 100, height: 40 }} />
+        </View>
+        <View style={{ width: 500, alignItems: "flex-start" }}>
+          <SakugaInput label="Default Input" />
+        </View>
+      </View>
+    </SakugaProvider>
+  ));
+
+  await screen.advanceFrames(4);
+
+  const pctId = await screen.byRole("textbox", { name: "Pct Input" });
+  const flexId = await screen.byRole("textbox", { name: "Flex Input" });
+  const defId = await screen.byRole("textbox", { name: "Default Input" });
+
+  const pctRect1 = screen.rect(pctId);
+  const flexRect = screen.rect(flexId);
+  const defRect = screen.rect(defId);
+  assert.ok(pctRect1 && flexRect && defRect);
+
+  assert.ok(
+    Math.abs(pctRect1.w - 500) <= 1,
+    `expected 100% width input to be 500px, got ${pctRect1.w}`,
+  );
+  assert.ok(
+    Math.abs(flexRect.w - 400) <= 1,
+    `expected flexGrow:1 input in 500px row with 100px sibling to be 400px, got ${flexRect.w}`,
+  );
+  assert.ok(
+    Math.abs(defRect.w - 230) <= 1,
+    `expected default SakugaInput width to be 230px, got ${defRect.w}`,
+  );
+
+  // Resize parent container from 500px to 360px and verify percentage input tracks it.
+  parentWidth.set(360);
+  await screen.advanceFrames(4);
+  const pctRect2 = screen.rect(pctId);
+  assert.ok(pctRect2);
+  assert.ok(
+    Math.abs(pctRect2.w - 360) <= 1,
+    `expected resized 100% width input to be 360px, got ${pctRect2.w}`,
+  );
+});
+
+test("SakugaTabs controlled mode stays aligned when accepted and stays put when rejected", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  const haptics: string[] = [];
+  setSakugaHapticHandler((kind) => haptics.push(kind));
+  pauseClock();
+
+  try {
+    await screen.viewport(1000, 600);
+    const acceptedIdx = signal(0);
+    const items = [
+      { value: "home", label: "Home" },
+      { value: "profile", label: "Profile" },
+      { value: "settings", label: "Settings & Preferences" },
+    ] as const;
+
+    await screen.mount(() => (
+      <SakugaProvider>
+        <View style={{ padding: 40, gap: 40, alignItems: "flex-start" }}>
+          <SakugaTabs
+            label="AcceptedTabs"
+            selected={acceptedIdx()}
+            items={items}
+            onChange={(i) => acceptedIdx.set(i)}
+          />
+          <SakugaTabs
+            label="RejectedTabs"
+            selected={0}
+            items={items}
+            onChange={() => {}}
+          />
+        </View>
+      </SakugaProvider>
+    ));
+
+    await screen.advanceFrames(4, 16);
+
+    const findSlicesForBar = async (barRect: NonNullable<ReturnType<typeof screen.rect>>) => {
+      const nodes = await screen.nodes("generic");
+      const slices = nodes
+        .map((n) => ({ id: n.id, r: screen.rect(n.id) }))
+        .filter(
+          (item): item is { id: number; r: NonNullable<ReturnType<typeof screen.rect>> } =>
+            item.r !== null &&
+            item.r.y < barRect.y - 4 &&
+            item.r.y > barRect.y - 30 &&
+            item.r.h > 20 &&
+            item.r.w < barRect.w - 10,
+        );
+      if (slices.length !== 3) return null;
+      const caps = slices.filter((s) => Math.abs(s.r.w - 14) <= 0.5).sort((a, b) => a.r.x - b.r.x);
+      const mid = slices.find((s) => Math.abs(s.r.w - 14) > 0.5);
+      if (caps.length !== 2 || !mid) return null;
+      return { left: caps[0].r, mid: mid.r, right: caps[1].r };
+    };
+
+    const acceptedBar = await screen.byRole("tablist", { name: "AcceptedTabs" });
+    const rejectedBar = await screen.byRole("tablist", { name: "RejectedTabs" });
+    const acceptedBarRect = screen.rect(acceptedBar)!;
+    const rejectedBarRect = screen.rect(rejectedBar)!;
+
+    const allTabs = await screen.nodes("tab");
+    const acceptedSettings = allTabs.find((t) => {
+      const r = screen.rect(t.id);
+      return t.label === "Settings & Preferences" && r && Math.abs(r.y - acceptedBarRect.y) < 30;
+    })!;
+    const rejectedHome = allTabs.find((t) => {
+      const r = screen.rect(t.id);
+      return t.label === "Home" && r && Math.abs(r.y - rejectedBarRect.y) < 30;
+    })!;
+    const rejectedSettings = allTabs.find((t) => {
+      const r = screen.rect(t.id);
+      return t.label === "Settings & Preferences" && r && Math.abs(r.y - rejectedBarRect.y) < 30;
+    })!;
+
+    // Scenario A: Controlled accept aligns within <= 1px of post-selection tab edges.
+    await fire.click(acceptedSettings.id);
+    for (let i = 0; i < 65; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    const acceptedSlices = await findSlicesForBar(acceptedBarRect);
+    const liveSettingsRect = screen.rect(acceptedSettings.id)!;
+    assert.ok(acceptedSlices, "expected 3 slices for accepted controlled tabs");
+    assert.ok(
+      Math.abs(acceptedSlices.left.x - liveSettingsRect.x) <= 1,
+      `controlled accepted left err: ind=${acceptedSlices.left.x}, tab=${liveSettingsRect.x}`,
+    );
+    assert.ok(
+      Math.abs(
+        acceptedSlices.right.x + acceptedSlices.right.w - (liveSettingsRect.x + liveSettingsRect.w),
+      ) <= 1,
+      `controlled accepted right err: ind=${acceptedSlices.right.x + acceptedSlices.right.w}, tab=${liveSettingsRect.x + liveSettingsRect.w}`,
+    );
+
+    // Scenario B: Controlled reject keeps indicator on Home and triggers 0 arrival haptics.
+    haptics.length = 0;
+    await fire.click(rejectedSettings.id);
+    for (let i = 0; i < 65; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    const rejectedSlices = await findSlicesForBar(rejectedBarRect);
+    const liveRejectedHomeRect = screen.rect(rejectedHome.id)!;
+    assert.ok(rejectedSlices, "expected 3 slices for rejected controlled tabs");
+    assert.ok(
+      Math.abs(rejectedSlices.left.x - liveRejectedHomeRect.x) <= 1,
+      `controlled rejected indicator moved away from Home: ind=${rejectedSlices.left.x}, home=${liveRejectedHomeRect.x}`,
+    );
+    assert.equal(haptics.length, 0, `rejected controlled switch must not trigger haptics, got ${haptics.length}`);
+  } finally {
+    setSakugaHapticHandler(null);
+    clearAllFx();
+    resetSakugaTune();
+    resumeClock();
+  }
+});
+
+test("atInLayer and createLayerAnchor inverse-transform scaled and rotated ancestors via toLocal", async () => {
+  resetSakugaTune();
+  await screen.viewport(800, 600);
+
+  let scaledLayer: SakugaLayer | null = null;
+  let scaledHost: Node | null = null;
+
+  function ScaledProbe() {
+    const layer = useSakugaFrontLayer();
+    scaledLayer = layer;
+    return (
+      <View
+        ref={(n) => {
+          scaledHost = n;
+        }}
+        style={{
+          position: "relative",
+          width: 200,
+          height: 100,
+          transform: "scale(0.8)",
+        }}
+      >
+        <SakugaLocalCanvas layer={layer} pad={100} />
+      </View>
+    );
+  }
+
+  await screen.mount(() => (
+    <SakugaProvider>
+      <View style={{ padding: 150, alignItems: "flex-start" }}>
+        <ScaledProbe />
+      </View>
+    </SakugaProvider>
+  ));
+
+  await screen.advanceFrames(4);
+  assert.ok(scaledLayer && scaledHost);
+
+  const pt = atInLayer(scaledHost, scaledLayer);
+  const anchor = createLayerAnchor(scaledLayer);
+  const anchorPt = anchor.point(scaledHost);
+  const attached = resolveLayerCanvas(scaledLayer);
+  assert.ok(pt.valid && anchorPt.valid && attached);
+
+  // Host-local center is (100, 50); with pad=100 translation it draws at canvas-local (200, 150).
+  assert.ok(Math.abs(pt.x - 100) <= 0.5, `expected host-local x ≈ 100, got ${pt.x}`);
+  assert.ok(Math.abs(pt.y - 50) <= 0.5, `expected host-local y ≈ 50, got ${pt.y}`);
+  assert.ok(Math.abs(pt.x + attached.offsetX - 200) <= 0.5, `expected canvas-local x ≈ 200, got ${pt.x + attached.offsetX}`);
+  assert.ok(Math.abs(pt.y + attached.offsetY - 150) <= 0.5, `expected canvas-local y ≈ 150, got ${pt.y + attached.offsetY}`);
+  assert.ok(Math.abs(pt.w - 200) <= 1, `expected unscaled local width ≈ 200, got ${pt.w}`);
+  assert.ok(Math.abs(pt.h - 100) <= 1, `expected unscaled local height ≈ 100, got ${pt.h}`);
+  assert.ok(Math.abs(anchorPt.x - pt.x) <= 0.5 && Math.abs(anchorPt.y - pt.y) <= 0.5);
+});
+
+test("SakugaCommand auto-close preserves victory donut particles until natural drain", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  pauseClock();
+  try {
+    await screen.viewport(900, 640);
+    await screen.mount(() => (
+      <SakugaProvider>
+        <View style={{ padding: 60, alignItems: "flex-start" }}>
+          <SakugaCommand />
+        </View>
+      </SakugaProvider>
+    ));
+
+    const pump = async (ms: number, stepMs = 16) => {
+      const steps = Math.max(1, Math.ceil(ms / stepMs));
+      const dt = ms / steps / 1000;
+      for (let i = 0; i < steps; i++) {
+        advanceClock(dt);
+        await screen.advanceFrames(1, stepMs);
+      }
+    };
+
+    await screen.advanceFrames(4, 16);
+    await fire.click(await screen.byRole("button", { name: "Open Command Palette" }));
+    await screen.advanceFrames(2, 16);
+    clearAllFx();
+
+    // Execute first command ("Deploy to production") -> donuts spawn at 90ms (life 850ms) and 150ms (life 750ms).
+    await fire.imeAction("done");
+
+    // Advance past 720ms auto-close to 768ms: panel UI must be closed, but victory donuts must still be alive.
+    await pump(768);
+    assert.equal((await screen.nodes("textbox")).length, 0, "command palette UI must close at 720ms");
+    assert.equal(
+      hasActiveSakugaWork(),
+      true,
+      "command auto-close must keep draining victory donut particles past 720ms",
+    );
+    assert.equal(frontLayer.live.length, 0, "draining command victory donuts must stay off global frontLayer");
+
+    // Advance past 940ms natural end of both donuts: everything drains cleanly to idle.
+    await pump(300);
+    assert.equal(hasActiveSakugaWork(), false, "command victory donuts must drain cleanly after ~940ms");
+    assert.equal(hasPendingSakugaDelays(), false, "no pending command delays should remain after drain");
   } finally {
     clearAllFx();
     resetSakugaTune();

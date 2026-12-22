@@ -117,8 +117,12 @@ export function SakugaCommand(props: SakugaCommandProps): Child {
     cancelTimers();
     const front = activeFront;
     const back = activeBack;
-    const c = front ? atInLayer(panelNode(), front) : { x: 0, y: 0, w: 0, h: 0, valid: false };
-    if (c.w > 0 && c.h > 0) {
+    const panel = panelNode();
+    const layoutRect = panel?.rect();
+    const c = front ? atInLayer(panel, front) : { x: 0, y: 0, w: 0, h: 0, valid: false };
+    if (layoutRect && layoutRect.width > 0 && layoutRect.height > 0) {
+      drainSize.set({ w: layoutRect.width, h: layoutRect.height });
+    } else if (c.w > 0 && c.h > 0) {
       drainSize.set({ w: c.w, h: c.h });
     }
     panelVisible.set(false);
@@ -129,11 +133,11 @@ export function SakugaCommand(props: SakugaCommandProps): Child {
       puff(c.x, c.y, { size: 12, n: 4, vy: -14, life: 0.5, layer: front });
     }
     const layersToDrain = [front, back].filter((l): l is SakugaLayer => l !== null);
-    if (quiet || isCalm() || layersToDrain.every((l) => l.live.length === 0)) {
+    if (isCalm() || layersToDrain.every((l) => l.live.length === 0)) {
       portalMounted.set(false);
       return;
     }
-    cancelDrain = waitSakugaLayersDrain(layersToDrain, 550, () => {
+    cancelDrain = waitSakugaLayersDrain(layersToDrain, 950, () => {
       cancelDrain = null;
       if (n === seq && !panelVisible()) portalMounted.set(false);
     });

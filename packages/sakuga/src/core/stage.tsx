@@ -8,8 +8,10 @@ import {
   cleanup,
   context,
   effect,
+  invalidateCanvas,
   registerTopLayer,
   signal,
+  untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
@@ -185,7 +187,21 @@ export function SakugaLocalCanvas(props: { layer: SakugaLayer; pad?: SakugaPad }
   effect(() => {
     const node = canvasNode();
     if (!node) return;
-    return attachSakugaLayerCanvas(props.layer, node);
+    return attachSakugaLayerCanvas(props.layer, node, () => {
+      const pad = untracked(insets);
+      return { x: pad.left, y: pad.top };
+    });
+  });
+
+  effect(() => {
+    // Re-read insets so runtime fxScale / sfxSize changes redraw active particles at their
+    // stable host-local positions with the updated padding translation.
+    const pad = insets();
+    const node = untracked(canvasNode);
+    if (node && props.layer.live.length > 0) {
+      invalidateCanvas(node);
+    }
+    void pad;
   });
 
   return (
@@ -202,7 +218,8 @@ export function SakugaLocalCanvas(props: { layer: SakugaLayer; pad?: SakugaPad }
       }}
       draw={(ctx, size) => {
         if (props.layer.coordinateSpace === "local") {
-          renderSakugaLayer(props.layer, ctx, size.width, size.height);
+          const pad = untracked(insets);
+          renderSakugaLayer(props.layer, ctx, size.width, size.height, pad.left, pad.top);
           return;
         }
         const rect = canvasNode()?.sceneRect();
@@ -240,7 +257,7 @@ export function SakugaLayerHost(props: SakugaLayerHostProps): Child {
   });
 
   return (
-    <Stack
+    <View
       style={[
         { position: "relative", zIndex: frontActive() ? 20 : undefined },
         props.style,
@@ -253,7 +270,7 @@ export function SakugaLayerHost(props: SakugaLayerHostProps): Child {
       <If when={props.front}>
         {(frontLayer) => <SakugaLocalCanvas layer={frontLayer()} pad={props.pad} />}
       </If>
-    </Stack>
+    </View>
   );
 }
 

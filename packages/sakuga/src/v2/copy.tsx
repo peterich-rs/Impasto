@@ -97,8 +97,11 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
       pillSq.pop.to(1, { from: 1.16, stiffness: 360, damping: 13 });
       btnSc.to(1, { from: 1.18 });
       const c = atInLayer(pillNode(), front);
+      const cb = atInLayer(pillNode(), back);
+      if (cb.valid) {
+        impactFlash(cb.x, cb.y, { r: 108, life: 0.14, layer: back });
+      }
       if (c.valid) {
-        impactFlash(c.x, c.y, { r: 108, life: 0.14, layer: back });
         sfx("kasha", c.x - 18, c.y - 82, { size: 138, rot: -0.1, life: 0.14, layer: front });
       }
       triggerHaptic("heavy");
@@ -199,6 +202,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
           position: "relative",
           flexDirection: "row",
           alignItems: "center",
+          justifyContent: "space-between",
           gap: 10,
           paddingTop: 8,
           paddingBottom: 8,
@@ -254,6 +258,8 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
         <Text
           value={props.value ?? "npx @impasto/sakuga"}
           style={{
+            flexShrink: 1,
+            minWidth: 0,
             fontSize: 13.5,
             fontWeight: "700",
             color: inverted() ? sakugaTokens().card : sakugaTokens().ink,
@@ -263,6 +269,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
         <View
           ref={btnNode}
           style={{
+            flexShrink: 0,
             paddingTop: 6,
             paddingBottom: 6,
             paddingLeft: 10,

@@ -159,6 +159,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
 
   let p = 0;
   let goal = 0;
+  let isDone = false;
   let doneAt = 0;
   let said = false;
   let t = 0;
@@ -206,6 +207,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
   const restSp = new Spring(0, 160, 14);
 
   const clearState = () => {
+    isDone = false;
     doneAt = 0;
     said = false;
   };
@@ -252,7 +254,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
   });
 
   const ensureDemoFill = () => {
-    if (!props.demo || doneAt > 0 || fillHandle) return;
+    if (!props.demo || isDone || fillHandle) return;
     if (isCalm()) {
       fillScale.set(1);
       p = 1;
@@ -271,19 +273,19 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
       return false;
     }
     stopDemoWatch();
-    if (props.demo && !doneAt) {
+    if (props.demo && !isDone) {
       ensureDemoFill();
     }
 
     const was = p;
     const live = clamp(fillScale.get());
-    if (!doneAt) {
+    if (!isDone) {
       p = live;
     }
     spd = lerp(spd, dt > 0 ? (p - was) / dt : 0, Math.min(1, dt * 8));
 
     const barW = props.width ?? 280;
-    const done = doneAt > 0;
+    const done = isDone;
     const localLead = 4 + (barW - 8) * p;
 
     let overlaySpringsMoving = false;
@@ -318,7 +320,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
     if (ckSp.isSettled(0.005, 0.02)) ckSp.snap(ckSp.to);
     else overlaySpringsMoving = true;
 
-    if (!doneAt && vis && barW > 0) {
+    if (!isDone && vis && barW > 0) {
       let cachedBar: ReturnType<typeof atInLayer> | null = null;
       const getBar = () => (cachedBar ??= atInLayer(barNode(), front));
       if (p > 0.06 && spd > 0.02) {
@@ -382,10 +384,13 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
       }
     }
 
-    if (!doneAt && p >= 0.999) {
+    const canComplete = props.demo || goal >= 1;
+    if (!isDone && canComplete && p >= 0.999) {
       p = 1;
+      isDone = true;
       doneAt = t;
       stopFillTimeline();
+      fillScale.set(1);
       const b = atInLayer(barNode(), front);
       const R = b.x + b.w / 2;
       const top = b.y - b.h / 2;
@@ -409,16 +414,16 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
       tagScale.to(1, { from: 1.5 });
       triggerHaptic("heavy");
       props.onDone?.();
-    } else if (props.demo && doneAt && t - doneAt > 3.6) {
+    } else if (props.demo && isDone && t - doneAt > 3.6) {
       reset();
     }
 
-    const n = doneAt ? 100 : Math.floor(p * 100);
-    const key = doneAt ? (props.doneLabel ?? "Complete ✓") : `${n}%`;
+    const n = isDone ? 100 : Math.floor(p * 100);
+    const key = isDone ? (props.doneLabel ?? "Complete ✓") : `${n}%`;
     if (key !== lastPct) {
       lastPct = key;
       pctLabel.set(key);
-      if (n % 5 === 0 && !doneAt) tagScale.to(1, { from: 1.1 });
+      if (n % 5 === 0 && !isDone) tagScale.to(1, { from: 1.1 });
     }
 
     if (vis) {
@@ -429,7 +434,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
       return true;
     }
     return (
-      (!doneAt && p < goal - 0.001) ||
+      (!isDone && p < goal - 0.0001) ||
       Math.abs(spd) > 0.005 ||
       overlaySpringsMoving
     );
@@ -437,20 +442,22 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
 
   const setProgress = (n: number, instant = false) => {
     const clamped = clamp(n);
-    if (doneAt && clamped >= 1) return;
+    if (isDone && clamped >= 1) return;
     goal = clamped;
     stopFillTimeline();
-    if (clamped < p - 0.001 || instant || isCalm()) {
-      if (clamped < p) clearState();
+    if (clamped < 1 && (clamped < p || isDone)) {
+      clearState();
+    }
+    if (clamped < p - 0.001 || instant || isCalm() || clamped <= p + 0.0005) {
       p = clamped;
       fillScale.set(p);
-    } else if (clamped > p + 0.0005) {
+    } else {
       const durMs = Math.round(clamp((clamped - p) / 0.45, 0.16, 0.85) * 1000);
       fillHandle = play(timing(fillScale, clamped, { duration: durMs, easing: "easeOut" }), {
         startPolicy: "absoluteTime",
       });
     }
-    if (p > 0 || goal > 0 || doneAt > 0) {
+    if (p > 0 || goal > 0 || isDone) {
       wake();
     } else {
       redrawFx();
@@ -623,7 +630,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
           const R = L + barW;
           const barCenterX = L + barW * 0.5;
           const barH = 38;
-          const done = doneAt > 0;
+          const done = isDone;
           const lead = L + 4 + (barW - 8) * p;
           const cy = 120 + 70 + barH * 0.5;
           const gy = cy + barH / 2 + 30;

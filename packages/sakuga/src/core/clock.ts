@@ -29,6 +29,11 @@ export interface SakugaParticle {
   draw: ParticleDrawFn;
 }
 
+export interface SakugaCanvasAttachment {
+  readonly node: Node;
+  readonly getOffset: () => { x: number; y: number };
+}
+
 export interface SakugaLayer {
   readonly id: number;
   readonly isGlobal: boolean;
@@ -37,6 +42,7 @@ export interface SakugaLayer {
   dirty: boolean;
   connected: boolean;
   readonly canvases: Set<Node>;
+  readonly canvasOffsets: Map<Node, () => { x: number; y: number }>;
   readonly activeListeners: Set<(active: boolean) => void>;
   wasActive: boolean;
 }
@@ -160,6 +166,23 @@ export function waitSakugaLayersDrain(
   return cancel;
 }
 
+export function resolveLayerCanvas(layer: SakugaLayer): {
+  node: Node;
+  offsetX: number;
+  offsetY: number;
+} | null {
+  if (layer.isGlobal) return null;
+  for (const node of layer.canvases) {
+    const rect = node.sceneRect();
+    if (rect && (rect.width > 0 || rect.height > 0)) {
+      const getOffset = layer.canvasOffsets.get(node);
+      const offset = getOffset ? getOffset() : { x: 0, y: 0 };
+      return { node, offsetX: offset.x, offsetY: offset.y };
+    }
+  }
+  return null;
+}
+
 export function resolveLayerOrigin(layer: SakugaLayer): { x: number; y: number } | null {
   if (layer.isGlobal) return { x: 0, y: 0 };
   for (const node of layer.canvases) {
@@ -181,10 +204,20 @@ export function clearSakugaLayer(layer: SakugaLayer): void {
   }
 }
 
-export function attachSakugaLayerCanvas(layer: SakugaLayer, node: Node): Dispose {
+export function attachSakugaLayerCanvas(
+  layer: SakugaLayer,
+  node: Node,
+  getOffset?: () => { x: number; y: number },
+): Dispose {
   layer.canvases.add(node);
+  if (getOffset) {
+    layer.canvasOffsets.set(node, getOffset);
+  } else {
+    layer.canvasOffsets.delete(node);
+  }
   return () => {
     layer.canvases.delete(node);
+    layer.canvasOffsets.delete(node);
     if (!layer.isGlobal && layer.canvases.size === 0) {
       clearSakugaLayer(layer);
     }
@@ -203,6 +236,7 @@ export function createSakugaLayer(options?: {
     dirty: false,
     connected: true,
     canvases: new Set(),
+    canvasOffsets: new Map(),
     activeListeners: new Set(),
     wasActive: false,
   };
@@ -217,6 +251,7 @@ export function disposeSakugaLayer(layer: SakugaLayer): void {
   syncLayerActive(layer);
   layer.activeListeners.clear();
   layer.canvases.clear();
+  layer.canvasOffsets.clear();
   layers.delete(layer);
   if (!hasActiveWork()) {
     stopLoop();
@@ -537,8 +572,12 @@ export function renderSakugaLayer(
   if (layer.live.length === 0) return;
 
   ctx.save();
-  if (layer.coordinateSpace === "scene" && (originX !== 0 || originY !== 0)) {
-    ctx.translate(-originX, -originY);
+  if (originX !== 0 || originY !== 0) {
+    if (layer.coordinateSpace === "local") {
+      ctx.translate(originX, originY);
+    } else {
+      ctx.translate(-originX, -originY);
+    }
   }
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
