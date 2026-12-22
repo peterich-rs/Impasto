@@ -4,25 +4,31 @@ import {
   Overlay,
   Text,
   View,
+  cleanup,
   effect,
   signal,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
-  at,
+  SakugaLayerHost,
+  atInLayer,
+  clearSakugaLayer,
+  createLayerAnchor,
   kira,
-  later,
+  laterSynced,
   puff,
   sakugaTokens,
   scrollRollShut,
   scrollUnfurl,
   sfx,
-  triggerHaptic,
   skClip,
-  useSakugaBackLayer,
+  triggerHaptic,
+  useSakugaFrontLayer,
+  useSakugaLayers,
   useSquashy,
+  waitSakugaLayersDrain,
+  type SakugaLayer,
 } from "../core/index.ts";
 
 export interface SakugaPopoverAction {
@@ -45,16 +51,37 @@ const DEFAULT_ACTIONS: readonly SakugaPopoverAction[] = [
   { id: "delete", label: "Delete layer" },
 ];
 
+const TRIG_PAD = { top: 160, right: 190, bottom: 170, left: 190 } as const;
+const MENU_PAD = { top: 180, right: 190, bottom: 200, left: 190 } as const;
+
 export function SakugaPopover(props: SakugaPopoverProps): Child {
   const open = signal(false);
   const mounted = signal(false);
   const progress = signal(0);
   const trigNode = signal<Node | null>(null);
   const popNode = signal<Node | null>(null);
-  const back = useSakugaBackLayer();
+  const { back, front: trigFront } = useSakugaLayers();
+  let activeMenuFront: SakugaLayer | null = null;
 
   const trigSq = useSquashy({ k: 520, d: 16, wide: 0.22 });
   let seq = 0;
+  let cancelOpen: (() => void) | null = null;
+  let cancelOpenSfx: (() => void) | null = null;
+  let cancelCloseSfx: (() => void) | null = null;
+  let cancelDrain: (() => void) | null = null;
+
+  const cancelTimers = () => {
+    cancelOpen?.();
+    cancelOpen = null;
+    cancelOpenSfx?.();
+    cancelOpenSfx = null;
+    cancelCloseSfx?.();
+    cancelCloseSfx = null;
+    cancelDrain?.();
+    cancelDrain = null;
+  };
+
+  cleanup(cancelTimers);
 
   effect(() => {
     const node = trigNode();
@@ -64,44 +91,65 @@ export function SakugaPopover(props: SakugaPopoverProps): Child {
 
   const openScroll = () => {
     const n = ++seq;
+    const wasDraining = cancelDrain !== null;
+    cancelTimers();
+    if (wasDraining && activeMenuFront) {
+      clearSakugaLayer(activeMenuFront);
+    }
     open.set(true);
     mounted.set(true);
     progress.set(0);
     trigSq.squash.to(1, { from: 0.84 });
     props.onToggle?.(true);
 
-    const t = at(trigNode());
-    puff(t.x - 56, t.y + 38, { size: 13, n: 4, vx: -62, vy: 8, life: 0.18 });
-    puff(t.x + 56, t.y + 38, { size: 13, n: 4, vx: 62, vy: 8, life: 0.18 });
-    sfx("pon", t.x + 98, t.y - 16, { size: 74, rot: -0.1, life: 0.11 });
+    const t = atInLayer(trigNode(), trigFront);
+    if (t.valid) {
+      puff(t.x - 56, t.y + 38, { size: 13, n: 4, vx: -62, vy: 8, life: 0.18, layer: trigFront });
+      puff(t.x + 56, t.y + 38, { size: 13, n: 4, vx: 62, vy: 8, life: 0.18, layer: trigFront });
+      sfx("pon", t.x + 98, t.y - 16, { size: 74, rot: -0.1, life: 0.11, layer: trigFront });
+    }
     triggerHaptic("light");
 
-    later(24, () => {
+    cancelOpen = laterSynced(24, () => {
+      cancelOpen = null;
       if (n !== seq) return;
-      const pr = at(popNode());
+      const menuLayer = activeMenuFront;
+      if (!menuLayer) {
+        progress.set(1);
+        return;
+      }
+      const anchor = createLayerAnchor(menuLayer);
+      const pr = anchor.point(popNode());
+      const tm = anchor.point(trigNode());
+      if (!pr.valid && !tm.valid) {
+        progress.set(1);
+        return;
+      }
       const pw = pr.w > 0 ? pr.w : 168;
       const ph = pr.h > 0 ? pr.h : 128;
-      const px = pr.w > 0 ? pr.x : t.x;
-      const topY = pr.w > 0 ? pr.y - pr.h / 2 : t.y + t.h / 2 + 10;
+      const px = pr.valid && pr.w > 0 ? pr.x : tm.x;
+      const topY = pr.valid && pr.w > 0 ? pr.y - pr.h / 2 : tm.y + tm.h / 2 + 10;
 
       scrollUnfurl(px, topY, pw, ph, {
         life: 0.34,
         startP: 0,
+        layer: menuLayer,
         isAlive: () => n === seq,
         onStep: (p) => progress.set(p),
         onDone: () => {
           progress.set(1);
-          const tr = at(popNode(), 1, 0);
-          const bl = at(popNode(), 0, 1);
-          if (tr.w > 0) {
-            kira(tr.x + 8, tr.y - 10, { r: 14, life: 0.3 });
-            kira(bl.x - 10, bl.y + 6, { r: 11, life: 0.28 });
+          const tr = atInLayer(popNode(), menuLayer, 1, 0);
+          const bl = atInLayer(popNode(), menuLayer, 0, 1);
+          if (tr.valid && tr.w > 0) {
+            kira(tr.x + 8, tr.y - 10, { r: 14, life: 0.3, layer: menuLayer });
+            kira(bl.x - 10, bl.y + 6, { r: 11, life: 0.28, layer: menuLayer });
           }
         },
       });
-      later(125, () => {
+      cancelOpenSfx = laterSynced(125, () => {
+        cancelOpenSfx = null;
         if (n !== seq) return;
-        sfx("shururu", px, topY + ph + 36, { size: 96, rot: -0.06, life: 0.24 });
+        sfx("shururu", px, topY + ph + 36, { size: 96, rot: -0.06, life: 0.24, layer: menuLayer });
       });
     });
   };
@@ -109,29 +157,44 @@ export function SakugaPopover(props: SakugaPopoverProps): Child {
   const closeScroll = () => {
     if (!open()) return;
     const n = ++seq;
+    cancelTimers();
     open.set(false);
     props.onToggle?.(false);
-    const pr = at(popNode());
-    const t = at(trigNode());
+    const menuLayer = activeMenuFront;
+    if (!menuLayer) {
+      mounted.set(false);
+      progress.set(0);
+      triggerHaptic("light");
+      return;
+    }
+    const anchor = createLayerAnchor(menuLayer);
+    const pr = anchor.point(popNode());
+    const t = anchor.point(trigNode());
     const pw = pr.w > 0 ? pr.w : 168;
     const ph = pr.h > 0 ? pr.h : 128;
-    const px = pr.w > 0 ? pr.x : t.x;
-    const topY = pr.w > 0 ? pr.y - pr.h / 2 : t.y + t.h / 2 + 10;
+    const px = pr.valid && pr.w > 0 ? pr.x : t.x;
+    const topY = pr.valid && pr.w > 0 ? pr.y - pr.h / 2 : t.y + t.h / 2 + 10;
 
     scrollRollShut(px, topY, pw, ph, {
       life: 0.4,
       startP: progress(),
+      layer: menuLayer,
       isAlive: () => n === seq,
       onStep: (p) => progress.set(p),
       onDone: () => {
         if (n !== seq) return;
-        mounted.set(false);
-        progress.set(0);
+        cancelDrain = waitSakugaLayersDrain([menuLayer], 100, () => {
+          cancelDrain = null;
+          if (n !== seq || open()) return;
+          mounted.set(false);
+          progress.set(0);
+        });
       },
     });
-    later(150, () => {
+    cancelCloseSfx = laterSynced(150, () => {
+      cancelCloseSfx = null;
       if (n !== seq) return;
-      sfx("shu", px, topY + 102, { size: 96, rot: -0.07, life: 0.24 });
+      sfx("shu", px, topY + 102, { size: 96, rot: -0.07, life: 0.24, layer: menuLayer });
     });
     triggerHaptic("light");
   };
@@ -144,7 +207,7 @@ export function SakugaPopover(props: SakugaPopoverProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={trigFront} pad={TRIG_PAD} style={props.style}>
       <View testID={props.testID}>
         <View
           ref={trigNode}
@@ -173,64 +236,77 @@ export function SakugaPopover(props: SakugaPopoverProps): Child {
         </View>
 
         <If when={mounted()}>
-          <Overlay
-            anchor={trigNode()}
-            placement="bottom"
-            onPressOutside={closeScroll}
-            onCancel={closeScroll}
-          >
-            <View
-              ref={popNode}
-              role="menu"
-              style={{
-                width: 168,
-                marginTop: 10,
-                padding: 6,
-                gap: 4,
-                borderWidth: sakugaTokens().borderWidth,
-                borderStyle: "solid",
-                borderColor: sakugaTokens().ink,
-                borderRadius: 14,
-                backgroundColor: sakugaTokens().card,
-                boxShadow: sakugaTokens().shadow,
-                clipPath: skClip(clipPathStr()),
-              }}
-            >
-              <Each of={props.actions ?? DEFAULT_ACTIONS} key={(a) => a.id}>
-                {(action) => (
+          {() => {
+            const menuFront = useSakugaFrontLayer();
+            activeMenuFront = menuFront;
+            cleanup(() => {
+              if (activeMenuFront === menuFront) activeMenuFront = null;
+            });
+            return (
+              <Overlay
+                anchor={trigNode()}
+                placement="bottom"
+                pointerEvents={open() ? undefined : "none"}
+                onPressOutside={open() ? closeScroll : undefined}
+                onCancel={open() ? closeScroll : undefined}
+              >
+                <SakugaLayerHost front={menuFront} pad={MENU_PAD}>
                   <View
-                    role="menuitem"
-                    accessibilityLabel={action().label}
-                    focusable
-                    onClick={() => {
-                      props.onAction?.(action());
-                      closeScroll();
-                    }}
-                    hoverStyle={{ backgroundColor: sakugaTokens().hoverBg }}
+                    ref={popNode}
+                    role={open() ? "menu" : undefined}
+                    pointerEvents={open() ? undefined : "none"}
                     style={{
-                      paddingTop: 9,
-                      paddingBottom: 9,
-                      paddingLeft: 10,
-                      paddingRight: 10,
-                      borderRadius: 9,
-                      cursor: "pointer",
+                      width: 168,
+                      marginTop: 10,
+                      padding: 6,
+                      gap: 4,
+                      borderWidth: sakugaTokens().borderWidth,
+                      borderStyle: "solid",
+                      borderColor: sakugaTokens().ink,
+                      borderRadius: 14,
+                      backgroundColor: sakugaTokens().card,
+                      boxShadow: sakugaTokens().shadow,
+                      clipPath: skClip(clipPathStr()),
                     }}
                   >
-                    <Text
-                      value={action().label}
-                      style={{
-                        fontSize: 13.5,
-                        fontWeight: "700",
-                        color: sakugaTokens().ink,
-                      }}
-                    />
+                    <Each of={props.actions ?? DEFAULT_ACTIONS} key={(a) => a.id}>
+                      {(action) => (
+                        <View
+                          role="menuitem"
+                          accessibilityLabel={action().label}
+                          focusable
+                          onClick={() => {
+                            props.onAction?.(action());
+                            closeScroll();
+                          }}
+                          hoverStyle={{ backgroundColor: sakugaTokens().hoverBg }}
+                          style={{
+                            paddingTop: 9,
+                            paddingBottom: 9,
+                            paddingLeft: 10,
+                            paddingRight: 10,
+                            borderRadius: 9,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <Text
+                            value={action().label}
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: "700",
+                              color: sakugaTokens().ink,
+                            }}
+                          />
+                        </View>
+                      )}
+                    </Each>
                   </View>
-                )}
-              </Each>
-            </View>
-          </Overlay>
+                </SakugaLayerHost>
+              </Overlay>
+            );
+          }}
         </If>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

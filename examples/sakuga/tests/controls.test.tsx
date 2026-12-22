@@ -1073,3 +1073,454 @@ test("SakugaInput and SakugaSlider preserve props.style widths", async () => {
     `expected SakugaSlider width ≈ 300, got ${sliderRect.w}`,
   );
 });
+
+test("Overlay & Portal controls preserve exit VFX without truncating, stay off global frontLayer, and survive rapid reopen", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  pauseClock();
+  try {
+    await screen.viewport(1280, 860);
+    let dialogClosed = 0;
+    let selectVal = "";
+    let popoverPicked = "";
+
+    await screen.mount(() => (
+      <SakugaProvider>
+        <View style={{ padding: 120, gap: 40, flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start" }}>
+          <SakugaTooltip text="Hint!" label="TipTrigger" />
+          <SakugaPopover
+            label="ScrollMenu"
+            onAction={(a) => {
+              popoverPicked = a.label;
+            }}
+          />
+          <SakugaSelect
+            placeholder="Pick"
+            options={[
+              { value: "a", label: "Alpha" },
+              { value: "b", label: "Beta" },
+            ]}
+            onChange={(v) => {
+              selectVal = v;
+            }}
+          />
+          <SakugaDialog
+            heading="Zip Test"
+            onClose={() => {
+              dialogClosed += 1;
+            }}
+          />
+          <SakugaCommand />
+        </View>
+      </SakugaProvider>
+    ));
+
+    const pump = async (ms: number, stepMs = 16) => {
+      const steps = Math.max(1, Math.ceil(ms / stepMs));
+      const dt = ms / steps / 1000;
+      for (let i = 0; i < steps; i++) {
+        advanceClock(dt);
+        await screen.advanceFrames(1, stepMs);
+      }
+    };
+
+    await screen.advanceFrames(4, 16);
+
+    // 1. SakugaSelect: pick option -> closeMenu(true) -> clap + exit ticks/puff stay off global frontLayer & drain cleanly.
+    const combo = await screen.byRole("combobox", { name: "Alpha" });
+    await fire.click(combo);
+    await pump(180);
+    assert.equal(frontLayer.live.length, 0, "select open must not pollute global frontLayer");
+    await fire.click(await screen.byRole("option", { name: "Beta" }));
+    assert.equal(selectVal, "b");
+    assert.equal(frontLayer.live.length, 0, "select pick must not pollute global frontLayer");
+    // Advance past 190ms closeMenu(true) delay; options must be unmounted while clap/ticks VFX remain active.
+    await pump(220);
+    assert.equal((await screen.nodes("option")).length, 0, "select options must unmount on close");
+    assert.equal(frontLayer.live.length, 0, "select clap close must not pollute global frontLayer");
+    assert.equal(hasActiveSakugaWork(), true, "select exit & clap VFX must remain active after close");
+    // Rapid reopen during exit drain must work cleanly without leaking stale particles.
+    await fire.click(combo);
+    await pump(180);
+    assert.equal((await screen.nodes("option")).length, 2, "rapidly reopened select must show options");
+    assert.equal(frontLayer.live.length, 0, "reopened select must not pollute global frontLayer");
+    await fire.click(combo);
+    await pump(950);
+    assert.equal(hasActiveSakugaWork(), false, "select work must drain completely after close");
+    assert.equal(hasPendingSakugaDelays(), false, "select timers must drain completely after close");
+
+    // 2. SakugaTooltip: open -> close -> drain cleanly off global frontLayer, rapid reopen works.
+    const tipBtn = await screen.byRole("button", { name: "TipTrigger" });
+    await fire.click(tipBtn);
+    await pump(160);
+    assert.equal(frontLayer.live.length, 0, "tooltip open must not pollute global frontLayer");
+    assert.equal(hasActiveSakugaWork(), true, "tooltip VFX should be active on local layer");
+    await fire.click(tipBtn);
+    await pump(100);
+    assert.equal(frontLayer.live.length, 0, "tooltip close must not pollute global frontLayer");
+    await fire.click(tipBtn);
+    await pump(160);
+    await fire.click(tipBtn);
+    await pump(1000);
+    assert.equal(hasActiveSakugaWork(), false, "tooltip work must drain cleanly");
+    assert.equal(hasPendingSakugaDelays(), false, "tooltip timers must drain cleanly");
+
+    // 3. SakugaPopover: open -> pick item -> roll-shut & shu finish without truncation off global frontLayer.
+    const popBtn = await screen.byRole("button", { name: "ScrollMenu" });
+    await fire.click(popBtn);
+    await pump(420);
+    assert.equal(frontLayer.live.length, 0, "popover open must not pollute global frontLayer");
+    await fire.click(await screen.byRole("menuitem", { name: "Duplicate cut" }));
+    assert.equal(popoverPicked, "Duplicate cut");
+    await pump(380);
+    assert.equal(frontLayer.live.length, 0, "popover close must not pollute global frontLayer");
+    await pump(120);
+    assert.equal((await screen.nodes("menuitem")).length, 0, "popover menu must unmount after roll-shut");
+    assert.equal(hasActiveSakugaWork(), false, "popover work must drain cleanly");
+    assert.equal(hasPendingSakugaDelays(), false, "popover timers must drain cleanly");
+
+    // 4. SakugaDialog: dismiss -> interactive close at 250ms, zip VFX still active at 280ms, drained by 450ms, rapid reopen safe.
+    const dlgBtn = await screen.byRole("button", { name: "Open Modal Dialog" });
+    await fire.click(dlgBtn);
+    await pump(220);
+    assert.equal(frontLayer.live.length, 0, "dialog open must not pollute global frontLayer");
+    await fire.click(await screen.byRole("button", { name: "Dismiss ↑" }));
+    assert.equal(frontLayer.live.length, 0, "dialog dismiss must not pollute global frontLayer");
+    await pump(280);
+    assert.equal(dialogClosed, 1, "dialog onClose must fire at 250ms");
+    assert.equal((await screen.nodes("button", "Dismiss ↑")).length, 0, "dialog dismiss button must be gone after close");
+    assert.equal(hasActiveSakugaWork(), true, "dialog zip VFX must still be active at t=280ms (not truncated)");
+    await pump(220);
+    assert.equal(hasActiveSakugaWork(), false, "dialog work must drain completely after t=450ms");
+    assert.equal(hasPendingSakugaDelays(), false, "dialog timers must drain completely after t=450ms");
+    // Rapid close + reopen before exit finishes.
+    await fire.click(dlgBtn);
+    await pump(200);
+    await fire.click(await screen.byRole("button", { name: "Dismiss ↑" }));
+    await pump(120);
+    await fire.click(dlgBtn);
+    await pump(220);
+    assert.equal((await screen.nodes("button", "Dismiss ↑")).length, 1, "rapidly reopened dialog must stay open");
+    assert.equal(frontLayer.live.length, 0, "reopened dialog must not pollute global frontLayer");
+    await fire.click(await screen.byRole("button", { name: "Dismiss ↑" }));
+    await pump(600);
+    assert.equal(hasActiveSakugaWork(), false, "reopened dialog must drain cleanly after close");
+    assert.equal(hasPendingSakugaDelays(), false, "reopened dialog timers must drain cleanly");
+
+    // 5. SakugaCommand: open (ONLY focusLines on frontLayer), highlight/execute/close keep frontLayer=0, non-quiet puff not truncated.
+    const cmdBtn = await screen.byRole("button", { name: "Open Command Palette" });
+    await fire.click(cmdBtn);
+    await screen.advanceFrames(2, 16);
+    assert.equal(
+      frontLayer.live.length,
+      1,
+      `command open must only place allowlisted focusLines on global frontLayer, got ${frontLayer.live.length}`,
+    );
+    await pump(450);
+    assert.equal(frontLayer.live.length, 0, "command focusLines must drain cleanly");
+    assert.ok(await fire.back());
+    assert.equal(frontLayer.live.length, 0, "command non-quiet closing puff must stay off global frontLayer");
+    await pump(250);
+    assert.equal((await screen.nodes("textbox")).length, 0, "command input must unmount immediately on close");
+    assert.equal(hasActiveSakugaWork(), true, "command closing puff must still be active at t=250ms (not truncated)");
+    await pump(350);
+    assert.equal(hasActiveSakugaWork(), false, "command closing puff must drain by 600ms");
+    assert.equal(hasPendingSakugaDelays(), false, "command timers must drain cleanly");
+    // Rapid close + reopen.
+    await fire.click(cmdBtn);
+    await screen.advanceFrames(2, 16);
+    assert.ok(await fire.back());
+    await fire.click(cmdBtn);
+    await screen.advanceFrames(2, 16);
+    assert.equal((await screen.nodes("textbox")).length, 1, "rapidly reopened command palette must stay mounted");
+    await pump(450);
+    assert.equal(frontLayer.live.length, 0);
+    assert.equal(hasActiveSakugaWork(), false);
+  } finally {
+    clearAllFx();
+    resetSakugaTune();
+    resumeClock();
+  }
+});
+
+test("All 29 FX-bearing Sakuga controls route VFX to local layers (only allowlisted focusLines touch global frontLayer)", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  pauseClock();
+  try {
+    await screen.viewport(1600, 1400);
+    const btnRef: { current: SakugaButtonHandle | null } = { current: null };
+    const toastRef: { current: SakugaToastHandle | null } = { current: null };
+
+    const assertGlobalClean = (label: string) => {
+      assert.equal(
+        frontLayer.live.length,
+        0,
+        `${label} must not spawn particles on global frontLayer (got ${frontLayer.live.length})`,
+      );
+    };
+
+    const pump = async (ms: number, stepMs = 16) => {
+      const steps = Math.max(1, Math.ceil(ms / stepMs));
+      const dt = ms / steps / 1000;
+      for (let i = 0; i < steps; i++) {
+        advanceClock(dt);
+        await screen.advanceFrames(1, stepMs);
+      }
+    };
+
+    await screen.mount(() => (
+      <SakugaProvider>
+        <View style={{ padding: 20, gap: 14, flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start" }}>
+          <SakugaButton label="FXButton" onReady={(h) => { btnRef.current = h; }} />
+          <SakugaToggle label="FXToggle" />
+          <SakugaCheckbox label="FXCheckbox" />
+          <SakugaRadio
+            label="FXRadio"
+            value="a"
+            options={[
+              { value: "a", label: "OptA" },
+              { value: "b", label: "OptB" },
+            ]}
+          />
+          <SakugaRating label="FXRating" />
+          <SakugaTooltip label="FXTooltip" text="Tip" />
+          <SakugaInput label="FXInput" placeholder="Type" />
+          <SakugaSlider label="FXSlider" value={30} />
+          <SakugaTabs
+            label="FXTabs"
+            items={[
+              { value: "t1", label: "TabOne" },
+              { value: "t2", label: "TabTwo" },
+            ]}
+          />
+          <SakugaProgress label="FXProgress" value={0.6} />
+          <SakugaToast onReady={(h) => { toastRef.current = h; }} />
+          <SakugaCopy value="fx-copy" />
+          <SakugaStepper value={2} />
+          <SakugaSegmented
+            options={[
+              { value: "s1", label: "SegOne" },
+              { value: "s2", label: "SegTwo" },
+            ]}
+          />
+          <SakugaOtp />
+          <SakugaComposer />
+          <SakugaAgentStatus />
+          <SakugaStarRating />
+          <SakugaCommand triggerLabel="FXCommand" />
+          <SakugaDialog triggerLabel="FXDialog" />
+          <SakugaPopover label="FXPopover" />
+          <SakugaSelect
+            options={[
+              { value: "x", label: "SelX" },
+              { value: "y", label: "SelY" },
+            ]}
+          />
+          <SakugaAccordion heading="FXAccordion" />
+          <SakugaPullRefresh />
+          <SakugaDial value={0.4} />
+          <SakugaHoldButton label="FXHold" />
+          <SakugaDropzone />
+          <SakugaSwipeDeck />
+          <SakugaSortable />
+          <SakugaNotifyStack />
+        </View>
+      </SakugaProvider>
+    ));
+
+    await screen.advanceFrames(4, 16);
+    assertGlobalClean("initial mount of all 30 controls");
+
+    // 1. Button
+    await fire.click(await screen.byRole("button", { name: "FXButton" }));
+    btnRef.current?.done();
+    await pump(80);
+    assertGlobalClean("SakugaButton");
+
+    // 2. Toggle
+    await fire.click(await screen.byRole("switch", { name: "FXToggle" }));
+    await pump(80);
+    assertGlobalClean("SakugaToggle");
+
+    // 3. Checkbox
+    await fire.click(await screen.byRole("checkbox", { name: "FXCheckbox" }));
+    await pump(80);
+    assertGlobalClean("SakugaCheckbox");
+
+    // 4. Radio
+    await fire.click(await screen.byRole("radio", { name: "OptB" }));
+    await pump(80);
+    assertGlobalClean("SakugaRadio");
+
+    // 5. Classic Rating
+    const fiveStars = await screen.nodes("radio", "5 stars");
+    await fire.click(fiveStars[0].id);
+    await pump(80);
+    assertGlobalClean("SakugaRating");
+
+    // 6. Tooltip
+    await fire.click(await screen.byRole("button", { name: "FXTooltip" }));
+    await pump(160);
+    assertGlobalClean("SakugaTooltip");
+    await fire.click(await screen.byRole("button", { name: "FXTooltip" }));
+
+    // 7. Input
+    await fire.replaceText(await screen.byRole("textbox", { name: "FXInput" }), "Hi");
+    await pump(80);
+    assertGlobalClean("SakugaInput");
+
+    // 8. Slider
+    await fire.drag(await screen.byRole("slider", { name: "FXSlider" }), 48, 0);
+    await pump(80);
+    assertGlobalClean("SakugaSlider");
+
+    // 9. Tabs
+    await fire.click(await screen.byRole("tab", { name: "TabTwo" }));
+    await pump(80);
+    assertGlobalClean("SakugaTabs");
+
+    // 10. Progress (zero global leak)
+    assertGlobalClean("SakugaProgress");
+
+    // 11. Toast
+    toastRef.current?.show("Local Toast");
+    await pump(80);
+    assertGlobalClean("SakugaToast");
+
+    // 12. Copy
+    await fire.click(await screen.byRole("button", { name: "Copy fx-copy" }));
+    await pump(80);
+    assertGlobalClean("SakugaCopy");
+
+    // 13. Stepper
+    await fire.click(await screen.byRole("button", { name: "Increase" }));
+    await pump(80);
+    assertGlobalClean("SakugaStepper");
+
+    // 14. Segmented
+    await fire.click(await screen.byRole("tab", { name: "SegTwo" }));
+    await pump(80);
+    assertGlobalClean("SakugaSegmented");
+
+    // 15. Composer
+    await fire.click(await screen.byRole("button", { name: "Send prompt" }));
+    await pump(80);
+    assertGlobalClean("SakugaComposer");
+
+    // 16. AgentStatus
+    await fire.click(await screen.byRole("button", { name: "Run full agent turn ▶" }));
+    await pump(80);
+    assertGlobalClean("SakugaAgentStatus");
+
+    // 17. StarRating v2
+    await fire.click(fiveStars[fiveStars.length - 1].id);
+    await pump(80);
+    assertGlobalClean("SakugaStarRating");
+
+    // 18. Dialog
+    await fire.click(await screen.byRole("button", { name: "FXDialog" }));
+    await pump(180);
+    assertGlobalClean("SakugaDialog open");
+    await fire.click(await screen.byRole("button", { name: "Dismiss ↑" }));
+    await pump(120);
+    assertGlobalClean("SakugaDialog dismiss");
+
+    // 19. Popover
+    await fire.click(await screen.byRole("button", { name: "FXPopover" }));
+    await pump(420);
+    assertGlobalClean("SakugaPopover open");
+    await fire.click(await screen.byRole("menuitem", { name: "Duplicate cut" }));
+    await pump(180);
+    assertGlobalClean("SakugaPopover close");
+
+    // 20. Select
+    await fire.click(await screen.byRole("combobox", { name: "SelX" }));
+    await pump(180);
+    assertGlobalClean("SakugaSelect open");
+    await fire.click(await screen.byRole("option", { name: "SelY" }));
+    await pump(220);
+    assertGlobalClean("SakugaSelect close");
+
+    // 21. Accordion
+    await fire.click(await screen.byRole("button", { name: "FXAccordion" }));
+    await pump(80);
+    assertGlobalClean("SakugaAccordion");
+
+    // 22. PullRefresh
+    await fire.click(await screen.byRole("button", { name: "Simulate pull & snap ↓" }));
+    await pump(120);
+    assertGlobalClean("SakugaPullRefresh");
+
+    // 23. Dial
+    await fire.click(await screen.byRole("button", { name: "Overdrive ▶" }));
+    await pump(120);
+    assertGlobalClean("SakugaDial");
+
+    // 24. HoldButton
+    const holdNode = await screen.byRole("button", { name: "FXHold" });
+    const holdRect = screen.rect(holdNode);
+    assert.ok(holdRect);
+    await fire.pointer("down", { x: holdRect.x + holdRect.w * 0.5, y: holdRect.y + holdRect.h * 0.5 });
+    await pump(180);
+    await fire.pointer("up", { x: holdRect.x + holdRect.w * 0.5, y: holdRect.y + holdRect.h * 0.5 });
+    await pump(80);
+    assertGlobalClean("SakugaHoldButton");
+
+    // 25. Dropzone
+    await fire.click(await screen.byRole("button", { name: "Drop keyframe file here" }));
+    await pump(80);
+    assertGlobalClean("SakugaDropzone");
+
+    // 26. SwipeDeck
+    await fire.click(await screen.byRole("button", { name: "Keep →" }));
+    await pump(80);
+    assertGlobalClean("SakugaSwipeDeck");
+
+    // 27. Sortable
+    await fire.drag(await screen.byText("Key Animation"), 0, 56);
+    await pump(80);
+    assertGlobalClean("SakugaSortable");
+
+    // 28. NotifyStack
+    await fire.click(await screen.byText("+ Incoming"));
+    await pump(120);
+    assertGlobalClean("SakugaNotifyStack incoming");
+    await fire.click(await screen.byText("Clear All 💥"));
+    await pump(120);
+    assertGlobalClean("SakugaNotifyStack clear");
+
+    // 29. Allowlist #1: SakugaOtp (digits 1..3 keep frontLayer=0; digit 4 adds ONLY 1 focusLines particle).
+    clearAllFx();
+    await fire.click(await screen.byRole("button", { name: "Auto-fill combo ▶" }));
+    await pump(500);
+    assertGlobalClean("SakugaOtp digits 1..3");
+    await pump(250);
+    assert.equal(
+      frontLayer.live.length,
+      1,
+      `SakugaOtp completion must add only the single allowlisted focusLines particle (got ${frontLayer.live.length})`,
+    );
+
+    // 30. Allowlist #2: SakugaCommand (open adds ONLY 1 focusLines particle; execute/close add 0).
+    clearAllFx();
+    await fire.click(await screen.byRole("button", { name: "FXCommand" }));
+    await screen.advanceFrames(2, 16);
+    assert.equal(
+      frontLayer.live.length,
+      1,
+      `SakugaCommand open must add only the single allowlisted focusLines particle (got ${frontLayer.live.length})`,
+    );
+    clearAllFx();
+    await fire.imeAction("done");
+    await pump(120);
+    assertGlobalClean("SakugaCommand execute");
+    assert.ok(await fire.back());
+    await pump(80);
+    assertGlobalClean("SakugaCommand close");
+  } finally {
+    clearAllFx();
+    resetSakugaTune();
+    resumeClock();
+  }
+});

@@ -118,6 +118,48 @@ export function subscribeSakugaLayerActive(
   };
 }
 
+/**
+ * Calls `onDone` once every layer in `targets` has zero live particles, or after `maxMs`
+ * as a safety ceiling. Returns a cancel function that detaches listeners and cancels the timer.
+ */
+export function waitSakugaLayersDrain(
+  targets: readonly SakugaLayer[],
+  maxMs: number,
+  onDone: () => void,
+): () => void {
+  const allDrained = () => targets.every((l) => !l.connected || l.live.length === 0);
+  if (isCalm() || targets.length === 0 || allDrained()) {
+    onDone();
+    return () => {};
+  }
+  let done = false;
+  const unsubs: Dispose[] = [];
+  let cancelTimer: (() => void) | null = null;
+  const cancel = () => {
+    if (done) return;
+    done = true;
+    for (const off of unsubs) off();
+    unsubs.length = 0;
+    cancelTimer?.();
+    cancelTimer = null;
+  };
+  const finish = () => {
+    if (done) return;
+    cancel();
+    onDone();
+  };
+  for (const layer of targets) {
+    unsubs.push(
+      subscribeSakugaLayerActive(layer, () => {
+        if (!done && allDrained()) finish();
+      }),
+    );
+    if (done) return () => {};
+  }
+  cancelTimer = later(maxMs, finish);
+  return cancel;
+}
+
 export function resolveLayerOrigin(layer: SakugaLayer): { x: number; y: number } | null {
   if (layer.isGlobal) return { x: 0, y: 0 };
   for (const node of layer.canvases) {
