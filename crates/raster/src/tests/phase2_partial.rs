@@ -3,7 +3,7 @@ use std::sync::Arc;
 use engine::motion::{AnimProp, Easing, Tween};
 use engine::scene::{
     BackdropMaterial, Command, ContentMode, DropShadow, LayerId, LayerKind, LayerTree,
-    SceneChanges, SceneDelta,
+    SceneChanges, SceneDelta, ShaderProgram, ShaderProgramId,
 };
 use engine::text::MonoShaper;
 use engine::tree::Tree;
@@ -1813,4 +1813,158 @@ fn local_damage_two_backings_interleaved_and_log_overflow_fallback() {
     assert!(!stats.partial_redraw);
     assert_eq!(stats.full_redraw_reason, FullRedrawReason::DynamicContent);
     assert_eq!(max_diff(&after_overflow, &expected_ab), 0);
+}
+
+/// Dynamic content outside an outer clip whose ancestor `DropShadow` casts into the clip
+/// must still trigger damage and match a full redraw pixel-for-pixel.
+#[test]
+fn clipped_drop_shadow_from_off_clip_dynamic_shader_refreshes_shadow() {
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [ShaderProgram {
+        id: ShaderProgramId(1),
+        source: Arc::from(
+            "uniform float iTime; half4 main(float2 coord) { return half4(1.0, 0.0, 0.0, fract(iTime * 0.75)); }",
+        ),
+        animated: true,
+    }]
+    .into();
+    let clip = builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Clip {
+            x: 50.0,
+            y: 5.0,
+            w: 120.0,
+            h: 100.0,
+            corner_radius: 0.0,
+        },
+    );
+    let shadow = builder.layer(
+        Some(clip),
+        LayerKind::DropShadow {
+            x: 0.0,
+            y: 0.0,
+            w: 180.0,
+            h: 120.0,
+            shadows: Arc::from([DropShadow {
+                offset: [60.0, 0.0],
+                blur_sigma: 2.0,
+                color: [0, 255, 0, 255],
+            }]),
+        },
+    );
+    builder.layer(
+        Some(shadow),
+        LayerKind::Fill {
+            bounds: [85.0, 70.0, 30.0, 10.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.0, 0.0, 1.0, 1.0],
+        },
+    );
+    builder.picture(
+        shadow,
+        [Command::ShaderEffect {
+            bounds: [10.0, 20.0, 30.0, 30.0],
+            shader: ShaderProgramId(1),
+            uniforms: Arc::from([]),
+            textures: Arc::from([]),
+        }],
+    );
+
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 150);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    raster.set_render_time_ms(2000.0);
+    let partial = render_persistent(&mut raster, &mut target, size);
+    assert_ne!(
+        raster.submit_stats().damage,
+        DamageRect::Empty,
+        "off-clip animated shader with in-clip drop shadow must produce non-empty damage"
+    );
+    let full = raster.render_rgba(size).expect("full redraw");
+    assert_eq!(max_diff(&partial, &full), 0);
+}
+
+/// Clipped `iBackdrop` shader sampling across its clip boundary must invalidate when background
+/// pixels outside the clip change.
+#[test]
+fn clipped_backdrop_shader_sampling_across_clip_boundary_refreshes() {
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [
+        ShaderProgram {
+            id: ShaderProgramId(1),
+            source: Arc::from(
+                "uniform float iTime; half4 main(float2 coord) { return half4(fract(iTime * 0.75), 0.0, 0.0, 1.0); }",
+            ),
+            animated: true,
+        },
+        ShaderProgram {
+            id: ShaderProgramId(2),
+            source: Arc::from(
+                "uniform shader iBackdrop; half4 main(float2 p) { return iBackdrop.eval(p - float2(25.0, 0.0)); }",
+            ),
+            animated: false,
+        },
+    ]
+    .into();
+    builder.picture(
+        LayerId(0),
+        [Command::ShaderEffect {
+            bounds: [25.0, 20.0, 15.0, 30.0],
+            shader: ShaderProgramId(1),
+            uniforms: Arc::from([]),
+            textures: Arc::from([]),
+        }],
+    );
+    let clip = builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Clip {
+            x: 50.0,
+            y: 5.0,
+            w: 120.0,
+            h: 100.0,
+            corner_radius: 0.0,
+        },
+    );
+    builder.picture(
+        clip,
+        [Command::ShaderEffect {
+            bounds: [50.0, 20.0, 15.0, 30.0],
+            shader: ShaderProgramId(2),
+            uniforms: Arc::from([]),
+            textures: Arc::from([Arc::from(engine::scene::BACKDROP_TEXTURE)]),
+        }],
+    );
+
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 150);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    raster.set_render_time_ms(2000.0);
+    let partial = render_persistent(&mut raster, &mut target, size);
+    assert!(
+        raster.submit_stats().render.partial_redraw,
+        "expected partial redraw for localized backdrop update"
+    );
+    let full = raster.render_rgba(size).expect("full redraw");
+    assert_eq!(max_diff(&partial, &full), 0);
 }

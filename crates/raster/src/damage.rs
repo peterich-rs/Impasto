@@ -512,6 +512,23 @@ fn compute_subtree_bounds(
             let world = ctm.map_bounds(local).expand(FILTER_AA_PAD);
             (ctm, active_clip_world.intersect(world))
         }
+        LayerKind::Blur { sigma, .. }
+            if sigma.is_finite()
+                && *sigma > 0.0
+                && !matches!(active_clip_world, PaintBounds::Empty) =>
+        {
+            (ctm, PaintBounds::Unbounded)
+        }
+        LayerKind::DropShadow { shadows, .. }
+            if !shadows.is_empty() && !matches!(active_clip_world, PaintBounds::Empty) =>
+        {
+            (ctm, PaintBounds::Unbounded)
+        }
+        LayerKind::ColorFilter { matrix }
+            if matrix[3][4].abs() > 1e-6 && !matches!(active_clip_world, PaintBounds::Empty) =>
+        {
+            (ctm, PaintBounds::Unbounded)
+        }
         LayerKind::Opacity { alpha: 0, .. } => {
             // Completely invisible subtree (matches playback.rs:463).
             if let Some(slot) = cache.world_bounds.get_mut(id.0 as usize) {
@@ -895,10 +912,13 @@ fn collect_picture_effects_and_dynamic(
             }
             Command::PushBackdropBlur { x, y, w, h, sigma } => {
                 let local = PaintBounds::from_rect([*x, *y, *w, *h]);
-                let output = cur
-                    .map_bounds(local)
-                    .expand(FILTER_AA_PAD)
-                    .intersect(active_clip_world);
+                let output = if filter_depth > 0 {
+                    pic_world_bounds
+                } else {
+                    cur.map_bounds(local)
+                        .expand(FILTER_AA_PAD)
+                        .intersect(active_clip_world)
+                };
                 if sigma.is_finite() && *sigma > 0.0 && !matches!(output, PaintBounds::Empty) {
                     let margin = (*sigma * 3.0).ceil() + FILTER_AA_PAD;
                     let input = cur.map_bounds(local.expand(margin));
@@ -921,10 +941,13 @@ fn collect_picture_effects_and_dynamic(
                 bounds, material, ..
             } => {
                 let local = PaintBounds::from_rect(*bounds);
-                let output = cur
-                    .map_bounds(local)
-                    .expand(FILTER_AA_PAD)
-                    .intersect(active_clip_world);
+                let output = if filter_depth > 0 {
+                    pic_world_bounds
+                } else {
+                    cur.map_bounds(local)
+                        .expand(FILTER_AA_PAD)
+                        .intersect(active_clip_world)
+                };
                 if material.is_valid() && !matches!(output, PaintBounds::Empty) {
                     let margin = if material.sigma > 0.0 {
                         (material.sigma * 3.0).ceil() + FILTER_AA_PAD
@@ -1004,13 +1027,15 @@ fn collect_picture_effects_and_dynamic(
                 }
                 if reads_backdrop {
                     let local = PaintBounds::from_rect(*bounds);
-                    let output = cur
-                        .map_bounds(local)
-                        .expand(FILTER_AA_PAD)
-                        .intersect(active_clip_world);
-                    let input = cur
-                        .map_bounds(local.expand(SHADER_BACKDROP_MARGIN + FILTER_AA_PAD))
-                        .intersect(active_clip_world);
+                    let output = if filter_depth > 0 {
+                        pic_world_bounds
+                    } else {
+                        cur.map_bounds(local)
+                            .expand(FILTER_AA_PAD)
+                            .intersect(active_clip_world)
+                    };
+                    let input =
+                        cur.map_bounds(local.expand(SHADER_BACKDROP_MARGIN + FILTER_AA_PAD));
                     if matches!(output, PaintBounds::Unbounded)
                         || matches!(input, PaintBounds::Unbounded)
                     {
@@ -1117,19 +1142,23 @@ fn propagate_backdrops_fixed_point(
                 if visited[idx] {
                     continue;
                 }
+                let bd_out_prop = propagate_through_ancestors(
+                    new_tree,
+                    new_overrides,
+                    new_bounds,
+                    bd.layer,
+                    bd.output_bounds,
+                );
+                if matches!(bd_out_prop, PaintBounds::Empty) {
+                    visited[idx] = true;
+                    continue;
+                }
                 if bounds_intersect(damage, bd.input_sample_bounds)
-                    || bounds_intersect(damage, bd.output_bounds)
+                    || bounds_intersect(damage, bd_out_prop)
                 {
                     visited[idx] = true;
-                    let bd_total = bd.output_bounds.union(bd.input_sample_bounds);
-                    let bd_prop = propagate_through_ancestors(
-                        new_tree,
-                        new_overrides,
-                        new_bounds,
-                        bd.layer,
-                        bd_total,
-                    );
-                    let merged = damage.union(bd_prop);
+                    let bd_total = bd_out_prop.union(bd.input_sample_bounds);
+                    let merged = damage.union(bd_total);
                     if merged != damage {
                         damage = merged;
                         grew = true;

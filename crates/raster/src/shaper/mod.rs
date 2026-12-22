@@ -315,9 +315,11 @@ impl SkiaShaper {
             content_hash: ch,
         };
         let unwrapped = &mut self.unwrapped_probe;
-        let evicted = self.probe_cache.insert(hash, entry, 1, |old_hash, old| {
+        let Some(evicted) = self.probe_cache.insert(hash, entry, 1, |old_hash, old| {
             remove_unwrapped_probe(unwrapped, old_hash, old);
-        });
+        }) else {
+            return;
+        };
         self.stats.evicted = self.stats.evicted.saturating_add(evicted);
         if let Some(ch) = ch {
             self.unwrapped_probe.insert(
@@ -501,11 +503,14 @@ impl SkiaShaper {
             content_hash: ch,
         };
         let unwrapped = &mut self.unwrapped_frozen;
-        let evicted = self
+        let Some(evicted) = self
             .metrics_cache
             .insert(hash, entry, entry_bytes, |old_hash, old| {
                 remove_unwrapped_frozen(unwrapped, old_hash, old);
-            });
+            })
+        else {
+            return;
+        };
         self.stats.evicted = self.stats.evicted.saturating_add(evicted);
         if let Some(ch) = ch {
             self.unwrapped_frozen.insert(
@@ -1824,7 +1829,7 @@ impl Shaper for SkiaShaper {
 
         if cacheable {
             let hash = canvas_hash(revision, text, style, size_bits);
-            let evicted = self.canvas_cache.insert(
+            if let Some(evicted) = self.canvas_cache.insert(
                 hash,
                 CachedCanvas {
                     revision,
@@ -1835,8 +1840,9 @@ impl Shaper for SkiaShaper {
                 },
                 1,
                 |_, _| {},
-            );
-            self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+            ) {
+                self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+            }
         }
         Some(layout)
     }
@@ -2285,5 +2291,29 @@ mod tests {
         assert!(shaper.unwrapped_probe.len() <= shaper.probe_cache.len());
         assert!(shaper.pending_slot.is_none());
         assert!(shaper.pending_ring.is_empty());
+    }
+
+    #[test]
+    fn over_budget_entry_does_not_leak_into_secondary_index() {
+        let mut shaper = test_shaper();
+        let oversized_style = Arc::new(TextStyle {
+            family: Some(" ".repeat(MAX_FROZEN_BYTES)),
+            ..TextStyle::default()
+        });
+        let key = metrics_key(Arc::from("A"), oversized_style, &[], 16.0, 200.0);
+        let metrics = shaper.metrics(&key);
+        assert!(metrics.single_unwrapped);
+        let weak = Arc::downgrade(&metrics);
+        drop(metrics);
+        drop(key);
+        shaper.end_frame();
+
+        assert_eq!(shaper.metrics_cache.len(), 0);
+        assert_eq!(shaper.unwrapped_frozen.len(), 0);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "rejected over-budget metrics must not remain retained in unwrapped_frozen"
+        );
     }
 }

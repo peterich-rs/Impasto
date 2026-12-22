@@ -520,6 +520,89 @@ fn batch_text_plus_style_layout_change_invalidates_retained() -> Result<(), crat
     tree.assert_full_scene_matches()
 }
 
+#[test]
+fn flat_root_with_margin_preserves_text_origin_on_picture_patch() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(10.0, 20.0, 300.0, 300.0)?;
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 200.0, 200.0)?;
+    tree.set_margin(root, crate::tree::Edges::all(15.0))?;
+    let text = tree.text("111", 16.0, [255; 4])?;
+    tree.add_child(root, text)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+
+    tree.set_text(text, "222")?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("picture patch delta");
+    assert!(
+        matches!(delta.changes, SceneChanges::Pictures(ref u) if u.len() == 1),
+        "expected Pictures(1) delta for margin root text patch, got {:?}",
+        delta.changes
+    );
+    let pic = &tree.layer_tree().pictures[0];
+    assert_eq!(pic.origin, (10.0, 20.0));
+    match &pic.commands()[0] {
+        crate::scene::Command::Text { x, y, .. } => {
+            assert_eq!((*x, *y), (15.0, 15.0));
+        }
+        other => panic!("expected Text command, got {other:?}"),
+    }
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn flat_root_gaining_paint_props_falls_back_to_full_record() -> Result<(), crate::Error> {
+    let shadow = crate::scene::BoxShadow {
+        offset: [5.0, 5.0],
+        blur_sigma: 2.0,
+        spread: 1.0,
+        color: [255; 4],
+        inset: false,
+    };
+    for mode in 0..4 {
+        let mut tree = Tree::new(MonoShaper::new());
+        tree.set_viewport(0.0, 0.0, 300.0, 300.0)?;
+        let root = tree.column(0.0)?;
+        tree.set_size(root, 200.0, 200.0)?;
+        let text = tree.text("111", 16.0, [255; 4])?;
+        tree.add_child(root, text)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let _ = tree.take_scene_delta();
+
+        match mode {
+            0 => tree.set_box_shadows(root, vec![shadow])?,
+            1 => tree.set_stroke(root, 2.0, [255; 4])?,
+            2 => tree.set_shadow(
+                root,
+                Some(crate::scene::Shadow {
+                    elevation: 4.0,
+                    color: [0, 0, 0, 128],
+                }),
+            )?,
+            _ => {
+                // Paint-slot root promoted first, then box_shadows disqualifies the paint slot.
+                tree.set_stroke(root, 2.0, [255; 4])?;
+                tree.record_layers()?;
+                let _ = tree.take_scene_delta();
+                tree.set_box_shadows(root, vec![shadow])?;
+            }
+        }
+        tree.record_layers()?;
+        let delta = tree.take_scene_delta().expect("fallback delta");
+        assert_eq!(
+            delta.changes,
+            SceneChanges::Topology,
+            "mode {mode} must fall back to full topology record"
+        );
+        tree.assert_full_scene_matches()?;
+    }
+    Ok(())
+}
+
 mod bench {
     use crate::Error;
     use crate::scene::DrawList;

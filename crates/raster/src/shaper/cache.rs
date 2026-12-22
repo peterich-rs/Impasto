@@ -148,15 +148,18 @@ impl<V> IndexedLru<V> {
         entry.map(|value| (hash, value))
     }
 
+    /// Inserts `value` if it fits within entry-count and byte budgets.
+    ///
+    /// Returns `Some(evicted_count)` when accepted, or `None` if rejected due to budget limits.
     pub(super) fn insert(
         &mut self,
         hash: u64,
         value: V,
         entry_bytes: usize,
         mut on_evict: impl FnMut(u64, V),
-    ) -> u32 {
+    ) -> Option<u32> {
         if self.max_entries == 0 || entry_bytes > self.max_bytes {
-            return 0;
+            return None;
         }
         if let Some(idx) = self.map.remove(&hash) {
             let old_bytes = self.slots[idx].bytes;
@@ -196,7 +199,7 @@ impl<V> IndexedLru<V> {
         self.push_front(idx);
         self.map.insert(hash, idx);
         self.bytes = self.bytes.saturating_add(entry_bytes);
-        evicted
+        Some(evicted)
     }
 }
 

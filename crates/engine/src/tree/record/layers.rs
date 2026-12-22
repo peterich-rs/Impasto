@@ -658,8 +658,10 @@ pub(super) fn emit_layer(
                 tree,
                 id,
                 super::OwnerCommands::Run {
-                    origin: abs,
+                    space: abs,
+                    child_abs: abs,
                     segment,
+                    kind: super::RunOwnerKind::PaintSlot,
                 },
                 picture,
                 layer,

@@ -24,7 +24,7 @@ pub(in crate::tree) fn mark_repaint(tree: &mut Tree, id: NodeId) {
         if let Some(parent) = tree.get(id).and_then(|node| node.parent()) {
             dirty_picture(tree, parent);
         }
-    } else if owner.is_some_and(|owner| crate::tree::record::queue_picture_patch(tree, owner)) {
+    } else if owner.is_some_and(|owner| crate::tree::record::queue_picture_patch(tree, owner, id)) {
         return;
     }
     tree.scene.bump_layer_epoch();

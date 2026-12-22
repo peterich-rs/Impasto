@@ -679,6 +679,11 @@ fn format_ticker_price(tick: usize, idx: usize, unique: bool, mixed: bool) -> St
     format!("{val:08.2}")
 }
 
+fn read_cell_text(tree: &engine::tree::Tree, id: engine::NodeId) -> Result<String, engine::Error> {
+    let len = tree.text_len(id)?;
+    tree.text_plain_copy(id, 0, len)
+}
+
 fn run_ticker_timing_case(
     case_name: &str,
     count: usize,
@@ -687,6 +692,12 @@ fn run_ticker_timing_case(
     auto_flex_row: bool,
 ) -> Result<(), engine::Error> {
     let mut h = build_ticker_harness_opts(mixed, auto_flex_row)?;
+    let mut cell_ticks = vec![0usize; TICKER_CELLS];
+    let mut last_texts: Vec<String> = h
+        .cells
+        .iter()
+        .map(|&id| read_cell_text(&h.tree, id))
+        .collect::<Result<_, _>>()?;
     let mut write_ns = Vec::with_capacity(SAMPLE_FRAMES);
     let mut layout_ns = Vec::with_capacity(SAMPLE_FRAMES);
     let mut record_ns = Vec::with_capacity(SAMPLE_FRAMES);
@@ -696,7 +707,8 @@ fn run_ticker_timing_case(
         let t0 = Instant::now();
         for i in 0..count {
             let idx = (iter * count + i) % TICKER_CELLS;
-            let s = format_ticker_price(iter + 1, idx, unique, mixed);
+            cell_ticks[idx] += 1;
+            let s = format_ticker_price(cell_ticks[idx], idx, unique, mixed);
             h.tree.set_text(h.cells[idx], s)?;
         }
         let t1 = Instant::now();
@@ -705,6 +717,19 @@ fn run_ticker_timing_case(
         h.tree.record_layers()?;
         let _ = h.tree.take_scene_delta();
         let t3 = Instant::now();
+        let mut changed = 0usize;
+        for i in 0..count {
+            let idx = (iter * count + i) % TICKER_CELLS;
+            let current = read_cell_text(&h.tree, h.cells[idx])?;
+            if current != last_texts[idx] {
+                changed += 1;
+                last_texts[idx] = current;
+            }
+        }
+        assert_eq!(
+            changed, count,
+            "case {case_name} iter {iter}: expected {count} actual text changes, got {changed}"
+        );
         if iter >= WARMUP_FRAMES {
             write_ns.push((t1 - t0).as_secs_f64() * 1e9);
             layout_ns.push((t2 - t1).as_secs_f64() * 1e9);
@@ -770,11 +795,27 @@ fn bench_text_shaping_counters() -> Result<(), engine::Error> {
         ("ticker_mixed_align_wrap_ellipsis", 200, true, true, 0usize),
     ] {
         let mut h = build_ticker_harness(mixed)?;
-        for w in 0..warm_iters {
+        let mut cell_ticks = vec![0usize; TICKER_CELLS];
+        let mut last_texts: Vec<String> = h
+            .cells
+            .iter()
+            .map(|&id| read_cell_text(&h.tree, id))
+            .collect::<Result<_, _>>()?;
+        for _ in 0..warm_iters {
             for i in 0..count {
-                let s = format_ticker_price(w + 1, i, unique, mixed);
+                cell_ticks[i] += 1;
+                let s = format_ticker_price(cell_ticks[i], i, unique, mixed);
                 h.tree.set_text(h.cells[i], s)?;
             }
+            let mut changed = 0usize;
+            for i in 0..count {
+                let current = read_cell_text(&h.tree, h.cells[i])?;
+                if current != last_texts[i] {
+                    changed += 1;
+                    last_texts[i] = current;
+                }
+            }
+            assert_eq!(changed, count, "counter warmup {case_name}");
             h.tree.layout()?;
             h.tree.record_layers()?;
             let _ = h.tree.take_scene_delta();
@@ -782,11 +823,20 @@ fn bench_text_shaping_counters() -> Result<(), engine::Error> {
         let _ = h.tree.take_layout_trace();
         let _ = h.shaper.borrow_mut().take_shape_stats();
 
-        let tick = warm_iters + 1;
         for i in 0..count {
-            let s = format_ticker_price(tick, i, unique, mixed);
+            cell_ticks[i] += 1;
+            let s = format_ticker_price(cell_ticks[i], i, unique, mixed);
             h.tree.set_text(h.cells[i], s)?;
         }
+        let mut changed = 0usize;
+        for i in 0..count {
+            let current = read_cell_text(&h.tree, h.cells[i])?;
+            if current != last_texts[i] {
+                changed += 1;
+                last_texts[i] = current;
+            }
+        }
+        assert_eq!(changed, count, "counter sample {case_name}");
         h.tree.layout()?;
         h.tree.record_layers()?;
         let delta = h.tree.take_scene_delta();
@@ -890,12 +940,32 @@ fn bench_ticker_picture_partitioning() -> Result<(), engine::Error> {
             let mut last_partial = false;
             let mut last_full_reason = String::new();
 
+            let mut cell_ticks = vec![0usize; TICKER_CELLS];
+            let mut last_texts: Vec<String> = h
+                .cells
+                .iter()
+                .map(|&id| read_cell_text(&h.tree, id))
+                .collect::<Result<_, _>>()?;
             for iter in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
                 for i in 0..count {
                     let idx = (iter * count + i) % TICKER_CELLS;
-                    let s = format_ticker_price(iter + 1, idx, true, false);
+                    cell_ticks[idx] += 1;
+                    let s = format_ticker_price(cell_ticks[idx], idx, true, false);
                     h.tree.set_text(h.cells[idx], s)?;
                 }
+                let mut changed = 0usize;
+                for i in 0..count {
+                    let idx = (iter * count + i) % TICKER_CELLS;
+                    let current = read_cell_text(&h.tree, h.cells[idx])?;
+                    if current != last_texts[idx] {
+                        changed += 1;
+                        last_texts[idx] = current;
+                    }
+                }
+                assert_eq!(
+                    changed, count,
+                    "partitioning {mode}/{count} iter {iter}: expected {count} actual text changes, got {changed}"
+                );
                 h.tree.layout()?;
                 h.tree.record_layers()?;
                 let delta = h.tree.take_scene_delta();
