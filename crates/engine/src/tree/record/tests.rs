@@ -982,6 +982,142 @@ fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), cr
     Ok(())
 }
 
+#[test]
+fn conflicting_derived_timelines_fall_back_to_ui_motion_graph() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, DerivedOp, RestThreshold, StartPolicy, TimelineSpec};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
+    let root = tree.stack()?;
+    let button = tree.decorated([20, 40, 80, 255], 8.0)?;
+    tree.set_size(button, 120.0, 44.0)?;
+    tree.add_child(root, button)?;
+
+    // Mirrors Sakuga `useSquashy`: `scaleX = (1 + (1 - squash) * 0.55) * pop`, `scaleY = squash * pop`.
+    let squash = tree.create_motion_value(1.0);
+    let pop = tree.create_motion_value(1.0);
+    let tilt = tree.create_motion_value(0.0);
+    let one = tree.create_motion_value(1.0);
+    let wide = tree.create_motion_value(0.55);
+    let one_minus_squash = tree
+        .create_derived_value(DerivedOp::Sub(one, squash))
+        .expect("one_minus_squash");
+    let spread = tree
+        .create_derived_value(DerivedOp::Mul(one_minus_squash, wide))
+        .expect("spread");
+    let widened = tree
+        .create_derived_value(DerivedOp::Add(one, spread))
+        .expect("widened");
+    let scale_x = tree
+        .create_derived_value(DerivedOp::Mul(widened, pop))
+        .expect("scale_x");
+    let scale_y = tree
+        .create_derived_value(DerivedOp::Mul(squash, pop))
+        .expect("scale_y");
+
+    tree.bind_motion(scale_x, button, AnimProp::ScaleX)?;
+    tree.bind_motion(scale_y, button, AnimProp::ScaleY)?;
+    tree.bind_motion(tilt, button, AnimProp::Rotate)?;
+    tree.layout()?;
+
+    // 1. Non-conflicting timelines on the same layer (`squash` -> scaleX/scaleY, `tilt` -> rotate)
+    // still compile into 2 off-thread CompositorPrograms.
+    let squash_tl = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: squash,
+            from: Some(0.6),
+            to: 1.0,
+            stiffness: 520.0,
+            damping: 15.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    let tilt_tl = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: tilt,
+            from: Some(0.1),
+            to: 0.0,
+            stiffness: 260.0,
+            damping: 10.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    tree.record_layers()?;
+    assert_eq!(
+        tree.layer_tree().programs.len(),
+        2,
+        "non-conflicting scale + rotate timelines on same layer should stay off-thread"
+    );
+
+    // 2. Adding a concurrent `pop` timeline shares derived `scaleX`/`scaleY` bindings with
+    // `squash`, so compilation must fall back to the unified UI MotionGraph rather than emitting
+    // overwriting Raster programs.
+    tree.stop_timeline(tilt_tl);
+    let _pop_tl = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: pop,
+            from: Some(1.24),
+            to: 1.0,
+            stiffness: 300.0,
+            damping: 12.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    tree.record_layers()?;
+    assert!(
+        tree.layer_tree().programs.is_empty(),
+        "shared derived bindings across active timelines must fall back to UI MotionGraph"
+    );
+
+    // UI MotionGraph evaluates the true product `squash(t) * pop(t)` at every timestamp.
+    for t in [48.0, 96.0, 128.0] {
+        crate::tree::motion_graph::tick_motion_graph(&mut tree, t);
+        let s = tree.motion_value_get(squash).expect("squash");
+        let p = tree.motion_value_get(pop).expect("pop");
+        let sy = tree.motion_value_get(scale_y).expect("scale_y");
+        let sx = tree.motion_value_get(scale_x).expect("scale_x");
+        assert!(
+            (sy - s * p).abs() < 1e-4,
+            "t={t}ms scaleY={sy} expected squash*pop={}",
+            s * p
+        );
+        let expected_sx = (1.0 + (1.0 - s) * 0.55) * p;
+        assert!(
+            (sx - expected_sx).abs() < 1e-4,
+            "t={t}ms scaleX={sx} expected={expected_sx}"
+        );
+    }
+
+    // 3. Stopping `squash` leaves only `pop`, which immediately re-enables off-thread compilation.
+    tree.stop_timeline(squash_tl);
+    tree.record_layers()?;
+    assert_eq!(
+        tree.layer_tree().programs.len(),
+        1,
+        "single remaining timeline should re-enable off-thread CompositorProgram"
+    );
+
+    Ok(())
+}
+
 mod bench {
     use crate::Error;
     use crate::scene::DrawList;

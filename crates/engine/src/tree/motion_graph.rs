@@ -679,7 +679,44 @@ pub(in crate::tree) fn build_compositor_programs(tree: &mut Tree) -> Vec<Composi
             ProgramCompile::Blocked => return Vec::new(),
         }
     }
+    if has_conflicting_program_bindings(&programs) {
+        return Vec::new();
+    }
     programs
+}
+
+fn compositor_props_conflict(a: CompositorProp, b: CompositorProp) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (
+                CompositorProp::Scale,
+                CompositorProp::ScaleX | CompositorProp::ScaleY
+            ) | (
+                CompositorProp::ScaleX | CompositorProp::ScaleY,
+                CompositorProp::Scale
+            )
+        )
+}
+
+/// Detects when two separately-compiled [`CompositorProgram`]s write overlapping properties on the
+/// same layer (for example, two independent timelines feeding a shared derived `MotionGraph` node
+/// like `scaleY = squash * pop`). Each program snapshots the graph independently, so Raster would
+/// overwrite one timeline's contribution with the other's stale snapshot; fall back to the single
+/// authoritative UI `MotionGraph` instead.
+fn has_conflicting_program_bindings(programs: &[CompositorProgram]) -> bool {
+    for i in 0..programs.len() {
+        for j in (i + 1)..programs.len() {
+            for a in programs[i].bindings.iter() {
+                for b in programs[j].bindings.iter() {
+                    if a.layer == b.layer && compositor_props_conflict(a.prop, b.prop) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn compile_compositor_program(tree: &Tree, entry: &ActiveTimelineEntry) -> ProgramCompile {
