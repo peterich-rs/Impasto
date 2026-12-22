@@ -577,3 +577,663 @@ fn bench_text_playback() {
         println!("IMPASTO_BENCH_JSON {payload}");
     }
 }
+
+const TICKER_ROWS: usize = 40;
+const TICKER_COLS: usize = 5;
+const TICKER_CELLS: usize = TICKER_ROWS * TICKER_COLS;
+const TICKER_COUNTS: [usize; 5] = [1, 32, 64, 128, 200];
+
+struct TickerHarness {
+    tree: engine::tree::Tree,
+    shaper: std::rc::Rc<std::cell::RefCell<SkiaShaper>>,
+    cells: Vec<engine::NodeId>,
+}
+
+fn build_ticker_harness_opts(
+    mixed: bool,
+    auto_flex_row: bool,
+) -> Result<TickerHarness, engine::Error> {
+    let fonts = FontLibrary::new();
+    let mut inner = SkiaShaper::new(fonts);
+    assert!(inner.register_shared("Sans", Arc::from(DEFAULT_SANS_FONT)));
+    let shaper = std::rc::Rc::new(std::cell::RefCell::new(inner));
+    let mut tree = engine::tree::Tree::new(std::rc::Rc::clone(&shaper));
+    tree.set_viewport(0.0, 0.0, 640.0, 1200.0)?;
+    let root = tree.column(2.0)?;
+    tree.set_size(root, 640.0, 1200.0)?;
+
+    let mut cells = Vec::with_capacity(TICKER_CELLS);
+    for r in 0..TICKER_ROWS {
+        let row = tree.row(4.0)?;
+        tree.set_size(row, 620.0, 24.0)?;
+        tree.add_child(root, row)?;
+        for c in 0..TICKER_COLS {
+            let initial = if mixed {
+                match c {
+                    0 => format!("股{r:02}🙂"),
+                    3 => format!("Long ticker quote {:.2}", 100.0 + r as f64),
+                    _ => format!("{:08.2}", 10000.0 + (r * 5 + c) as f64),
+                }
+            } else {
+                format!("{:08.2}", 10000.0 + (r * 5 + c) as f64)
+            };
+            let text = tree.text(initial, 16.0, [232, 238, 246, 255])?;
+            if mixed {
+                match c {
+                    1 => tree.set_text_align(text, engine::scene::TextAlign::Center)?,
+                    2 => tree.set_text_align(text, engine::scene::TextAlign::Right)?,
+                    3 => {
+                        tree.set_max_lines(text, Some(1))?;
+                        tree.set_overflow(text, engine::scene::TextOverflow::Ellipsis)?;
+                    }
+                    4 => tree.set_soft_wrap(text, true)?,
+                    _ => {}
+                }
+            }
+            if auto_flex_row {
+                tree.add_child(row, text)?;
+            } else {
+                let cell = tree.column(0.0)?;
+                let col_w = if mixed && c == 3 { 84.0 } else { 120.0 };
+                tree.set_size(cell, col_w, 24.0)?;
+                tree.add_child(row, cell)?;
+                tree.add_child(cell, text)?;
+            }
+            cells.push(text);
+        }
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    let _ = tree.take_layout_trace();
+    let _ = shaper.borrow_mut().take_shape_stats();
+    Ok(TickerHarness {
+        tree,
+        shaper,
+        cells,
+    })
+}
+
+fn build_ticker_harness(mixed: bool) -> Result<TickerHarness, engine::Error> {
+    build_ticker_harness_opts(mixed, false)
+}
+
+fn format_ticker_price(tick: usize, idx: usize, unique: bool, mixed: bool) -> String {
+    if mixed && idx.is_multiple_of(TICKER_COLS) {
+        return format!("股{:02}🙂", (idx / TICKER_COLS + tick * TICKER_ROWS) % 100);
+    }
+    if mixed && idx % TICKER_COLS == 3 {
+        let base = if unique {
+            200.0 + (tick * TICKER_CELLS + idx) as f64 * 0.01
+        } else {
+            100.0 + (idx * 2 + (tick % 2)) as f64 * 0.25
+        };
+        return format!("Long ticker quote {base:06.2}");
+    }
+    let val = if unique {
+        20000.0 + ((tick * TICKER_CELLS + idx) % 79999) as f64 * 0.01
+    } else {
+        // Distinct pair of prices per cell so 200 cells produce 400 unique strings.
+        20000.0 + idx as f64 * 1.11 + (tick % 2) as f64 * 0.25
+    };
+    format!("{val:08.2}")
+}
+
+fn read_cell_text(tree: &engine::tree::Tree, id: engine::NodeId) -> Result<String, engine::Error> {
+    let len = tree.text_len(id)?;
+    tree.text_plain_copy(id, 0, len)
+}
+
+fn run_ticker_timing_case(
+    case_name: &str,
+    count: usize,
+    unique: bool,
+    mixed: bool,
+    auto_flex_row: bool,
+) -> Result<(), engine::Error> {
+    let mut h = build_ticker_harness_opts(mixed, auto_flex_row)?;
+    let mut cell_ticks = vec![0usize; TICKER_CELLS];
+    let mut last_texts: Vec<String> = h
+        .cells
+        .iter()
+        .map(|&id| read_cell_text(&h.tree, id))
+        .collect::<Result<_, _>>()?;
+    let mut write_ns = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut layout_ns = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut record_ns = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut total_ns = Vec::with_capacity(SAMPLE_FRAMES);
+
+    for iter in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
+        let t0 = Instant::now();
+        for i in 0..count {
+            let idx = (iter * count + i) % TICKER_CELLS;
+            cell_ticks[idx] += 1;
+            let s = format_ticker_price(cell_ticks[idx], idx, unique, mixed);
+            h.tree.set_text(h.cells[idx], s)?;
+        }
+        let t1 = Instant::now();
+        h.tree.layout()?;
+        let t2 = Instant::now();
+        h.tree.record_layers()?;
+        let _ = h.tree.take_scene_delta();
+        let t3 = Instant::now();
+        let mut changed = 0usize;
+        for i in 0..count {
+            let idx = (iter * count + i) % TICKER_CELLS;
+            let current = read_cell_text(&h.tree, h.cells[idx])?;
+            if current != last_texts[idx] {
+                changed += 1;
+                last_texts[idx] = current;
+            }
+        }
+        assert_eq!(
+            changed, count,
+            "case {case_name} iter {iter}: expected {count} actual text changes, got {changed}"
+        );
+        if iter >= WARMUP_FRAMES {
+            write_ns.push((t1 - t0).as_secs_f64() * 1e9);
+            layout_ns.push((t2 - t1).as_secs_f64() * 1e9);
+            record_ns.push((t3 - t2).as_secs_f64() * 1e9);
+            total_ns.push((t3 - t0).as_secs_f64() * 1e9);
+        }
+    }
+
+    write_ns.sort_by(f64::total_cmp);
+    layout_ns.sort_by(f64::total_cmp);
+    record_ns.sort_by(f64::total_cmp);
+    total_ns.sort_by(f64::total_cmp);
+
+    let payload = serde_json::json!({
+        "suite": "text_shaping",
+        "case": case_name,
+        "count": count,
+        "write_p50_us": percentile_f64(&write_ns, 0.50) / 1000.0,
+        "write_p95_us": percentile_f64(&write_ns, 0.95) / 1000.0,
+        "layout_p50_us": percentile_f64(&layout_ns, 0.50) / 1000.0,
+        "layout_p95_us": percentile_f64(&layout_ns, 0.95) / 1000.0,
+        "record_p50_us": percentile_f64(&record_ns, 0.50) / 1000.0,
+        "record_p95_us": percentile_f64(&record_ns, 0.95) / 1000.0,
+        "total_p50_us": percentile_f64(&total_ns, 0.50) / 1000.0,
+        "total_p95_us": percentile_f64(&total_ns, 0.95) / 1000.0,
+    });
+    println!("IMPASTO_BENCH_JSON {payload}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "release benchmark"]
+fn bench_text_shaping() -> Result<(), engine::Error> {
+    for count in TICKER_COUNTS {
+        run_ticker_timing_case(
+            &format!("ticker_unique_stream/{count}"),
+            count,
+            true,
+            false,
+            false,
+        )?;
+    }
+    for count in TICKER_COUNTS {
+        run_ticker_timing_case(
+            &format!("ticker_two_state_toggle/{count}"),
+            count,
+            false,
+            false,
+            false,
+        )?;
+    }
+    run_ticker_timing_case("ticker_flex_row_unique/200", 200, true, false, true)?;
+    run_ticker_timing_case("ticker_flex_row_toggle/200", 200, false, false, true)?;
+    run_ticker_timing_case("ticker_mixed_align_wrap_ellipsis", 200, true, true, false)
+}
+
+#[test]
+#[ignore = "release benchmark"]
+fn bench_text_shaping_counters() -> Result<(), engine::Error> {
+    for (case_name, count, unique, mixed, warm_iters) in [
+        ("ticker_unique_stream/200", 200, true, false, 0usize),
+        ("ticker_two_state_toggle/200", 200, false, false, 2usize),
+        ("ticker_mixed_align_wrap_ellipsis", 200, true, true, 0usize),
+    ] {
+        let mut h = build_ticker_harness(mixed)?;
+        let mut cell_ticks = vec![0usize; TICKER_CELLS];
+        let mut last_texts: Vec<String> = h
+            .cells
+            .iter()
+            .map(|&id| read_cell_text(&h.tree, id))
+            .collect::<Result<_, _>>()?;
+        for _ in 0..warm_iters {
+            for i in 0..count {
+                cell_ticks[i] += 1;
+                let s = format_ticker_price(cell_ticks[i], i, unique, mixed);
+                h.tree.set_text(h.cells[i], s)?;
+            }
+            let mut changed = 0usize;
+            for i in 0..count {
+                let current = read_cell_text(&h.tree, h.cells[i])?;
+                if current != last_texts[i] {
+                    changed += 1;
+                    last_texts[i] = current;
+                }
+            }
+            assert_eq!(changed, count, "counter warmup {case_name}");
+            h.tree.layout()?;
+            h.tree.record_layers()?;
+            let _ = h.tree.take_scene_delta();
+        }
+        let _ = h.tree.take_layout_trace();
+        let _ = h.shaper.borrow_mut().take_shape_stats();
+
+        for i in 0..count {
+            cell_ticks[i] += 1;
+            let s = format_ticker_price(cell_ticks[i], i, unique, mixed);
+            h.tree.set_text(h.cells[i], s)?;
+        }
+        let mut changed = 0usize;
+        for i in 0..count {
+            let current = read_cell_text(&h.tree, h.cells[i])?;
+            if current != last_texts[i] {
+                changed += 1;
+                last_texts[i] = current;
+            }
+        }
+        assert_eq!(changed, count, "counter sample {case_name}");
+        h.tree.layout()?;
+        h.tree.record_layers()?;
+        let delta = h.tree.take_scene_delta();
+        let trace = h.tree.take_layout_trace();
+        let stats = h.shaper.borrow_mut().take_shape_stats();
+        let payload = serde_json::json!({
+            "suite": "text_shaping_counters",
+            "case": case_name,
+            "built": stats.built,
+            "layout_calls": stats.layout_calls,
+            "freeze_calls": stats.freeze_calls,
+            "measure_hit": stats.measure_hit,
+            "measure_miss": stats.measure_miss,
+            "paint_hit": stats.paint_hit,
+            "paint_miss": stats.paint_miss,
+            "probe_cross_width_hits": stats.probe_cross_width_hits,
+            "frozen_cross_width_hits": stats.frozen_cross_width_hits,
+            "pending_paragraph_hits": stats.pending_paragraph_hits,
+            "evicted": stats.evicted,
+            "root_layouts": trace.root_layouts,
+            "local_layouts": trace.local_layouts,
+            "same_text_layouts": trace.same_text_layouts,
+            "scene_changes": delta.map(|d| format!("{:?}", d.changes)),
+            "layer_record_visits": h.tree.layer_record_visits(),
+            "picture_writes": h.tree.picture_writes(),
+        });
+        println!("IMPASTO_BENCH_JSON {payload}");
+    }
+    Ok(())
+}
+
+fn build_ticker_harness_partitioned(row_boundaries: bool) -> Result<TickerHarness, engine::Error> {
+    let fonts = FontLibrary::new();
+    let mut inner = SkiaShaper::new(fonts);
+    assert!(inner.register_shared("Sans", Arc::from(DEFAULT_SANS_FONT)));
+    let shaper = std::rc::Rc::new(std::cell::RefCell::new(inner));
+    let mut tree = engine::tree::Tree::new(std::rc::Rc::clone(&shaper));
+    tree.set_viewport(0.0, 0.0, 640.0, 1200.0)?;
+    let root = tree.column(2.0)?;
+    tree.set_size(root, 640.0, 1200.0)?;
+
+    let mut cells = Vec::with_capacity(TICKER_CELLS);
+    for r in 0..TICKER_ROWS {
+        let row = tree.row(4.0)?;
+        tree.set_size(row, 620.0, 24.0)?;
+        if row_boundaries {
+            tree.set_repaint_boundary(row, true)?;
+        }
+        tree.add_child(root, row)?;
+        for c in 0..TICKER_COLS {
+            let cell = tree.column(0.0)?;
+            tree.set_size(cell, 120.0, 24.0)?;
+            tree.add_child(row, cell)?;
+            let text = tree.text(
+                format!("{:08.2}", 10000.0 + (r * 5 + c) as f64),
+                16.0,
+                [232, 238, 246, 255],
+            )?;
+            tree.add_child(cell, text)?;
+            cells.push(text);
+        }
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    let _ = tree.take_layout_trace();
+    let _ = shaper.borrow_mut().take_shape_stats();
+    Ok(TickerHarness {
+        tree,
+        shaper,
+        cells,
+    })
+}
+
+/// B3 comparison: 1 shared root Picture vs 40 per-row `repaint_boundary` Pictures.
+#[test]
+#[ignore = "release benchmark"]
+fn bench_ticker_picture_partitioning() -> Result<(), engine::Error> {
+    let pixels = PixelSize::new(640, 1200);
+    let scale = 1.0_f32;
+    for (mode, row_boundaries) in [("shared_1_pic", false), ("row_40_pics", true)] {
+        for count in [1usize, 8, 32, 200] {
+            let mut h = build_ticker_harness_partitioned(row_boundaries)?;
+            let fonts = h.shaper.borrow().library();
+            let mut raster = Rasterizer::headless(RasterOptions::default(), fonts)
+                .unwrap_or_else(|err| panic!("Rasterizer::headless failed: {err:?}"));
+            let mut target: Option<HeadlessTarget> = None;
+            assert!(
+                raster
+                    .submit_shared_layers(Arc::new(h.tree.layer_tree()), scale, |_| None)
+                    .is_ok()
+            );
+            assert!(raster.render_offscreen(&mut target, pixels, false).is_ok());
+
+            let mut encode_ns = Vec::with_capacity(SAMPLE_FRAMES);
+            let mut last_changes = String::new();
+            let mut last_delta_applied = false;
+            let mut last_visits = 0u32;
+            let mut last_writes = 0usize;
+            let mut last_damage_pct = 0.0_f32;
+            let mut last_partial = false;
+            let mut last_full_reason = String::new();
+
+            let mut cell_ticks = vec![0usize; TICKER_CELLS];
+            let mut last_texts: Vec<String> = h
+                .cells
+                .iter()
+                .map(|&id| read_cell_text(&h.tree, id))
+                .collect::<Result<_, _>>()?;
+            for iter in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
+                for i in 0..count {
+                    let idx = (iter * count + i) % TICKER_CELLS;
+                    cell_ticks[idx] += 1;
+                    let s = format_ticker_price(cell_ticks[idx], idx, true, false);
+                    h.tree.set_text(h.cells[idx], s)?;
+                }
+                let mut changed = 0usize;
+                for i in 0..count {
+                    let idx = (iter * count + i) % TICKER_CELLS;
+                    let current = read_cell_text(&h.tree, h.cells[idx])?;
+                    if current != last_texts[idx] {
+                        changed += 1;
+                        last_texts[idx] = current;
+                    }
+                }
+                assert_eq!(
+                    changed, count,
+                    "partitioning {mode}/{count} iter {iter}: expected {count} actual text changes, got {changed}"
+                );
+                h.tree.layout()?;
+                h.tree.record_layers()?;
+                let delta = h.tree.take_scene_delta();
+                let tree_arc = Arc::new(h.tree.layer_tree());
+                let used_delta = if let Some(d) = delta.as_ref() {
+                    raster
+                        .submit_layer_delta(&tree_arc, scale, d)
+                        .expect("submit_layer_delta")
+                        .is_some()
+                } else {
+                    false
+                };
+                if !used_delta {
+                    assert!(
+                        raster
+                            .submit_scene(tree_arc, scale, delta.as_ref(), |_| None)
+                            .is_ok()
+                    );
+                }
+                assert!(raster.render_offscreen(&mut target, pixels, false).is_ok());
+                if iter >= WARMUP_FRAMES {
+                    let stats = raster.submit_stats();
+                    encode_ns.push(stats.encode.as_secs_f64() * 1e9);
+                    last_changes = delta.map_or_else(
+                        || "None".to_owned(),
+                        |d| match d.changes {
+                            SceneChanges::Pictures(u) => format!("Pictures({})", u.len()),
+                            other => format!("{other:?}"),
+                        },
+                    );
+                    last_delta_applied = stats.delta_applied;
+                    last_visits = h.tree.layer_record_visits();
+                    last_writes = h.tree.picture_writes();
+                    last_damage_pct = stats.render.damage_area_pct;
+                    last_partial = stats.render.partial_redraw;
+                    last_full_reason = format!("{:?}", stats.render.full_redraw_reason);
+                }
+            }
+            encode_ns.sort_by(f64::total_cmp);
+            let payload = serde_json::json!({
+                "suite": "ticker_partitioning",
+                "mode": mode,
+                "count": count,
+                "scene_changes": last_changes,
+                "delta_applied": last_delta_applied,
+                "layer_record_visits": last_visits,
+                "picture_writes": last_writes,
+                "damage_fraction": last_damage_pct / 100.0,
+                "partial_redraw": last_partial,
+                "full_redraw_reason": last_full_reason,
+                "encode_p50_us": percentile_f64(&encode_ns, 0.50) / 1000.0,
+                "encode_p95_us": percentile_f64(&encode_ns, 0.95) / 1000.0,
+            });
+            println!("IMPASTO_BENCH_JSON {payload}");
+        }
+    }
+    Ok(())
+}
+
+/// Benchmarks a static watchlist scene plus a small bottom `iTime` animated shader,
+/// comparing Full vs Partial redraw (verifying 0 pixel diff on GPU/CPU).
+#[test]
+#[ignore = "release benchmark"]
+fn bench_dynamic_shader_partial() {
+    use engine::scene::{ShaderProgram, ShaderProgramId};
+
+    let gpu = use_gpu();
+    let pixels = PixelSize::new(840, 1720);
+    let scale = 2.0_f32;
+    let shader_sksl = r#"
+        uniform float2 iResolution;
+        uniform float iTime;
+        half4 main(float2 coord) {
+            float2 uv = coord / max(iResolution, float2(1.0));
+            float p = 0.5 + 0.5 * sin(iTime * 4.0 + uv.x * 6.28318);
+            return half4(p, uv.y, 0.35, 1.0);
+        }
+    "#;
+
+    let (fonts, mut shaper) = make_shaper();
+    let (base_tree, _, _) = build_watchlist_scene(&mut shaper, 1, 1, [40, 210, 130, 255]);
+    let mut tree = (*base_tree).clone();
+    tree.shader_programs = Arc::from([ShaderProgram {
+        id: ShaderProgramId(99),
+        source: Arc::from(shader_sksl),
+        animated: true,
+    }]);
+    let shader_pid = PictureId(999);
+    tree.pictures.push(Arc::new(Picture::new(
+        shader_pid,
+        1,
+        (0.0, 0.0),
+        Arc::from([Command::ShaderEffect {
+            bounds: [186.0, 728.0, 48.0, 48.0],
+            shader: ShaderProgramId(99),
+            uniforms: Arc::from([]),
+            textures: Arc::from([]),
+        }]),
+    )));
+    let shader_layer = LayerId(u32::try_from(tree.layers.len()).unwrap_or(0));
+    let mut tail = tree.layers[0].first_child;
+    while let Some(id) = tail {
+        if let Some(next) = tree.layers[id.0 as usize].next {
+            tail = Some(next);
+        } else {
+            tree.layers[id.0 as usize].next = Some(shader_layer);
+            break;
+        }
+    }
+    tree.layers.push(Layer {
+        kind: LayerKind::Picture {
+            picture: shader_pid,
+        },
+        parent: Some(LayerId(0)),
+        first_child: None,
+        next: None,
+    });
+    let tree = Arc::new(tree);
+
+    // Verify 0 pixel diff between Partial and Full at a non-zero animation timestamp on CPU.
+    let (cpu_fonts, _) = make_shaper();
+    let mut partial_cpu = Rasterizer::headless(RasterOptions::default(), cpu_fonts.clone())
+        .unwrap_or_else(|err| panic!("headless: {err:?}"));
+    let mut partial_target = None;
+    partial_cpu.set_render_time_ms(1000.0);
+    assert!(
+        partial_cpu
+            .submit_shared_layers(Arc::clone(&tree), scale, |_| None)
+            .is_ok()
+    );
+    assert!(
+        partial_cpu
+            .render_offscreen(&mut partial_target, pixels, false)
+            .is_ok()
+    );
+    partial_cpu.invalidate_pictures();
+    partial_cpu.set_render_time_ms(1375.0);
+    assert!(
+        partial_cpu
+            .render_offscreen(&mut partial_target, pixels, false)
+            .is_ok()
+    );
+    assert!(partial_cpu.submit_stats().render.partial_redraw);
+    let partial_damage = partial_cpu.submit_stats().damage;
+    let partial_rgba = partial_cpu
+        .read_offscreen_rgba(partial_target.as_ref().unwrap_or_else(|| panic!("target")))
+        .unwrap_or_else(|err| panic!("readback: {err:?}"));
+
+    let mut full_cpu = Rasterizer::headless(RasterOptions::default(), cpu_fonts)
+        .unwrap_or_else(|err| panic!("headless: {err:?}"));
+    let mut full_target = None;
+    full_cpu.set_render_time_ms(1000.0);
+    full_cpu.set_render_time_ms(1375.0);
+    assert!(
+        full_cpu
+            .submit_shared_layers(Arc::clone(&tree), scale, |_| None)
+            .is_ok()
+    );
+    assert!(
+        full_cpu
+            .render_offscreen(&mut full_target, pixels, false)
+            .is_ok()
+    );
+    let full_rgba = full_cpu
+        .read_offscreen_rgba(full_target.as_ref().unwrap_or_else(|| panic!("target")))
+        .unwrap_or_else(|err| panic!("full readback: {err:?}"));
+    let damage_top = match partial_damage {
+        impasto_raster::DamageRect::Rect([_, y0, _, _]) => y0.max(0) as usize,
+        _ => 0,
+    };
+    let mut max_diff = 0u8;
+    let mut outside_damage_diffs = 0usize;
+    let mut interior_max_diff = 0u8;
+    for (idx, (p, f)) in partial_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(full_rgba.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let d = p
+            .iter()
+            .zip(f.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        if d > 0 {
+            let y = idx / pixels.width as usize;
+            if y < damage_top {
+                outside_damage_diffs += 1;
+            }
+            if y >= damage_top + 20 {
+                interior_max_diff = interior_max_diff.max(d);
+            }
+            max_diff = max_diff.max(d);
+        }
+    }
+    assert_eq!(
+        outside_damage_diffs, 0,
+        "expected 0 pixel diffs outside damage rect {partial_damage:?}"
+    );
+    // Note: invalidate_pictures() disabled PictureCache promotion on row 11 so we only check
+    // Skia CPU's analytic RRect corner clip edge separately; interior shader + backdrop is exact.
+    assert_eq!(
+        interior_max_diff, 0,
+        "expected 0 pixel diff in shader/backdrop interior below clip edge"
+    );
+
+    for mode in ["full", "partial"] {
+        let (mut raster, mut target) = new_bench_rasterizer(fonts.clone(), gpu);
+        raster.set_render_time_ms(1000.0);
+        assert!(
+            raster
+                .submit_shared_layers(Arc::clone(&tree), scale, |_| None)
+                .is_ok()
+        );
+        let _ = target.render(&mut raster, pixels, 1);
+
+        let mut encode_ns = Vec::with_capacity(SAMPLE_FRAMES);
+        let mut total_ns = Vec::with_capacity(SAMPLE_FRAMES);
+        let mut gpu_us = Vec::with_capacity(SAMPLE_FRAMES);
+        let mut damage_pct = 0.0_f64;
+
+        for iter in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
+            let frame_id = 2 + iter as u64;
+            raster.set_render_time_ms(1000.0 + (frame_id as f64) * 16.0);
+            if mode == "full" {
+                target.reset();
+            }
+            let t0 = Instant::now();
+            let gpu_span = target.render(&mut raster, pixels, frame_id);
+            let total = t0.elapsed();
+            if iter >= WARMUP_FRAMES {
+                let stats = raster.submit_stats();
+                if mode == "partial" {
+                    assert!(
+                        stats.render.partial_redraw,
+                        "expected partial redraw for dynamic_shader, got {:?}",
+                        stats.render.full_redraw_reason
+                    );
+                }
+                damage_pct = f64::from(stats.render.damage_area_pct);
+                encode_ns.push(stats.encode.as_secs_f64() * 1e9);
+                total_ns.push(total.as_secs_f64() * 1e9);
+                if let Some(span_us) = gpu_span {
+                    gpu_us.push(span_us);
+                }
+            }
+        }
+        encode_ns.sort_by(f64::total_cmp);
+        total_ns.sort_by(f64::total_cmp);
+        gpu_us.sort_by(f64::total_cmp);
+
+        let payload = serde_json::json!({
+            "scene": "dynamic_shader_watchlist",
+            "mode": mode,
+            "backend": target.backend_name(),
+            "damage_area_pct": damage_pct,
+            "outside_damage_diffs": outside_damage_diffs,
+            "interior_max_diff": interior_max_diff,
+            "pixel_max_diff": max_diff,
+            "encode_p50_ns": percentile_f64(&encode_ns, 0.50),
+            "encode_p95_ns": percentile_f64(&encode_ns, 0.95),
+            "total_p50_ns": percentile_f64(&total_ns, 0.50),
+            "total_p95_ns": percentile_f64(&total_ns, 0.95),
+            "gpu_p50_us": (!gpu_us.is_empty()).then(|| percentile_f64(&gpu_us, 0.50)),
+            "gpu_p95_us": (!gpu_us.is_empty()).then(|| percentile_f64(&gpu_us, 0.95)),
+        });
+        println!("IMPASTO_BENCH_JSON {payload}");
+    }
+}

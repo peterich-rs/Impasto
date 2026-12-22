@@ -421,6 +421,188 @@ fn scroll_picture_cache_localized_around_platform_views() -> Result<(), crate::E
     tree.assert_full_scene_matches()
 }
 
+fn build_ticker_tree(rows: usize, cols: usize) -> Result<(Tree, Vec<crate::NodeId>), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 640.0, 1200.0)?;
+    let root = tree.column(2.0)?;
+    tree.set_size(root, 640.0, 1200.0)?;
+    let mut cells = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        let row = tree.row(4.0)?;
+        tree.set_size(row, 620.0, 24.0)?;
+        tree.add_child(root, row)?;
+        for c in 0..cols {
+            let cell = tree.column(0.0)?;
+            tree.set_size(cell, 120.0, 24.0)?;
+            tree.add_child(row, cell)?;
+            let text = tree.text(
+                format!("{:08.2}", 10000.0 + (r * cols + c) as f64),
+                16.0,
+                [232, 238, 246, 255],
+            )?;
+            tree.add_child(cell, text)?;
+            cells.push(text);
+        }
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+    let _ = tree.take_layout_trace();
+    Ok((tree, cells))
+}
+
+#[test]
+fn batch_200_same_size_text_updates_emit_picture_scene_delta() -> Result<(), crate::Error> {
+    let (mut tree, cells) = build_ticker_tree(40, 5)?;
+    for (i, &cell) in cells.iter().enumerate() {
+        tree.set_text(cell, format!("{:08.2}", 20000.0 + i as f64 * 0.01))?;
+    }
+    // Duplicate updates in the same batch must dedup via LayoutFlags::CHANGED_TEXT.
+    for &cell in cells.iter().take(16) {
+        tree.set_text(cell, "99999.99")?;
+    }
+    assert_eq!(tree.layout.changed_text.len(), 200);
+
+    tree.layout()?;
+    tree.record_layers()?;
+    let trace = tree.take_layout_trace();
+    let delta = tree.take_scene_delta().expect("picture scene delta");
+    assert_eq!(trace.root_layouts, 0);
+    assert_eq!(trace.local_layouts, 0);
+    assert_eq!(trace.same_text_layouts, 200);
+    assert!(
+        matches!(delta.changes, SceneChanges::Pictures(ref u) if u.len() == 1),
+        "expected Pictures(1) delta, got {:?}, visits={}",
+        delta.changes,
+        tree.layer_record_visits()
+    );
+    // Patching the shared root Run picture re-emits its 440 descendants (40 rows + 200 cells + 200 texts)
+    // without visiting the root or rebuilding layer topology.
+    assert_eq!(tree.layer_record_visits(), 440);
+    assert!(tree.layout.changed_text.is_empty());
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn batch_text_updates_one_resized_falls_back_cleanly() -> Result<(), crate::Error> {
+    let (mut tree, cells) = build_ticker_tree(40, 5)?;
+    for (i, &cell) in cells.iter().enumerate() {
+        if i == 100 {
+            tree.set_text(
+                cell,
+                "A much longer value that wraps onto multiple lines inside the fixed cell",
+            )?;
+        } else {
+            tree.set_text(cell, format!("{:08.2}", 30000.0 + i as f64 * 0.01))?;
+        }
+    }
+    tree.layout()?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("fallback delta");
+    assert_eq!(delta.changes, SceneChanges::Topology);
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn batch_text_plus_style_layout_change_invalidates_retained() -> Result<(), crate::Error> {
+    let (mut tree, cells) = build_ticker_tree(40, 5)?;
+    for (i, &cell) in cells.iter().enumerate() {
+        tree.set_text(cell, format!("{:08.2}", 40000.0 + i as f64 * 0.01))?;
+    }
+    let parent_cell = tree.node(cells[0])?.parent().expect("cell parent");
+    tree.set_size(parent_cell, 140.0, 24.0)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("invalidated delta");
+    assert_eq!(delta.changes, SceneChanges::Topology);
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn flat_root_with_margin_preserves_text_origin_on_picture_patch() -> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(10.0, 20.0, 300.0, 300.0)?;
+    let root = tree.column(0.0)?;
+    tree.set_size(root, 200.0, 200.0)?;
+    tree.set_margin(root, crate::tree::Edges::all(15.0))?;
+    let text = tree.text("111", 16.0, [255; 4])?;
+    tree.add_child(root, text)?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let _ = tree.take_scene_delta();
+
+    tree.set_text(text, "222")?;
+    tree.layout()?;
+    tree.record_layers()?;
+    let delta = tree.take_scene_delta().expect("picture patch delta");
+    assert!(
+        matches!(delta.changes, SceneChanges::Pictures(ref u) if u.len() == 1),
+        "expected Pictures(1) delta for margin root text patch, got {:?}",
+        delta.changes
+    );
+    let pic = &tree.layer_tree().pictures[0];
+    assert_eq!(pic.origin, (10.0, 20.0));
+    match &pic.commands()[0] {
+        crate::scene::Command::Text { x, y, .. } => {
+            assert_eq!((*x, *y), (15.0, 15.0));
+        }
+        other => panic!("expected Text command, got {other:?}"),
+    }
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn flat_root_gaining_paint_props_falls_back_to_full_record() -> Result<(), crate::Error> {
+    let shadow = crate::scene::BoxShadow {
+        offset: [5.0, 5.0],
+        blur_sigma: 2.0,
+        spread: 1.0,
+        color: [255; 4],
+        inset: false,
+    };
+    for mode in 0..4 {
+        let mut tree = Tree::new(MonoShaper::new());
+        tree.set_viewport(0.0, 0.0, 300.0, 300.0)?;
+        let root = tree.column(0.0)?;
+        tree.set_size(root, 200.0, 200.0)?;
+        let text = tree.text("111", 16.0, [255; 4])?;
+        tree.add_child(root, text)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let _ = tree.take_scene_delta();
+
+        match mode {
+            0 => tree.set_box_shadows(root, vec![shadow])?,
+            1 => tree.set_stroke(root, 2.0, [255; 4])?,
+            2 => tree.set_shadow(
+                root,
+                Some(crate::scene::Shadow {
+                    elevation: 4.0,
+                    color: [0, 0, 0, 128],
+                }),
+            )?,
+            _ => {
+                // Paint-slot root promoted first, then box_shadows disqualifies the paint slot.
+                tree.set_stroke(root, 2.0, [255; 4])?;
+                tree.record_layers()?;
+                let _ = tree.take_scene_delta();
+                tree.set_box_shadows(root, vec![shadow])?;
+            }
+        }
+        tree.record_layers()?;
+        let delta = tree.take_scene_delta().expect("fallback delta");
+        assert_eq!(
+            delta.changes,
+            SceneChanges::Topology,
+            "mode {mode} must fall back to full topology record"
+        );
+        tree.assert_full_scene_matches()?;
+    }
+    Ok(())
+}
+
 mod bench {
     use crate::Error;
     use crate::scene::DrawList;

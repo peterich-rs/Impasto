@@ -216,14 +216,23 @@ impl FontLibrary {
 /// Cache and counters the UI shaper reports to the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShapeStats {
-    /// Shaping passes built in the current interval.
+    /// `build_paragraph` calls (covers metrics, probe, intrinsic_width, caret, selection, word_range).
     pub built: u32,
-    /// Hit and miss counts of the width-independent shaping cache.
+    /// Total `paragraph.layout(...)` calls (distinguishes rebuild+shape from Paragraph relayout).
+    pub layout_calls: u32,
+    /// Actual `freeze_paragraph` calls.
+    pub freeze_calls: u32,
+    /// Hit and miss counts of the probe / measurement cache.
     pub measure_hit: u32,
     pub measure_miss: u32,
-    /// Hit and miss counts of the per-width frozen result.
+    /// Hit and miss counts of the per-width frozen result cache.
     pub paint_hit: u32,
     pub paint_miss: u32,
+    /// Single-line unwrapped cross-width reuse hits for probe and frozen caches.
+    pub probe_cross_width_hits: u32,
+    pub frozen_cross_width_hits: u32,
+    /// Reuses of a `PendingParagraph` avoiding a second `build_paragraph`.
+    pub pending_paragraph_hits: u32,
     /// Individual entries evicted to enforce the cache budgets.
     pub evicted: u32,
     /// Entries discarded after changing the font mapping.
@@ -235,13 +244,37 @@ pub struct ShapeStats {
 }
 
 impl ShapeStats {
+    pub fn note_built(&mut self) {
+        self.built = self.built.saturating_add(1);
+        self.layout_calls = self.layout_calls.saturating_add(1);
+    }
+
+    pub fn note_layout(&mut self) {
+        self.layout_calls = self.layout_calls.saturating_add(1);
+    }
+
+    pub fn note_freeze_call(&mut self) {
+        self.freeze_calls = self.freeze_calls.saturating_add(1);
+    }
+
     pub fn note_shape(&mut self, hit: bool) {
         if hit {
             self.measure_hit = self.measure_hit.saturating_add(1);
         } else {
             self.measure_miss = self.measure_miss.saturating_add(1);
-            self.built = self.built.saturating_add(1);
         }
+    }
+
+    pub fn note_probe_cross_width_hit(&mut self) {
+        self.probe_cross_width_hits = self.probe_cross_width_hits.saturating_add(1);
+    }
+
+    pub fn note_frozen_cross_width_hit(&mut self) {
+        self.frozen_cross_width_hits = self.frozen_cross_width_hits.saturating_add(1);
+    }
+
+    pub fn note_pending_paragraph_hit(&mut self) {
+        self.pending_paragraph_hits = self.pending_paragraph_hits.saturating_add(1);
     }
 
     pub fn note_ascii_fast(&mut self) {

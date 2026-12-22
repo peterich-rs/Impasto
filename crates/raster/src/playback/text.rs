@@ -35,6 +35,12 @@ struct TextBlobKey {
     grid: TextBlobGridKey,
 }
 
+struct CachedTextBlob {
+    stamp: u64,
+    blob: TextBlob,
+    uniform_y: Option<f32>,
+}
+
 /// Raster-thread-local cache eliminating per-run `FontLibrary` mutex locking, per-draw
 /// `Vec` allocations, and transient `SkTextBlob` builds during playback.
 #[derive(Default)]
@@ -42,7 +48,7 @@ pub(crate) struct TextPlaybackCache {
     /// Local mirror of `FontLibrary`'s append-only `FontFaceId -> Typeface` registry.
     faces: FxHashMap<FontFaceId, Typeface>,
     /// Bounded LRU cache of Skia `TextBlob`s keyed by `(paragraph.id, run_index, grid)`.
-    blobs: FxHashMap<TextBlobKey, (u64, TextBlob)>,
+    blobs: FxHashMap<TextBlobKey, CachedTextBlob>,
     clock: u64,
     /// Reusable scratch buffers for fractional-translation `GlyphGrid::Device` fallback.
     scratch_ids: Vec<u16>,
@@ -81,8 +87,8 @@ impl TextPlaybackCache {
     fn bump_clock(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         if self.clock == 0 {
-            for (stamp, _) in self.blobs.values_mut() {
-                *stamp = 0;
+            for entry in self.blobs.values_mut() {
+                entry.stamp = 0;
             }
             self.clock = 1;
         }
@@ -93,11 +99,11 @@ impl TextPlaybackCache {
         if self.blobs.len() < MAX_CACHED_TEXT_BLOBS {
             return;
         }
-        let mut stamps: Vec<u64> = self.blobs.values().map(|(stamp, _)| *stamp).collect();
+        let mut stamps: Vec<u64> = self.blobs.values().map(|entry| entry.stamp).collect();
         let keep_from = stamps.len() / 2;
         stamps.select_nth_unstable(keep_from);
         let cutoff = stamps[keep_from];
-        self.blobs.retain(|_, (stamp, _)| *stamp >= cutoff);
+        self.blobs.retain(|_, entry| entry.stamp >= cutoff);
     }
 
     fn get_or_build_blob(
@@ -107,20 +113,20 @@ impl TextPlaybackCache {
         run_index: usize,
         run: &ShapedRun,
         grid_key: TextBlobGridKey,
-    ) -> Option<TextBlob> {
+    ) -> Option<(TextBlob, Option<f32>)> {
         let key = TextBlobKey {
             paragraph_id,
             run_index: u32::try_from(run_index).unwrap_or(u32::MAX),
             grid: grid_key,
         };
         let stamp = self.bump_clock();
-        if let Some((entry_stamp, blob)) = self.blobs.get_mut(&key) {
-            *entry_stamp = stamp;
+        if let Some(entry) = self.blobs.get_mut(&key) {
+            entry.stamp = stamp;
             #[cfg(test)]
             {
                 self.blob_hits = self.blob_hits.saturating_add(1);
             }
-            return Some(blob.clone());
+            return Some((entry.blob.clone(), entry.uniform_y));
         }
         #[cfg(test)]
         {
@@ -130,6 +136,7 @@ impl TextPlaybackCache {
         let sk_font = build_sk_font(typeface, run);
         let mut builder = TextBlobBuilder::new();
         let (glyph_buf, pos_buf) = builder.alloc_run_pos(&sk_font, run.glyphs.len(), None);
+        let uniform_y = run_uniform_y(run);
         match grid_key {
             TextBlobGridKey::Local => {
                 for (idx, glyph) in run.glyphs.iter().enumerate() {
@@ -153,8 +160,15 @@ impl TextPlaybackCache {
         }
         let blob = builder.make()?;
         self.evict_if_full();
-        self.blobs.insert(key, (stamp, blob.clone()));
-        Some(blob)
+        self.blobs.insert(
+            key,
+            CachedTextBlob {
+                stamp,
+                blob: blob.clone(),
+                uniform_y,
+            },
+        );
+        Some((blob, uniform_y))
     }
 
     fn draw_run(
@@ -173,27 +187,70 @@ impl TextPlaybackCache {
         if run.glyphs.is_empty() {
             return false;
         }
-        let cached_key = match grid {
-            GlyphGrid::Local => Some(TextBlobGridKey::Local),
+        match grid {
+            GlyphGrid::Local => {
+                let Some((blob, _)) = self.get_or_build_blob(
+                    fonts,
+                    paragraph_id,
+                    run_index,
+                    run,
+                    TextBlobGridKey::Local,
+                ) else {
+                    return false;
+                };
+                canvas.draw_text_blob(&blob, (0.0, 0.0), paint);
+                return true;
+            }
             GlyphGrid::Device {
                 matrix,
-                integer_translation: true,
-            } => Some(TextBlobGridKey::DeviceInteger {
-                scale_x_bits: matrix.scale_x().to_bits(),
-                scale_y_bits: matrix.scale_y().to_bits(),
-            }),
+                tx_integer: true,
+                ty_integer: true,
+            } => {
+                let grid_key = TextBlobGridKey::DeviceInteger {
+                    scale_x_bits: matrix.scale_x().to_bits(),
+                    scale_y_bits: matrix.scale_y().to_bits(),
+                };
+                let Some((blob, _)) =
+                    self.get_or_build_blob(fonts, paragraph_id, run_index, run, grid_key)
+                else {
+                    return false;
+                };
+                canvas.draw_text_blob(&blob, (0.0, 0.0), paint);
+                return true;
+            }
             GlyphGrid::Device {
-                integer_translation: false,
-                ..
-            } => None,
-        };
-        if let Some(grid_key) = cached_key {
-            let Some(blob) = self.get_or_build_blob(fonts, paragraph_id, run_index, run, grid_key)
-            else {
-                return false;
-            };
-            canvas.draw_text_blob(&blob, (0.0, 0.0), paint);
-            return true;
+                matrix,
+                tx_integer: true,
+                ty_integer: false,
+            } => {
+                let sy = matrix.scale_y();
+                let ty = matrix.translate_y();
+                // Pre-check uniform baseline before cache lookup so multi-baseline runs
+                // never pollute `blobs` with an unusable `DeviceInteger` entry.
+                if sy != 0.0 && ty.is_finite() && run_uniform_y(run).is_some() {
+                    let grid_key = TextBlobGridKey::DeviceInteger {
+                        scale_x_bits: matrix.scale_x().to_bits(),
+                        scale_y_bits: sy.to_bits(),
+                    };
+                    let Some((blob, uniform_y)) =
+                        self.get_or_build_blob(fonts, paragraph_id, run_index, run, grid_key)
+                    else {
+                        return false;
+                    };
+                    if let Some(y0) = uniform_y {
+                        let snapped_with_ty = (sy * y0 + ty + 0.5).floor();
+                        let snapped_zero_ty = (sy * y0 + 0.5).floor();
+                        let dy_local = (snapped_with_ty - ty - snapped_zero_ty) / sy;
+                        if dy_local.is_finite() {
+                            canvas.draw_text_blob(&blob, (0.0, dy_local), paint);
+                            return true;
+                        }
+                    }
+                }
+            }
+            GlyphGrid::Device {
+                tx_integer: false, ..
+            } => {}
         }
         let GlyphGrid::Device { matrix, .. } = grid else {
             return false;
@@ -222,6 +279,18 @@ impl TextPlaybackCache {
     }
 }
 
+fn run_uniform_y(run: &ShapedRun) -> Option<f32> {
+    let first_bits = run.glyphs.first()?.y.to_bits();
+    run.glyphs
+        .iter()
+        .all(|glyph| glyph.y.to_bits() == first_bits)
+        .then(|| f32::from_bits(first_bits))
+}
+
+fn is_integer_coord(value: f32) -> bool {
+    value.is_finite() && (value - value.round()).abs() <= 1e-4
+}
+
 fn build_sk_font(typeface: Typeface, run: &ShapedRun) -> Font {
     let mut sk_font = Font::from_typeface(typeface, run.font_size);
     sk_font.set_embolden(run.embolden);
@@ -233,15 +302,6 @@ fn build_sk_font(typeface: Typeface, run: &ShapedRun) -> Font {
         sk_font.set_skew_x(-deg.to_radians().tan());
     }
     sk_font
-}
-
-fn is_integer_device_translation(matrix: &Matrix) -> bool {
-    let tx = matrix.translate_x();
-    let ty = matrix.translate_y();
-    tx.is_finite()
-        && ty.is_finite()
-        && (tx - tx.round()).abs() <= 1e-4
-        && (ty - ty.round()).abs() <= 1e-4
 }
 
 /// Draws a shaped paragraph with scene coordinates `(x, y)` and optional per-span paints.
@@ -319,7 +379,8 @@ enum GlyphGrid {
     /// Axis-aligned scene text: 1/4 device-px horizontal buckets and integer device Y.
     Device {
         matrix: Matrix,
-        integer_translation: bool,
+        tx_integer: bool,
+        ty_integer: bool,
     },
     /// Rotated or non-uniform text, rasterized before the CTM is applied.
     Local,
@@ -343,7 +404,8 @@ fn paint_shaped(
     let grid = if glyphs_follow_device_grid(&matrix, point_scale) {
         GlyphGrid::Device {
             matrix,
-            integer_translation: is_integer_device_translation(&matrix),
+            tx_integer: is_integer_coord(matrix.translate_x()),
+            ty_integer: is_integer_coord(matrix.translate_y()),
         }
     } else {
         GlyphGrid::Local
@@ -609,15 +671,15 @@ fn apply_span_paint(
 mod tests {
     use std::sync::Arc;
 
-    use engine::scene::TextStyle;
+    use engine::scene::{PositionedGlyph, ShapedParagraph, ShapedRun, TextStyle};
     use engine::text::{Shaper as _, metrics_key};
-    use skia_safe::{Color, surfaces};
+    use skia_safe::{Color, ColorType, ImageInfo, Paint, Point, surfaces};
 
-    use super::{TextPlaybackCache, draw_shaped_paragraph};
+    use super::{TextPlaybackCache, build_sk_font, draw_shaped_paragraph, snap_device_glyph};
+    use crate::color::srgb_u8_to_color;
     use crate::{DEFAULT_SANS_FONT, FontLibrary, RenderStats, SkiaShaper};
 
-    #[test]
-    fn text_blob_cache_hits_across_integer_translations_and_skips_fractional() {
+    fn make_shaper_and_paragraph(text: &str) -> (FontLibrary, Arc<ShapedParagraph>) {
         let fonts = FontLibrary::new();
         let mut shaper = SkiaShaper::new(fonts.clone());
         assert!(shaper.register_shared("Sans", Arc::from(DEFAULT_SANS_FONT)));
@@ -625,17 +687,76 @@ mod tests {
             family: Some("Sans".to_owned()),
             ..TextStyle::default()
         };
-        let key = metrics_key(
-            Arc::from("Hello Impasto"),
-            Arc::new(style),
-            &[],
-            14.0,
-            200.0,
-        );
+        let key = metrics_key(Arc::from(text), Arc::new(style), &[], 14.0, 240.0);
         let Some(shaped) = shaper.metrics(&key).shaped.clone() else {
             panic!("expected shaped paragraph");
         };
+        (fonts, shaped)
+    }
 
+    fn read_pixels(surf: &mut skia_safe::Surface) -> Vec<u8> {
+        let info = ImageInfo::new(
+            (surf.width(), surf.height()),
+            ColorType::RGBA8888,
+            skia_safe::AlphaType::Premul,
+            None,
+        );
+        let row_bytes = surf.width() as usize * 4;
+        let mut buf = vec![0u8; row_bytes * surf.height() as usize];
+        assert!(surf.read_pixels(&info, &mut buf, row_bytes, (0, 0)));
+        buf
+    }
+
+    fn render_reference_glyphs(
+        fonts: &FontLibrary,
+        shaped: &ShapedParagraph,
+        size: (i32, i32),
+        scale: f32,
+        offset: (f32, f32),
+        color: [u8; 4],
+    ) -> Vec<u8> {
+        let Some(mut surf) = surfaces::raster_n32_premul(size) else {
+            panic!("reference surface");
+        };
+        let canvas = surf.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.scale((scale, scale));
+        canvas.translate(offset);
+        let matrix = canvas.local_to_device_as_3x3();
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(srgb_u8_to_color(color));
+        for run in &shaped.runs {
+            let typeface = fonts.typeface(&run.face).expect("typeface");
+            let sk_font = build_sk_font(typeface, run);
+            let ids: Vec<u16> = run.glyphs.iter().map(|g| g.id).collect();
+            let pos: Vec<Point> = run
+                .glyphs
+                .iter()
+                .map(|g| snap_device_glyph(&matrix, g.x, g.y))
+                .collect();
+            canvas.draw_glyphs_at(&ids, pos.as_slice(), (0.0, 0.0), &sk_font, &paint);
+        }
+        read_pixels(&mut surf)
+    }
+
+    fn max_channel_diff(a: &[u8], b: &[u8]) -> (u8, usize) {
+        assert_eq!(a.len(), b.len());
+        let mut max_diff = 0u8;
+        let mut diff_bytes = 0usize;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = x.abs_diff(y);
+            if d > 0 {
+                diff_bytes += 1;
+                max_diff = max_diff.max(d);
+            }
+        }
+        (max_diff, diff_bytes)
+    }
+
+    #[test]
+    fn text_blob_cache_hits_across_integer_translations_and_skips_fractional() {
+        let (fonts, shaped) = make_shaper_and_paragraph("Hello Impasto");
         let Some(mut surf) = surfaces::raster_n32_premul((240, 80)) else {
             panic!("surface");
         };
@@ -677,7 +798,7 @@ mod tests {
         assert_eq!(cache.blob_misses, 1);
         assert_eq!(cache.blob_hits, 1);
 
-        // Fractional translation uses scratch fallback without polluting TextBlob cache.
+        // Fractional horizontal translation uses scratch fallback without polluting TextBlob cache.
         draw_shaped_paragraph(
             surf.canvas(),
             10.35,
@@ -693,5 +814,179 @@ mod tests {
         );
         assert_eq!(cache.blob_misses, 1);
         assert_eq!(cache.blob_hits, 1);
+    }
+
+    #[test]
+    fn vertical_fractional_scroll_hits_text_blob_cache_and_matches_pixel_exact() {
+        let (fonts, shaped) = make_shaper_and_paragraph("Impasto 123,456.78 (+4.25%)");
+        let color = [235, 240, 248, 255];
+        let device_tys = [
+            -12.73_f32, -0.5, -0.25, 0.0, 0.25, 0.5, 0.4999, 0.5001, 0.99,
+        ];
+        let scales = [1.0_f32, 1.5, 2.0, 3.0];
+
+        for scale in scales {
+            let mut cache = TextPlaybackCache::default();
+            let mut stats = RenderStats::default();
+            let width = 760;
+            let height = 220;
+            // Base local Y chosen so even negative device ty = -12.73 stays visible inside surface.
+            let base_y_device = 32.0_f32 * scale;
+            let tx_local = 12.0_f32;
+            assert!(
+                (tx_local * scale - (tx_local * scale).round()).abs() <= 1e-4,
+                "tx must be integer in device space"
+            );
+
+            for (idx, ty_delta) in device_tys.iter().enumerate() {
+                let ty_local = (base_y_device + *ty_delta) / scale;
+                let Some(mut surf) = surfaces::raster_n32_premul((width, height)) else {
+                    panic!("surface");
+                };
+                surf.canvas().clear(Color::TRANSPARENT);
+                surf.canvas().scale((scale, scale));
+                draw_shaped_paragraph(
+                    surf.canvas(),
+                    tx_local,
+                    ty_local,
+                    &shaped,
+                    &fonts,
+                    &mut cache,
+                    color,
+                    &[],
+                    None,
+                    &mut stats,
+                    scale,
+                );
+                let actual = read_pixels(&mut surf);
+                let expected = render_reference_glyphs(
+                    &fonts,
+                    &shaped,
+                    (width, height),
+                    scale,
+                    (tx_local, ty_local),
+                    color,
+                );
+                let (max_diff, diff_bytes) = max_channel_diff(&actual, &expected);
+                assert_eq!(
+                    diff_bytes, 0,
+                    "pixel mismatch at scale={scale}, ty_delta={ty_delta}, idx={idx}: max_diff={max_diff}, diff_bytes={diff_bytes}"
+                );
+            }
+
+            assert_eq!(
+                cache.blob_misses, 1,
+                "expected exactly 1 blob miss per scale={scale}"
+            );
+            assert_eq!(
+                cache.blob_hits,
+                (device_tys.len() - 1) as u64,
+                "expected all remaining vertical offsets to hit blob cache at scale={scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_baseline_run_falls_back_on_fractional_y_pixel_exact() {
+        let (fonts, base) = make_shaper_and_paragraph("AB");
+        let base_run = base.runs.first().expect("run");
+        assert!(base_run.glyphs.len() >= 2);
+        let mut glyphs = base_run.glyphs.clone();
+        // Shift second glyph onto a distinct baseline so `uniform_y` is None.
+        glyphs[1] = PositionedGlyph {
+            y: glyphs[0].y + 4.25,
+            ..glyphs[1]
+        };
+        let multi = ShapedParagraph {
+            id: base.id.wrapping_add(1),
+            runs: Box::from([ShapedRun {
+                glyphs,
+                ..base_run.clone()
+            }]),
+            decorations: Box::from([]),
+            size: base.size,
+            ink_bounds: base.ink_bounds,
+        };
+        let color = [255, 255, 255, 255];
+        let mut cache = TextPlaybackCache::default();
+        let mut stats = RenderStats::default();
+        let (width, height) = (160, 120);
+        let scale = 1.5_f32;
+        let tx_local = 10.0_f32;
+        let ty_local = 20.35_f32;
+
+        let Some(mut surf) = surfaces::raster_n32_premul((width, height)) else {
+            panic!("surface");
+        };
+        surf.canvas().clear(Color::TRANSPARENT);
+        surf.canvas().scale((scale, scale));
+        draw_shaped_paragraph(
+            surf.canvas(),
+            tx_local,
+            ty_local,
+            &multi,
+            &fonts,
+            &mut cache,
+            color,
+            &[],
+            None,
+            &mut stats,
+            scale,
+        );
+        let actual = read_pixels(&mut surf);
+        let expected = render_reference_glyphs(
+            &fonts,
+            &multi,
+            (width, height),
+            scale,
+            (tx_local, ty_local),
+            color,
+        );
+        let (max_diff, diff_bytes) = max_channel_diff(&actual, &expected);
+        assert_eq!(
+            diff_bytes, 0,
+            "multi-baseline fallback mismatch: max_diff={max_diff}, diff_bytes={diff_bytes}"
+        );
+        assert_eq!(cache.blob_misses, 0);
+        assert_eq!(cache.blob_hits, 0);
+    }
+
+    #[test]
+    fn horizontal_fractional_tx_still_falls_back() {
+        let (fonts, shaped) = make_shaper_and_paragraph("Impasto");
+        let color = [255, 255, 255, 255];
+        let mut cache = TextPlaybackCache::default();
+        let mut stats = RenderStats::default();
+        let (width, height) = (200, 80);
+
+        for tx in [10.25_f32, 10.5, 10.75] {
+            let Some(mut surf) = surfaces::raster_n32_premul((width, height)) else {
+                panic!("surface");
+            };
+            surf.canvas().clear(Color::TRANSPARENT);
+            draw_shaped_paragraph(
+                surf.canvas(),
+                tx,
+                12.0,
+                &shaped,
+                &fonts,
+                &mut cache,
+                color,
+                &[],
+                None,
+                &mut stats,
+                1.0,
+            );
+            let actual = read_pixels(&mut surf);
+            let expected =
+                render_reference_glyphs(&fonts, &shaped, (width, height), 1.0, (tx, 12.0), color);
+            let (max_diff, diff_bytes) = max_channel_diff(&actual, &expected);
+            assert_eq!(
+                diff_bytes, 0,
+                "horizontal fractional tx={tx} mismatch: max_diff={max_diff}, diff_bytes={diff_bytes}"
+            );
+        }
+        assert_eq!(cache.blob_misses, 0);
+        assert_eq!(cache.blob_hits, 0);
     }
 }

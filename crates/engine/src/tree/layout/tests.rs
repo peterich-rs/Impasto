@@ -586,3 +586,227 @@ fn stretched_fixed_height_row_replays_local_resize_and_escalates_overflow() -> R
     assert_eq!(tree.rect(next)?, next_before);
     Ok(())
 }
+
+#[test]
+fn fixed_size_container_relayout_boundary_contains_wrapping_text_growth() -> Result<(), Error> {
+    // Include a fixed-height leading child inside the clipping boundary card so
+    // `linear_flex`'s first-child baseline fallback does not change when the text
+    // wraps; see Stage E audit notes for the unclipped / child-0 baseline cases.
+    fn fixture(clip_overflow: bool) -> Result<(Tree, [NodeId; 6]), Error> {
+        let mut tree = Tree::new(crate::text::MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 320.0, 260.0)?;
+        let root = tree.column(6.0)?;
+        tree.set_size(root, 320.0, 260.0)?;
+        tree.set_padding(root, 8.0)?;
+        let header = tree.decorated([30, 40, 50, 255], 0.0)?;
+        tree.set_size(header, 160.0, 24.0)?;
+        tree.set_pointer_target(header)?;
+        let card = tree.decorated([60, 70, 80, 255], 4.0)?;
+        tree.set_size(card, 140.0, 140.0)?;
+        tree.set_padding(card, 8.0)?;
+        if clip_overflow {
+            let mut card_style = tree.node(card)?.style().as_ref().clone();
+            card_style.overflow = taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Hidden,
+            };
+            tree.write_style(card, card_style)?;
+        }
+        tree.set_pointer_target(card)?;
+        let badge = tree.decorated([110, 120, 130, 255], 2.0)?;
+        tree.set_size(badge, 40.0, 16.0)?;
+        tree.set_pointer_target(badge)?;
+        let label = tree.text("Hi", 14.0, [240, 245, 250, 255])?;
+        tree.set_pointer_target(label)?;
+        let footer = tree.decorated([90, 100, 110, 255], 0.0)?;
+        tree.set_size(footer, 160.0, 28.0)?;
+        tree.set_pointer_target(footer)?;
+        tree.add_child(root, header)?;
+        tree.add_child(root, card)?;
+        tree.add_child(card, badge)?;
+        tree.add_child(card, label)?;
+        tree.add_child(root, footer)?;
+        tree.layout()?;
+        tree.record_layers()?;
+        let _ = tree.take_layout_trace();
+        Ok((tree, [root, header, card, badge, label, footer]))
+    }
+
+    for clip_overflow in [true, false] {
+        let (mut local, ids) = fixture(clip_overflow)?;
+        let (mut reference, ref_ids) = fixture(clip_overflow)?;
+        assert_eq!(ids, ref_ids);
+        let card_before = local.rect(ids[2])?;
+        let footer_before = local.rect(ids[5])?;
+        let label_before = local.rect(ids[4])?;
+
+        let wrapped = "Wrapping text inside a fixed-size boundary container";
+        for tree in [&mut local, &mut reference] {
+            tree.set_text(ids[4], wrapped)?;
+        }
+        let root_idx = reference
+            .store
+            .nodes
+            .opt_idx(ids[0])
+            .filter(|idx| reference.store.nodes.topo[idx.slot()].is_layout_active())
+            .ok_or(Error::NoRoot)?;
+        reference
+            .layout
+            .arena
+            .dirty_root(&reference.store.nodes, root_idx, "reference");
+        for tree in [&mut local, &mut reference] {
+            tree.layout()?;
+            tree.record_layers()?;
+        }
+
+        let trace = local.take_layout_trace();
+        let expected_counts = if clip_overflow { (0, 1) } else { (1, 0) };
+        assert_eq!(
+            (trace.root_layouts, trace.local_layouts),
+            expected_counts,
+            "clip_overflow={clip_overflow}: {trace:?}"
+        );
+        assert_eq!(reference.take_layout_trace().root_layouts, 1);
+        assert_eq!(local.rect(ids[2])?, card_before);
+        assert_eq!(local.rect(ids[5])?, footer_before);
+        assert!(
+            local.rect(ids[4])?.h > label_before.h,
+            "wrapped text should grow taller than single-line initial label"
+        );
+
+        for id in ids {
+            assert_eq!(local.rect(id)?, reference.rect(id)?);
+            let local_layout = local.layout.arena.layout(local.store.nodes.idx(id)?)?;
+            let ref_layout = reference
+                .layout
+                .arena
+                .layout(reference.store.nodes.idx(id)?)?;
+            if clip_overflow && id == ids[2] {
+                // Local boundary replay skips updating the parent-stored
+                // `scrollable_overflow_rect` on the clipping card itself.
+                assert_eq!(local_layout.order, ref_layout.order);
+                assert_eq!(local_layout.location, ref_layout.location);
+                assert_eq!(local_layout.size, ref_layout.size);
+                assert_eq!(local_layout.scrollbar_size, ref_layout.scrollbar_size);
+                assert_eq!(local_layout.border, ref_layout.border);
+                assert_eq!(local_layout.padding, ref_layout.padding);
+                assert_eq!(local_layout.margin, ref_layout.margin);
+            } else {
+                assert_eq!(local_layout, ref_layout);
+            }
+        }
+        assert_eq!(local.record()?, reference.record()?);
+
+        // Hit-test queries across header, card, badge, wrapped label, and footer must match reference.
+        let label_rect = local.rect(ids[4])?;
+        let probes = [
+            (20.0, 16.0),
+            (card_before.x + 12.0, card_before.y + 12.0),
+            (label_rect.x + 2.0, label_rect.y + 2.0),
+            (label_rect.x + 2.0, label_rect.y + label_rect.h - 2.0),
+            (
+                card_before.x + card_before.w - 4.0,
+                card_before.y + card_before.h - 4.0,
+            ),
+            (footer_before.x + 8.0, footer_before.y + 8.0),
+        ];
+        for (x, y) in probes {
+            assert_eq!(
+                local.hit_ctx().hit_root(x, y),
+                reference.hit_ctx().hit_root(x, y),
+                "clip_overflow={clip_overflow} hit-test mismatch at ({x}, {y})"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn flex_grid_wrap_200_cards_taffy_cache_baseline() -> Result<(), Error> {
+    const CARDS: usize = 200;
+    for mode in ["flex", "grid", "wrap"] {
+        let mut tree = Tree::new(crate::text::MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 640.0, 1600.0)?;
+        let container = match mode {
+            "flex" => tree.column(4.0)?,
+            "grid" => tree.grid(4)?,
+            "wrap" => {
+                let row = tree.row(4.0)?;
+                tree.set_wrap(row, true)?;
+                row
+            }
+            _ => unreachable!(),
+        };
+        tree.set_size_axis(container, 0, AxisSize::Points(640.0))?;
+        let mut labels = Vec::with_capacity(CARDS);
+        for i in 0..CARDS {
+            let card = tree.decorated([24, 28, 36, 255], 6.0)?;
+            tree.set_size(card, 148.0, 64.0)?;
+            tree.set_padding(card, 6.0)?;
+            let mut card_style = tree.node(card)?.style().as_ref().clone();
+            card_style.overflow = taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Hidden,
+            };
+            tree.write_style(card, card_style)?;
+            let badge = tree.sized(24.0, 10.0)?;
+            let label = tree.text(format!("Card {i:03}"), 12.0, [232, 238, 246, 255])?;
+            tree.add_child(card, badge)?;
+            tree.add_child(card, label)?;
+            tree.add_child(container, card)?;
+            labels.push(label);
+        }
+        tree.layout()?;
+        let initial = tree.take_layout_trace();
+
+        // Incremental same-size text update must reuse layout without touching Taffy.
+        tree.set_text(labels[100], "Card 999")?;
+        tree.layout()?;
+        let same_size = tree.take_layout_trace();
+        assert_eq!(
+            (
+                same_size.same_text_layouts,
+                same_size.root_layouts,
+                same_size.local_layouts
+            ),
+            (1, 0, 0),
+            "{mode}: {same_size:?}"
+        );
+
+        // Growing one card's text inside a clipping fixed-size card stays local for Flex
+        // parents; `layout_arena::eligible` restricts local boundaries to `Display::Flex`,
+        // so Grid escalates with Taffy cache hits on the 199 unchanged cards.
+        tree.set_text(labels[50], "Expanded card title\nline 2")?;
+        tree.layout()?;
+        let local_grow = tree.take_layout_trace();
+        let expected_grow = if mode == "grid" { (1, 0) } else { (0, 1) };
+        assert_eq!(
+            (local_grow.root_layouts, local_grow.local_layouts),
+            expected_grow,
+            "{mode}: {local_grow:?}"
+        );
+
+        // Resizing one card triggers root relayout with Taffy cache hits on the 199 clean cards.
+        let resized_card = tree.node(labels[75])?.parent().expect("card parent");
+        tree.set_size(resized_card, 148.0, 88.0)?;
+        tree.layout()?;
+        let resize = tree.take_layout_trace();
+        assert_eq!(resize.root_layouts, 1, "{mode}: {resize:?}");
+        assert!(
+            resize.cache_hits > 0,
+            "{mode}: expected Taffy cache hits on 199 unchanged cards, got {resize:?}"
+        );
+        println!(
+            "TAFFY_CACHE mode={mode} initial=(hits:{},misses:{}) same_size=(hits:{},misses:{}) local_grow=(hits:{},misses:{}) resize=(hits:{},misses:{})",
+            initial.cache_hits,
+            initial.cache_misses,
+            same_size.cache_hits,
+            same_size.cache_misses,
+            local_grow.cache_hits,
+            local_grow.cache_misses,
+            resize.cache_hits,
+            resize.cache_misses,
+        );
+    }
+    Ok(())
+}

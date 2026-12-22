@@ -8,7 +8,48 @@ use super::{
 
 type ProbeKey = (u32, bool);
 type ProbeOutput = (Size<f32>, Option<f32>);
-type ProvisionalMap = FxHashMap<usize, (f32, TextSize, f32)>;
+type ProvisionalMap = FxHashMap<usize, (f32, TextSize, f32, bool)>;
+
+const SCRATCH_NODE_CAP: usize = 1024;
+const SCRATCH_PROBE_CAP: usize = 64;
+const SCRATCH_PROVISIONAL_CAP: usize = 1024;
+
+/// Reusable scratch buffers for text-change probing and layout measurement passes.
+#[derive(Default)]
+pub(super) struct TextProbeScratch {
+    pub(super) changed_text_work: Vec<NodeId>,
+    pub(super) measurements: Vec<(ProbeKey, ProbeOutput)>,
+    pub(super) provisional: ProvisionalMap,
+    pub(super) scratch_measured: Vec<NodeId>,
+    pub(super) invalidated: Vec<NodeId>,
+    pub(super) flow_measured: Vec<NodeId>,
+}
+
+impl TextProbeScratch {
+    pub(super) fn restore_provisional(&mut self, mut map: ProvisionalMap) {
+        clear_and_cap_map(&mut map, SCRATCH_PROVISIONAL_CAP);
+        self.provisional = map;
+    }
+
+    pub(super) fn restore_flow_measured(&mut self, mut buf: Vec<NodeId>) {
+        clear_and_cap_vec(&mut buf, SCRATCH_NODE_CAP);
+        self.flow_measured = buf;
+    }
+}
+
+fn clear_and_cap_vec<T>(buf: &mut Vec<T>, cap: usize) {
+    buf.clear();
+    if buf.capacity() > cap {
+        buf.shrink_to(cap);
+    }
+}
+
+fn clear_and_cap_map<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>, cap: usize) {
+    map.clear();
+    if map.capacity() > cap {
+        map.shrink_to(cap);
+    }
+}
 
 /// Outcome of re-probing a changed text node against its saved Taffy constraints.
 enum TextChangeOutcome {
@@ -156,11 +197,15 @@ pub(in crate::tree) fn queue_text_measure(tree: &mut Tree, id: NodeId) {
         let _ = tree.refresh_inline_layout(id);
     }
     tree.note_text(id);
-    if !tree.layout.changed_text.contains(&id) {
-        tree.layout.changed_text.push(id);
+    if let Ok(mut node) = tree.node_mut(id) {
+        let flags = node.layout_flags_mut();
+        if !flags.contains(LayoutFlags::CHANGED_TEXT) {
+            flags.insert(LayoutFlags::CHANGED_TEXT);
+            tree.layout.changed_text.push(id);
+        }
     }
     if tree.list_cell_ancestor(id).is_none() {
-        super::invalidation::mark_layout(tree);
+        super::invalidation::mark_text_layout(tree);
     }
     super::invalidation::mark_repaint(tree, id);
 }
@@ -169,47 +214,72 @@ pub(in crate::tree) fn check_changed_text(tree: &mut Tree) -> Result<(), Error> 
     if tree.layout.changed_text.is_empty() {
         return Ok(());
     }
-    let changed = std::mem::take(&mut tree.layout.changed_text);
-    let mut outcomes = Vec::with_capacity(changed.len());
-    {
-        let mut ctx = TextProbeCtx {
-            store: &tree.store,
-            layout: &mut tree.layout,
-            viewport: &tree.viewport,
-        };
-        let started = ctx.layout.metrics.trace_text_probes.then(Instant::now);
-        let before = started.map(|_| ctx.layout.shaper.measure_cache_counts());
-        let mut measurements = Vec::new();
-        let mut provisional = FxHashMap::default();
-        let mut scratch_measured = Vec::new();
-        for id in changed {
-            if let Some(outcome) = ctx.probe_changed_text_node(
+    let mut scratch = std::mem::take(&mut tree.layout.probe_scratch);
+    scratch.changed_text_work.clear();
+    std::mem::swap(
+        &mut tree.layout.changed_text,
+        &mut scratch.changed_text_work,
+    );
+    scratch.invalidated.clear();
+    let started = tree.layout.metrics.trace_text_probes.then(Instant::now);
+    let before = started.map(|_| tree.layout.shaper.measure_cache_counts());
+    for i in 0..scratch.changed_text_work.len() {
+        let id = scratch.changed_text_work[i];
+        if let Ok(mut node) = tree.node_mut(id) {
+            node.layout_flags_mut().remove(LayoutFlags::CHANGED_TEXT);
+        }
+        let outcome = {
+            let mut ctx = TextProbeCtx {
+                store: &tree.store,
+                layout: &mut tree.layout,
+                viewport: &tree.viewport,
+            };
+            ctx.probe_changed_text_node(
                 id,
                 started,
-                &mut measurements,
-                &mut provisional,
-                &mut scratch_measured,
-            ) {
-                outcomes.push(outcome);
-            }
-        }
-        ctx.finish_text_probe_trace(started, before);
-    }
-    for outcome in outcomes {
+                &mut scratch.measurements,
+                &mut scratch.provisional,
+                &mut scratch.scratch_measured,
+            )
+        };
         match outcome {
-            TextChangeOutcome::Reused(id) => {
-                // The previous width is still committed once every probe agrees.
+            Some(TextChangeOutcome::Reused(id)) => {
+                // Immediately freeze while `pending_slot` still holds this node's Paragraph.
                 if tree.sync_metrics_one(id)
                     && let Ok(mut node) = tree.node_mut(id)
                 {
                     node.layout_flags_mut().remove(LayoutFlags::TEXT_DIRTY);
                 }
             }
-            TextChangeOutcome::Invalidated(id) => {
-                super::invalidation::mark_layout_from(tree, id);
+            Some(TextChangeOutcome::Invalidated(id)) => {
+                scratch.invalidated.push(id);
             }
+            None => {}
         }
     }
+    let mut ctx = TextProbeCtx {
+        store: &tree.store,
+        layout: &mut tree.layout,
+        viewport: &tree.viewport,
+    };
+    ctx.finish_text_probe_trace(started, before);
+    let mut invalidated = std::mem::take(&mut scratch.invalidated);
+    clear_and_cap_vec(&mut scratch.changed_text_work, SCRATCH_NODE_CAP);
+    if tree.layout.changed_text.is_empty() {
+        std::mem::swap(
+            &mut tree.layout.changed_text,
+            &mut scratch.changed_text_work,
+        );
+    }
+    clear_and_cap_vec(&mut scratch.measurements, SCRATCH_PROBE_CAP);
+    clear_and_cap_map(&mut scratch.provisional, SCRATCH_PROVISIONAL_CAP);
+    clear_and_cap_vec(&mut scratch.scratch_measured, SCRATCH_NODE_CAP);
+    tree.layout.probe_scratch = scratch;
+    for &id in &invalidated {
+        super::invalidation::mark_layout_from(tree, id);
+    }
+    clear_and_cap_vec(&mut invalidated, SCRATCH_NODE_CAP);
+    tree.layout.probe_scratch.invalidated = invalidated;
     Ok(())
 }
 
@@ -237,11 +307,12 @@ fn reusable_text_metrics(
         return None;
     }
     let old = f32::from_bits(key.max_width);
-    let size = metrics.size;
-    if key.max_width == max_width.to_bits() {
-        return Some(metrics);
-    }
-    if size.width + 0.5 < old && size.width <= max_width + 0.5 {
+    if crate::text::can_reuse_measurement(
+        metrics.single_unwrapped,
+        metrics.size.width,
+        old,
+        max_width,
+    ) {
         return Some(metrics);
     }
     None
@@ -278,8 +349,8 @@ pub(super) struct MeasureEnv<'a> {
     pub(super) text_scale: f32,
     pub(super) text_reused: &'a Cell<u32>,
     pub(super) text_shaped: &'a Cell<u32>,
-    /// Width, size, and first baseline already measured in this Taffy pass.
-    pub(super) provisional: FxHashMap<usize, (f32, TextSize, f32)>,
+    /// Width, size, first baseline, and `single_unwrapped` flag already measured in this Taffy pass.
+    pub(super) provisional: FxHashMap<usize, (f32, TextSize, f32, bool)>,
 }
 
 pub(super) fn leaf_output(
@@ -364,20 +435,26 @@ pub(super) fn measure_leaf(
                 font_size,
                 SINGLE_LINE_MAX,
             );
-            if let Some(&(_, size, first_baseline)) = env
-                .provisional
-                .get(&index)
-                .filter(|(measured_width, size, _)| size.width + 0.5 < *measured_width)
+            if let Some(&(_, size, first_baseline, _)) =
+                env.provisional
+                    .get(&index)
+                    .filter(|(measured_width, size, _, single_unwrapped)| {
+                        *single_unwrapped && size.width < *measured_width
+                    })
             {
                 let width = env.shaper.intrinsic_width(&key);
                 baseline = needs_baseline.then_some(first_baseline);
                 TextSize { width, ..size }
             } else {
-                let (width, size, first_baseline) = env.shaper.measure_min_content(&key);
+                let (width, size, first_baseline, single_unwrapped) =
+                    env.shaper.measure_min_content_probe(&key);
                 baseline = needs_baseline.then_some(first_baseline);
-                env.provisional
-                    .entry(index)
-                    .or_insert((SINGLE_LINE_MAX, size, first_baseline));
+                env.provisional.entry(index).or_insert((
+                    SINGLE_LINE_MAX,
+                    size,
+                    first_baseline,
+                    single_unwrapped,
+                ));
                 TextSize { width, ..size }
             }
         } else {
@@ -388,19 +465,40 @@ pub(super) fn measure_leaf(
                 env.text_reused.set(env.text_reused.get().saturating_add(1));
                 let cached = text.cached.as_ref();
                 let paints_at = cached.map(|key| key.max_width).unwrap_or(0);
-                if paints_at == width_bits {
-                    text.max_width.set(max_width);
+                if max_width != SINGLE_LINE_MAX {
+                    let old_max = f32::from_bits(paints_at);
+                    if !crate::text::can_reuse_frozen(
+                        &text.style,
+                        metrics.single_unwrapped,
+                        metrics.size.width,
+                        old_max,
+                        max_width,
+                    ) {
+                        text.max_width.set(max_width);
+                        measured.push(NodeId {
+                            index: crate::cast::u32_from_usize(index),
+                            generation: slot.generation,
+                        });
+                    } else if paints_at == width_bits {
+                        text.max_width.set(max_width);
+                    }
                 }
                 if let Some(cached) = cached {
                     env.shaper.touch(cached);
                 }
                 baseline = needs_baseline.then(|| metrics.first_baseline());
                 metrics.size
-            } else if let Some(&(_, size, first_baseline)) =
-                env.provisional.get(&index).filter(|(width, size, _)| {
-                    *width == max_width
-                        || (size.width + 0.5 < *width && size.width <= max_width + 0.5)
-                })
+            } else if let Some(&(_, size, first_baseline, _)) =
+                env.provisional
+                    .get(&index)
+                    .filter(|(width, size, _, single_unwrapped)| {
+                        crate::text::can_reuse_measurement(
+                            *single_unwrapped,
+                            size.width,
+                            *width,
+                            max_width,
+                        )
+                    })
             {
                 env.text_reused.set(env.text_reused.get().saturating_add(1));
                 if max_width != SINGLE_LINE_MAX && text.max_width.replace(max_width) != max_width {
@@ -428,10 +526,10 @@ pub(super) fn measure_leaf(
                     max_width,
                 );
                 env.text_shaped.set(env.text_shaped.get().saturating_add(1));
-                let (size, first_baseline) = env.shaper.measure_size(&key);
+                let (size, first_baseline, single_unwrapped) = env.shaper.measure_size_probe(&key);
                 baseline = needs_baseline.then_some(first_baseline);
                 env.provisional
-                    .insert(index, (max_width, size, first_baseline));
+                    .insert(index, (max_width, size, first_baseline, single_unwrapped));
                 size
             }
         }
@@ -694,28 +792,36 @@ fn short_line_reuses_a_wider_constraint() {
         16.0,
         200.0,
     ));
-    text.metrics = Some(Arc::new(crate::text::ParagraphMetrics::with_baseline(
-        TextSize {
-            width: 48.0,
-            height: 16.0,
-        },
-        Arc::from([]),
-        12.0,
-    )));
+    text.metrics = Some(Arc::new(
+        crate::text::ParagraphMetrics::with_baseline(
+            TextSize {
+                width: 48.0,
+                height: 16.0,
+            },
+            Arc::from([]),
+            12.0,
+        )
+        .with_single_unwrapped(true),
+    ));
     let exact = reusable_text_metrics(&text, 16.0, 200.0).expect("same width");
     assert_eq!(exact.size.width, 48.0);
     let wider = reusable_text_metrics(&text, 16.0, SINGLE_LINE_MAX).expect("max content");
     assert_eq!(wider.size.width, 48.0);
     assert!(reusable_text_metrics(&text, 16.0, 20.0).is_none());
+    // Strict: narrowing by 0.25pt below raw width must NOT reuse.
+    assert!(reusable_text_metrics(&text, 16.0, 47.75).is_none());
 
-    text.metrics = Some(Arc::new(crate::text::ParagraphMetrics::with_baseline(
-        TextSize {
-            width: 200.0,
-            height: 32.0,
-        },
-        Arc::from([]),
-        12.0,
-    )));
+    text.metrics = Some(Arc::new(
+        crate::text::ParagraphMetrics::with_baseline(
+            TextSize {
+                width: 200.0,
+                height: 32.0,
+            },
+            Arc::from([]),
+            12.0,
+        )
+        .with_single_unwrapped(false),
+    ));
     assert!(reusable_text_metrics(&text, 16.0, SINGLE_LINE_MAX).is_none());
     assert!(reusable_text_metrics(&text, 16.0, 200.0).is_some());
 }

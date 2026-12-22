@@ -3,15 +3,17 @@
 
 use std::time::{Duration, Instant};
 
-use engine::scene::LayerId;
+use engine::scene::{LayerId, PaintBounds};
 use rustc_hash::FxHashSet;
 use skia_safe::{ClipOp, Color, Rect, Surface};
 
+use crate::damage::{self, LogicalDamage};
 use crate::playback::{self, PlaybackOutput};
 use crate::retire::FrameCompletion;
 use crate::runtime_effect::EffectFailure;
 use crate::{
     DamageRect, FullRedrawReason, PixelSize, Rasterizer, RenderStats, RenderSurface, Status,
+    TextureDamage,
 };
 
 /// Completion contract produced by a GPU present path after submitting commands.
@@ -171,22 +173,44 @@ impl Rasterizer {
         pixels: PixelSize,
     ) -> Option<RetainedDamagePlan> {
         let frame = self.frame.as_ref()?;
-        let tex_epoch = self.texture_mutation_epoch;
-        let backing_usable = !recreated
-            && backing.revision.is_some()
-            && backing.valid_texture_epoch == tex_epoch
-            && !frame.has_animated_shaders
-            && !frame.has_gpu_views;
+        let backing_usable = !recreated && backing.revision.is_some();
         let same_revision = backing_usable && backing.revision == Some(frame.revision);
         let contiguous_revision =
             backing_usable && backing.revision == Some(frame.previous_revision);
 
-        let (damage, full_reason) = if same_revision {
-            (DamageRect::Empty, FullRedrawReason::None)
-        } else if contiguous_revision {
-            frame
-                .logical_damage
-                .to_physical(frame.scale, pixels, frame.full_redraw_reason)
+        let (damage, full_reason) = if same_revision || contiguous_revision {
+            let tex_damage = self.texture_damage_since(backing.valid_texture_epoch);
+            if matches!(tex_damage, TextureDamage::Unknown) {
+                (DamageRect::Full, FullRedrawReason::DynamicContent)
+            } else {
+                let tex_bounds = match &tex_damage {
+                    TextureDamage::None => PaintBounds::Empty,
+                    TextureDamage::Sources(sources) => damage::compute_texture_damage_bounds(
+                        &frame.tree,
+                        &frame.compositor_overrides,
+                        &frame.bounds,
+                        sources,
+                    ),
+                    TextureDamage::Unknown => PaintBounds::Unbounded,
+                };
+                let (base_damage, base_reason) = if same_revision {
+                    (LogicalDamage::Empty, FullRedrawReason::None)
+                } else {
+                    (frame.logical_damage, frame.full_redraw_reason)
+                };
+                let (merged_logical, merged_reason) = damage::merge_and_propagate_logical_damage(
+                    &frame.tree,
+                    &frame.compositor_overrides,
+                    &frame.bounds,
+                    base_damage,
+                    base_reason,
+                    frame.animated_shader_damage,
+                    frame.animated_shader_reason,
+                    tex_bounds,
+                    FullRedrawReason::DynamicContent,
+                );
+                merged_logical.to_physical(frame.scale, pixels, merged_reason)
+            }
         } else {
             let reason = if recreated {
                 if frame.previous_revision == 0 {
@@ -194,11 +218,6 @@ impl Rasterizer {
                 } else {
                     FullRedrawReason::ResizeOrDeviceChange
                 }
-            } else if backing.valid_texture_epoch != tex_epoch
-                || frame.has_animated_shaders
-                || frame.has_gpu_views
-            {
-                FullRedrawReason::DynamicContent
             } else {
                 FullRedrawReason::RevisionMismatch
             };
@@ -328,7 +347,7 @@ impl Rasterizer {
         pic_cache.begin_frame();
         let mut shadow_cache = device.shadow_cache.borrow_mut();
         let damage_logical =
-            damage_override.or_else(|| crate::damage::viewport_logical_rect(pixels, frame.scale));
+            damage_override.or_else(|| damage::viewport_logical_rect(pixels, frame.scale));
         let saved = clip.map(|sk_clip| {
             let count = surface.canvas().save();
             surface

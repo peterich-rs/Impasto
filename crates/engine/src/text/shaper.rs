@@ -136,6 +136,39 @@ pub struct CanvasMetrics {
     pub descent: f32,
 }
 
+/// Returns true when a laid-out paragraph's size and baseline are unchanged at `new_max`.
+///
+/// Strict: never permits `new_max < raw_width` (no tolerance margin).
+pub fn can_reuse_measurement(
+    single_unwrapped: bool,
+    raw_width: f32,
+    old_max: f32,
+    new_max: f32,
+) -> bool {
+    if old_max.to_bits() == new_max.to_bits() {
+        return true;
+    }
+    single_unwrapped && raw_width < old_max && raw_width <= new_max
+}
+
+/// Returns true when frozen glyph coordinates remain bit-identical at `new_max`.
+///
+/// Center/Right alignment and RTL paragraphs depend on container width.
+pub fn can_reuse_frozen(
+    style: &crate::scene::TextStyle,
+    single_unwrapped: bool,
+    raw_width: f32,
+    old_max: f32,
+    new_max: f32,
+) -> bool {
+    if old_max.to_bits() == new_max.to_bits() {
+        return true;
+    }
+    style.align == crate::scene::TextAlign::Left
+        && !style.direction_rtl
+        && can_reuse_measurement(single_unwrapped, raw_width, old_max, new_max)
+}
+
 /// Laid-out size and lines. Shared by every color of the same [`MetricsKey`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParagraphMetrics {
@@ -148,6 +181,9 @@ pub struct ParagraphMetrics {
     /// Zero when the paragraph has no lines.
     first_baseline: f32,
     pub inline_placements: Arc<[InlinePlacement]>,
+    /// True only when layout produced at most one unwrapped, non-truncated line
+    /// covering the full UTF-16 text with no hard break and no inline boxes.
+    pub single_unwrapped: bool,
 }
 
 impl ParagraphMetrics {
@@ -160,6 +196,11 @@ impl ParagraphMetrics {
         self.first_baseline
     }
 
+    pub fn with_single_unwrapped(mut self, single_unwrapped: bool) -> Self {
+        self.single_unwrapped = single_unwrapped;
+        self
+    }
+
     /// Metrics without frozen glyphs. A measuring-only shaper uses this.
     pub fn with_baseline(size: TextSize, lines: Arc<[TextLine]>, first_baseline: f32) -> Self {
         Self {
@@ -168,6 +209,7 @@ impl ParagraphMetrics {
             shaped: None,
             first_baseline,
             inline_placements: Self::empty_placements(),
+            single_unwrapped: false,
         }
     }
 
@@ -183,6 +225,7 @@ impl ParagraphMetrics {
             shaped: Some(shaped),
             first_baseline,
             inline_placements: Self::empty_placements(),
+            single_unwrapped: false,
         }
     }
 }
@@ -308,10 +351,29 @@ pub trait Shaper {
         let metrics = self.metrics(key);
         (metrics.size, metrics.first_baseline())
     }
+    /// Size, first baseline, and `single_unwrapped` flag for a layout probe.
+    fn measure_size_probe(&mut self, key: &MetricsKey) -> (TextSize, f32, bool) {
+        let metrics = self.metrics(key);
+        (
+            metrics.size,
+            metrics.first_baseline(),
+            metrics.single_unwrapped,
+        )
+    }
     /// Intrinsic width, unbounded size, and first baseline for a layout probe.
     fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
         let (width, metrics) = self.min_content_metrics(key);
         (width, metrics.size, metrics.first_baseline())
+    }
+    /// Intrinsic width, unbounded size, first baseline, and `single_unwrapped` flag for a layout probe.
+    fn measure_min_content_probe(&mut self, key: &MetricsKey) -> (f32, TextSize, f32, bool) {
+        let (width, metrics) = self.min_content_metrics(key);
+        (
+            width,
+            metrics.size,
+            metrics.first_baseline(),
+            metrics.single_unwrapped,
+        )
     }
     /// Intrinsic width for this geometry.
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
@@ -433,8 +495,14 @@ impl Shaper for Box<dyn Shaper> {
     fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
         (**self).measure_size(key)
     }
+    fn measure_size_probe(&mut self, key: &MetricsKey) -> (TextSize, f32, bool) {
+        (**self).measure_size_probe(key)
+    }
     fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
         (**self).measure_min_content(key)
+    }
+    fn measure_min_content_probe(&mut self, key: &MetricsKey) -> (f32, TextSize, f32, bool) {
+        (**self).measure_min_content_probe(key)
     }
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
         (**self).intrinsic_width(key)
@@ -511,8 +579,14 @@ impl<S: Shaper> Shaper for std::rc::Rc<std::cell::RefCell<S>> {
     fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
         self.borrow_mut().measure_size(key)
     }
+    fn measure_size_probe(&mut self, key: &MetricsKey) -> (TextSize, f32, bool) {
+        self.borrow_mut().measure_size_probe(key)
+    }
     fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
         self.borrow_mut().measure_min_content(key)
+    }
+    fn measure_min_content_probe(&mut self, key: &MetricsKey) -> (f32, TextSize, f32, bool) {
+        self.borrow_mut().measure_min_content_probe(key)
     }
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
         self.borrow_mut().intrinsic_width(key)
@@ -642,6 +716,7 @@ impl Shaper for MonoShaper {
                 decorations: Box::new([]),
             })
         });
+        let single_unwrapped = mono_single_unwrapped(key, &laid.lines);
         let mut metrics = match shaped {
             Some(shaped) => {
                 ParagraphMetrics::shaped(laid.size, Arc::from(laid.lines), baseline, shaped)
@@ -649,10 +724,16 @@ impl Shaper for MonoShaper {
             None => ParagraphMetrics::with_baseline(laid.size, Arc::from(laid.lines), baseline),
         };
         metrics.inline_placements = laid.inline_placements.into();
+        metrics.single_unwrapped = single_unwrapped;
         Arc::new(metrics)
     }
 
     fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
+        let (size, baseline, _) = self.measure_size_probe(key);
+        (size, baseline)
+    }
+
+    fn measure_size_probe(&mut self, key: &MetricsKey) -> (TextSize, f32, bool) {
         let font_size = f32::from_bits(key.font_size);
         let max_width = f32::from_bits(key.max_width);
         if key.inline_boxes.is_empty()
@@ -669,12 +750,15 @@ impl Shaper for MonoShaper {
                     height: line_height(font_size, &key.style),
                 },
                 font_size * 0.8,
+                true,
             );
         }
         let laid = layout_key(key);
+        let single_unwrapped = mono_single_unwrapped(key, &laid.lines);
         (
             laid.size,
             laid.lines.first().map_or(0.0, |line| line.baseline),
+            single_unwrapped,
         )
     }
 
@@ -682,6 +766,12 @@ impl Shaper for MonoShaper {
         let width = self.intrinsic_width(key);
         let (size, baseline) = self.measure_size(key);
         (width, size, baseline)
+    }
+
+    fn measure_min_content_probe(&mut self, key: &MetricsKey) -> (f32, TextSize, f32, bool) {
+        let width = self.intrinsic_width(key);
+        let (size, baseline, single_unwrapped) = self.measure_size_probe(key);
+        (width, size, baseline, single_unwrapped)
     }
 
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
@@ -748,6 +838,19 @@ impl Shaper for MonoShaper {
 }
 
 /// A fitting line only needs the same cluster advances that `wrap_lines` sums.
+fn mono_single_unwrapped(key: &MetricsKey, lines: &[TextLine]) -> bool {
+    if !key.inline_boxes.is_empty() || lines.len() > 1 {
+        return false;
+    }
+    let total_utf16 = crate::text::utf16_len(&key.text);
+    let max_width = f32::from_bits(key.max_width);
+    lines.first().is_none_or(|line| {
+        !line.hard_break
+            && line.end_with_break >= total_utf16
+            && (key.style.overflow != crate::scene::TextOverflow::Clip || line.w <= max_width)
+    })
+}
+
 fn mono_single_line_width(text: &str, font_size: f32) -> Option<f32> {
     let step = font_size * 0.5;
     let mut width = 0.0;

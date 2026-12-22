@@ -30,6 +30,7 @@ bitflags::bitflags! {
         const LIST_CELL = 1 << 8;
         const LIST_SPARE = 1 << 9;
         const LIST_CONTENT = 1 << 10;
+        const CHANGED_TEXT = 1 << 11;
     }
 }
 

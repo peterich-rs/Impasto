@@ -5,6 +5,12 @@ pub(in crate::tree) fn mark_layout(tree: &mut Tree) {
     mark_paint(tree);
 }
 
+pub(in crate::tree) fn mark_text_layout(tree: &mut Tree) {
+    crate::tree::record::begin_text_layout_delta(tree);
+    tree.layout.needs_layout = true;
+    tree.scene.needs_paint = true;
+}
+
 pub(in crate::tree) fn mark_paint(tree: &mut Tree) {
     crate::tree::record::invalidate_layer_delta(tree);
     tree.scene.needs_paint = true;
@@ -18,7 +24,7 @@ pub(in crate::tree) fn mark_repaint(tree: &mut Tree, id: NodeId) {
         if let Some(parent) = tree.get(id).and_then(|node| node.parent()) {
             dirty_picture(tree, parent);
         }
-    } else if owner.is_some_and(|owner| crate::tree::record::queue_picture_patch(tree, owner)) {
+    } else if owner.is_some_and(|owner| crate::tree::record::queue_picture_patch(tree, owner, id)) {
         return;
     }
     tree.scene.bump_layer_epoch();

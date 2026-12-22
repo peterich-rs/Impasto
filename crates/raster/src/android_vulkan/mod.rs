@@ -12,16 +12,18 @@ use ash::android::external_memory_android_hardware_buffer as ahb_ext;
 use ash::ext::queue_family_foreign;
 use ash::khr::{android_surface, surface as khr_surface, swapchain as khr_swapchain};
 use ash::vk::{self, Handle};
-use skia_safe::ColorSpace;
 use skia_safe::gpu::{self, DirectContext, SurfaceOrigin, ganesh};
+use skia_safe::{AlphaType, BlendMode, ColorSpace, ColorType, ImageInfo, Paint, Surface};
 
 pub(crate) use self::swapchain::VulkanWindowSurface;
-use self::swapchain::{PostSubmitCompletion, PostSubmitOutcome, classify_post_submit_present};
+use self::swapchain::{
+    PostSubmitCompletion, PostSubmitOutcome, VulkanBackingSurface, classify_post_submit_present,
+};
 use crate::pipeline_cache::{
     MAX_VK_PIPELINE_CACHE_BYTES, PersistentCacheHandle, PipelineCacheStats,
 };
-use crate::present::{CompletionPlan, PresentOutcome};
-use crate::{PixelSize, RasterBackend, Rasterizer, RenderSurface, Status};
+use crate::present::{BackingPresentMode, CompletionPlan, PresentOutcome, RetainedBackingState};
+use crate::{DamageRect, PixelSize, RasterBackend, Rasterizer, RenderSurface, Status};
 
 const VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME: &CStr =
     c"VK_EXT_pipeline_creation_cache_control";
@@ -635,13 +637,38 @@ fn completion_plan_from_post_submit(
     }
 }
 
+fn create_backing_surface(
+    direct_context: &mut DirectContext,
+    pixels: PixelSize,
+    color_type: ColorType,
+) -> Option<Surface> {
+    let width = i32::try_from(pixels.width).ok()?;
+    let height = i32::try_from(pixels.height).ok()?;
+    let info = ImageInfo::new(
+        (width, height),
+        color_type,
+        AlphaType::Premul,
+        Some(ColorSpace::new_srgb()),
+    );
+    gpu::surfaces::render_target(
+        direct_context,
+        gpu::Budgeted::Yes,
+        &info,
+        None,
+        SurfaceOrigin::TopLeft,
+        None,
+        false,
+        false,
+    )
+}
+
 impl Rasterizer {
     pub(crate) fn present_android_vulkan(
         &mut self,
         surface: &mut RenderSurface,
         pixels: PixelSize,
     ) -> Result<(), Status> {
-        let _generation = self.prepare_window_present(surface, pixels)?;
+        let generation = self.prepare_window_present(surface, pixels)?;
 
         let present_total_start = Instant::now();
         let (acquired, acquire_elapsed) = {
@@ -651,14 +678,15 @@ impl Rasterizer {
                 Some(crate::GpuBackend::Vulkan(vk_ctx)) => vk_ctx,
                 _ => return Err(Status::NotReady),
             };
-            if vk_ctx.is_lost() {
-                return Err(Status::DeviceLost);
-            }
-            vk_ctx.check_size(pixels)?;
             let vk_surface = match &mut surface.backend {
                 Some(crate::surface::SurfaceBackend::Vulkan(s)) => s,
                 _ => return Err(Status::SurfaceLost),
             };
+            if vk_ctx.is_lost() {
+                vk_surface.clear_backing();
+                return Err(Status::DeviceLost);
+            }
+            vk_ctx.check_size(pixels)?;
             let acquire_start = Instant::now();
             let acquired = vk_surface.acquire_with_out_of_date_retry(vk_ctx, pixels)?;
             (acquired, acquire_start.elapsed())
@@ -666,13 +694,20 @@ impl Rasterizer {
         self.stats.acquire = acquire_elapsed;
 
         let render_pixels = PixelSize::new(acquired.extent.width, acquired.extent.height);
-        let mut skia_surface = {
+        let has_frame = self.frame.is_some();
+        let (mut skia_surface, mut backing, recreated) = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
             let vk_ctx = match gpu_ref.as_mut() {
                 Some(crate::GpuBackend::Vulkan(vk_ctx)) => vk_ctx,
                 _ => return Err(Status::NotReady),
             };
+            let vk_surface = match &mut surface.backend {
+                Some(crate::surface::SurfaceBackend::Vulkan(s)) => s,
+                _ => return Err(Status::SurfaceLost),
+            };
+            let existing_backing = vk_surface.take_backing();
+
             #[expect(
                 unsafe_code,
                 reason = "wrapping acquired swapchain VkImage for Ganesh render target"
@@ -720,10 +755,60 @@ impl Rasterizer {
             if !skia_surface.wait(&[wait_sem], false) {
                 return Err(Status::PresentFailed);
             }
-            skia_surface
+
+            let (backing, recreated) = if has_frame {
+                match existing_backing {
+                    Some(b)
+                        if b.pixels == render_pixels
+                            && b.color_type == acquired.color_type
+                            && b.device_generation == generation =>
+                    {
+                        (Some(b), false)
+                    }
+                    _ => {
+                        let created = create_backing_surface(
+                            &mut vk_ctx.direct_context,
+                            render_pixels,
+                            acquired.color_type,
+                        )
+                        .map(|surface| VulkanBackingSurface {
+                            surface,
+                            pixels: render_pixels,
+                            color_type: acquired.color_type,
+                            device_generation: generation,
+                            state: RetainedBackingState::default(),
+                        });
+                        (created, true)
+                    }
+                }
+            } else {
+                (None, true)
+            };
+            (skia_surface, backing, recreated)
         };
 
-        let (out, encode_elapsed) = self.encode_direct_surface(&mut skia_surface, render_pixels);
+        let (out, resolved_damage, encode_elapsed) = if let Some(b) = backing.as_mut()
+            && let Some(plan) = self.resolve_retained_damage(b.state, recreated, render_pixels)
+        {
+            let (out, encode_elapsed) = if plan.damage == DamageRect::Empty {
+                let encode_start = Instant::now();
+                let out = self.retained_skip_output(render_pixels, BackingPresentMode::Retained);
+                (out, encode_start.elapsed())
+            } else {
+                self.encode_retained_surface(
+                    &mut b.surface,
+                    render_pixels,
+                    plan,
+                    BackingPresentMode::Retained,
+                )
+            };
+            (out, plan.damage, encode_elapsed)
+        } else {
+            backing = None;
+            let (out, encode_elapsed) =
+                self.encode_direct_surface(&mut skia_surface, render_pixels);
+            (out, DamageRect::Full, encode_elapsed)
+        };
 
         enum PostSubmitStep {
             FenceSubmitFailed(Status),
@@ -748,6 +833,16 @@ impl Rasterizer {
             };
 
             let flush_start = Instant::now();
+            if let Some(b) = backing.as_mut() {
+                let snapshot = b.surface.image_snapshot();
+                let mut paint = Paint::default();
+                paint.set_blend_mode(BlendMode::Src);
+                paint.set_anti_alias(false);
+                skia_surface
+                    .canvas()
+                    .draw_image(&snapshot, (0.0, 0.0), Some(&paint));
+                drop(snapshot);
+            }
             #[expect(
                 unsafe_code,
                 reason = "signaling render_finished VkSemaphore on Skia flush"
@@ -889,9 +984,16 @@ impl Rasterizer {
         self.finish_gpu_frame(completion_plan);
         outcome.status?;
 
+        if let Some(mut b) = backing {
+            self.mark_backing_valid(&mut b.state);
+            if let Some(crate::surface::SurfaceBackend::Vulkan(vk_surface)) = &mut surface.backend {
+                vk_surface.set_backing(Some(b));
+            }
+        }
+
         surface.pixels = render_pixels;
         self.record_present_outcome(PresentOutcome {
-            damage: None,
+            damage: Some(resolved_damage),
             render: out.stats,
             encode: encode_elapsed,
             flush: flush_elapsed,

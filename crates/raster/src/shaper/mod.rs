@@ -1,5 +1,6 @@
 //! SkParagraph-backed [`Shaper`] for the UI queue.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use engine::Rect as EngineRect;
@@ -25,22 +26,27 @@ use std::hash::BuildHasher as _;
 
 use crate::fonts::{FontLibrary, ShapeStats};
 
-const MAX_CACHE_ENTRIES: usize = 512;
-const MAX_CACHEABLE_TEXT: usize = 4096;
-const CANVAS_MAX_TEXT: usize = 2048;
+mod cache;
+use cache::{
+    CANVAS_MAX_TEXT, CachedCanvas, CachedParagraph, CachedProbe, ContentKey, ExtractedLines,
+    IndexedLru, MAX_CACHEABLE_TEXT, MAX_CANVAS_ENTRIES, MAX_FROZEN_BYTES, MAX_FROZEN_ENTRIES,
+    MAX_PENDING_PARAGRAPHS, MAX_PROBE_ENTRIES, PendingParagraph, ProbeMetrics,
+    UnwrappedFrozenEntry, UnwrappedProbeEntry, approx_metrics_bytes, remove_unwrapped_frozen,
+    remove_unwrapped_probe,
+};
 
-struct CachedParagraph {
-    revision: u64,
-    key: MetricsKey,
-    metrics: Arc<ParagraphMetrics>,
-}
-
-struct CachedCanvas {
-    revision: u64,
-    text: Arc<str>,
-    style: TextStyle,
-    font_size_bits: u32,
-    layout: CanvasTextLayout,
+fn resolve_face_id(
+    library: &FontLibrary,
+    cache: &mut FxHashMap<u32, Arc<FontFaceId>>,
+    typeface: &skia_safe::Typeface,
+) -> Arc<FontFaceId> {
+    let unique_id = typeface.unique_id();
+    if let Some(id) = cache.get(&unique_id) {
+        return Arc::clone(id);
+    }
+    let id = library.intern_typeface(typeface, None, 0);
+    cache.insert(unique_id, Arc::clone(&id));
+    id
 }
 
 /// Skia SkParagraph text shaper owned by the UI thread.
@@ -48,12 +54,20 @@ pub struct SkiaShaper {
     library: FontLibrary,
     synced_revision: u64,
     registered_families: Vec<String>,
+    default_families: Vec<String>,
     font_mgr: FontMgr,
     font_collection: FontCollection,
-    metrics_cache: FxHashMap<u64, CachedParagraph>,
-    metrics_prev: FxHashMap<u64, CachedParagraph>,
-    canvas_cache: FxHashMap<u64, CachedCanvas>,
-    canvas_prev: FxHashMap<u64, CachedCanvas>,
+    /// Append-only typeface unique_id -> FontFaceId cache to avoid FontLibrary mutex locks.
+    typeface_face_cache: FxHashMap<u32, Arc<FontFaceId>>,
+    /// Reusable scratch buffer for `font.get_bounds` during `freeze_paragraph`.
+    scratch_glyph_boxes: Vec<skia_safe::Rect>,
+    metrics_cache: IndexedLru<CachedParagraph>,
+    probe_cache: IndexedLru<CachedProbe>,
+    unwrapped_probe: FxHashMap<u64, UnwrappedProbeEntry>,
+    unwrapped_frozen: FxHashMap<u64, UnwrappedFrozenEntry>,
+    pending_slot: Option<PendingParagraph>,
+    pending_ring: VecDeque<PendingParagraph>,
+    canvas_cache: IndexedLru<CachedCanvas>,
     stats: ShapeStats,
     #[cfg(test)]
     sync_count: u32,
@@ -65,12 +79,18 @@ impl SkiaShaper {
             library,
             synced_revision: u64::MAX,
             registered_families: Vec::new(),
+            default_families: Vec::new(),
             font_mgr: FontMgr::new(),
             font_collection: FontCollection::new(),
-            metrics_cache: FxHashMap::default(),
-            metrics_prev: FxHashMap::default(),
-            canvas_cache: FxHashMap::default(),
-            canvas_prev: FxHashMap::default(),
+            typeface_face_cache: FxHashMap::default(),
+            scratch_glyph_boxes: Vec::new(),
+            metrics_cache: IndexedLru::new(MAX_FROZEN_ENTRIES, MAX_FROZEN_BYTES),
+            probe_cache: IndexedLru::new(MAX_PROBE_ENTRIES, usize::MAX),
+            unwrapped_probe: FxHashMap::default(),
+            unwrapped_frozen: FxHashMap::default(),
+            pending_slot: None,
+            pending_ring: VecDeque::new(),
+            canvas_cache: IndexedLru::new(MAX_CANVAS_ENTRIES, usize::MAX),
             stats: ShapeStats::default(),
             #[cfg(test)]
             sync_count: 0,
@@ -85,18 +105,20 @@ impl SkiaShaper {
         std::mem::take(&mut self.stats)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_pending_paragraphs(&self) -> bool {
+        self.pending_slot.is_some() || !self.pending_ring.is_empty()
+    }
+
     fn clear_caches(&mut self) -> u32 {
         let count = u32::try_from(
-            self.metrics_cache.len()
-                + self.metrics_prev.len()
-                + self.canvas_cache.len()
-                + self.canvas_prev.len(),
+            self.metrics_cache.clear() + self.probe_cache.clear() + self.canvas_cache.clear(),
         )
         .unwrap_or(u32::MAX);
-        self.metrics_cache.clear();
-        self.metrics_prev.clear();
-        self.canvas_cache.clear();
-        self.canvas_prev.clear();
+        self.unwrapped_probe.clear();
+        self.unwrapped_frozen.clear();
+        self.pending_slot = None;
+        self.pending_ring.clear();
         count
     }
 
@@ -167,8 +189,18 @@ impl SkiaShaper {
         let mut collection = FontCollection::new();
         collection.set_default_font_manager(self.font_mgr.clone(), None);
         collection.set_asset_font_manager(FontMgr::from(provider));
+        let mut default_families = Vec::with_capacity(families.len());
+        if families.iter().any(|name| name == "Sans") {
+            default_families.push("Sans".to_owned());
+        }
+        for name in &families {
+            if name != "Sans" {
+                default_families.push(name.clone());
+            }
+        }
         self.font_collection = collection;
         self.registered_families = families;
+        self.default_families = default_families;
         self.synced_revision = revision;
         #[cfg(test)]
         {
@@ -211,110 +243,443 @@ impl SkiaShaper {
                 p_style.set_ellipsis(ellipsis);
             }
         }
-        let base_style = make_sk_text_style(&key.style, font_size, &self.registered_families);
+        let base_style = make_sk_text_style(
+            &key.style,
+            font_size,
+            &self.registered_families,
+            &self.default_families,
+        );
         p_style.set_text_style(&base_style);
 
         let mut builder = ParagraphBuilder::new(&p_style, self.font_collection.clone());
-        let span_ranges = populate_builder(&mut builder, key, font_size, &self.registered_families);
+        let span_ranges = populate_builder(
+            &mut builder,
+            key,
+            font_size,
+            &self.registered_families,
+            &self.default_families,
+        );
         let mut paragraph = builder.build();
         let layout_width = effective_layout_width(&key.style, max_width);
         paragraph.layout(layout_width);
+        self.stats.note_built();
         (paragraph, span_ranges, layout_width)
     }
 
-    fn measure_uncached(&mut self, key: &MetricsKey) -> Arc<ParagraphMetrics> {
-        let font_size = clamp_font_size(f32::from_bits(key.font_size));
-        let max_width = f32::from_bits(key.max_width);
-        self.stats.note_size(key.text.len());
-        let (mut paragraph, span_ranges, _) = self.build_paragraph(key);
-        let line_metrics = paragraph.get_line_metrics();
-
-        let mut lines = Vec::with_capacity(line_metrics.len());
-        let mut sk_line_y = Vec::with_capacity(line_metrics.len());
-        let mut cursor_y = 0.0_f32;
-        for lm in &line_metrics {
-            let lm_height = f32_from_f64(lm.height);
-            let line_h = if !key.inline_boxes.is_empty() {
-                lm_height.max(resolved_line_height(&key.style, font_size, lm_height))
-            } else {
-                resolved_line_height(&key.style, font_size, lm_height)
-            };
-            let start = u32::try_from(lm.start_index).unwrap_or(u32::MAX);
-            let end = u32::try_from(lm.end_index).unwrap_or(u32::MAX);
-            let end_with_break = u32::try_from(lm.end_including_newline).unwrap_or(u32::MAX);
-            let lm_ascent = f32_from_f64(lm.ascent);
-            let sk_baseline = f32_from_f64(lm.baseline);
-            let baseline = if lm_ascent > 0.0 {
-                lm_ascent
-            } else {
-                (sk_baseline - cursor_y).max(0.0)
-            };
-            lines.push(TextLine {
-                start,
-                end,
-                end_with_break,
-                x: f32_from_f64(lm.left),
-                y: cursor_y,
-                w: f32_from_f64(lm.width),
-                h: line_h,
-                hard_break: lm.hard_break,
-                baseline,
-            });
-            sk_line_y.push((sk_baseline, cursor_y + baseline));
-            cursor_y += line_h;
+    fn stash_pending(&mut self, pending: PendingParagraph) {
+        if let Some(old) = self.pending_slot.replace(pending) {
+            if self.pending_ring.len() >= MAX_PENDING_PARAGRAPHS {
+                self.pending_ring.pop_front();
+            }
+            self.pending_ring.push_back(old);
         }
+    }
 
-        let first_baseline = lines.first().map_or(0.0, |line| line.baseline);
-        let raw_width = paragraph.longest_line().max(0.0);
-        let width = match key.style.overflow {
-            TextOverflow::Visible => raw_width,
-            _ if lines.len() <= 1 => raw_width,
-            _ => raw_width.min(max_width.max(0.0)),
-        };
-        let height = if lines.is_empty() {
-            paragraph.height().max(0.0)
-        } else {
-            cursor_y
-        };
+    fn take_pending_matching(
+        &mut self,
+        revision: u64,
+        content: &ContentKey,
+    ) -> Option<PendingParagraph> {
+        if self
+            .pending_slot
+            .as_ref()
+            .is_some_and(|p| p.revision == revision && p.content == *content)
+        {
+            return self.pending_slot.take();
+        }
+        let pos = self
+            .pending_ring
+            .iter()
+            .rposition(|p| p.revision == revision && p.content == *content)?;
+        self.pending_ring.remove(pos)
+    }
 
-        let inline_placements = extract_inline_placements(
-            &key.text,
-            &paragraph,
-            &line_metrics,
-            &key.inline_boxes,
-            &lines,
-            &sk_line_y,
-        );
+    fn insert_probe_cache(
+        &mut self,
+        revision: u64,
+        key: &MetricsKey,
+        content: &ContentKey,
+        probe: ProbeMetrics,
+    ) {
+        if key.text.len() > MAX_CACHEABLE_TEXT {
+            return;
+        }
+        let hash = metrics_hash(revision, key);
+        let ch = probe
+            .single_unwrapped
+            .then(|| content_hash(revision, content));
+        let entry = CachedProbe {
+            revision,
+            key: key.clone(),
+            probe,
+            content_hash: ch,
+        };
+        let unwrapped = &mut self.unwrapped_probe;
+        let Some(evicted) = self.probe_cache.insert(hash, entry, 1, |old_hash, old| {
+            remove_unwrapped_probe(unwrapped, old_hash, old);
+        }) else {
+            return;
+        };
+        self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+        if let Some(ch) = ch {
+            self.unwrapped_probe.insert(
+                ch,
+                UnwrappedProbeEntry {
+                    revision,
+                    metrics_hash: hash,
+                    content: content.clone(),
+                    old_max_bits: key.max_width,
+                    probe,
+                },
+            );
+        }
+    }
+
+    fn lookup_probe_exact(&mut self, revision: u64, key: &MetricsKey) -> Option<ProbeMetrics> {
+        if key.text.len() > MAX_CACHEABLE_TEXT {
+            return None;
+        }
+        let hash = metrics_hash(revision, key);
+        if let Some(entry) = self.probe_cache.get(hash)
+            && entry.revision == revision
+            && entry.key == *key
+        {
+            return Some(entry.probe);
+        }
+        None
+    }
+
+    fn lookup_intrinsic_cached(
+        &mut self,
+        revision: u64,
+        content: &ContentKey,
+        key: &MetricsKey,
+    ) -> Option<f32> {
+        let ch = content_hash(revision, content);
+        if let Some(entry) = self.unwrapped_probe.get(&ch)
+            && entry.revision == revision
+            && entry.content == *content
+            && entry.probe.min_intrinsic_width.is_finite()
+        {
+            let mh = entry.metrics_hash;
+            let min_w = entry.probe.min_intrinsic_width;
+            self.probe_cache.touch(mh);
+            return Some(min_w);
+        }
+        let hash = metrics_hash(revision, key);
+        if let Some(entry) = self.probe_cache.get(hash)
+            && entry.revision == revision
+            && entry.key == *key
+            && entry.probe.min_intrinsic_width.is_finite()
+        {
+            return Some(entry.probe.min_intrinsic_width);
+        }
+        None
+    }
+
+    fn take_or_build_pending(&mut self, key: &MetricsKey, content: &ContentKey) -> PendingReused {
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let target_width = effective_layout_width(&key.style, f32::from_bits(key.max_width));
+        if let Some(mut pending) = self.take_pending_matching(revision, content) {
+            self.stats.note_pending_paragraph_hit();
+            let old_width = f32::from_bits(pending.laid_out_width_bits);
+            if target_width.to_bits() != pending.laid_out_width_bits
+                && !engine::text::can_reuse_frozen(
+                    &key.style,
+                    pending.probe.single_unwrapped,
+                    pending.probe.raw_width,
+                    old_width,
+                    target_width,
+                )
+            {
+                pending.paragraph.layout(target_width);
+                self.stats.note_layout();
+                pending.laid_out_width_bits = target_width.to_bits();
+                pending.extracted = None;
+            }
+            return PendingReused {
+                paragraph: pending.paragraph,
+                span_ranges: pending.span_ranges,
+                reused_pending: true,
+                extracted: pending.extracted,
+                probe: Some(pending.probe),
+            };
+        }
+        let (paragraph, span_ranges, _) = self.build_paragraph(key);
+        PendingReused {
+            paragraph,
+            span_ranges,
+            reused_pending: false,
+            extracted: None,
+            probe: None,
+        }
+    }
+
+    fn freeze_from_paragraph(
+        &mut self,
+        key: &MetricsKey,
+        mut paragraph: Paragraph,
+        span_ranges: Vec<std::ops::Range<usize>>,
+        extracted: Option<ExtractedLines>,
+        cached_probe: Option<ProbeMetrics>,
+    ) -> (Arc<ParagraphMetrics>, ProbeMetrics) {
+        let (lines, sk_line_y, probe, inline_placements) = match (extracted, cached_probe) {
+            (Some((lines, sk_line_y)), Some(probe)) if key.inline_boxes.is_empty() => {
+                (lines, sk_line_y, probe, Arc::from([]))
+            }
+            _ => {
+                let font_size = clamp_font_size(f32::from_bits(key.font_size));
+                let max_width = f32::from_bits(key.max_width);
+                let line_metrics = paragraph.get_line_metrics();
+                let (lines, sk_line_y, probe) = extract_lines_and_probe(
+                    key,
+                    &paragraph,
+                    &line_metrics,
+                    font_size,
+                    max_width,
+                    false,
+                );
+                let inline_placements = extract_inline_placements(
+                    &key.text,
+                    &paragraph,
+                    &line_metrics,
+                    &key.inline_boxes,
+                    &lines,
+                    &sk_line_y,
+                );
+                (lines, sk_line_y, probe, inline_placements)
+            }
+        };
         let shaped = (!key.text.is_empty()).then(|| {
             freeze_paragraph(
                 &mut paragraph,
                 &self.library,
+                &mut self.typeface_face_cache,
+                &mut self.scratch_glyph_boxes,
                 &key.style,
                 &key.spans,
                 &span_ranges,
                 &key.inline_boxes,
                 &sk_line_y,
-                [width, height],
+                [probe.size.width, probe.size.height],
+                &mut self.stats,
             )
         });
         let shaped = shaped.flatten();
-
         let mut metrics = match shaped {
-            Some(shaped) => ParagraphMetrics::shaped(
-                TextSize { width, height },
-                Arc::from(lines),
-                first_baseline,
-                shaped,
-            ),
-            None => ParagraphMetrics::with_baseline(
-                TextSize { width, height },
-                Arc::from(lines),
-                first_baseline,
-            ),
+            Some(shaped) => {
+                ParagraphMetrics::shaped(probe.size, Arc::from(lines), probe.first_baseline, shaped)
+            }
+            None => {
+                ParagraphMetrics::with_baseline(probe.size, Arc::from(lines), probe.first_baseline)
+            }
         };
         metrics.inline_placements = inline_placements;
-        Arc::new(metrics)
+        metrics.single_unwrapped = probe.single_unwrapped;
+        (Arc::new(metrics), probe)
     }
+
+    fn insert_metrics_cache(
+        &mut self,
+        revision: u64,
+        key: &MetricsKey,
+        content: &ContentKey,
+        metrics: &Arc<ParagraphMetrics>,
+    ) {
+        if key.text.len() > MAX_CACHEABLE_TEXT {
+            return;
+        }
+        let hash = metrics_hash(revision, key);
+        let eligible_unwrapped = metrics.single_unwrapped
+            && key.style.align == TextAlign::Left
+            && !key.style.direction_rtl;
+        let ch = eligible_unwrapped.then(|| content_hash(revision, content));
+        let entry_bytes = approx_metrics_bytes(key, metrics);
+        let entry = CachedParagraph {
+            revision,
+            key: key.clone(),
+            metrics: Arc::clone(metrics),
+            content_hash: ch,
+        };
+        let unwrapped = &mut self.unwrapped_frozen;
+        let Some(evicted) = self
+            .metrics_cache
+            .insert(hash, entry, entry_bytes, |old_hash, old| {
+                remove_unwrapped_frozen(unwrapped, old_hash, old);
+            })
+        else {
+            return;
+        };
+        self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+        if let Some(ch) = ch {
+            self.unwrapped_frozen.insert(
+                ch,
+                UnwrappedFrozenEntry {
+                    revision,
+                    metrics_hash: hash,
+                    key: key.clone(),
+                    metrics: Arc::clone(metrics),
+                },
+            );
+        }
+    }
+
+    fn build_and_stash_probe(
+        &mut self,
+        key: &MetricsKey,
+        content: &ContentKey,
+        read_intrinsic: bool,
+    ) -> ProbeMetrics {
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let font_size = clamp_font_size(f32::from_bits(key.font_size));
+        let max_width = f32::from_bits(key.max_width);
+        let target_width = effective_layout_width(&key.style, max_width);
+        let (paragraph, span_ranges, layout_width) =
+            if let Some(mut pending) = self.take_pending_matching(revision, content) {
+                self.stats.note_pending_paragraph_hit();
+                let old_width = f32::from_bits(pending.laid_out_width_bits);
+                if target_width.to_bits() != pending.laid_out_width_bits
+                    && !engine::text::can_reuse_measurement(
+                        pending.probe.single_unwrapped,
+                        pending.probe.raw_width,
+                        old_width,
+                        target_width,
+                    )
+                {
+                    pending.paragraph.layout(target_width);
+                    self.stats.note_layout();
+                    pending.laid_out_width_bits = target_width.to_bits();
+                }
+                (
+                    pending.paragraph,
+                    pending.span_ranges,
+                    f32::from_bits(pending.laid_out_width_bits),
+                )
+            } else {
+                self.stats.note_size(key.text.len());
+                self.build_paragraph(key)
+            };
+        let line_metrics = paragraph.get_line_metrics();
+        let (lines, sk_line_y, probe) = extract_lines_and_probe(
+            key,
+            &paragraph,
+            &line_metrics,
+            font_size,
+            max_width,
+            read_intrinsic,
+        );
+        self.insert_probe_cache(revision, key, content, probe);
+        let extracted = key.inline_boxes.is_empty().then_some((lines, sk_line_y));
+        self.stash_pending(PendingParagraph {
+            revision,
+            content: content.clone(),
+            laid_out_width_bits: layout_width.to_bits(),
+            paragraph,
+            span_ranges,
+            probe,
+            extracted,
+        });
+        probe
+    }
+}
+
+struct PendingReused {
+    paragraph: Paragraph,
+    span_ranges: Vec<std::ops::Range<usize>>,
+    reused_pending: bool,
+    extracted: Option<ExtractedLines>,
+    probe: Option<ProbeMetrics>,
+}
+
+fn extract_lines_and_probe(
+    key: &MetricsKey,
+    paragraph: &Paragraph,
+    line_metrics: &[skia_safe::textlayout::LineMetrics<'_>],
+    font_size: f32,
+    max_width: f32,
+    read_intrinsic: bool,
+) -> (Vec<TextLine>, Vec<(f32, f32)>, ProbeMetrics) {
+    let mut lines = Vec::with_capacity(line_metrics.len());
+    let mut sk_line_y = Vec::with_capacity(line_metrics.len());
+    let mut cursor_y = 0.0_f32;
+    for lm in line_metrics {
+        let lm_height = f32_from_f64(lm.height);
+        let line_h = if !key.inline_boxes.is_empty() {
+            lm_height.max(resolved_line_height(&key.style, font_size, lm_height))
+        } else {
+            resolved_line_height(&key.style, font_size, lm_height)
+        };
+        let start = u32::try_from(lm.start_index).unwrap_or(u32::MAX);
+        let end = u32::try_from(lm.end_index).unwrap_or(u32::MAX);
+        let end_with_break = u32::try_from(lm.end_including_newline).unwrap_or(u32::MAX);
+        let lm_ascent = f32_from_f64(lm.ascent);
+        let sk_baseline = f32_from_f64(lm.baseline);
+        let baseline = if lm_ascent > 0.0 {
+            lm_ascent
+        } else {
+            (sk_baseline - cursor_y).max(0.0)
+        };
+        lines.push(TextLine {
+            start,
+            end,
+            end_with_break,
+            x: f32_from_f64(lm.left),
+            y: cursor_y,
+            w: f32_from_f64(lm.width),
+            h: line_h,
+            hard_break: lm.hard_break,
+            baseline,
+        });
+        sk_line_y.push((sk_baseline, cursor_y + baseline));
+        cursor_y += line_h;
+    }
+
+    let first_baseline = lines.first().map_or(0.0, |line| line.baseline);
+    let raw_width = paragraph.longest_line().max(0.0);
+    let width = match key.style.overflow {
+        TextOverflow::Visible => raw_width,
+        _ if lines.len() <= 1 => raw_width,
+        _ => raw_width.min(max_width.max(0.0)),
+    };
+    let height = if lines.is_empty() {
+        paragraph.height().max(0.0)
+    } else {
+        cursor_y
+    };
+    let total_utf16 = utf16_len(&key.text);
+    let truncated = paragraph.did_exceed_max_lines()
+        || (key.style.overflow == TextOverflow::Ellipsis
+            && lines.last().is_some_and(|l| l.end_with_break < total_utf16));
+    let trailing_hard_break = key.text.ends_with([
+        '\n', '\r', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+    ]);
+    let single_unwrapped = lines.len() <= 1
+        && !truncated
+        && key.inline_boxes.is_empty()
+        && lines.first().is_none_or(|l| {
+            l.end_with_break >= total_utf16 && l.end_with_break == l.end && !trailing_hard_break
+        });
+    let min_intrinsic_width = if read_intrinsic {
+        let min_w = paragraph.min_intrinsic_width();
+        if min_w.is_finite() && min_w > 0.0 {
+            min_w
+        } else {
+            raw_width
+        }
+    } else {
+        f32::NAN
+    };
+    let probe = ProbeMetrics {
+        size: TextSize { width, height },
+        first_baseline,
+        min_intrinsic_width,
+        raw_width,
+        line_count: u32::try_from(lines.len()).unwrap_or(u32::MAX),
+        single_unwrapped,
+    };
+    (lines, sk_line_y, probe)
 }
 
 fn clamp_font_size(font_size: f32) -> f32 {
@@ -384,13 +749,18 @@ fn make_sk_text_style(
     style: &TextStyle,
     font_size: f32,
     registered_families: &[String],
+    default_families: &[String],
 ) -> SkTextStyle {
     let mut ts = SkTextStyle::new();
     ts.set_font_size(font_size);
     ts.set_font_style(font_style(style.weight, style.slant));
-    let families = collect_families(style.family.as_deref(), registered_families);
-    if !families.is_empty() {
-        ts.set_font_families(&families);
+    if let Some(requested) = style.family.as_deref() {
+        let families = collect_families(Some(requested), registered_families);
+        if !families.is_empty() {
+            ts.set_font_families(&families);
+        }
+    } else if !default_families.is_empty() {
+        ts.set_font_families(default_families);
     }
     if style.height.is_finite() && style.height > 0.0 {
         ts.set_height_override(true);
@@ -470,7 +840,13 @@ fn populate_builder(
     key: &MetricsKey,
     font_size: f32,
     registered_families: &[String],
+    default_families: &[String],
 ) -> Vec<std::ops::Range<usize>> {
+    if key.inline_boxes.is_empty() && key.spans.is_empty() {
+        builder.add_text(&key.text);
+        return Vec::new();
+    }
+
     let mut boxes: Vec<InlineBoxKey> = key.inline_boxes.iter().copied().collect();
     boxes.sort_by_key(|item| item.byte_index);
     let mut cursor_box = 0usize;
@@ -491,14 +867,17 @@ fn populate_builder(
     for span in key.spans.iter() {
         let end = offset.saturating_add(span.utf8.len()).min(key.text.len());
         span_ranges.push(offset..end);
-        let mut span_style = make_sk_text_style(&key.style, font_size, registered_families);
+        let mut span_style =
+            make_sk_text_style(&key.style, font_size, registered_families, default_families);
         let span_family = (!span.family.is_empty()).then_some(span.family.as_ref());
-        let families = collect_families(
-            span_family.or(key.style.family.as_deref()),
-            registered_families,
-        );
-        if !families.is_empty() {
-            span_style.set_font_families(&families);
+        let requested = span_family.or(key.style.family.as_deref());
+        if let Some(requested) = requested {
+            let families = collect_families(Some(requested), registered_families);
+            if !families.is_empty() {
+                span_style.set_font_families(&families);
+            }
+        } else if !default_families.is_empty() {
+            span_style.set_font_families(default_families);
         }
         span_style.set_font_style(font_style(span.weight, key.style.slant));
         builder.push_style(&span_style);
@@ -581,18 +960,22 @@ fn extract_inline_placements(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "freezing SkParagraph runs combines line metrics, span ranges, inline boxes, and font library"
+    reason = "freezing SkParagraph runs combines line metrics, span ranges, inline boxes, and font caches"
 )]
 fn freeze_paragraph(
     paragraph: &mut Paragraph,
     library: &FontLibrary,
+    face_cache: &mut FxHashMap<u32, Arc<FontFaceId>>,
+    glyph_boxes: &mut Vec<skia_safe::Rect>,
     style: &TextStyle,
     spans: &[SpanMetrics],
     span_ranges: &[std::ops::Range<usize>],
     inline_boxes: &[InlineBoxKey],
     sk_line_y: &[(f32, f32)],
     size: [f32; 2],
+    stats: &mut ShapeStats,
 ) -> Option<Arc<ShapedParagraph>> {
+    stats.note_freeze_call();
     struct CollectedRun {
         line_index: usize,
         face: Arc<FontFaceId>,
@@ -629,7 +1012,7 @@ fn freeze_paragraph(
         }
         let font = info.font();
         let typeface = font.typeface();
-        let face = library.intern_typeface(&typeface, None, 0);
+        let face = resolve_face_id(library, face_cache, &typeface);
         let font_size = font.size().max(1.0);
         let embolden = font.is_embolden();
         let skew_degrees =
@@ -665,8 +1048,10 @@ fn freeze_paragraph(
         let glyphs = info.glyphs();
         let positions = info.positions();
         let utf8_starts = info.utf8_starts();
-        let mut glyph_boxes = vec![skia_safe::Rect::new_empty(); count];
-        font.get_bounds(glyphs, &mut glyph_boxes, None);
+        if glyph_boxes.len() < count {
+            glyph_boxes.resize(count, skia_safe::Rect::new_empty());
+        }
+        font.get_bounds(glyphs, &mut glyph_boxes[..count], None);
         let bold_pad = if embolden {
             (font_size * 0.08).max(1.0)
         } else {
@@ -773,28 +1158,34 @@ fn freeze_paragraph(
     }
 
     // Compute shared `(line_index, span_index)` bounds so gradients span fallback runs smoothly.
-    let mut line_span_extents: FxHashMap<(usize, Option<u32>), [f32; 4]> = FxHashMap::default();
-    for item in &collected {
-        let entry = line_span_extents
-            .entry((item.line_index, item.span_index))
-            .or_insert([
-                item.min_x,
-                item.baseline - item.ascent,
-                item.max_x,
-                item.baseline + item.descent,
-            ]);
-        entry[0] = entry[0].min(item.min_x);
-        entry[1] = entry[1].min(item.baseline - item.ascent);
-        entry[2] = entry[2].max(item.max_x);
-        entry[3] = entry[3].max(item.baseline + item.descent);
-    }
+    // Skip the hash map allocation for the common single-run case.
+    let line_span_extents = if collected.len() > 1 {
+        let mut extents: FxHashMap<(usize, Option<u32>), [f32; 4]> = FxHashMap::default();
+        for item in &collected {
+            let entry = extents
+                .entry((item.line_index, item.span_index))
+                .or_insert([
+                    item.min_x,
+                    item.baseline - item.ascent,
+                    item.max_x,
+                    item.baseline + item.descent,
+                ]);
+            entry[0] = entry[0].min(item.min_x);
+            entry[1] = entry[1].min(item.baseline - item.ascent);
+            entry[2] = entry[2].max(item.max_x);
+            entry[3] = entry[3].max(item.baseline + item.descent);
+        }
+        Some(extents)
+    } else {
+        None
+    };
 
     let mut runs = Vec::with_capacity(collected.len());
     let mut decorations = Vec::new();
     for item in collected {
         let [bx0, by0, bx1, by1] = line_span_extents
-            .get(&(item.line_index, item.span_index))
-            .copied()
+            .as_ref()
+            .and_then(|extents| extents.get(&(item.line_index, item.span_index)).copied())
             .unwrap_or([
                 item.min_x,
                 item.baseline - item.ascent,
@@ -910,11 +1301,42 @@ fn metrics_hash(revision: u64, key: &MetricsKey) -> u64 {
     FxBuildHasher.hash_one((revision, key))
 }
 
+fn content_hash(revision: u64, content: &ContentKey) -> u64 {
+    FxBuildHasher.hash_one((revision, content))
+}
+
 fn canvas_hash(revision: u64, text: &str, style: &TextStyle, font_size_bits: u32) -> u64 {
     FxBuildHasher.hash_one((revision, text, style, font_size_bits))
 }
 
 impl Shaper for SkiaShaper {
+    fn end_frame(&mut self) {
+        self.pending_slot = None;
+        self.pending_ring.clear();
+    }
+
+    fn touch(&mut self, key: &MetricsKey) {
+        if key.text.len() > MAX_CACHEABLE_TEXT {
+            return;
+        }
+        let revision = self.synced_revision;
+        let hash = metrics_hash(revision, key);
+        if self
+            .metrics_cache
+            .peek(hash)
+            .is_some_and(|entry| entry.revision == revision && entry.key == *key)
+        {
+            self.metrics_cache.touch(hash);
+        }
+        if self
+            .probe_cache
+            .peek(hash)
+            .is_some_and(|entry| entry.revision == revision && entry.key == *key)
+        {
+            self.probe_cache.touch(hash);
+        }
+    }
+
     fn measure_cache_counts(&self) -> (u32, u32) {
         (self.stats.measure_hit, self.stats.measure_miss)
     }
@@ -943,55 +1365,216 @@ impl Shaper for SkiaShaper {
         let cacheable = key.text.len() <= MAX_CACHEABLE_TEXT;
         if cacheable {
             let hash = metrics_hash(revision, key);
-            if let Some(entry) = self.metrics_cache.get(&hash)
+            if let Some(entry) = self.metrics_cache.get(hash)
                 && entry.revision == revision
                 && entry.key == *key
             {
-                self.stats.note_shape(true);
                 self.stats.note_freeze(true);
                 return Arc::clone(&entry.metrics);
             }
-            if let Some(entry) = self.metrics_prev.remove(&hash)
+        }
+
+        let content = ContentKey::from_metrics(key);
+        if cacheable {
+            let ch = content_hash(revision, &content);
+            if let Some(entry) = self.unwrapped_frozen.get(&ch)
                 && entry.revision == revision
-                && entry.key == *key
+                && entry.key.text == content.text
+                && entry.key.style == content.style
+                && entry.key.spans == content.spans
+                && entry.key.font_size == content.font_size
+                && entry.key.inline_boxes == content.inline_boxes
+                && engine::text::can_reuse_frozen(
+                    &key.style,
+                    entry.metrics.single_unwrapped,
+                    entry.metrics.size.width,
+                    f32::from_bits(entry.key.max_width),
+                    f32::from_bits(key.max_width),
+                )
             {
                 let metrics = Arc::clone(&entry.metrics);
-                if self.metrics_cache.len() >= MAX_CACHE_ENTRIES / 2 {
-                    let evicted = u32::try_from(self.metrics_prev.len()).unwrap_or(u32::MAX);
-                    self.metrics_prev = std::mem::take(&mut self.metrics_cache);
-                    self.stats.evicted = self.stats.evicted.saturating_add(evicted);
-                }
-                self.metrics_cache.insert(hash, entry);
-                self.stats.note_shape(true);
+                let mh = entry.metrics_hash;
+                self.metrics_cache.touch(mh);
                 self.stats.note_freeze(true);
+                self.stats.note_frozen_cross_width_hit();
                 return metrics;
             }
         }
 
-        self.stats.note_shape(false);
         self.stats.note_freeze(false);
-        let metrics = self.measure_uncached(key);
-
+        let reused = self.take_or_build_pending(key, &content);
+        if !reused.reused_pending {
+            self.stats.note_size(key.text.len());
+        }
+        let (metrics, probe) = self.freeze_from_paragraph(
+            key,
+            reused.paragraph,
+            reused.span_ranges,
+            reused.extracted,
+            reused.probe,
+        );
         if cacheable {
-            if self.metrics_cache.len() >= MAX_CACHE_ENTRIES / 2 {
-                let evicted = u32::try_from(self.metrics_prev.len()).unwrap_or(u32::MAX);
-                self.metrics_prev = std::mem::take(&mut self.metrics_cache);
-                self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+            self.insert_metrics_cache(revision, key, &content, &metrics);
+            if !reused.reused_pending && self.lookup_probe_exact(revision, key).is_none() {
+                self.insert_probe_cache(revision, key, &content, probe);
             }
-            let hash = metrics_hash(revision, key);
-            self.metrics_cache.insert(
-                hash,
-                CachedParagraph {
-                    revision,
-                    key: key.clone(),
-                    metrics: Arc::clone(&metrics),
-                },
-            );
         }
         metrics
     }
 
+    fn measure_size(&mut self, key: &MetricsKey) -> (TextSize, f32) {
+        let (size, baseline, _) = self.measure_size_probe(key);
+        (size, baseline)
+    }
+
+    fn measure_size_probe(&mut self, key: &MetricsKey) -> (TextSize, f32, bool) {
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let cacheable = key.text.len() <= MAX_CACHEABLE_TEXT;
+        if cacheable {
+            let hash = metrics_hash(revision, key);
+            if let Some(entry) = self.metrics_cache.get(hash)
+                && entry.revision == revision
+                && entry.key == *key
+            {
+                self.stats.note_shape(true);
+                return (
+                    entry.metrics.size,
+                    entry.metrics.first_baseline(),
+                    entry.metrics.single_unwrapped,
+                );
+            }
+            if let Some(probe) = self.lookup_probe_exact(revision, key) {
+                self.stats.note_shape(true);
+                return (probe.size, probe.first_baseline, probe.single_unwrapped);
+            }
+        }
+
+        let content = ContentKey::from_metrics(key);
+        if cacheable {
+            let ch = content_hash(revision, &content);
+            let new_max = f32::from_bits(key.max_width);
+            if let Some(entry) = self.unwrapped_probe.get(&ch)
+                && entry.revision == revision
+                && entry.content == content
+                && engine::text::can_reuse_measurement(
+                    entry.probe.single_unwrapped,
+                    entry.probe.raw_width,
+                    f32::from_bits(entry.old_max_bits),
+                    new_max,
+                )
+            {
+                let result = (
+                    entry.probe.size,
+                    entry.probe.first_baseline,
+                    entry.probe.single_unwrapped,
+                );
+                let mh = entry.metrics_hash;
+                self.probe_cache.touch(mh);
+                self.stats.note_shape(true);
+                self.stats.note_probe_cross_width_hit();
+                return result;
+            }
+            if let Some(entry) = self.unwrapped_frozen.get(&ch)
+                && entry.revision == revision
+                && entry.key.text == content.text
+                && entry.key.style == content.style
+                && entry.key.spans == content.spans
+                && entry.key.font_size == content.font_size
+                && entry.key.inline_boxes == content.inline_boxes
+                && engine::text::can_reuse_measurement(
+                    entry.metrics.single_unwrapped,
+                    entry.metrics.size.width,
+                    f32::from_bits(entry.key.max_width),
+                    new_max,
+                )
+            {
+                let result = (
+                    entry.metrics.size,
+                    entry.metrics.first_baseline(),
+                    entry.metrics.single_unwrapped,
+                );
+                let mh = entry.metrics_hash;
+                self.metrics_cache.touch(mh);
+                self.stats.note_shape(true);
+                self.stats.note_probe_cross_width_hit();
+                return result;
+            }
+        }
+
+        self.stats.note_shape(false);
+        let probe = self.build_and_stash_probe(key, &content, false);
+        (probe.size, probe.first_baseline, probe.single_unwrapped)
+    }
+
+    fn measure_min_content(&mut self, key: &MetricsKey) -> (f32, TextSize, f32) {
+        let (min_w, size, baseline, _) = self.measure_min_content_probe(key);
+        (min_w, size, baseline)
+    }
+
+    fn measure_min_content_probe(&mut self, key: &MetricsKey) -> (f32, TextSize, f32, bool) {
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let content = ContentKey::from_metrics(key);
+        if key.text.len() <= MAX_CACHEABLE_TEXT
+            && let Some(probe) = self.lookup_probe_exact(revision, key)
+            && probe.min_intrinsic_width.is_finite()
+        {
+            self.stats.note_shape(true);
+            return (
+                probe.min_intrinsic_width,
+                probe.size,
+                probe.first_baseline,
+                probe.single_unwrapped,
+            );
+        }
+
+        if key.style.soft_wrap {
+            self.stats.note_shape(false);
+            let probe = self.build_and_stash_probe(key, &content, true);
+            return (
+                probe.min_intrinsic_width,
+                probe.size,
+                probe.first_baseline,
+                probe.single_unwrapped,
+            );
+        }
+
+        let min_w = self.intrinsic_width(key);
+        let (size, baseline, single_unwrapped) = self.measure_size_probe(key);
+        if key.text.len() <= MAX_CACHEABLE_TEXT {
+            let hash = metrics_hash(revision, key);
+            if let Some(entry) = self.probe_cache.get_mut(hash)
+                && entry.revision == revision
+                && entry.key == *key
+            {
+                entry.probe.min_intrinsic_width = min_w;
+                if let Some(ch) = entry.content_hash
+                    && let Some(u) = self.unwrapped_probe.get_mut(&ch)
+                    && u.metrics_hash == hash
+                {
+                    u.probe.min_intrinsic_width = min_w;
+                }
+            }
+        }
+        (min_w, size, baseline, single_unwrapped)
+    }
+
     fn intrinsic_width(&mut self, key: &MetricsKey) -> f32 {
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let content = ContentKey::from_metrics(key);
+        if key.text.len() <= MAX_CACHEABLE_TEXT
+            && let Some(min_w) = self.lookup_intrinsic_cached(revision, &content, key)
+        {
+            self.stats.note_shape(true);
+            return min_w;
+        }
+        self.stats.note_shape(false);
+        if key.style.soft_wrap {
+            let probe = self.build_and_stash_probe(key, &content, true);
+            return probe.min_intrinsic_width;
+        }
         let mut unbounded = key.clone();
         unbounded.max_width = f32::MAX.to_bits();
         unbounded.style = Arc::new(TextStyle {
@@ -1193,26 +1776,13 @@ impl Shaper for SkiaShaper {
         let cacheable = text.len() <= CANVAS_MAX_TEXT;
         if cacheable {
             let hash = canvas_hash(revision, text, style, size_bits);
-            if let Some(entry) = self.canvas_cache.get(&hash)
+            if let Some(entry) = self.canvas_cache.get(hash)
                 && entry.revision == revision
                 && entry.font_size_bits == size_bits
                 && entry.text.as_ref() == text
                 && entry.style == *style
             {
                 return Some(entry.layout.clone());
-            }
-            if let Some(entry) = self.canvas_prev.remove(&hash)
-                && entry.revision == revision
-                && entry.font_size_bits == size_bits
-                && entry.text.as_ref() == text
-                && entry.style == *style
-            {
-                let layout = entry.layout.clone();
-                if self.canvas_cache.len() >= MAX_CACHE_ENTRIES / 2 {
-                    self.canvas_prev = std::mem::take(&mut self.canvas_cache);
-                }
-                self.canvas_cache.insert(hash, entry);
-                return Some(layout);
             }
         }
 
@@ -1258,11 +1828,8 @@ impl Shaper for SkiaShaper {
         };
 
         if cacheable {
-            if self.canvas_cache.len() >= MAX_CACHE_ENTRIES / 2 {
-                self.canvas_prev = std::mem::take(&mut self.canvas_cache);
-            }
             let hash = canvas_hash(revision, text, style, size_bits);
-            self.canvas_cache.insert(
+            if let Some(evicted) = self.canvas_cache.insert(
                 hash,
                 CachedCanvas {
                     revision,
@@ -1271,7 +1838,11 @@ impl Shaper for SkiaShaper {
                     font_size_bits: size_bits,
                     layout: layout.clone(),
                 },
-            );
+                1,
+                |_, _| {},
+            ) {
+                self.stats.evicted = self.stats.evicted.saturating_add(evicted);
+            }
         }
         Some(layout)
     }
@@ -1316,11 +1887,21 @@ mod tests {
         };
         assert!(!shaped.is_empty());
         assert!(!shaped.decorations.is_empty());
-        assert_eq!(shaper.measure_cache_counts(), (0, 1));
+        assert_eq!((shaper.stats.paint_hit, shaper.stats.paint_miss), (0, 1));
+        assert_eq!(shaper.stats.built, 1);
+        assert_eq!(shaper.stats.freeze_calls, 1);
 
         let second = shaper.metrics(&key);
         assert_eq!(first, second);
-        assert_eq!(shaper.measure_cache_counts(), (1, 1));
+        assert_eq!((shaper.stats.paint_hit, shaper.stats.paint_miss), (1, 1));
+        assert_eq!(shaper.stats.built, 1);
+        assert_eq!(shaper.stats.freeze_calls, 1);
+
+        let (size, baseline, unwrapped) = shaper.measure_size_probe(&key);
+        assert_eq!(size, first.size);
+        assert_eq!(baseline, first.first_baseline());
+        assert_eq!(unwrapped, first.single_unwrapped);
+        assert_eq!(shaper.measure_cache_counts(), (1, 0));
     }
 
     #[test]
@@ -1531,5 +2112,208 @@ mod tests {
         let alias_mono_lower = alias_shaper.metrics(&mono_lower);
         assert_eq!(file_mono.size.width, alias_mono_upper.size.width);
         assert_eq!(alias_mono_upper.size.width, alias_mono_lower.size.width);
+    }
+
+    fn glyph_coords(shaped: &ShapedParagraph) -> Vec<(u16, f32, f32)> {
+        shaped
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|g| (g.id, g.x, g.y)))
+            .collect()
+    }
+
+    #[test]
+    fn probe_does_not_freeze_and_matches_frozen_geometry() {
+        let samples = [
+            (
+                "Latin 12345.67",
+                TextAlign::Left,
+                false,
+                0.0,
+                None,
+                TextOverflow::Clip,
+                true,
+            ),
+            (
+                "中文测试排版",
+                TextAlign::Left,
+                false,
+                1.5,
+                None,
+                TextOverflow::Clip,
+                true,
+            ),
+            (
+                "مرحبا بالعالم",
+                TextAlign::Right,
+                true,
+                0.0,
+                None,
+                TextOverflow::Clip,
+                true,
+            ),
+            (
+                "BiDi مرحبا 123",
+                TextAlign::Center,
+                false,
+                0.0,
+                None,
+                TextOverflow::Clip,
+                true,
+            ),
+            (
+                "Family 👨‍👩‍👧‍👦 ZWJ",
+                TextAlign::Left,
+                false,
+                0.0,
+                None,
+                TextOverflow::Clip,
+                true,
+            ),
+            (
+                "Ellipsis long sample text",
+                TextAlign::Left,
+                false,
+                0.0,
+                Some(1),
+                TextOverflow::Ellipsis,
+                false,
+            ),
+            (
+                "Trailing newline\n",
+                TextAlign::Left,
+                false,
+                0.0,
+                None,
+                TextOverflow::Clip,
+                false,
+            ),
+        ];
+        for (text, align, rtl, height, max_lines, overflow, expected_unwrapped) in samples {
+            let mut shaper = test_shaper();
+            let style = Arc::new(TextStyle {
+                align,
+                direction_rtl: rtl,
+                height,
+                max_lines,
+                overflow,
+                ..TextStyle::default()
+            });
+            let key = metrics_key(Arc::from(text), style, &[], 16.0, 140.0);
+
+            let (p_size, p_base, p_unwrapped) = shaper.measure_size_probe(&key);
+            let probe_stats = shaper.take_shape_stats();
+            assert_eq!(probe_stats.built, 1, "{text}");
+            assert_eq!(probe_stats.freeze_calls, 0, "probe must not freeze: {text}");
+            assert!(
+                shaper.pending_slot.is_some(),
+                "pending_slot populated: {text}"
+            );
+            assert_eq!(p_unwrapped, expected_unwrapped, "single_unwrapped: {text}");
+
+            let frozen = shaper.metrics(&key);
+            let freeze_stats = shaper.take_shape_stats();
+            assert_eq!(freeze_stats.built, 0, "freeze must reuse pending: {text}");
+            assert_eq!(freeze_stats.pending_paragraph_hits, 1, "{text}");
+            assert_eq!(freeze_stats.freeze_calls, 1, "{text}");
+            assert_eq!(p_size, frozen.size, "size mismatch: {text}");
+            assert_eq!(p_base, frozen.first_baseline(), "baseline mismatch: {text}");
+            assert_eq!(
+                p_unwrapped, frozen.single_unwrapped,
+                "unwrapped mismatch: {text}"
+            );
+
+            shaper.end_frame();
+            assert!(shaper.pending_slot.is_none());
+            assert!(shaper.pending_ring.is_empty());
+        }
+    }
+
+    #[test]
+    fn center_right_pending_reuse_relayouts_without_rebuild() {
+        for align in [TextAlign::Center, TextAlign::Right] {
+            let mut shaper = test_shaper();
+            let style = Arc::new(TextStyle {
+                align,
+                ..TextStyle::default()
+            });
+            let wide_key = metrics_key(
+                Arc::from("12345.67"),
+                Arc::clone(&style),
+                &[],
+                16.0,
+                engine::text::SINGLE_LINE_MAX,
+            );
+            let final_key = metrics_key(Arc::from("12345.67"), style, &[], 16.0, 200.0);
+
+            let (_, _, _, single) = shaper.measure_min_content_probe(&wide_key);
+            assert!(
+                single,
+                "{align:?}: expected single_unwrapped=true for wide single line"
+            );
+            let frozen = shaper.metrics(&final_key);
+            let stats = shaper.take_shape_stats();
+            assert_eq!(stats.built, 1, "{align:?}");
+            assert_eq!(stats.layout_calls, 2, "{align:?}");
+            assert_eq!(stats.freeze_calls, 1, "{align:?}");
+            assert_eq!(stats.pending_paragraph_hits, 1, "{align:?}");
+
+            // Confirm glyph positions match a fresh build directly at 200.0.
+            let mut fresh_shaper = test_shaper();
+            let fresh = fresh_shaper.metrics(&final_key);
+            assert!(frozen.shaped.is_some() && fresh.shaped.is_some());
+            if let (Some(f), Some(r)) = (frozen.shaped.as_deref(), fresh.shaped.as_deref()) {
+                assert_eq!(glyph_coords(f), glyph_coords(r), "{align:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unique_stream_10k_keeps_memory_and_secondary_indexes_bounded() {
+        let mut shaper = test_shaper();
+        let style = Arc::new(TextStyle::default());
+        for i in 0..10_000u32 {
+            let key = metrics_key(
+                Arc::from(format!("{:08.2}", 10000.0 + f64::from(i) * 0.01)),
+                Arc::clone(&style),
+                &[],
+                16.0,
+                120.0,
+            );
+            let _ = shaper.measure_size_probe(&key);
+            let _ = shaper.metrics(&key);
+            shaper.end_frame();
+        }
+        assert!(shaper.metrics_cache.len() <= MAX_FROZEN_ENTRIES);
+        assert!(shaper.metrics_cache.bytes() <= MAX_FROZEN_BYTES);
+        assert!(shaper.probe_cache.len() <= MAX_PROBE_ENTRIES);
+        assert!(shaper.unwrapped_frozen.len() <= shaper.metrics_cache.len());
+        assert!(shaper.unwrapped_probe.len() <= shaper.probe_cache.len());
+        assert!(shaper.pending_slot.is_none());
+        assert!(shaper.pending_ring.is_empty());
+    }
+
+    #[test]
+    fn over_budget_entry_does_not_leak_into_secondary_index() {
+        let mut shaper = test_shaper();
+        let oversized_style = Arc::new(TextStyle {
+            family: Some(" ".repeat(MAX_FROZEN_BYTES)),
+            ..TextStyle::default()
+        });
+        let key = metrics_key(Arc::from("A"), oversized_style, &[], 16.0, 200.0);
+        let metrics = shaper.metrics(&key);
+        assert!(metrics.single_unwrapped);
+        let weak = Arc::downgrade(&metrics);
+        drop(metrics);
+        drop(key);
+        shaper.end_frame();
+
+        assert_eq!(shaper.metrics_cache.len(), 0);
+        assert_eq!(shaper.unwrapped_frozen.len(), 0);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "rejected over-budget metrics must not remain retained in unwrapped_frozen"
+        );
     }
 }

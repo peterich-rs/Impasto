@@ -11,20 +11,20 @@ pub(super) fn take_scene_delta(tree: &mut Tree) -> Option<crate::scene::SceneDel
     tree.scene.retained.delta.take()
 }
 
-pub(in crate::tree) fn invalidate_layer_delta(tree: &mut Tree) {
-    // queue_text_measure enqueues the text before invalidating layout. Its
-    // probe can reuse the previous boxes. A dirtied boundary invalidates
-    // again after draining changed_text, forcing a full record.
+pub(in crate::tree) fn begin_text_layout_delta(tree: &mut Tree) {
     if !tree.scene.retained.invalid
-        && tree.scene.retained.text_layout == TextLayout::None
-        && tree.needs_layout()
-        && tree.layout.metrics.pending_layout_cause == super::super::layout::LayoutCause::Text
-        && let [text] = tree.layout.changed_text.as_slice()
-        && tree.list_cell_ancestor(*text).is_none()
+        && matches!(
+            tree.scene.retained.text_layout,
+            TextLayout::None | TextLayout::BatchQueued
+        )
     {
         tree.scene.retained.text_layout = TextLayout::AwaitingPicture;
-        return;
+    } else {
+        invalidate_layer_delta(tree);
     }
+}
+
+pub(in crate::tree) fn invalidate_layer_delta(tree: &mut Tree) {
     tree.scene.retained.invalidate();
 }
 
@@ -285,13 +285,17 @@ pub(in crate::tree) fn update_opacity_slot(tree: &mut Tree, id: NodeId, alpha: u
     )
 }
 
-pub(in crate::tree) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bool {
+pub(in crate::tree) fn queue_picture_patch(tree: &mut Tree, owner: NodeId, target: NodeId) -> bool {
     let Some(owner_rec) = tree.scene.retained.owners.get(&owner).copied() else {
         return false;
     };
     if !can_patch_retained_values(tree)
         || !tree.motion.scroll_bindings.is_empty()
-        || (tree.needs_layout() && tree.scene.retained.text_layout != TextLayout::AwaitingPicture)
+        || (tree.needs_layout()
+            && !matches!(
+                tree.scene.retained.text_layout,
+                TextLayout::AwaitingPicture | TextLayout::BatchQueued
+            ))
         || subtree_has_platform_view(tree, owner)
         || tree
             .scene
@@ -303,11 +307,19 @@ pub(in crate::tree) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bo
             OwnerCommands::Local { offset_layer, .. }
                 if tree.scene.retained.tracked_layers.contains(&offset_layer)
         )
+        || matches!(
+            owner_rec.commands,
+            OwnerCommands::Run { kind, .. }
+                if target == owner || !can_patch_run_owner(tree, owner, kind)
+        )
     {
         return false;
     }
-    if tree.scene.retained.text_layout == TextLayout::AwaitingPicture {
-        tree.scene.retained.text_layout = TextLayout::PictureQueued;
+    if matches!(
+        tree.scene.retained.text_layout,
+        TextLayout::AwaitingPicture | TextLayout::BatchQueued
+    ) {
+        tree.scene.retained.text_layout = TextLayout::BatchQueued;
     }
     tree.scene.retained.picture_patches.insert(owner);
     tree.scene.bump_layer_epoch();
@@ -318,7 +330,7 @@ pub(in crate::tree) fn queue_picture_patch(tree: &mut Tree, owner: NodeId) -> bo
 pub(in crate::tree) fn queue_list_cell_picture_patch(tree: &mut Tree, cell: NodeId) -> bool {
     tree.is_picture_owner(cell)
         && super::pictures::subtree_flat(tree, cell)
-        && queue_picture_patch(tree, cell)
+        && queue_picture_patch(tree, cell, cell)
 }
 
 pub(in crate::tree) fn queue_list_cell_origin_patch(
@@ -458,18 +470,27 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
         let owner = tree.scene.retained.owners[&node];
         let mut commands = match owner.commands {
             OwnerCommands::Local { .. } => super::pictures::record_owner(tree, node),
-            OwnerCommands::Run { origin, segment } => {
+            OwnerCommands::Run {
+                space,
+                child_abs,
+                segment,
+                kind,
+            } => {
+                if !can_patch_run_owner(tree, node, kind) {
+                    tree.scene.retained.picture_patches = owners;
+                    return false;
+                }
                 tree.scene.scratch.run.scope = Some(super::RunScope {
                     owner: node,
-                    base: origin,
-                    mirror: origin,
+                    base: space,
+                    mirror: space,
                     segment,
                 });
                 super::layers::emit_children(
                     tree,
                     node,
                     &mut super::FlatList(None),
-                    origin,
+                    child_abs,
                     (0.0, 0.0),
                     None,
                 );
@@ -597,7 +618,7 @@ enum TextLayout {
     #[default]
     None,
     AwaitingPicture,
-    PictureQueued,
+    BatchQueued,
 }
 
 #[derive(Clone, Copy)]
@@ -607,6 +628,14 @@ pub(super) struct RecordedOwner {
     pub(super) layer: crate::scene::LayerId,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunOwnerKind {
+    /// Unpainted flat root whose single picture holds its descendants in viewport space.
+    Root,
+    /// Paint-slot layer node whose single child run holds its descendants in node-local space.
+    PaintSlot,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum OwnerCommands {
     Local {
@@ -614,9 +643,43 @@ pub(super) enum OwnerCommands {
         offset_layer: crate::scene::LayerId,
     },
     Run {
-        origin: (f32, f32),
+        space: (f32, f32),
+        child_abs: (f32, f32),
         segment: usize,
+        kind: RunOwnerKind,
     },
+}
+
+pub(super) fn is_flat_root_run_candidate(tree: &Tree, root: NodeId) -> bool {
+    !tree.renders_layer_node(root)
+        && !tree.is_picture_owner(root)
+        && !subtree_has_platform_view(tree, root)
+        && super::pictures::subtree_flat(tree, root)
+        && tree.get(root).is_some_and(|node| {
+            !node.paint_flags().contains(PaintFlags::CULL_PAINT)
+                && !node.layout_flags().intersects(
+                    crate::tree::node::LayoutFlags::HIDDEN
+                        | crate::tree::node::LayoutFlags::INLINE_HIDDEN
+                        | crate::tree::node::LayoutFlags::LIST_SPARE,
+                )
+                && node.alpha() != Some(0)
+                && node.paint_props().is_none()
+                && !super::paint_kind(node).clip
+                && (node.is_view() || node.is_stack())
+                && node.canvas().is_none()
+                && node.external().is_none()
+        })
+}
+
+fn can_patch_run_owner(tree: &Tree, node: NodeId, kind: RunOwnerKind) -> bool {
+    match kind {
+        RunOwnerKind::Root => is_flat_root_run_candidate(tree, node),
+        RunOwnerKind::PaintSlot => {
+            uses_paint_slot(tree, node)
+                && !subtree_has_platform_view(tree, node)
+                && super::pictures::subtree_flat(tree, node)
+        }
+    }
 }
 
 impl RetainedLayers {

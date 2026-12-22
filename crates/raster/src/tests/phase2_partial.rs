@@ -3,7 +3,7 @@ use std::sync::Arc;
 use engine::motion::{AnimProp, Easing, Tween};
 use engine::scene::{
     BackdropMaterial, Command, ContentMode, DropShadow, LayerId, LayerKind, LayerTree,
-    SceneChanges, SceneDelta,
+    SceneChanges, SceneDelta, ShaderProgram, ShaderProgramId,
 };
 use engine::text::MonoShaper;
 use engine::tree::Tree;
@@ -616,11 +616,12 @@ fn t11_resize_empty_fast_path_and_texture_mutation_invalidation() {
     };
     raster.install_uploaded(&uri, &cyan_img);
     let after_tex = render_persistent(&mut raster, &mut target, size);
-    assert!(!raster.submit_stats().render.partial_redraw);
-    assert_eq!(
-        raster.submit_stats().render.full_redraw_reason,
-        FullRedrawReason::DynamicContent
+    assert!(
+        raster.submit_stats().render.partial_redraw,
+        "local texture upload should partial redraw (full_reason={:?})",
+        raster.submit_stats().render.full_redraw_reason
     );
+    assert!(raster.submit_stats().render.damage_area_pct < 55.0);
     assert_eq!(pixel(&after_tex, 120, 24, 24), [0, 220, 240, 255]);
 
     // 4. Resize invalidates backing cleanly and renders at new size.
@@ -1254,4 +1255,716 @@ fn full_redraw_culls_offscreen_layers_outside_viewport() {
         "expected full redraw to frustum-cull 5 offscreen layers, got {}",
         stats.layers_culled
     );
+}
+
+fn render_fresh_at_time(
+    tree: &Arc<LayerTree>,
+    scale: f32,
+    size: PixelSize,
+    first_ms: f64,
+    time_ms: f64,
+    uploads: &[(&str, &GpuImage)],
+) -> Vec<u8> {
+    let mut full = headless(FontLibrary::new());
+    full.set_render_time_ms(first_ms);
+    full.set_render_time_ms(time_ms);
+    for (src, img) in uploads {
+        full.install_uploaded(src, img);
+    }
+    if let Err(err) = full.submit_shared_layers(Arc::clone(tree), scale, |_| None) {
+        panic!("fresh submit failed: {err:?}");
+    }
+    match full.render_rgba(size) {
+        Ok(px) => px,
+        Err(err) => panic!("fresh render failed: {err:?}"),
+    }
+}
+
+const ANIMATED_PULSE_SKSL: &str = r#"
+    uniform float2 iResolution;
+    uniform float iTime;
+    half4 main(float2 coord) {
+        float2 uv = coord / max(iResolution, float2(1.0));
+        float pulse = fract(iTime * 0.75);
+        return half4(pulse, uv.x, uv.y, 1.0);
+    }
+"#;
+
+const STATIC_TEX_SKSL: &str = r#"
+    uniform shader iTex;
+    half4 main(float2 coord) {
+        return iTex.eval(coord);
+    }
+"#;
+
+/// M6-1: Static list + bottom 48x48 `iTime` shader keeps partial redraw across 5 consecutive
+/// same-revision frames with 0 pixel diff vs full redraw.
+#[test]
+fn local_damage_animated_shader_5_consecutive_frames_pixel_exact() {
+    use super::harness::scene_builder::{effect, shader};
+
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [shader(1, ANIMATED_PULSE_SKSL, true)].into();
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Fill {
+            bounds: [0.0, 0.0, 240.0, 320.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.06, 0.08, 0.12, 1.0],
+        },
+    );
+    for i in 0..8u16 {
+        let y = 8.0 + f32::from(i) * 28.0;
+        builder.picture(
+            LayerId(0),
+            [rect([12.0, y, 216.0, 20.0], [34, 48, 70, 255])],
+        );
+    }
+    builder.picture(LayerId(0), [effect(1, [96.0, 260.0, 48.0, 48.0], &[], &[])]);
+
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(240, 320);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let first = render_persistent(&mut raster, &mut target, size);
+    assert_eq!(
+        first,
+        render_fresh_at_time(&tree, 1.0, size, 1000.0, 1000.0, &[])
+    );
+
+    for step in 1..=5u32 {
+        let t = 1000.0 + f64::from(step) * 200.0;
+        raster.set_render_time_ms(t);
+        let partial = render_persistent(&mut raster, &mut target, size);
+        let stats = raster.submit_stats().render;
+        assert!(
+            stats.partial_redraw,
+            "step {step} expected partial redraw, got {:?}",
+            stats.full_redraw_reason
+        );
+        assert!(
+            stats.damage_area_pct < 10.0,
+            "step {step} expected small damage area for 48x48 shader, got {}%",
+            stats.damage_area_pct
+        );
+        let expected = render_fresh_at_time(&tree, 1.0, size, 1000.0, t, &[]);
+        assert_eq!(
+            max_diff(&partial, &expected),
+            0,
+            "step {step} animated shader partial redraw must be bit-exact vs full"
+        );
+    }
+}
+
+/// M6-2: Static page + one GPU view producing distinct frames takes local partial redraw
+/// with 0 pixel diff vs full redraw.
+#[test]
+fn local_damage_gpu_view_update_pixel_exact() {
+    use crate::{GpuContext, GpuViewError, GpuViewId, GpuViewProducer};
+
+    struct ColorView {
+        step: u8,
+    }
+
+    impl GpuViewProducer for ColorView {
+        fn prepare_or_render(
+            &mut self,
+            ctx: &mut GpuContext<'_>,
+            _size: PixelSize,
+            _time_ms: f64,
+        ) -> Result<(), GpuViewError> {
+            self.step = self.step.wrapping_add(1);
+            let color = match self.step {
+                1 => skia_safe::Color::from_argb(255, 220, 60, 80),
+                2 => skia_safe::Color::from_argb(255, 40, 210, 120),
+                _ => skia_safe::Color::from_argb(255, 70, 140, 250),
+            };
+            ctx.canvas().clear(color);
+            Ok(())
+        }
+    }
+
+    let view_id = GpuViewId::new("ticker_chart").unwrap_or_else(|err| panic!("{err}"));
+    let source: Arc<str> = Arc::from(view_id.source());
+
+    let mut builder = SceneBuilder::new(1);
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Fill {
+            bounds: [0.0, 0.0, 240.0, 240.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.07, 0.09, 0.13, 1.0],
+        },
+    );
+    for i in 0..5u16 {
+        let y = 10.0 + f32::from(i) * 24.0;
+        builder.picture(
+            LayerId(0),
+            [rect([12.0, y, 216.0, 16.0], [40, 52, 74, 255])],
+        );
+    }
+    builder.picture(
+        LayerId(0),
+        [Command::Image {
+            x: 160.0,
+            y: 160.0,
+            w: 48.0,
+            h: 48.0,
+            source: Arc::clone(&source),
+            mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
+            required: true,
+        }],
+    );
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(240, 240);
+
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    assert!(
+        raster
+            .register_gpu_view(view_id, ColorView { step: 0 })
+            .is_ok()
+    );
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let frame1 = render_persistent(&mut raster, &mut target, size);
+    assert_eq!(pixel(&frame1, 240, 184, 184), [220, 60, 80, 255]);
+
+    // Second render refreshes the GPU view only -> partial redraw covering [160, 160, 48, 48]!
+    let frame2 = render_persistent(&mut raster, &mut target, size);
+    let stats = raster.submit_stats().render;
+    assert!(
+        stats.partial_redraw,
+        "GPU view update should partial redraw, got {:?}",
+        stats.full_redraw_reason
+    );
+    assert!(stats.damage_area_pct < 15.0);
+    assert_eq!(pixel(&frame2, 240, 184, 184), [40, 210, 120, 255]);
+
+    // Compare against a full redraw producing the same green frame via the real GpuView path.
+    let mut full = headless(FontLibrary::new());
+    let ref_view_id = GpuViewId::new("ticker_chart").unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        full.register_gpu_view(ref_view_id, ColorView { step: 1 })
+            .is_ok()
+    );
+    assert!(
+        full.submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let expected = full
+        .render_rgba(size)
+        .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(max_diff(&frame2, &expected), 0);
+}
+
+/// M6-3: Shared texture used by both a top-left `Image` and a static `ShaderEffect`
+/// updates both regions on `install_uploaded` with partial redraw and 0 pixel diff vs full.
+#[test]
+fn local_damage_shared_texture_image_and_static_shader_pixel_exact() {
+    use super::harness::scene_builder::{effect, shader};
+
+    let uri: Arc<str> = Arc::from("https://cdn.example.com/shared-swatch.png");
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [shader(2, STATIC_TEX_SKSL, false)].into();
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Fill {
+            bounds: [0.0, 0.0, 240.0, 240.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.05, 0.07, 0.11, 1.0],
+        },
+    );
+    builder.picture(
+        LayerId(0),
+        [Command::Image {
+            x: 16.0,
+            y: 16.0,
+            w: 32.0,
+            h: 32.0,
+            source: Arc::clone(&uri),
+            mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
+            required: false,
+        }],
+    );
+    builder.picture(
+        LayerId(0),
+        [effect(2, [110.0, 90.0, 32.0, 32.0], &[], &[uri.as_ref()])],
+    );
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(240, 240);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    let teal_rgba = [20u8, 210, 190, 255].repeat(32 * 32);
+    let teal_img = GpuImage::from_rgba(1, 32, 32, &teal_rgba).unwrap_or_else(|| panic!("img"));
+    raster.install_uploaded(&uri, &teal_img);
+    let partial = render_persistent(&mut raster, &mut target, size);
+    let stats = raster.submit_stats().render;
+    assert!(
+        stats.partial_redraw,
+        "shared texture update should partial redraw, got {:?}",
+        stats.full_redraw_reason
+    );
+    let expected = render_fresh_at_time(&tree, 1.0, size, 0.0, 0.0, &[(&uri, &teal_img)]);
+    assert_eq!(max_diff(&partial, &expected), 0);
+    assert_eq!(pixel(&partial, 240, 32, 32), [20, 210, 190, 255]);
+    assert_eq!(pixel(&partial, 240, 126, 106), [20, 210, 190, 255]);
+}
+
+/// M6-4: Animated shader and uploaded image inside Picture-level `PushBlur` / `PushDropShadow`
+/// expand conservatively to the full Picture halo with 0 pixel diff vs full redraw.
+#[test]
+fn local_damage_picture_internal_blur_and_drop_shadow_pixel_exact() {
+    use super::harness::scene_builder::{effect, shader};
+
+    let uri: Arc<str> = Arc::from("https://cdn.example.com/blur-icon.png");
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [shader(3, ANIMATED_PULSE_SKSL, true)].into();
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Fill {
+            bounds: [0.0, 0.0, 280.0, 280.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.05, 0.07, 0.11, 1.0],
+        },
+    );
+    builder.picture(
+        LayerId(0),
+        vec![
+            Command::PushBlur {
+                x: 20.0,
+                y: 20.0,
+                w: 36.0,
+                h: 36.0,
+                sigma: 4.0,
+            },
+            effect(3, [20.0, 20.0, 36.0, 36.0], &[], &[]),
+            Command::Pop,
+        ],
+    );
+    builder.picture(
+        LayerId(0),
+        vec![
+            Command::PushDropShadow {
+                x: 40.0,
+                y: 90.0,
+                w: 32.0,
+                h: 32.0,
+                shadows: Arc::from([DropShadow {
+                    offset: [8.0, 10.0],
+                    blur_sigma: 4.0,
+                    color: [255, 40, 120, 220],
+                }]),
+            },
+            Command::Image {
+                x: 40.0,
+                y: 90.0,
+                w: 32.0,
+                h: 32.0,
+                source: Arc::clone(&uri),
+                mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
+                required: false,
+            },
+            Command::Pop,
+        ],
+    );
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(280, 280);
+
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    let gold_rgba = [250u8, 200, 40, 255].repeat(16 * 16);
+    let gold_img = GpuImage::from_rgba(1, 16, 16, &gold_rgba).unwrap_or_else(|| panic!("img"));
+    raster.install_uploaded(&uri, &gold_img);
+    raster.set_render_time_ms(1400.0);
+    let partial = render_persistent(&mut raster, &mut target, size);
+    assert!(
+        raster.submit_stats().render.partial_redraw,
+        "expected partial redraw for localized blurred/shadowed dynamic content"
+    );
+    let expected = render_fresh_at_time(&tree, 1.0, size, 1000.0, 1400.0, &[(&uri, &gold_img)]);
+    assert_eq!(max_diff(&partial, &expected), 0);
+}
+
+/// M6-5: `BackdropBlur` overlapping an animated shader updates via fixed-point backdrop
+/// propagation with 0 pixel diff vs full redraw (no stale frosted pixels).
+#[test]
+fn local_damage_backdrop_blur_over_animated_shader_pixel_exact() {
+    use super::harness::scene_builder::{effect, shader};
+
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [shader(4, ANIMATED_PULSE_SKSL, true)].into();
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Fill {
+            bounds: [0.0, 0.0, 240.0, 240.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.05, 0.07, 0.12, 1.0],
+        },
+    );
+    builder.picture(LayerId(0), [effect(4, [20.0, 150.0, 48.0, 48.0], &[], &[])]);
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::BackdropBlur {
+            x: 40.0,
+            y: 165.0,
+            w: 80.0,
+            h: 40.0,
+            sigma: 6.0,
+        },
+    );
+
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(240, 240);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    raster.set_render_time_ms(1500.0);
+    let partial = render_persistent(&mut raster, &mut target, size);
+    assert!(
+        raster.submit_stats().render.partial_redraw,
+        "expected partial redraw for localized animated shader + overlapping backdrop"
+    );
+    let expected = render_fresh_at_time(&tree, 1.0, size, 1000.0, 1500.0, &[]);
+    assert_eq!(max_diff(&partial, &expected), 0);
+}
+
+/// M6-6: Perspective `TransformMatrix` wrapping an animated shader conservatively falls back
+/// to `FullRedrawReason::DynamicContent` with 0 pixel diff.
+#[test]
+fn local_damage_perspective_animated_shader_falls_back_to_full() {
+    use super::harness::scene_builder::{effect, shader};
+
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [shader(5, ANIMATED_PULSE_SKSL, true)].into();
+    let persp = builder.layer(
+        Some(LayerId(0)),
+        LayerKind::TransformMatrix {
+            matrix: [
+                1.0, 0.0, 0.0, 0.0, // col 0
+                0.0, 1.0, 0.0, 0.002, // col 1 (perspective w)
+                0.0, 0.0, 1.0, 0.0, // col 2
+                20.0, 20.0, 0.0, 1.0, // col 3
+            ],
+            backface_hidden: false,
+        },
+    );
+    builder.picture(persp, [effect(5, [0.0, 0.0, 48.0, 48.0], &[], &[])]);
+
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 200);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    raster.set_render_time_ms(1350.0);
+    let out = render_persistent(&mut raster, &mut target, size);
+    let stats = raster.submit_stats().render;
+    assert!(!stats.partial_redraw);
+    assert_eq!(stats.full_redraw_reason, FullRedrawReason::DynamicContent);
+    let expected = render_fresh_at_time(&tree, 1.0, size, 1000.0, 1350.0, &[]);
+    assert_eq!(max_diff(&out, &expected), 0);
+}
+
+/// M6-7: Two retained targets consuming interleaved `install_uploaded` updates track their own
+/// `valid_texture_epoch` independently, and overflowing `MAX_TEXTURE_LOG` falls back to `Full`.
+#[test]
+fn local_damage_two_backings_interleaved_and_log_overflow_fallback() {
+    let uri_a: Arc<str> = Arc::from("https://cdn.example.com/a.png");
+    let uri_b: Arc<str> = Arc::from("https://cdn.example.com/b.png");
+    let mut builder = SceneBuilder::new(1);
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Fill {
+            bounds: [0.0, 0.0, 200.0, 200.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.06, 0.07, 0.1, 1.0],
+        },
+    );
+    builder.picture(
+        LayerId(0),
+        [Command::Image {
+            x: 16.0,
+            y: 16.0,
+            w: 32.0,
+            h: 32.0,
+            source: Arc::clone(&uri_a),
+            mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
+            required: false,
+        }],
+    );
+    builder.picture(
+        LayerId(0),
+        [Command::Image {
+            x: 80.0,
+            y: 80.0,
+            w: 32.0,
+            h: 32.0,
+            source: Arc::clone(&uri_b),
+            mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
+            required: false,
+        }],
+    );
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 200);
+    let mut raster = headless(FontLibrary::new());
+    let mut target_1 = None;
+    let mut target_2 = None;
+
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target_1, size);
+    let _ = render_persistent(&mut raster, &mut target_2, size);
+
+    // Update A, render target_1 ONLY (target_2 stays behind at old epoch).
+    let red_img =
+        GpuImage::from_rgba(1, 8, 8, &[230u8, 60, 60, 255].repeat(64)).unwrap_or_else(|| panic!());
+    raster.install_uploaded(&uri_a, &red_img);
+    let t1_a = render_persistent(&mut raster, &mut target_1, size);
+    assert!(raster.submit_stats().render.partial_redraw);
+    assert_eq!(pixel(&t1_a, 200, 32, 32), [230, 60, 60, 255]);
+
+    // Update B, render target_2 (must catch up with BOTH A and B!).
+    let blue_img =
+        GpuImage::from_rgba(1, 8, 8, &[60u8, 120, 240, 255].repeat(64)).unwrap_or_else(|| panic!());
+    raster.install_uploaded(&uri_b, &blue_img);
+    let t2_ab = render_persistent(&mut raster, &mut target_2, size);
+    assert!(raster.submit_stats().render.partial_redraw);
+    let expected_ab = render_fresh_at_time(
+        &tree,
+        1.0,
+        size,
+        0.0,
+        0.0,
+        &[(&uri_a, &red_img), (&uri_b, &blue_img)],
+    );
+    assert_eq!(max_diff(&t2_ab, &expected_ab), 0);
+
+    // Render target_1 again (must pick up B!).
+    let t1_ab = render_persistent(&mut raster, &mut target_1, size);
+    assert!(raster.submit_stats().render.partial_redraw);
+    assert_eq!(max_diff(&t1_ab, &expected_ab), 0);
+
+    // Overflow MAX_TEXTURE_LOG (128) with unrelated uploads -> safe FullRedrawReason::DynamicContent!
+    for i in 0..140u8 {
+        let img =
+            GpuImage::from_rgba(1, 2, 2, &[i, 100, 150, 255].repeat(4)).unwrap_or_else(|| panic!());
+        raster.install_uploaded(&format!("https://cdn.example.com/spam-{i}.png"), &img);
+    }
+    let after_overflow = render_persistent(&mut raster, &mut target_1, size);
+    let stats = raster.submit_stats().render;
+    assert!(!stats.partial_redraw);
+    assert_eq!(stats.full_redraw_reason, FullRedrawReason::DynamicContent);
+    assert_eq!(max_diff(&after_overflow, &expected_ab), 0);
+}
+
+/// Dynamic content outside an outer clip whose ancestor `DropShadow` casts into the clip
+/// must still trigger damage and match a full redraw pixel-for-pixel.
+#[test]
+fn clipped_drop_shadow_from_off_clip_dynamic_shader_refreshes_shadow() {
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [ShaderProgram {
+        id: ShaderProgramId(1),
+        source: Arc::from(
+            "uniform float iTime; half4 main(float2 coord) { return half4(1.0, 0.0, 0.0, fract(iTime * 0.75)); }",
+        ),
+        animated: true,
+    }]
+    .into();
+    let clip = builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Clip {
+            x: 50.0,
+            y: 5.0,
+            w: 120.0,
+            h: 100.0,
+            corner_radius: 0.0,
+        },
+    );
+    let shadow = builder.layer(
+        Some(clip),
+        LayerKind::DropShadow {
+            x: 0.0,
+            y: 0.0,
+            w: 180.0,
+            h: 120.0,
+            shadows: Arc::from([DropShadow {
+                offset: [60.0, 0.0],
+                blur_sigma: 2.0,
+                color: [0, 255, 0, 255],
+            }]),
+        },
+    );
+    builder.layer(
+        Some(shadow),
+        LayerKind::Fill {
+            bounds: [85.0, 70.0, 30.0, 10.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.0, 0.0, 1.0, 1.0],
+        },
+    );
+    builder.picture(
+        shadow,
+        [Command::ShaderEffect {
+            bounds: [10.0, 20.0, 30.0, 30.0],
+            shader: ShaderProgramId(1),
+            uniforms: Arc::from([]),
+            textures: Arc::from([]),
+        }],
+    );
+
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 150);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    raster.set_render_time_ms(2000.0);
+    let partial = render_persistent(&mut raster, &mut target, size);
+    assert_ne!(
+        raster.submit_stats().damage,
+        DamageRect::Empty,
+        "off-clip animated shader with in-clip drop shadow must produce non-empty damage"
+    );
+    let full = raster.render_rgba(size).expect("full redraw");
+    assert_eq!(max_diff(&partial, &full), 0);
+}
+
+/// Clipped `iBackdrop` shader sampling across its clip boundary must invalidate when background
+/// pixels outside the clip change.
+#[test]
+fn clipped_backdrop_shader_sampling_across_clip_boundary_refreshes() {
+    let mut builder = SceneBuilder::new(1);
+    builder.tree.shader_programs = [
+        ShaderProgram {
+            id: ShaderProgramId(1),
+            source: Arc::from(
+                "uniform float iTime; half4 main(float2 coord) { return half4(fract(iTime * 0.75), 0.0, 0.0, 1.0); }",
+            ),
+            animated: true,
+        },
+        ShaderProgram {
+            id: ShaderProgramId(2),
+            source: Arc::from(
+                "uniform shader iBackdrop; half4 main(float2 p) { return iBackdrop.eval(p - float2(25.0, 0.0)); }",
+            ),
+            animated: false,
+        },
+    ]
+    .into();
+    builder.picture(
+        LayerId(0),
+        [Command::ShaderEffect {
+            bounds: [25.0, 20.0, 15.0, 30.0],
+            shader: ShaderProgramId(1),
+            uniforms: Arc::from([]),
+            textures: Arc::from([]),
+        }],
+    );
+    let clip = builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Clip {
+            x: 50.0,
+            y: 5.0,
+            w: 120.0,
+            h: 100.0,
+            corner_radius: 0.0,
+        },
+    );
+    builder.picture(
+        clip,
+        [Command::ShaderEffect {
+            bounds: [50.0, 20.0, 15.0, 30.0],
+            shader: ShaderProgramId(2),
+            uniforms: Arc::from([]),
+            textures: Arc::from([Arc::from(engine::scene::BACKDROP_TEXTURE)]),
+        }],
+    );
+
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(200, 150);
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+
+    raster.set_render_time_ms(1000.0);
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+    let _ = render_persistent(&mut raster, &mut target, size);
+
+    raster.set_render_time_ms(2000.0);
+    let partial = render_persistent(&mut raster, &mut target, size);
+    assert!(
+        raster.submit_stats().render.partial_redraw,
+        "expected partial redraw for localized backdrop update"
+    );
+    let full = raster.render_rgba(size).expect("full redraw");
+    assert_eq!(max_diff(&partial, &full), 0);
 }
