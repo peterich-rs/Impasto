@@ -31,10 +31,14 @@ export interface SakugaParticle {
 
 export interface SakugaLayer {
   readonly id: number;
+  readonly isGlobal: boolean;
+  readonly coordinateSpace: "local" | "scene";
   live: SakugaParticle[];
   dirty: boolean;
   connected: boolean;
   readonly canvases: Set<Node>;
+  readonly activeListeners: Set<(active: boolean) => void>;
+  wasActive: boolean;
 }
 
 interface ScheduledTimer {
@@ -94,20 +98,71 @@ function invalidateLayer(layer: SakugaLayer): void {
   }
 }
 
+function syncLayerActive(layer: SakugaLayer): void {
+  const active = layer.live.length > 0;
+  if (active === layer.wasActive) return;
+  layer.wasActive = active;
+  for (const listener of layer.activeListeners) {
+    listener(active);
+  }
+}
+
+export function subscribeSakugaLayerActive(
+  layer: SakugaLayer,
+  listener: (active: boolean) => void,
+): Dispose {
+  layer.activeListeners.add(listener);
+  listener(layer.wasActive);
+  return () => {
+    layer.activeListeners.delete(listener);
+  };
+}
+
+export function resolveLayerOrigin(layer: SakugaLayer): { x: number; y: number } | null {
+  if (layer.isGlobal) return { x: 0, y: 0 };
+  for (const node of layer.canvases) {
+    const rect = node.sceneRect();
+    if (rect && (rect.width > 0 || rect.height > 0)) {
+      return { x: rect.x, y: rect.y };
+    }
+  }
+  return null;
+}
+
+export function clearSakugaLayer(layer: SakugaLayer): void {
+  layer.live.length = 0;
+  layer.dirty = false;
+  syncLayerActive(layer);
+  invalidateLayer(layer);
+  if (!hasActiveWork()) {
+    stopLoop();
+  }
+}
+
 export function attachSakugaLayerCanvas(layer: SakugaLayer, node: Node): Dispose {
   layer.canvases.add(node);
   return () => {
     layer.canvases.delete(node);
+    if (!layer.isGlobal && layer.canvases.size === 0) {
+      clearSakugaLayer(layer);
+    }
   };
 }
 
-export function createSakugaLayer(): SakugaLayer {
+export function createSakugaLayer(options?: {
+  global?: boolean;
+  space?: "local" | "scene";
+}): SakugaLayer {
   const layer: SakugaLayer = {
     id: nextLayerId++,
+    isGlobal: options?.global ?? false,
+    coordinateSpace: options?.space ?? "local",
     live: [],
     dirty: false,
     connected: true,
     canvases: new Set(),
+    activeListeners: new Set(),
+    wasActive: false,
   };
   layers.add(layer);
   return layer;
@@ -117,6 +172,8 @@ export function disposeSakugaLayer(layer: SakugaLayer): void {
   layer.connected = false;
   layer.live.length = 0;
   layer.dirty = false;
+  syncLayerActive(layer);
+  layer.activeListeners.clear();
   layer.canvases.clear();
   layers.delete(layer);
   if (!hasActiveWork()) {
@@ -125,7 +182,7 @@ export function disposeSakugaLayer(layer: SakugaLayer): void {
 }
 
 /** The global top-most VFX layer shared across all controls. */
-export const frontLayer: SakugaLayer = createSakugaLayer();
+export const frontLayer: SakugaLayer = createSakugaLayer({ global: true, space: "scene" });
 
 export function isCalm(): boolean {
   if (tune.forceCalm) return true;
@@ -150,6 +207,10 @@ export function isClockRunning(): boolean {
 
 export function hasActiveSakugaWork(): boolean {
   return hasActiveWork();
+}
+
+export function hasPendingSakugaDelays(): boolean {
+  return delayTimers.length > 0;
 }
 
 export function pauseClock(): void {
@@ -266,6 +327,7 @@ export function advanceClock(dt: number): void {
     if (!L.connected) {
       L.live.length = 0;
       L.dirty = false;
+      syncLayerActive(L);
       continue;
     }
     if (L.live.length === 0 && !L.dirty) continue;
@@ -281,6 +343,7 @@ export function advanceClock(dt: number): void {
     }
     L.live.length = write;
     L.dirty = L.live.length > 0;
+    syncLayerActive(L);
     invalidateLayer(L);
   }
 }
@@ -351,12 +414,15 @@ export function add(
   const p: SakugaParticle = { t: 0, life, dt: 0, dead: false, draw };
   if (!isCalm()) {
     const target = layer ?? frontLayer;
-    if (target.connected) {
-      target.live.push(p);
-      target.dirty = true;
-      invalidateLayer(target);
-      ensureRunning();
+    if (!target.connected || (!target.isGlobal && target.canvases.size === 0)) {
+      p.dead = true;
+      return p;
     }
+    target.live.push(p);
+    target.dirty = true;
+    syncLayerActive(target);
+    invalidateLayer(target);
+    ensureRunning();
   } else {
     p.dead = true;
   }
@@ -383,6 +449,7 @@ export function removeParticle(
   if (idx !== -1) {
     target.live.splice(idx, 1);
     target.dirty = target.live.length > 0;
+    syncLayerActive(target);
     invalidateLayer(target);
   }
   if (!hasActiveWork()) {
@@ -404,6 +471,7 @@ export function clearAllFx(): void {
   for (const L of layers) {
     L.live.length = 0;
     L.dirty = false;
+    syncLayerActive(L);
     invalidateLayer(L);
   }
   if (!hasActiveWork()) {
@@ -427,7 +495,7 @@ export function renderSakugaLayer(
   if (layer.live.length === 0) return;
 
   ctx.save();
-  if (originX !== 0 || originY !== 0) {
+  if (layer.coordinateSpace === "scene" && (originX !== 0 || originY !== 0)) {
     ctx.translate(-originX, -originY);
   }
   ctx.lineJoin = "round";

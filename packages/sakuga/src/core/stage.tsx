@@ -20,10 +20,11 @@ import {
   disposeSakugaLayer,
   frontLayer,
   renderSakugaLayer,
+  subscribeSakugaLayerActive,
   type SakugaLayer,
 } from "./clock.ts";
 import { clearBakedWords } from "./lettering.ts";
-import { setSakugaTune, type SakugaTuneState } from "./theme.ts";
+import { setSakugaTune, tune, type SakugaTuneState } from "./theme.ts";
 
 export interface SakugaPortalEntry {
   readonly id: number;
@@ -118,18 +119,144 @@ export function SakugaProvider(props: SakugaProviderProps): Child {
   );
 }
 
-/** Creates an isolated per-control back layer that cleans up automatically with its reactive owner. */
-export function useSakugaBackLayer(): SakugaLayer {
-  const layer = createSakugaLayer();
+export interface SakugaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export type SakugaPad = number | Partial<SakugaInsets>;
+
+export function normalizeSakugaPad(pad?: SakugaPad, scale = 1): SakugaInsets {
+  const s = Math.max(1, Number.isFinite(scale) ? scale : 1);
+  const resolve = (val?: number) => Math.ceil((val ?? 180) * s);
+  if (typeof pad === "number") {
+    const p = resolve(pad);
+    return { top: p, right: p, bottom: p, left: p };
+  }
+  return {
+    top: resolve(pad?.top),
+    right: resolve(pad?.right),
+    bottom: resolve(pad?.bottom),
+    left: resolve(pad?.left),
+  };
+}
+
+/** Creates an isolated per-control local front layer that cleans up automatically with its owner. */
+export function useSakugaFrontLayer(): SakugaLayer {
+  const layer = createSakugaLayer({ space: "local" });
   cleanup(() => {
     disposeSakugaLayer(layer);
   });
   return layer;
 }
 
+/** Creates a paired per-control local back + front layer that clean up automatically with their owner. */
+export function useSakugaLayers(): { back: SakugaLayer; front: SakugaLayer } {
+  const back = createSakugaLayer({ space: "local" });
+  const front = createSakugaLayer({ space: "local" });
+  cleanup(() => {
+    disposeSakugaLayer(back);
+    disposeSakugaLayer(front);
+  });
+  return { back, front };
+}
+
+/**
+ * Creates an isolated per-control back layer that cleans up automatically with its reactive owner.
+ * Temporarily defaults to scene-space until all legacy controls finish migrating to local space.
+ */
+export function useSakugaBackLayer(): SakugaLayer {
+  const layer = createSakugaLayer({ space: "scene" });
+  cleanup(() => {
+    disposeSakugaLayer(layer);
+  });
+  return layer;
+}
+
+export function SakugaLocalCanvas(props: { layer: SakugaLayer; pad?: SakugaPad }): Child {
+  const canvasNode = signal<Node | null>(null);
+  const insets = () => normalizeSakugaPad(props.pad, tune.fxScale);
+
+  effect(() => {
+    const node = canvasNode();
+    if (!node) return;
+    return attachSakugaLayerCanvas(props.layer, node);
+  });
+
+  return (
+    <Canvas
+      deferWhenOffscreen={false}
+      ref={canvasNode}
+      pointerEvents="none"
+      style={{
+        position: "absolute",
+        top: -insets().top,
+        right: -insets().right,
+        bottom: -insets().bottom,
+        left: -insets().left,
+      }}
+      draw={(ctx, size) => {
+        if (props.layer.coordinateSpace === "local") {
+          renderSakugaLayer(props.layer, ctx, size.width, size.height);
+          return;
+        }
+        const rect = canvasNode()?.sceneRect();
+        const ox = rect ? rect.x : 0;
+        const oy = rect ? rect.y : 0;
+        renderSakugaLayer(props.layer, ctx, size.width, size.height, ox, oy);
+      }}
+    />
+  );
+}
+
+export interface SakugaLayerHostProps {
+  back?: SakugaLayer;
+  front?: SakugaLayer;
+  pad?: SakugaPad;
+  elevateOnActive?: boolean;
+  style?: StyleProp<ViewStyle>;
+  children?: Child;
+}
+
+/**
+ * Wraps a control with optional local back and front Sakuga canvases sharing the same pad/origin.
+ */
+export function SakugaLayerHost(props: SakugaLayerHostProps): Child {
+  const frontActive = signal(false);
+
+  effect(() => {
+    if (!props.elevateOnActive || !props.front) {
+      frontActive.set(false);
+      return;
+    }
+    return subscribeSakugaLayerActive(props.front, (active) => {
+      frontActive.set(active);
+    });
+  });
+
+  return (
+    <Stack
+      style={[
+        { position: "relative", zIndex: frontActive() ? 20 : undefined },
+        props.style,
+      ]}
+    >
+      <If when={props.back}>
+        {(backLayer) => <SakugaLocalCanvas layer={backLayer()} pad={props.pad} />}
+      </If>
+      {props.children}
+      <If when={props.front}>
+        {(frontLayer) => <SakugaLocalCanvas layer={frontLayer()} pad={props.pad} />}
+      </If>
+    </Stack>
+  );
+}
+
 export interface SakugaBackLayerProps {
   layer: SakugaLayer;
-  pad?: number;
+  pad?: SakugaPad;
   style?: StyleProp<ViewStyle>;
   children?: Child;
 }
@@ -139,37 +266,10 @@ export interface SakugaBackLayerProps {
  * foreground (matching `canvas.back { inset: -200px; z-index: -1 }` in sakuga-vfx).
  */
 export function SakugaBackLayer(props: SakugaBackLayerProps): Child {
-  const canvasNode = signal<Node | null>(null);
-  const pad = () => props.pad ?? 200;
-
-  effect(() => {
-    const node = canvasNode();
-    if (!node) return;
-    return attachSakugaLayerCanvas(props.layer, node);
-  });
-
   return (
-    <Stack style={[{ position: "relative" }, props.style]}>
-      <Canvas
-        deferWhenOffscreen={false}
-        ref={canvasNode}
-        pointerEvents="none"
-        style={{
-          position: "absolute",
-          left: -pad(),
-          top: -pad(),
-          right: -pad(),
-          bottom: -pad(),
-        }}
-        draw={(ctx, size) => {
-          const rect = canvasNode()?.sceneRect();
-          const ox = rect ? rect.x : 0;
-          const oy = rect ? rect.y : 0;
-          renderSakugaLayer(props.layer, ctx, size.width, size.height, ox, oy);
-        }}
-      />
+    <SakugaLayerHost back={props.layer} pad={props.pad} style={props.style}>
       {props.children}
-    </Stack>
+    </SakugaLayerHost>
   );
 }
 

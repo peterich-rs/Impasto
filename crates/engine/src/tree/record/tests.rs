@@ -683,6 +683,308 @@ fn flat_root_gaining_paint_props_falls_back_to_full_record() -> Result<(), crate
     Ok(())
 }
 
+#[test]
+fn parallel_timeline_shared_derived_matches_ui_and_raster() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, DerivedOp, RestThreshold, StartPolicy, TimelineSpec};
+    use crate::scene::CompositorProgramRunner;
+
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 400.0, 80.0)?;
+    let root = tree.stack()?;
+    tree.set_size(root, 400.0, 40.0)?;
+
+    let ind_left = tree.decorated([255, 255, 255, 255], 6.0)?;
+    tree.set_size(ind_left, 14.0, 28.0)?;
+    let ind_mid = tree.decorated([255, 255, 255, 255], 0.0)?;
+    tree.set_size(ind_mid, 1.0, 28.0)?;
+    let ind_right = tree.decorated([255, 255, 255, 255], 6.0)?;
+    tree.set_size(ind_right, 14.0, 28.0)?;
+    for slice in [ind_left, ind_mid, ind_right] {
+        tree.add_child(root, slice)?;
+    }
+
+    let x_lead = tree.create_motion_value(0.0);
+    let x_trail = tree.create_motion_value(0.0);
+    let w_base = tree.create_motion_value(72.0);
+
+    let raw_lag = tree
+        .create_derived_value(DerivedOp::Sub(x_lead, x_trail))
+        .expect("raw_lag");
+    let lag_right = tree
+        .create_derived_value(DerivedOp::Clamp {
+            input: raw_lag,
+            min: 0.0,
+            max: 46.0,
+        })
+        .expect("lag_right");
+    let lag_left_neg = tree
+        .create_derived_value(DerivedOp::Clamp {
+            input: raw_lag,
+            min: -46.0,
+            max: 0.0,
+        })
+        .expect("lag_left_neg");
+    let lag_left = tree
+        .create_derived_value(DerivedOp::MulConst(lag_left_neg, -1.0))
+        .expect("lag_left");
+    let left_eff = tree
+        .create_derived_value(DerivedOp::Sub(x_lead, lag_right))
+        .expect("left_eff");
+    let base_right = tree
+        .create_derived_value(DerivedOp::Add(x_lead, w_base))
+        .expect("base_right");
+    let right_eff = tree
+        .create_derived_value(DerivedOp::Add(base_right, lag_left))
+        .expect("right_eff");
+    let width_eff = tree
+        .create_derived_value(DerivedOp::Sub(right_eff, left_eff))
+        .expect("width_eff");
+    let mid_x = tree
+        .create_derived_value(DerivedOp::AddConst(left_eff, 13.5))
+        .expect("mid_x");
+    let body_raw = tree
+        .create_derived_value(DerivedOp::SubConst(width_eff, 27.0))
+        .expect("body_raw");
+    let body_scale_x = tree
+        .create_derived_value(DerivedOp::Clamp {
+            input: body_raw,
+            min: 0.0,
+            max: 2000.0,
+        })
+        .expect("body_scale_x");
+    let right_x = tree
+        .create_derived_value(DerivedOp::SubConst(right_eff, 14.0))
+        .expect("right_x");
+
+    tree.bind_motion(left_eff, ind_left, AnimProp::TranslateX)?;
+    tree.bind_motion(mid_x, ind_mid, AnimProp::TranslateX)?;
+    tree.bind_motion(body_scale_x, ind_mid, AnimProp::ScaleX)?;
+    tree.bind_motion(right_x, ind_right, AnimProp::TranslateX)?;
+
+    tree.layout()?;
+    let _timeline = tree.play_timeline(
+        TimelineSpec::Parallel(vec![
+            TimelineSpec::Spring {
+                target: x_lead,
+                from: None,
+                to: 180.0,
+                stiffness: 320.0,
+                damping: 23.0,
+                mass: 1.0,
+                velocity: None,
+                threshold: RestThreshold::POINTS,
+            },
+            TimelineSpec::Sequence(vec![
+                TimelineSpec::Delay { duration_ms: 18.0 },
+                TimelineSpec::Spring {
+                    target: x_trail,
+                    from: None,
+                    to: 180.0,
+                    stiffness: 200.0,
+                    damping: 20.0,
+                    mass: 1.0,
+                    velocity: None,
+                    threshold: RestThreshold::POINTS,
+                },
+            ]),
+            TimelineSpec::Spring {
+                target: w_base,
+                from: None,
+                to: 96.0,
+                stiffness: 320.0,
+                damping: 26.0,
+                mass: 1.0,
+                velocity: None,
+                threshold: RestThreshold::POINTS,
+            },
+        ]),
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    tree.record_layers()?;
+    let scene = tree.layer_tree();
+    assert_eq!(scene.programs.len(), 1);
+    let program = &scene.programs[0];
+    let mut runner = CompositorProgramRunner::new(program);
+
+    for t in [16.0, 48.0, 80.0, 96.0, 112.0, 160.0] {
+        let sample = runner.sample(t).expect("compositor sample");
+        crate::tree::motion_graph::tick_motion_graph(&mut tree, t);
+
+        let mut raster_by_val = std::collections::HashMap::new();
+        for (binding, &value) in program.bindings.iter().zip(&sample.binding_values) {
+            raster_by_val.insert(binding.value, value);
+        }
+
+        let r_left = raster_by_val[&left_eff];
+        let r_mid = raster_by_val[&mid_x];
+        let r_body = raster_by_val[&body_scale_x];
+        let r_right = raster_by_val[&right_x];
+
+        for (id, raster_val) in [
+            (left_eff, r_left),
+            (mid_x, r_mid),
+            (body_scale_x, r_body),
+            (right_x, r_right),
+        ] {
+            let ui_val = tree.motion_value_get(id).expect("ui derived value");
+            assert!(
+                (raster_val - ui_val).abs() < 0.05,
+                "t={t}ms value {id:?} mismatch: raster={raster_val} ui={ui_val}"
+            );
+        }
+
+        assert!(
+            r_body > 40.0,
+            "t={t}ms body_scale_x collapsed: {r_body}"
+        );
+        let ui_w_base = tree.motion_value_get(w_base).expect("w_base");
+        let ui_width_eff = tree.motion_value_get(width_eff).expect("width_eff");
+        assert!(
+            ui_width_eff - ui_w_base <= 46.01,
+            "t={t}ms extra stretch exceeded cap: width_eff={ui_width_eff} w_base={ui_w_base}"
+        );
+        assert!(
+            (r_mid - (r_left + 13.5)).abs() < 1e-3,
+            "t={t}ms mid_x discontinuity: mid_x={r_mid} left_eff={r_left}"
+        );
+        assert!(
+            ((r_mid + r_body) - (r_right + 0.5)).abs() < 1e-3,
+            "t={t}ms right seam discontinuity: mid_x={r_mid} body={r_body} right_x={r_right}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, RestThreshold, StartPolicy, TimelineSpec};
+    use crate::scene::{CompositorProgramRunner, LayerKind, apply_compositor_programs};
+    use std::collections::HashMap;
+
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
+    let root = tree.stack()?;
+    let pill_wrap = tree.decorated([20, 40, 80, 255], 8.0)?;
+    tree.set_size(pill_wrap, 80.0, 32.0)?;
+    let pill_body = tree.decorated([200, 100, 160, 255], 8.0)?;
+    tree.set_size(pill_body, 80.0, 32.0)?;
+    tree.add_child(root, pill_wrap)?;
+    tree.add_child(pill_wrap, pill_body)?;
+
+    let sx = tree.create_motion_value(1.24);
+    let w_scale = tree.create_motion_value(0.8);
+    tree.bind_motion(sx, pill_wrap, AnimProp::ScaleX)?;
+    tree.bind_motion(w_scale, pill_body, AnimProp::ScaleX)?;
+
+    tree.layout()?;
+    let _t1 = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: sx,
+            from: Some(1.24),
+            to: 1.0,
+            stiffness: 460.0,
+            damping: 14.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    let _t2 = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: w_scale,
+            from: Some(0.8),
+            to: 1.35,
+            stiffness: 360.0,
+            damping: 18.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    tree.record_layers()?;
+    let scene = tree.layer_tree();
+    assert_eq!(scene.programs.len(), 2);
+
+    let wrap_layer = scene
+        .programs
+        .iter()
+        .flat_map(|p| p.bindings.iter())
+        .find(|b| b.value == sx)
+        .expect("pill_wrap binding")
+        .layer;
+    let body_layer = scene
+        .programs
+        .iter()
+        .flat_map(|p| p.bindings.iter())
+        .find(|b| b.value == w_scale)
+        .expect("pill_body binding")
+        .layer;
+    assert_ne!(wrap_layer, body_layer);
+
+    let mut runners: Vec<_> = scene
+        .programs
+        .iter()
+        .map(CompositorProgramRunner::new)
+        .collect();
+
+    for t in [32.0, 80.0, 140.0] {
+        let samples: Vec<_> = runners
+            .iter_mut()
+            .map(|r| r.sample(t).expect("runner sample"))
+            .collect();
+        let mut overrides = HashMap::new();
+        let mut shader_uniforms = HashMap::new();
+        assert!(apply_compositor_programs(
+            &scene.layers,
+            &scene.programs,
+            &samples,
+            &mut overrides,
+            &mut shader_uniforms,
+        ));
+        crate::tree::motion_graph::tick_motion_graph(&mut tree, t);
+
+        let LayerKind::Transform {
+            scale_x: wrap_sx, ..
+        } = overrides[&wrap_layer].kind
+        else {
+            panic!("expected Transform override for pill_wrap");
+        };
+        let LayerKind::Transform {
+            scale_x: body_sx, ..
+        } = overrides[&body_layer].kind
+        else {
+            panic!("expected Transform override for pill_body");
+        };
+
+        let ui_wrap_sx = tree.motion_value_get(sx).expect("ui sx");
+        let ui_body_sx = tree.motion_value_get(w_scale).expect("ui w_scale");
+        assert!(
+            (wrap_sx - ui_wrap_sx).abs() < 0.01,
+            "t={t}ms wrap scale mismatch: raster={wrap_sx} ui={ui_wrap_sx}"
+        );
+        assert!(
+            (body_sx - ui_body_sx).abs() < 0.01,
+            "t={t}ms body scale mismatch: raster={body_sx} ui={ui_body_sx}"
+        );
+    }
+
+    Ok(())
+}
+
 mod bench {
     use crate::Error;
     use crate::scene::DrawList;

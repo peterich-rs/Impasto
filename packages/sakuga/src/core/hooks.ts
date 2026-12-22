@@ -14,7 +14,7 @@ import {
   spring,
   subtract,
 } from "impasto";
-import { isCalm, registerFrame } from "./clock.ts";
+import { isCalm, registerFrame, resolveLayerOrigin, type SakugaLayer } from "./clock.ts";
 import { tune, type SakugaShadowValue } from "./theme.ts";
 
 /** Typed helper for multi-function dynamic transform strings. */
@@ -44,6 +44,10 @@ export interface ScenePoint {
   h: number;
 }
 
+export interface LayerPoint extends ScenePoint {
+  readonly valid: boolean;
+}
+
 /** Returns a scene-space point at fractional `(fx, fy)` inside a host `Node`. */
 export function at(node: Node | null | undefined, fx = 0.5, fy = 0.5): ScenePoint {
   const r = node?.sceneRect();
@@ -54,6 +58,54 @@ export function at(node: Node | null | undefined, fx = 0.5, fy = 0.5): ScenePoin
     w: r.width,
     h: r.height,
   };
+}
+
+/** Returns a layer-local point at fractional `(fx, fy)` inside a host `Node`. */
+export function atInLayer(
+  node: Node | null | undefined,
+  layer: SakugaLayer,
+  fx = 0.5,
+  fy = 0.5,
+  cachedOrigin?: { x: number; y: number } | null,
+): LayerPoint {
+  const r = node?.sceneRect();
+  const origin = cachedOrigin !== undefined ? cachedOrigin : resolveLayerOrigin(layer);
+  if (!r || !origin) {
+    return { x: 0, y: 0, w: r?.width ?? 0, h: r?.height ?? 0, valid: false };
+  }
+  return {
+    x: r.x + r.width * fx - origin.x,
+    y: r.y + r.height * fy - origin.y,
+    w: r.width,
+    h: r.height,
+    valid: true,
+  };
+}
+
+export interface LayerAnchor {
+  readonly origin: { x: number; y: number } | null;
+  point(node: Node | null | undefined, fx?: number, fy?: number): LayerPoint;
+  fromScene(x: number, y: number): { x: number; y: number; valid: boolean };
+}
+
+/** Resolves a layer's origin once for a batch of anchored particle spawns. */
+export function createLayerAnchor(layer: SakugaLayer): LayerAnchor {
+  const origin = resolveLayerOrigin(layer);
+  return {
+    origin,
+    point(node: Node | null | undefined, fx = 0.5, fy = 0.5): LayerPoint {
+      return atInLayer(node, layer, fx, fy, origin);
+    },
+    fromScene(x: number, y: number): { x: number; y: number; valid: boolean } {
+      if (!origin) return { x: 0, y: 0, valid: false };
+      return { x: x - origin.x, y: y - origin.y, valid: true };
+    },
+  };
+}
+
+/** Live stiffness multiplier clamped to `[0.25, 3]`, matching `createSakugaSpring`. */
+export function getEffectiveStiffnessScale(): number {
+  return Math.min(3, Math.max(0.25, tune.stiffness > 0 ? tune.stiffness : 1));
 }
 
 /**
@@ -101,6 +153,7 @@ export interface SakugaNativeSpring {
       damping?: number;
       velocity?: number;
       from?: number;
+      delay?: number;
       restDisplacement?: number;
       restVelocity?: number;
       onComplete?: (finished: boolean) => void;
@@ -151,10 +204,11 @@ export function createSakugaSpring(
       options?.onComplete?.(true);
       return null;
     }
-    if (options?.from !== undefined) {
+    const hasDelay = typeof options?.delay === "number" && options.delay > 0;
+    if (!hasDelay && options?.from !== undefined) {
       mv.set(options.from);
     }
-    const scale = Math.min(3, Math.max(0.25, tune.stiffness > 0 ? tune.stiffness : 1));
+    const scale = getEffectiveStiffnessScale();
     const k = (options?.stiffness ?? stiffness) * scale;
     const d = (options?.damping ?? damping) * Math.sqrt(scale);
     const handle = play(
@@ -162,6 +216,8 @@ export function createSakugaSpring(
         stiffness: k,
         damping: d,
         velocity: options?.velocity,
+        from: hasDelay ? options?.from : undefined,
+        delay: hasDelay ? options.delay : undefined,
         restDisplacement: options?.restDisplacement,
         restVelocity: options?.restVelocity,
       }),

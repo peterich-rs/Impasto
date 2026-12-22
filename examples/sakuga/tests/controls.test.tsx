@@ -36,9 +36,14 @@ import {
   Spring,
   add,
   advanceClock,
+  attachSakugaLayerCanvas,
   clearAllFx,
+  createSakugaLayer,
+  disposeSakugaLayer,
+  estimateSpringArrivalMs,
   frontLayer,
   getClockNow,
+  getEffectiveStiffnessScale,
   hasActiveSakugaWork,
   isClockRunning,
   later,
@@ -485,4 +490,126 @@ test("Real rAF clock drives animations to completion without manual advanceClock
   await clock.advance(600);
   await screen.advanceFrames(64, 16);
   assert.equal(isClockRunning(), false, "toast should sleep at 0 FPS after auto-dismissing");
+});
+
+test("estimateSpringArrivalMs exact closed-form precision across damping regimes and velocities", () => {
+  resetSakugaTune();
+
+  // Counterexample: from=0, to=750, k=430, d=25, stiffnessScale=2, threshold=3 => ~94.07ms
+  const counterexample = estimateSpringArrivalMs({
+    from: 0,
+    to: 750,
+    stiffness: 430,
+    damping: 25,
+    stiffnessScale: 2,
+    threshold: 3,
+  });
+  assert.ok(
+    Math.abs(counterexample - 94.07) <= 0.5,
+    `expected counterexample ~94.07ms (±0.5ms), got ${counterexample.toFixed(3)}ms`,
+  );
+
+  // Consistency with getEffectiveStiffnessScale() when tune.stiffness is set
+  setSakugaTune({ stiffness: 2 });
+  assert.equal(getEffectiveStiffnessScale(), 2);
+  const tunedArrival = estimateSpringArrivalMs({
+    from: 0,
+    to: 750,
+    stiffness: 430,
+    damping: 25,
+    threshold: 3,
+  });
+  assert.ok(
+    Math.abs(tunedArrival - counterexample) < 1e-6,
+    `expected tuned arrival (${tunedArrival}) to match explicit scale=2 (${counterexample})`,
+  );
+  resetSakugaTune();
+
+  // Non-zero initial velocity: moving toward target arrives faster; moving away arrives slower
+  const fromRest = estimateSpringArrivalMs({
+    from: 0,
+    to: 100,
+    stiffness: 320,
+    damping: 22,
+    threshold: 1,
+  });
+  const toward = estimateSpringArrivalMs({
+    from: 0,
+    to: 100,
+    stiffness: 320,
+    damping: 22,
+    velocity: 600,
+    threshold: 1,
+  });
+  const away = estimateSpringArrivalMs({
+    from: 0,
+    to: 100,
+    stiffness: 320,
+    damping: 22,
+    velocity: -600,
+    threshold: 1,
+  });
+  assert.ok(toward > 0 && toward < fromRest, `expected toward (${toward}) < fromRest (${fromRest})`);
+  assert.ok(away > fromRest, `expected away (${away}) > fromRest (${fromRest})`);
+
+  // Critically damped (d = 2 * sqrt(k)) and overdamped (d > 2 * sqrt(k))
+  const critical = estimateSpringArrivalMs({
+    from: 0,
+    to: 100,
+    stiffness: 400,
+    damping: 40,
+    threshold: 1,
+  });
+  const overdamped = estimateSpringArrivalMs({
+    from: 0,
+    to: 100,
+    stiffness: 400,
+    damping: 80,
+    threshold: 1,
+  });
+  assert.ok(critical > 0 && Number.isFinite(critical), `expected finite critical arrival, got ${critical}`);
+  assert.ok(overdamped > critical, `expected overdamped (${overdamped}) > critical (${critical})`);
+
+  // Overdamped with velocity moving away first
+  const overdampedAway = estimateSpringArrivalMs({
+    from: 0,
+    to: 100,
+    stiffness: 400,
+    damping: 80,
+    velocity: -400,
+    threshold: 1,
+  });
+  assert.ok(
+    overdampedAway > overdamped,
+    `expected overdampedAway (${overdampedAway}) > overdamped (${overdamped})`,
+  );
+});
+
+test("attachSakugaLayerCanvas detach clears active particles on local layer and stops clock", () => {
+  resetSakugaTune();
+  clearAllFx();
+  pauseClock();
+
+  const local = createSakugaLayer({ space: "local" });
+  const fakeCanvas = {} as Parameters<typeof attachSakugaLayerCanvas>[1];
+
+  // Unmounted local layer must reject ghost particles.
+  const ghost = add(0.5, () => {}, local);
+  assert.equal(ghost.dead, true);
+  assert.equal(local.live.length, 0);
+
+  // Attaching a canvas allows particles; detaching clears them and stops active work.
+  const detach = attachSakugaLayerCanvas(local, fakeCanvas);
+  const p = add(1.0, () => {}, local);
+  assert.equal(p.dead, false);
+  assert.equal(local.live.length, 1);
+  assert.equal(hasActiveSakugaWork(), true);
+
+  detach();
+  assert.equal(local.live.length, 0);
+  assert.equal(local.wasActive, false);
+  assert.equal(hasActiveSakugaWork(), false);
+
+  disposeSakugaLayer(local);
+  resumeClock();
 });
