@@ -837,10 +837,7 @@ fn parallel_timeline_shared_derived_matches_ui_and_raster() -> Result<(), crate:
             );
         }
 
-        assert!(
-            r_body > 40.0,
-            "t={t}ms body_scale_x collapsed: {r_body}"
-        );
+        assert!(r_body > 40.0, "t={t}ms body_scale_x collapsed: {r_body}");
         let ui_w_base = tree.motion_value_get(w_base).expect("w_base");
         let ui_width_eff = tree.motion_value_get(width_eff).expect("width_eff");
         assert!(

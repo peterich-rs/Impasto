@@ -8,6 +8,7 @@ import {
   bindMotion,
   cleanup,
   effect,
+  flush,
   motionValue,
   multiply,
   parallel,
@@ -322,6 +323,7 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
     syncInitialTab();
     if (props.selected === undefined) {
       internal.set(clamped);
+      flush();
     }
     animateTo(clamped);
     props.onChange?.(clamped, list[clamped]);

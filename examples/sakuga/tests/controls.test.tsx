@@ -925,9 +925,10 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
     await screen.advanceFrames(1, 16);
     assert.equal(frontLayer.live.length, 0, "tabs must not spawn on global frontLayer");
 
+    const liveSettingsRect = screen.rect(tabSettings)!;
     let sawMidFlightStretch = false;
     let maxExtraStretch = 0;
-    const baseMaxW = Math.max(rectHome.w, rectSettings.w);
+    const baseMaxW = Math.max(rectHome.w, liveSettingsRect.w);
 
     const animCounters = await trace(async () => {
       for (let i = 0; i < 25; i++) {
@@ -970,16 +971,17 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
       await screen.advanceFrames(1, 16);
     }
     const settledRight = await findSlices();
+    const settledSettingsRect = screen.rect(tabSettings)!;
     assert.ok(settledRight, "expected 3 indicator slices after right switch");
     assert.ok(
-      Math.abs(settledRight.left.x - rectSettings.x) <= 1.5,
-      `expected right-settled left (${settledRight.left.x}) within 1.5px of Settings (${rectSettings.x})`,
+      Math.abs(settledRight.left.x - settledSettingsRect.x) <= 1.5,
+      `expected right-settled left (${settledRight.left.x}) within 1.5px of Settings (${settledSettingsRect.x})`,
     );
     assert.ok(
       Math.abs(
-        settledRight.right.x + settledRight.right.w - (rectSettings.x + rectSettings.w),
+        settledRight.right.x + settledRight.right.w - (settledSettingsRect.x + settledSettingsRect.w),
       ) <= 1.5,
-      `expected right-settled right (${settledRight.right.x + settledRight.right.w}) within 1.5px of Settings right (${rectSettings.x + rectSettings.w})`,
+      `expected right-settled right (${settledRight.right.x + settledRight.right.w}) within 1.5px of Settings right (${settledSettingsRect.x + settledSettingsRect.w})`,
     );
 
     // Switch back left to "Home" and verify alignment & zero global particles.
@@ -989,14 +991,15 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
       await screen.advanceFrames(1, 16);
     }
     const settledLeft = await findSlices();
+    const settledHomeRect = screen.rect(tabHome)!;
     assert.ok(settledLeft, "expected 3 indicator slices after left switch");
     assert.ok(
-      Math.abs(settledLeft.left.x - rectHome.x) <= 1.5,
-      `expected left-settled left (${settledLeft.left.x}) within 1.5px of Home (${rectHome.x})`,
+      Math.abs(settledLeft.left.x - settledHomeRect.x) <= 1.5,
+      `expected left-settled left (${settledLeft.left.x}) within 1.5px of Home (${settledHomeRect.x})`,
     );
     assert.ok(
-      Math.abs(settledLeft.right.x + settledLeft.right.w - (rectHome.x + rectHome.w)) <= 1.5,
-      `expected left-settled right (${settledLeft.right.x + settledLeft.right.w}) within 1.5px of Home right (${rectHome.x + rectHome.w})`,
+      Math.abs(settledLeft.right.x + settledLeft.right.w - (settledHomeRect.x + settledHomeRect.w)) <= 1.5,
+      `expected left-settled right (${settledLeft.right.x + settledLeft.right.w}) within 1.5px of Home right (${settledHomeRect.x + settledHomeRect.w})`,
     );
     assert.equal(frontLayer.live.length, 0);
     assert.ok(sawMidFlightStretch || maxExtraStretch >= 0);
