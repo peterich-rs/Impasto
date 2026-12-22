@@ -12,22 +12,25 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
+  SakugaLayerHost,
   SakugaPortal,
   Spring,
-  at,
+  atInLayer,
+  clearSakugaLayer,
   dialogZipDismiss,
   groundSlamSmoke,
   later,
   sakugaTokens,
   sfx,
+  skTransform,
   smearTrail,
   triggerHaptic,
-  useSakugaBackLayer,
   useSakugaFrame,
-  skTransform,
+  useSakugaLayers,
   useSquashy,
+  waitSakugaLayersDrain,
   yutaponCubes,
+  type SakugaLayer,
 } from "../core/index.ts";
 
 export interface SakugaDialogProps {
@@ -42,16 +45,21 @@ export interface SakugaDialogProps {
   style?: StyleProp<ViewStyle>;
 }
 
+const MODAL_PAD = { top: 300, right: 240, bottom: 240, left: 240 } as const;
+
 export function SakugaDialog(props: SakugaDialogProps): Child {
   const initialOpen = untracked(() => Boolean(props.open ?? false));
   const internalOpen = signal(initialOpen);
   const isOpen = () => (props.open !== undefined ? props.open : internalOpen());
   const visible = signal(initialOpen);
+  const portalMounted = signal(initialOpen);
   const dismissing = signal(false);
+  const drainSize = signal({ w: 310, h: 180 });
   const trigNode = signal<Node | null>(null);
   const modalNode = signal<Node | null>(null);
   const modalTransform = signal<string>("translateY(-155px)");
-  const back = useSakugaBackLayer();
+  let activeBack: SakugaLayer | null = null;
+  let activeFront: SakugaLayer | null = null;
   const trigSq = useSquashy({ low: 0.8, wide: 0.28 });
 
   effect(() => {
@@ -66,6 +74,23 @@ export function SakugaDialog(props: SakugaDialogProps): Child {
   const rx = new Spring(0, 320, 13);
   const ry = new Spring(0, 340, 14);
   let seq = 0;
+  let cancelOpen1: (() => void) | null = null;
+  let cancelOpen2: (() => void) | null = null;
+  let cancelClose: (() => void) | null = null;
+  let cancelDrain: (() => void) | null = null;
+
+  const cancelTimers = () => {
+    cancelOpen1?.();
+    cancelOpen1 = null;
+    cancelOpen2?.();
+    cancelOpen2 = null;
+    cancelClose?.();
+    cancelClose = null;
+    cancelDrain?.();
+    cancelDrain = null;
+  };
+
+  cleanup(cancelTimers);
 
   const wake = useSakugaFrame((dt) => {
     if (!visible()) return false;
@@ -99,8 +124,12 @@ export function SakugaDialog(props: SakugaDialogProps): Child {
 
   const openDialog = () => {
     const n = ++seq;
+    cancelTimers();
+    if (activeBack) clearSakugaLayer(activeBack);
+    if (activeFront) clearSakugaLayer(activeFront);
     internalOpen.set(true);
     visible.set(true);
+    portalMounted.set(true);
     dismissing.set(false);
     my.snap(-165);
     my.to = 0;
@@ -113,42 +142,64 @@ export function SakugaDialog(props: SakugaDialogProps): Child {
     wake();
     props.onOpen?.();
 
-    later(24, () => {
+    cancelOpen1 = later(24, () => {
+      cancelOpen1 = null;
       if (n !== seq) return;
-      const c = at(modalNode());
-      if (c.w > 0) {
-        smearTrail(c.x, c.y - 122, 134, 96, {
-          dir: 1,
-          tail: 196,
-          travel: 76,
-          life: 0.145,
-          vertical: true,
-          layer: back,
-        });
-        sfx("hyun", c.x - 102, c.y - 118, { size: 104, rot: -0.14, life: 0.14 });
+      const back = activeBack;
+      const front = activeFront;
+      const node = modalNode();
+      if (back) {
+        const cb = atInLayer(node, back);
+        if (cb.valid && cb.w > 0) {
+          smearTrail(cb.x, cb.y - 122, 134, 96, {
+            dir: 1,
+            tail: 196,
+            travel: 76,
+            life: 0.145,
+            vertical: true,
+            layer: back,
+          });
+        }
+      }
+      if (front) {
+        const cf = atInLayer(node, front);
+        if (cf.valid && cf.w > 0) {
+          sfx("hyun", cf.x - 102, cf.y - 118, { size: 104, rot: -0.14, life: 0.14, layer: front });
+        }
       }
       triggerHaptic("light");
     });
 
-    later(145, () => {
+    cancelOpen2 = later(145, () => {
+      cancelOpen2 = null;
       if (n !== seq) return;
       sx.x = 1.24;
       sy.x = 0.72;
       rx.x = -12;
       wake();
-      const c = at(modalNode());
-      if (c.w > 0) {
-        const baseY = c.y + c.h * 0.45;
-        groundSlamSmoke(c.x, baseY, { halfW: 122, height: 142, life: 0.4, bolts: true });
-        groundSlamSmoke(c.x, baseY - 6, {
-          halfW: 108,
-          height: 126,
-          life: 0.36,
-          bolts: false,
-          layer: back,
-        });
-        yutaponCubes(c.x, baseY, { n: 6, speed: 210, size: 11, life: 0.56 });
-        sfx("zudon", c.x, c.y - 160, { size: 156, rot: -0.06, life: 0.38 });
+      const back = activeBack;
+      const front = activeFront;
+      const node = modalNode();
+      if (front) {
+        const cf = atInLayer(node, front);
+        if (cf.valid && cf.w > 0) {
+          const baseY = cf.y + cf.h * 0.45;
+          groundSlamSmoke(cf.x, baseY, { halfW: 122, height: 142, life: 0.4, bolts: true, layer: front });
+          yutaponCubes(cf.x, baseY, { n: 6, speed: 210, size: 11, life: 0.56, layer: front });
+          sfx("zudon", cf.x, cf.y - 160, { size: 156, rot: -0.06, life: 0.38, layer: front });
+        }
+      }
+      if (back) {
+        const cb = atInLayer(node, back);
+        if (cb.valid && cb.w > 0) {
+          groundSlamSmoke(cb.x, cb.y + cb.h * 0.45 - 6, {
+            halfW: 108,
+            height: 126,
+            life: 0.36,
+            bolts: false,
+            layer: back,
+          });
+        }
       }
       triggerHaptic("heavy");
     });
@@ -157,30 +208,43 @@ export function SakugaDialog(props: SakugaDialogProps): Child {
   const closeDialog = () => {
     if (!visible() || dismissing()) return;
     const n = ++seq;
+    cancelTimers();
+    const back = activeBack;
+    const front = activeFront;
+    const c = front ? atInLayer(modalNode(), front) : { x: 0, y: 0, w: 0, h: 0, valid: false };
+    if (c.w > 0 && c.h > 0) {
+      drainSize.set({ w: c.w, h: c.h });
+    }
     dismissing.set(true);
-    const c = at(modalNode());
-    if (c.w > 0) {
+    if (front && c.valid && c.w > 0) {
       dialogZipDismiss(c.x, c.y + 4, {
         bladeW: 54,
         bladeH: 124,
         tailH: 144,
         life: 0.36,
+        layer: front,
       });
-      sfx("shu", c.x + 86, c.y - 10, { size: 96, rot: -0.06, life: 0.36 });
+      sfx("shu", c.x + 86, c.y - 10, { size: 96, rot: -0.06, life: 0.36, layer: front });
     }
     triggerHaptic("medium");
-    later(250, () => {
+    cancelClose = later(250, () => {
+      cancelClose = null;
       if (n !== seq) return;
       dismissing.set(false);
       visible.set(false);
       internalOpen.set(false);
       props.onClose?.();
+      const layersToDrain = [front, back].filter((l): l is SakugaLayer => l !== null);
+      cancelDrain = waitSakugaLayersDrain(layersToDrain, 170, () => {
+        cancelDrain = null;
+        if (n === seq && !visible()) portalMounted.set(false);
+      });
     });
   };
 
   cleanup(
     onBack(() => {
-      if (visible()) {
+      if (visible() && !dismissing()) {
         closeDialog();
         return true;
       }
@@ -219,96 +283,113 @@ export function SakugaDialog(props: SakugaDialogProps): Child {
         />
       </View>
 
-      <SakugaPortal when={visible()}>
-        {() => (
-          <View
-            onClick={closeDialog}
-            style={{
-              position: "absolute",
-              top: 0,
-              right: 0,
-              bottom: 0,
-              left: 0,
-              backgroundColor: dismissing()
-                ? "rgba(29, 26, 74, 0.08)"
-                : "rgba(29, 26, 74, 0.28)",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <SakugaBackLayer layer={back}>
-              <View
-                ref={modalNode}
-                role="dialog"
-                onClick={(e) => e.stopPropagation()}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") closeDialog();
-                }}
-                style={{
-                  width: 310,
-                  padding: 20,
-                  gap: 12,
-                  borderWidth: sakugaTokens().borderWidth,
-                  borderStyle: "solid",
-                  borderColor: sakugaTokens().ink,
-                  borderRadius: 18,
-                  backgroundColor: sakugaTokens().card,
-                  boxShadow: sakugaTokens().shadow,
-                  visibility: dismissing() ? "hidden" : "visible",
-                  transform: skTransform(modalTransform()),
-                }}
-              >
-                <Text
-                  value={props.heading ?? "Impact Confirmed"}
-                  style={{ fontSize: 19, fontWeight: "900", color: sakugaTokens().ink }}
-                />
+      <SakugaPortal when={portalMounted()}>
+        {() => {
+          const { back, front } = useSakugaLayers();
+          activeBack = back;
+          activeFront = front;
+          cleanup(() => {
+            if (activeBack === back) activeBack = null;
+            if (activeFront === front) activeFront = null;
+          });
+          const interactive = () => visible() && !dismissing();
+          return (
+            <View
+              pointerEvents={interactive() ? "auto" : "none"}
+              onClick={interactive() ? closeDialog : undefined}
+              style={{
+                position: "absolute",
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+                backgroundColor: dismissing()
+                  ? "rgba(29, 26, 74, 0.08)"
+                  : visible()
+                    ? "rgba(29, 26, 74, 0.28)"
+                    : "transparent",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <SakugaLayerHost back={back} front={front} pad={MODAL_PAD}>
                 <If
-                  when={props.children !== undefined}
-                  else={
-                    <Text
-                      value={
-                        props.body ??
-                        "Sky-dropped into a Yoshinari smoke crater. Dismiss to zip upward as a 3D blade vortex."
-                      }
-                      style={{
-                        fontSize: 14,
-                        fontWeight: "600",
-                        lineHeight: 20,
-                        color: sakugaTokens().dim,
-                      }}
-                    />
-                  }
+                  when={interactive()}
+                  else={<View pointerEvents="none" style={{ width: drainSize().w, height: drainSize().h }} />}
                 >
-                  {props.children}
-                </If>
-                <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
                   <View
-                    role="button"
-                    focusable
-                    onClick={closeDialog}
+                    ref={modalNode}
+                    role="dialog"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") closeDialog();
+                    }}
                     style={{
-                      paddingTop: 8,
-                      paddingBottom: 8,
-                      paddingLeft: 16,
-                      paddingRight: 16,
-                      borderWidth: 2.6,
+                      width: 310,
+                      padding: 20,
+                      gap: 12,
+                      borderWidth: sakugaTokens().borderWidth,
                       borderStyle: "solid",
                       borderColor: sakugaTokens().ink,
-                      borderRadius: 11,
-                      backgroundColor: sakugaTokens().acc,
-                      cursor: "pointer",
+                      borderRadius: 18,
+                      backgroundColor: sakugaTokens().card,
+                      boxShadow: sakugaTokens().shadow,
+                      transform: skTransform(modalTransform()),
                     }}
                   >
                     <Text
-                      value="Dismiss ↑"
-                      style={{ fontSize: 13.5, fontWeight: "800", color: "#ffffff" }}
+                      value={props.heading ?? "Impact Confirmed"}
+                      style={{ fontSize: 19, fontWeight: "900", color: sakugaTokens().ink }}
                     />
+                    <If
+                      when={props.children !== undefined}
+                      else={
+                        <Text
+                          value={
+                            props.body ??
+                            "Sky-dropped into a Yoshinari smoke crater. Dismiss to zip upward as a 3D blade vortex."
+                          }
+                          style={{
+                            fontSize: 14,
+                            fontWeight: "600",
+                            lineHeight: 20,
+                            color: sakugaTokens().dim,
+                          }}
+                        />
+                      }
+                    >
+                      {props.children}
+                    </If>
+                    <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+                      <View
+                        role="button"
+                        focusable
+                        onClick={closeDialog}
+                        style={{
+                          paddingTop: 8,
+                          paddingBottom: 8,
+                          paddingLeft: 16,
+                          paddingRight: 16,
+                          borderWidth: 2.6,
+                          borderStyle: "solid",
+                          borderColor: sakugaTokens().ink,
+                          borderRadius: 11,
+                          backgroundColor: sakugaTokens().acc,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <Text
+                          value="Dismiss ↑"
+                          style={{ fontSize: 13.5, fontWeight: "800", color: "#ffffff" }}
+                        />
+                      </View>
+                    </View>
                   </View>
-                </View>
-              </View>
-            </SakugaBackLayer>
-          </View>
-        )}
+                </If>
+              </SakugaLayerHost>
+            </View>
+          );
+        }}
       </SakugaPortal>
     </View>
   );

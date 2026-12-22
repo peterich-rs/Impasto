@@ -16,10 +16,12 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
+  SakugaLayerHost,
+  type SakugaPad,
   TAU,
-  at,
+  atInLayer,
   clamp,
+  createLayerAnchor,
   inkBurst,
   kira,
   later,
@@ -33,11 +35,13 @@ import {
   suctionLines,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
   useSakugaFrame,
+  useSakugaLayers,
   useSquashy,
   yutaponCubes,
 } from "../core/index.ts";
+
+const HOLD_BUTTON_PAD: SakugaPad = { top: 230, right: 230, bottom: 260, left: 230 };
 
 export interface SakugaHoldButtonProps {
   label?: string;
@@ -55,7 +59,7 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
   const cracksVisible = signal(false);
   const done = signal(false);
   const inverted = signal(false);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const btnSq = useSquashy({ k: 520, d: 14, wide: 0.26 });
   const shakeX = motionValue(0);
@@ -110,14 +114,16 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
     btnSq.squash.to(1, { from: 0.68 });
     btnSq.pop.to(1, { from: 1.24, stiffness: 340, damping: 12 });
 
-    const c = at(btnNode());
-    inkBurst(c.x, c.y, { r: 128, spikes: 14, life: 0.28, doubleLayer: true, layer: back });
-    ring(c.x, c.y, { rx: 108, ry: 34, rot: -0.34, life: 0.28, w: 12 });
-    smokePlume(c.x, c.y, { ang: -0.78, startR: 48, len: 108, headR: 26, life: 0.28 });
-    smokePlume(c.x, c.y, { ang: 2.36, startR: 48, len: 108, headR: 26, life: 0.28 });
-    yutaponCubes(c.x, c.y, { n: 6, speed: 245, size: 14.5, life: 0.3, grav: 220, spread: 34, focal: 175 });
-    shards(c.x, c.y, { n: 6, speed: 240, size: 7.0, dir: 0, arc: TAU, grav: 160, life: 0.28 });
-    sfx("zubaan", c.x + 2, c.y - 84, { size: 158, rot: -0.07, life: 0.28 });
+    const c = atInLayer(btnNode(), front);
+    if (c.valid) {
+      inkBurst(c.x, c.y, { r: 128, spikes: 14, life: 0.28, doubleLayer: true, layer: back });
+      ring(c.x, c.y, { rx: 108, ry: 34, rot: -0.34, life: 0.28, w: 12, layer: front });
+      smokePlume(c.x, c.y, { ang: -0.78, startR: 48, len: 108, headR: 26, life: 0.28, layer: front });
+      smokePlume(c.x, c.y, { ang: 2.36, startR: 48, len: 108, headR: 26, life: 0.28, layer: front });
+      yutaponCubes(c.x, c.y, { n: 6, speed: 245, size: 14.5, life: 0.3, grav: 220, spread: 34, focal: 175, layer: front });
+      shards(c.x, c.y, { n: 6, speed: 240, size: 7.0, dir: 0, arc: TAU, grav: 160, life: 0.28, layer: front });
+      sfx("zubaan", c.x + 2, c.y - 84, { size: 158, rot: -0.07, life: 0.28, layer: front });
+    }
     triggerHaptic("heavy");
     props.onConfirm?.();
 
@@ -126,12 +132,17 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
     });
     later(320, () => {
       if (n !== seq) return;
-      const topR = at(btnNode(), 1, 0);
-      const botL = at(btnNode(), 0, 1);
-      kira(topR.x + 12, topR.y - 6, { r: 19, life: 0.85 });
-      kira(topR.x - 10, topR.y - 24, { r: 10, life: 0.7 });
-      kira(botL.x - 14, botL.y + 10, { r: 14, life: 0.8 });
-      later(60, () => kira(botL.x + 10, botL.y + 22, { r: 8.5, life: 0.64 }));
+      const anchor = createLayerAnchor(front);
+      const topR = anchor.point(btnNode(), 1, 0);
+      const botL = anchor.point(btnNode(), 0, 1);
+      if (topR.valid) {
+        kira(topR.x + 12, topR.y - 6, { r: 19, life: 0.85, layer: front });
+        kira(topR.x - 10, topR.y - 24, { r: 10, life: 0.7, layer: front });
+      }
+      if (botL.valid) {
+        kira(botL.x - 14, botL.y + 10, { r: 14, life: 0.8, layer: front });
+        later(60, () => kira(botL.x + 10, botL.y + 22, { r: 8.5, life: 0.64, layer: front }));
+      }
     });
     later(2100, () => {
       if (n !== seq) return;
@@ -150,24 +161,27 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
       fxTimer += dt;
       if (fxTimer >= 0.16) {
         fxTimer = 0;
-        const c = at(btnNode());
-        suctionLines(c.x, c.y, c.w * 0.46, c.h * 0.46, { n: 18, len: 42, life: 0.2 });
-        const ox = rnd(-1, 1) * (c.w * 0.6);
-        const oy = rnd(-1, 1) * 44;
-        pebble(c.x + ox, c.y + oy, {
-          size: rnd(8.5, 11.5),
-          vy: oy > 0 ? -38 : 34,
-          drift: ox > 0 ? -36 : 36,
-          life: 0.22,
-        });
-        if (next > 0.25 && next < 0.88) {
-          sfx("gigigi", c.x + 4, c.y - 62, { size: 112, rot: -0.06, life: 0.22 });
-        }
-        if (next > 0.7) {
-          ticks(c.x - c.w * 0.48, c.y - 28, { dir: -2.35, n: 2, r: 6, len: 18, life: 0.16 });
-          ticks(c.x + c.w * 0.48, c.y - 28, { dir: -0.78, n: 2, r: 6, len: 18, life: 0.16 });
-          ticks(c.x - c.w * 0.48, c.y + 28, { dir: 2.35, n: 2, r: 6, len: 18, life: 0.16 });
-          ticks(c.x + c.w * 0.48, c.y + 28, { dir: 0.78, n: 2, r: 6, len: 18, life: 0.16 });
+        const c = atInLayer(btnNode(), front);
+        if (c.valid) {
+          suctionLines(c.x, c.y, c.w * 0.46, c.h * 0.46, { n: 18, len: 42, life: 0.2, layer: front });
+          const ox = rnd(-1, 1) * (c.w * 0.6);
+          const oy = rnd(-1, 1) * 44;
+          pebble(c.x + ox, c.y + oy, {
+            size: rnd(8.5, 11.5),
+            vy: oy > 0 ? -38 : 34,
+            drift: ox > 0 ? -36 : 36,
+            life: 0.22,
+            layer: front,
+          });
+          if (next > 0.25 && next < 0.88) {
+            sfx("gigigi", c.x + 4, c.y - 62, { size: 112, rot: -0.06, life: 0.22, layer: front });
+          }
+          if (next > 0.7) {
+            ticks(c.x - c.w * 0.48, c.y - 28, { dir: -2.35, n: 2, r: 6, len: 18, life: 0.16, layer: front });
+            ticks(c.x + c.w * 0.48, c.y - 28, { dir: -0.78, n: 2, r: 6, len: 18, life: 0.16, layer: front });
+            ticks(c.x - c.w * 0.48, c.y + 28, { dir: 2.35, n: 2, r: 6, len: 18, life: 0.16, layer: front });
+            ticks(c.x + c.w * 0.48, c.y + 28, { dir: 0.78, n: 2, r: 6, len: 18, life: 0.16, layer: front });
+          }
         }
       }
       if (next >= 1) {
@@ -202,7 +216,7 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={HOLD_BUTTON_PAD} style={props.style}>
       <View
         ref={btnNode}
         role="button"
@@ -255,6 +269,7 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
         {/* Stress cracks Canvas when charge > 55% */}
         <If when={cracksVisible()}>
           <Canvas
+            deferWhenOffscreen={false}
             ref={crackCanvasNode}
             pointerEvents="none"
             style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
@@ -286,6 +301,6 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
           }}
         />
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

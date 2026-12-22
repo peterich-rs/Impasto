@@ -670,6 +670,7 @@ export function dialBackfire(
     len: 142 * (big ? 1.1 : 1),
     headR: 34 * (big ? 1.12 : 1),
     life,
+    layer,
   });
   smokePlume(x + rx * 0.28, y - 6, {
     ang: -0.88,
@@ -677,6 +678,7 @@ export function dialBackfire(
     len: 142 * (big ? 1.1 : 1),
     headR: 34 * (big ? 1.12 : 1),
     life,
+    layer,
   });
   if (big) {
     smokePlume(x - rx * 0.62, y + 18, {
@@ -685,6 +687,7 @@ export function dialBackfire(
       len: 92,
       headR: 22,
       life: life * 0.88,
+      layer,
     });
     smokePlume(x + rx * 0.62, y + 18, {
       ang: 0.28,
@@ -692,6 +695,7 @@ export function dialBackfire(
       len: 92,
       headR: 22,
       life: life * 0.88,
+      layer,
     });
     add(
       life * 0.8,
@@ -718,21 +722,25 @@ export function dialBackfire(
       width: 13,
       color: "pink",
       life: life * 0.76,
+      layer,
     });
     animeBolt(x + rx * 0.72, y - rx * 0.48, x + rx * 1.55, y - rx * 1.18, {
       width: 13,
       color: "pink",
       life: life * 0.76,
+      layer,
     });
     animeBolt(x - rx * 0.22, y - rx * 0.84, x - rx * 0.54, y - rx * 1.65, {
       width: 11,
       color: "lav",
       life: life * 0.72,
+      layer,
     });
     animeBolt(x + rx * 0.22, y - rx * 0.84, x + rx * 0.54, y - rx * 1.65, {
       width: 11,
       color: "lav",
       life: life * 0.72,
+      layer,
     });
   }
   add(

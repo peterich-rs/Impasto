@@ -100,6 +100,25 @@ impl MotionGraphEngine {
         self.bindings.iter().any(|b| driven.contains(&b.value))
     }
 
+    pub(super) fn affects_active_programs(&self, id: ValueId) -> bool {
+        if self.timelines.is_empty() {
+            return false;
+        }
+        let touched = self.graph.dependent_values(&[id]);
+        if self.timelines.iter().any(|entry| {
+            let driven = self.graph.dependent_values(&entry.timeline.targets);
+            touched.iter().any(|val| driven.contains(val))
+        }) {
+            return true;
+        }
+        let active_nodes = self.active_binding_nodes();
+        !active_nodes.is_empty()
+            && self.bindings.iter().any(|binding| {
+                let MotionBindingTarget::View { node, .. } = binding.target;
+                touched.contains(&binding.value) && active_nodes.contains(&node)
+            })
+    }
+
     pub(super) fn active_binding_nodes(&self) -> Vec<NodeId> {
         if self.timelines.is_empty() || self.bindings.is_empty() {
             return Vec::new();
@@ -325,14 +344,18 @@ pub(in crate::tree) fn read_motion_prop(tree: &Tree, node: NodeId, prop: AnimPro
 /// every bound View/Shader target immediately.
 pub(in crate::tree) fn motion_value_set(tree: &mut Tree, id: ValueId, value: f32) {
     if tree.motion.graph_engine.graph.set(id, value) {
-        tree.motion.graph_engine.programs_stale = true;
+        if tree.motion.graph_engine.affects_active_programs(id) {
+            tree.motion.graph_engine.programs_stale = true;
+        }
         flush_motion_graph_bindings(tree);
     }
 }
 
 pub(in crate::tree) fn motion_value_set_offset(tree: &mut Tree, id: ValueId, offset: f32) {
     if tree.motion.graph_engine.graph.set_offset(id, offset) {
-        tree.motion.graph_engine.programs_stale = true;
+        if tree.motion.graph_engine.affects_active_programs(id) {
+            tree.motion.graph_engine.programs_stale = true;
+        }
         flush_motion_graph_bindings(tree);
     }
 }
@@ -656,7 +679,44 @@ pub(in crate::tree) fn build_compositor_programs(tree: &mut Tree) -> Vec<Composi
             ProgramCompile::Blocked => return Vec::new(),
         }
     }
+    if has_conflicting_program_bindings(&programs) {
+        return Vec::new();
+    }
     programs
+}
+
+fn compositor_props_conflict(a: CompositorProp, b: CompositorProp) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (
+                CompositorProp::Scale,
+                CompositorProp::ScaleX | CompositorProp::ScaleY
+            ) | (
+                CompositorProp::ScaleX | CompositorProp::ScaleY,
+                CompositorProp::Scale
+            )
+        )
+}
+
+/// Detects when two separately-compiled [`CompositorProgram`]s write overlapping properties on the
+/// same layer (for example, two independent timelines feeding a shared derived `MotionGraph` node
+/// like `scaleY = squash * pop`). Each program snapshots the graph independently, so Raster would
+/// overwrite one timeline's contribution with the other's stale snapshot; fall back to the single
+/// authoritative UI `MotionGraph` instead.
+fn has_conflicting_program_bindings(programs: &[CompositorProgram]) -> bool {
+    for i in 0..programs.len() {
+        for j in (i + 1)..programs.len() {
+            for a in programs[i].bindings.iter() {
+                for b in programs[j].bindings.iter() {
+                    if a.layer == b.layer && compositor_props_conflict(a.prop, b.prop) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn compile_compositor_program(tree: &Tree, entry: &ActiveTimelineEntry) -> ProgramCompile {

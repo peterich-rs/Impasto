@@ -764,6 +764,7 @@ export function dialogZipDismiss(
 export interface SlashWrapOptions {
   life?: number;
   backLayer?: SakugaLayer | null;
+  frontLayer?: SakugaLayer | null;
 }
 
 export function slashWrap(
@@ -771,7 +772,7 @@ export function slashWrap(
   y: number,
   w: number,
   h: number,
-  { life = 0.36, backLayer }: SlashWrapOptions = {},
+  { life = 0.36, backLayer, frontLayer }: SlashWrapOptions = {},
 ): void {
   const sc = tune.fxScale;
   const rx = w * 0.62;
@@ -857,7 +858,7 @@ export function slashWrap(
     g.lineJoin = "round";
     g.stroke(p);
     g.restore();
-  });
+  }, frontLayer);
 
   const crystals = [
     { ox: -w * 0.3, oy: -h * 0.62, vx: -58, vy: -82, len: 30, wid: 13, rot: -0.68, pink: false },
@@ -918,7 +919,7 @@ export function slashWrap(
         g.stroke();
       }
       g.restore();
-    });
+    }, frontLayer);
   }
 }
 

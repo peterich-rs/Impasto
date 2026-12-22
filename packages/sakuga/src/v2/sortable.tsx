@@ -17,11 +17,13 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
   SakugaIcon,
+  SakugaLayerHost,
   type SakugaNativeSpring,
-  at,
+  type SakugaPad,
+  atInLayer,
   clamp,
+  createLayerAnchor,
   createSakugaSpring,
   kira,
   later,
@@ -30,11 +32,13 @@ import {
   sakugaTokens,
   sfx,
   triggerHaptic,
-  useSakugaBackLayer,
+  useSakugaLayers,
   skShadow,
   windRibbon,
   yutaponCubes,
 } from "../core/index.ts";
+
+const SORTABLE_PAD: SakugaPad = { top: 190, right: 210, bottom: 220, left: 210 };
 
 export interface SakugaSortableItem {
   id: string;
@@ -77,7 +81,7 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
     }
   });
   const targetSlot = signal<number | null>(null);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const rowNodes = new Map<string, Node>();
   const rowMotions = new Map<string, RowMotion>();
@@ -126,35 +130,42 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
     movedState.rot.to(0);
 
     later(20, () => {
-      const rl = at(rowNodes.get(moved.id));
-      const firstR = at(rowNodes.get(cur[0].id));
-      const lastR = at(rowNodes.get(cur[cur.length - 1].id));
-      if (rl.w > 0) {
+      const anchor = createLayerAnchor(front);
+      const rl = anchor.point(rowNodes.get(moved.id));
+      const firstR = anchor.point(rowNodes.get(cur[0].id));
+      const lastR = anchor.point(rowNodes.get(cur[cur.length - 1].id));
+      if (rl.valid && rl.w > 0) {
         mechaExhaust(rl.x, rl.y, rl.w * 0.5, { life: 0.3, layer: back });
-        yutaponCubes(rl.x, firstR.y - 34, {
-          n: 2,
-          speed: 125,
-          size: 10.5,
-          life: 0.29,
-          grav: 150,
-          spread: 56,
-          dir: -1.57,
-          arc: 1.4,
-        });
-        yutaponCubes(rl.x, lastR.y + 38, {
-          n: 3,
-          speed: 125,
-          size: 10.5,
-          life: 0.29,
-          grav: 160,
-          spread: 56,
-          dir: 1.57,
-          arc: 1.4,
-        });
-        sfx("gachan", rl.x + 2, firstR.y - 54, { size: 138, rot: -0.07, life: 0.28 });
+        if (firstR.valid) {
+          yutaponCubes(rl.x, firstR.y - 34, {
+            n: 2,
+            speed: 125,
+            size: 10.5,
+            life: 0.29,
+            grav: 150,
+            spread: 56,
+            dir: -1.57,
+            arc: 1.4,
+            layer: front,
+          });
+          sfx("gachan", rl.x + 2, firstR.y - 54, { size: 138, rot: -0.07, life: 0.28, layer: front });
+        }
+        if (lastR.valid) {
+          yutaponCubes(rl.x, lastR.y + 38, {
+            n: 3,
+            speed: 125,
+            size: 10.5,
+            life: 0.29,
+            grav: 160,
+            spread: 56,
+            dir: 1.57,
+            arc: 1.4,
+            layer: front,
+          });
+        }
         later(260, () => {
-          kira(rl.x + rl.w * 0.5 + 10, rl.y - 16, { r: 17, life: 0.85 });
-          kira(rl.x - rl.w * 0.5 - 10, rl.y + 18, { r: 13, life: 0.78 });
+          kira(rl.x + rl.w * 0.5 + 10, rl.y - 16, { r: 17, life: 0.85, layer: front });
+          kira(rl.x - rl.w * 0.5 - 10, rl.y + 18, { r: 13, life: 0.78, layer: front });
         });
       }
       triggerHaptic("heavy");
@@ -170,11 +181,11 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
     m.y.snap(0);
     m.liftScale.snap(1.04);
     m.rot.to(-2.2);
-    const ra = at(rowNodes.get(item.id));
-    if (ra.w > 0) {
+    const ra = atInLayer(rowNodes.get(item.id), front);
+    if (ra.valid && ra.w > 0) {
       puff(ra.x - ra.w * 0.44, ra.y - 16, { size: 8.5, n: 3, vx: -16, vy: -12, life: 0.18, layer: back });
       puff(ra.x + ra.w * 0.46, ra.y + 12, { size: 7.5, n: 3, vx: 14, vy: -6, life: 0.18, layer: back });
-      sfx("fuwa", ra.x + 8, ra.y - 48, { size: 78, rot: -0.08, life: 0.18, col: P.shade });
+      sfx("fuwa", ra.x + 8, ra.y - 48, { size: 78, rot: -0.08, life: 0.18, col: P.shade, layer: front });
     }
     triggerHaptic("light");
   };
@@ -192,14 +203,15 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
       const crossed = cur[nextSlot];
       if (crossed && crossed.id !== activeId) {
         const dir = nextSlot > prevSlot ? 1 : -1;
-        const rb = at(rowNodes.get(crossed.id));
-        if (rb.w > 0) {
+        const rb = atInLayer(rowNodes.get(crossed.id), front);
+        if (rb.valid && rb.w > 0) {
           windRibbon(rb.x - rb.w * 0.42, rb.y + 12, {
             len: 110,
             ang: dir > 0 ? 2.65 : -2.65,
             curl: -0.7 * dir,
             thick: 8,
             life: 0.18,
+            layer: front,
           });
           windRibbon(rb.x + rb.w * 0.36, rb.y - 10, {
             len: 102,
@@ -207,6 +219,7 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
             curl: 0.8 * dir,
             thick: 8,
             life: 0.18,
+            layer: front,
           });
         }
         triggerHaptic("light");
@@ -231,7 +244,7 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={SORTABLE_PAD} style={props.style}>
       <View style={{ width: 224, gap: 8 }} testID={props.testID}>
         <Each of={list()} key={(it) => it.id}>
           {(item, idx) => {
@@ -304,6 +317,6 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
           }}
         </Each>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

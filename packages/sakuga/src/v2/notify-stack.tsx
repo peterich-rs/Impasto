@@ -8,8 +8,10 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
-  at,
+  SakugaLayerHost,
+  type SakugaPad,
+  atInLayer,
+  createLayerAnchor,
   inkBurst,
   itanoContrail,
   kira,
@@ -18,9 +20,11 @@ import {
   sfx,
   smokePlume,
   triggerHaptic,
-  useSakugaBackLayer,
+  useSakugaLayers,
   yutaponCubes,
 } from "../core/index.ts";
+
+const NOTIFY_STACK_PAD: SakugaPad = { top: 220, right: 240, bottom: 200, left: 260 };
 
 export interface SakugaAlertItem {
   id: number;
@@ -66,13 +70,13 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
   ]);
   const stackNode = signal<Node | null>(null);
   const rowNodes = new Map<number, Node>();
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const pushAlert = () => {
     const id = nextId++;
     const label = SAMPLE_LABELS[id % SAMPLE_LABELS.length];
-    const target = at(stackNode(), 0.5, 0.22);
-    if (target.w > 0) {
+    const target = atInLayer(stackNode(), front, 0.5, 0.22);
+    if (target.valid && target.w > 0) {
       const p0: readonly [number, number] = [target.x - 190, target.y - 110];
       const p1: readonly [number, number] = [target.x - 210, target.y + 70];
       const p2: readonly [number, number] = [target.x - 70, target.y - 52];
@@ -87,6 +91,7 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
         cardH: 40,
         alignEnd: true,
         trailLayer: back,
+        layer: front,
         onArrive: () => {
           items.update((list) => [{ id, label }, ...list.slice(0, 3)]);
           triggerHaptic("medium");
@@ -96,6 +101,7 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
         size: 96,
         rot: -0.14,
         life: 0.28,
+        layer: front,
       });
     } else {
       items.update((list) => [{ id, label }, ...list.slice(0, 3)]);
@@ -103,9 +109,9 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
   };
 
   const dismissOne = (item: SakugaAlertItem) => {
-    const r = at(rowNodes.get(item.id));
+    const r = atInLayer(rowNodes.get(item.id), front);
     items.update((list) => list.filter((it) => it.id !== item.id));
-    if (r.w > 0) {
+    if (r.valid && r.w > 0) {
       const endX = r.x + 170;
       const endY = r.y - 78;
       itanoContrail(
@@ -124,9 +130,11 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
           cardLabel: item.label,
           flames: true,
           alignStart: true,
+          trailLayer: back,
+          layer: front,
           onArrive: () => {
-            smokePlume(endX, endY, { ang: -0.78, startR: 4, len: 58, headR: 22, life: 0.3 });
-            sfx("bon", endX, endY - 40, { size: 88, rot: -0.08, life: 0.3 });
+            smokePlume(endX, endY, { ang: -0.78, startR: 4, len: 58, headR: 22, life: 0.3, layer: front });
+            sfx("bon", endX, endY - 40, { size: 88, rot: -0.08, life: 0.3, layer: front });
             triggerHaptic("light");
           },
         },
@@ -137,16 +145,17 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
   const clearAll = () => {
     const current = items();
     if (current.length === 0) return;
-    const c = at(stackNode());
-    const rects = current.map((it) => ({ it, r: at(rowNodes.get(it.id)) }));
+    const anchor = createLayerAnchor(front);
+    const c = anchor.point(stackNode());
+    const rects = current.map((it) => ({ it, r: anchor.point(rowNodes.get(it.id)) }));
     items.set([]);
     props.onClear?.();
 
-    if (c.w > 0) {
-      sfx("shubaba", c.x + 4, c.y + 88, { size: 108, rot: -0.07, life: 0.26 });
+    if (c.valid && c.w > 0) {
+      sfx("shubaba", c.x + 4, c.y + 88, { size: 108, rot: -0.07, life: 0.26, layer: front });
       rects.forEach(({ it, r }, i) => {
-        const sx = r.w > 0 ? r.x : c.x;
-        const sy = r.w > 0 ? r.y : c.y;
+        const sx = r.valid && r.w > 0 ? r.x : c.x;
+        const sy = r.valid && r.w > 0 ? r.y : c.y;
         const ex = c.x + (i % 2 === 0 ? -105 : 105);
         const ey = c.y - 84 - i * 18;
         itanoContrail(
@@ -165,8 +174,10 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
             cardLabel: it.label,
             flames: true,
             alignStart: true,
+            trailLayer: back,
+            layer: front,
             onArrive: () => {
-              smokePlume(ex, ey, { ang: i % 2 === 0 ? -2.3 : -0.8, startR: 4, len: 54, headR: 28, life: 0.3 });
+              smokePlume(ex, ey, { ang: i % 2 === 0 ? -2.3 : -0.8, startR: 4, len: 54, headR: 28, life: 0.3, layer: front });
               if (i === 0) {
                 inkBurst(c.x + 4, c.y - 76, {
                   r: 74,
@@ -183,8 +194,9 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
                   grav: 170,
                   spread: 56,
                   focal: 175,
+                  layer: front,
                 });
-                sfx("bon", c.x + 2, c.y + 62, { size: 132, rot: -0.06, life: 0.28 });
+                sfx("bon", c.x + 2, c.y + 62, { size: 132, rot: -0.06, life: 0.28, layer: front });
                 triggerHaptic("heavy");
               }
             },
@@ -192,14 +204,14 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
         );
       });
       later(260, () => {
-        kira(c.x + 54, c.y - 74, { r: 15, life: 0.82 });
-        kira(c.x - 24, c.y - 44, { r: 9.5, life: 0.7 });
+        kira(c.x + 54, c.y - 74, { r: 15, life: 0.82, layer: front });
+        kira(c.x - 24, c.y - 44, { r: 9.5, life: 0.7, layer: front });
       });
     }
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={NOTIFY_STACK_PAD} style={props.style}>
       <View style={{ width: 234, gap: 10, alignItems: "center" }} testID={props.testID}>
         <View
           ref={stackNode}
@@ -307,6 +319,6 @@ export function SakugaNotifyStack(props: SakugaNotifyStackProps): Child {
           </View>
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

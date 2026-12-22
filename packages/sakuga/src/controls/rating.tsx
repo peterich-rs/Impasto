@@ -12,9 +12,10 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
   SakugaIcon,
-  at,
+  SakugaLayerHost,
+  type SakugaPad,
+  atInLayer,
   burst,
   clamp,
   createSakugaSpring,
@@ -27,8 +28,10 @@ import {
   shards,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
+  useSakugaLayers,
 } from "../core/index.ts";
+
+const RATING_PAD: SakugaPad = { top: 170, right: 170, bottom: 220, left: 170 };
 
 export interface SakugaRatingProps {
   value?: number;
@@ -49,7 +52,7 @@ export function SakugaRating(props: SakugaRatingProps): Child {
   const score = () =>
     props.value !== undefined ? clamp(Math.round(props.value), 0, 5) : internal();
   const litMask = signal(initialScore);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const starNodes: (Node | null)[] = [null, null, null, null, null];
   const starMotions = STARS.map(() => {
@@ -76,31 +79,35 @@ export function SakugaRating(props: SakugaRatingProps): Child {
           later((i - was) * 60, () => {
             litMask.set(Math.max(litMask(), i + 1));
             starMotions[i].spring.to(1, { from: 0.35 });
-            const c = at(starNodes[i]);
-            puff(c.x, c.y + 14, { size: 5, n: 2, life: 0.4 });
+            const c = atInLayer(starNodes[i], front);
+            if (c.valid) {
+              puff(c.x, c.y + 14, { size: 5, n: 2, life: 0.4, layer: front });
+            }
             if (i === target - 1) {
-              ticks(c.x, c.y, {
-                dir: -Math.PI / 2,
-                n: 9,
-                r: 20,
-                len: target === 5 ? 26 : 17,
-                fan: 0.698,
-                life: 0.55,
-              });
-              if (target === 5) {
-                burst(c.x, c.y, { r: 46, life: 0.4, layer: back });
-                shards(c.x, c.y, { n: 6, size: 5, arc: 6.28 });
-                triggerHaptic("heavy");
-              } else {
-                triggerHaptic("light");
+              if (c.valid) {
+                ticks(c.x, c.y, {
+                  dir: -Math.PI / 2,
+                  n: 9,
+                  r: 20,
+                  len: target === 5 ? 26 : 17,
+                  fan: 0.698,
+                  life: 0.55,
+                  layer: front,
+                });
+                if (target === 5) {
+                  burst(c.x, c.y, { r: 46, life: 0.4, layer: back });
+                  shards(c.x, c.y, { n: 6, size: 5, arc: 6.28, layer: front });
+                }
+                sfx("pon", c.x + 20, c.y - 56, {
+                  size: target === 5 ? 120 : 92,
+                  rot: 0.08,
+                  life: 0.85,
+                  ...hollow(),
+                  layer: front,
+                });
+                later(300, () => kira(c.x - 22, c.y - 30, { r: 8, layer: front }));
               }
-              sfx("pon", c.x + 20, c.y - 56, {
-                size: target === 5 ? 120 : 92,
-                rot: 0.08,
-                life: 0.85,
-                ...hollow(),
-              });
-              later(300, () => kira(c.x - 22, c.y - 30, { r: 8 }));
+              triggerHaptic(target === 5 ? "heavy" : "light");
             }
           });
         }
@@ -110,7 +117,7 @@ export function SakugaRating(props: SakugaRatingProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={RATING_PAD} style={props.style}>
       <View
         role="radiogroup"
         testID={props.testID}
@@ -166,6 +173,6 @@ export function SakugaRating(props: SakugaRatingProps): Child {
           }}
         </Each>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

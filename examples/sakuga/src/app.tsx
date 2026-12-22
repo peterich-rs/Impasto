@@ -3,8 +3,14 @@ import {
   Scroll,
   Text,
   View,
+  cleanup,
   computed,
+  createScrollController,
+  effect,
+  onLayout,
+  prefetchImage,
   signal,
+  windowMetrics,
   type CanvasRenderingContext2D,
   type Child,
   type Node,
@@ -13,6 +19,7 @@ import {
 } from "impasto";
 import {
   SAKUGA_WORD_NAMES,
+  TOGGLE_SPRITE_SHEET_URI,
   SakugaAccordion,
   SakugaAgentStatus,
   SakugaButton,
@@ -170,6 +177,7 @@ function DemoCard(props: CardProps): Child {
 function SfxChip(props: {
   word: SakugaWordName;
   index: number;
+  warm: () => boolean;
   onFire: (word: string) => void;
 }): Child {
   let chipNode: Node | null = null;
@@ -236,11 +244,14 @@ function SfxChip(props: {
         cursor: "pointer",
       }}
     >
-      <Canvas
-        pointerEvents="none"
-        style={{ width: 96, height: 40 }}
-        draw={drawPreview}
-      />
+      <If when={props.warm()} else={<View style={{ width: 96, height: 40 }} />}>
+        <Canvas
+          deferWhenOffscreen={false}
+          pointerEvents="none"
+          style={{ width: 96, height: 40 }}
+          draw={drawPreview}
+        />
+      </If>
       <Text
         style={{
           fontSize: 11,
@@ -278,7 +289,102 @@ function filterTextStyle(active: boolean): TextStyle {
 }
 
 export function SakugaGalleryApp(): Child {
+  const scroll = createScrollController();
+  // Decode the 43-frame sheet before the first scroll reaches the toggle.
+  const sheetReady = signal(false);
+  void prefetchImage(TOGGLE_SPRITE_SHEET_URI).then(
+    () => sheetReady.set(true),
+    // Leave the canvas deferred so it can retry when first shown.
+    () => sheetReady.set(false),
+  );
   const filter = signal<GalleryFilter>("all");
+  const sfxSectionNode = signal<Node | null>(null);
+  const sfxNearViewport = signal(false);
+  const sfxThreshold = signal<number | null>(null);
+  const sfxWarmCount = signal(0);
+
+  // Measure the SFX section offset once layout settles with a real viewport, then arm a compositor
+  // threshold 1000pt ahead of the viewport so the 38 offscreen previews do not bake on frame 1.
+  effect(() => {
+    if (sfxNearViewport() || filter() === "sfx") return;
+    const winH = windowMetrics().height;
+    const node = sfxSectionNode();
+    if (winH <= 0 || !node) return;
+    let stopLayout: (() => void) | null = null;
+    const measure = () => {
+      const viewport = scroll.node()?.sceneRect();
+      const box = node.sceneRect();
+      if (
+        !viewport ||
+        !box ||
+        viewport.height <= 0 ||
+        viewport.height > winH + 1 ||
+        box.width <= 0 ||
+        box.height <= 0
+      ) {
+        return;
+      }
+      const top = Math.round(box.y - viewport.y + scroll.offset().y);
+      const triggerAt = Math.max(0, top - viewport.height - 1000);
+      if (scroll.offset().y >= triggerAt) {
+        sfxNearViewport.set(true);
+      } else {
+        sfxThreshold.set(triggerAt);
+      }
+      if (stopLayout) {
+        stopLayout();
+        stopLayout = null;
+      }
+    };
+    stopLayout = onLayout(measure);
+    cleanup(() => {
+      stopLayout?.();
+      stopLayout = null;
+    });
+    measure();
+  });
+
+  effect(() => {
+    if (sfxNearViewport() || filter() === "sfx") return;
+    const triggerAt = sfxThreshold();
+    if (triggerAt === null) return;
+    cleanup(
+      scroll.onThreshold({ value: triggerAt, hysteresis: 64 }, (passed) => {
+        if (passed) sfxNearViewport.set(true);
+      }),
+    );
+  });
+
+  const sfxMounted = () => filter() === "sfx" || sfxNearViewport();
+
+  // Warm the 38 Potrace previews in small batches so scrolling into the SFX wall never spikes a single frame.
+  effect(() => {
+    if (!sfxMounted()) return;
+    const total = SAKUGA_WORD_NAMES.length;
+    if (sfxWarmCount() >= total) return;
+    const BATCH = 8;
+    if (sfxWarmCount() === 0) {
+      sfxWarmCount.set(Math.min(total, BATCH));
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const step = () => {
+      timer = null;
+      const next = Math.min(total, sfxWarmCount() + BATCH);
+      sfxWarmCount.set(next);
+      if (next < total) {
+        timer = setTimeout(step, 24);
+      }
+    };
+    if (sfxWarmCount() < total) {
+      timer = setTimeout(step, 24);
+    }
+    cleanup(() => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    });
+  });
 
   // Status readouts per card
   const saidDropzone = signal("");
@@ -329,10 +435,13 @@ export function SakugaGalleryApp(): Child {
           flexGrow: 1,
           width: "100%",
           height: "100%",
+          // Keep the scrolling viewport outside the native window drag region.
+          paddingTop: windowMetrics().titlebarArea.height,
           backgroundColor: sakugaTokens().paper,
         }}
       >
         <Scroll
+          scrollController={scroll}
           style={{
             flexGrow: 1,
             width: "100%",
@@ -344,7 +453,7 @@ export function SakugaGalleryApp(): Child {
               width: "100%",
               maxWidth: 1180,
               alignSelf: "center",
-              paddingTop: 28,
+              paddingTop: Math.max(0, 28 - windowMetrics().titlebarArea.height),
               paddingBottom: 96,
               paddingLeft: 24,
               paddingRight: 24,
@@ -470,6 +579,7 @@ export function SakugaGalleryApp(): Child {
                       said={saidAgent}
                     >
                       <SakugaAgentStatus
+                        scrollController={scroll}
                         onStateChange={(phase) => saidAgent.set(`Phase: ${phase}`)}
                       />
                     </DemoCard>
@@ -529,7 +639,7 @@ export function SakugaGalleryApp(): Child {
                       said={saidStepper}
                     >
                       <SakugaStepper
-                        value={4}
+                        defaultValue={4}
                         onChange={(value) => saidStepper.set(`Value: ${value}`)}
                       />
                     </DemoCard>
@@ -697,7 +807,8 @@ export function SakugaGalleryApp(): Child {
                       said={saidDial}
                     >
                       <SakugaDial
-                        value={0.4}
+                        scrollController={scroll}
+                        defaultValue={0.4}
                         onChange={(value) => saidDial.set(`Overdrive: ${value.toFixed(2)}x`)}
                       />
                     </DemoCard>
@@ -770,6 +881,7 @@ export function SakugaGalleryApp(): Child {
                       said={saidToggle}
                     >
                       <SakugaToggle
+                        deferWhenOffscreen={!sheetReady()}
                         label="Notifications"
                         onChange={(checked) => saidToggle.set(checked ? "On" : "Off")}
                       />
@@ -782,7 +894,7 @@ export function SakugaGalleryApp(): Child {
                       said={saidSlider}
                     >
                       <SakugaSlider
-                        value={30}
+                        defaultValue={30}
                         label="Volume"
                         onInput={(v) => saidSlider.set(`Volume: ${Math.round(v)}%`)}
                         onChange={(v) => saidSlider.set(`Set volume: ${Math.round(v)}%`)}
@@ -811,7 +923,7 @@ export function SakugaGalleryApp(): Child {
                     >
                       <SakugaRadio
                         label="Plan"
-                        value="a"
+                        defaultValue="a"
                         options={[
                           { value: "a", label: "Option A" },
                           { value: "b", label: "Option B" },
@@ -860,6 +972,7 @@ export function SakugaGalleryApp(): Child {
                       said={saidProgress}
                     >
                       <SakugaProgress
+                        scrollController={scroll}
                         demo
                         label="Loading"
                         onDone={() => saidProgress.set("100% Complete!")}
@@ -920,7 +1033,7 @@ export function SakugaGalleryApp(): Child {
             {/* SECTION 3: 38 KATAKANA SFX WALL */}
             <If when={showSfx()}>
               {() => (
-                <View style={{ gap: 12, paddingTop: 10 }}>
+                <View ref={sfxSectionNode} style={{ gap: 12, paddingTop: 10 }}>
                   <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
                     <Text
                       style={{
@@ -941,6 +1054,7 @@ export function SakugaGalleryApp(): Child {
 
                   <View
                     style={{
+                      minHeight: 460,
                       borderWidth: 1.5,
                       borderColor: sakugaTokens().soft,
                       borderRadius: 18,
@@ -960,17 +1074,22 @@ export function SakugaGalleryApp(): Child {
                       }}
                       value={saidSfx()}
                     />
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-                      <Each of={SAKUGA_WORD_NAMES} key={(w) => w}>
-                        {(word, idx) => (
-                          <SfxChip
-                            word={word()}
-                            index={idx()}
-                            onFire={(w) => saidSfx.set(`Fired katakana SFX: ${w}`)}
-                          />
-                        )}
-                      </Each>
-                    </View>
+                    <If when={sfxMounted()}>
+                      {() => (
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+                          <Each of={SAKUGA_WORD_NAMES} key={(w) => w}>
+                            {(word, idx) => (
+                              <SfxChip
+                                word={word()}
+                                index={idx()}
+                                warm={() => idx() < sfxWarmCount()}
+                                onFire={(w) => saidSfx.set(`Fired katakana SFX: ${w}`)}
+                              />
+                            )}
+                          </Each>
+                        </View>
+                      )}
+                    </If>
                   </View>
                 </View>
               )}

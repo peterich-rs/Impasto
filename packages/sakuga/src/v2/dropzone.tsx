@@ -12,10 +12,11 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
   SakugaIcon,
+  SakugaLayerHost,
+  type SakugaPad,
   Spring,
-  at,
+  atInLayer,
   clamp,
   donut,
   impactRays,
@@ -28,12 +29,14 @@ import {
   sfx,
   smokePlume,
   triggerHaptic,
-  useSakugaBackLayer,
   useSakugaFrame,
+  useSakugaLayers,
   skTransform,
   windRibbon,
   yutaponCubes,
 } from "../core/index.ts";
+
+const DROPZONE_PAD: SakugaPad = { top: 220, right: 220, bottom: 240, left: 220 };
 
 export interface SakugaDropzoneProps {
   label?: string;
@@ -50,7 +53,7 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
   const droppedFile = signal<string | null>(null);
   const draggingChip = signal(false);
   const zoneTransform = signal<string | undefined>(undefined);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const chipX = motionValue(0);
   const chipY = motionValue(0);
@@ -114,12 +117,13 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
       hoverAcc += dt;
       if (hoverAcc >= 0.22) {
         hoverAcc = 0;
-        const c = at(zoneNode());
-        if (c.w > 0) {
+        const c = atInLayer(zoneNode(), front);
+        if (c.valid && c.w > 0) {
           pebble(c.x + rnd(-68, 68), c.y + c.h / 2 + 24, {
             size: rnd(7.2, 10.5),
             vy: -rnd(26, 44),
             life: 0.45,
+            layer: front,
           });
         }
       }
@@ -138,19 +142,23 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
       ry.to = nx * 14;
       sy.to = 0.94;
       if (!was) {
-        const c = at(zoneNode());
-        for (let i = 0; i < 4; i++) {
-          pebble(c.x + rnd(-68, 68), c.y + c.h / 2 + 28, {
-            size: rnd(7.2, 10.5),
-            vy: -rnd(26, 44),
-            life: 0.48,
+        const c = atInLayer(zoneNode(), front);
+        if (c.valid) {
+          for (let i = 0; i < 4; i++) {
+            pebble(c.x + rnd(-68, 68), c.y + c.h / 2 + 28, {
+              size: rnd(7.2, 10.5),
+              vy: -rnd(26, 44),
+              life: 0.48,
+              layer: front,
+            });
+          }
+          sfx("gogo", c.x + c.w / 2 + 22, c.y - c.h / 2 - 20, {
+            size: 76,
+            rot: -0.1,
+            life: 0.34,
+            layer: front,
           });
         }
-        sfx("gogo", c.x + c.w / 2 + 22, c.y - c.h / 2 - 20, {
-          size: 76,
-          rot: -0.1,
-          life: 0.34,
-        });
       }
     } else if (!on) {
       rx.to = 0;
@@ -173,10 +181,10 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
     tilt.x = -4.5;
     wake();
 
-    const c = at(zoneNode());
-    if (c.w > 0) {
+    const c = atInLayer(zoneNode(), front);
+    if (c.valid && c.w > 0) {
       impactRays(c.x, c.y, { innerR: 62, outerR: 196, life: 0.44, layer: back });
-      ring(c.x, c.y, { rx: 98, ry: 84, rot: -0.22, life: 0.48, w: 14 });
+      ring(c.x, c.y, { rx: 98, ry: 84, rot: -0.22, life: 0.48, w: 14, layer: front });
       yutaponCubes(c.x, c.y, {
         n: 5,
         speed: 250,
@@ -196,9 +204,10 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
         grav: 310,
         spread: 40,
         focal: 195,
+        layer: front,
       });
-      smokePlume(c.x, c.y, { ang: -0.74, startR: 72, len: 138, headR: 34, life: 0.54 });
-      smokePlume(c.x, c.y, { ang: 0.7, startR: 72, len: 134, headR: 32, life: 0.52 });
+      smokePlume(c.x, c.y, { ang: -0.74, startR: 72, len: 138, headR: 34, life: 0.54, layer: front });
+      smokePlume(c.x, c.y, { ang: 0.7, startR: 72, len: 134, headR: 32, life: 0.52, layer: front });
       smokePlume(c.x, c.y, {
         ang: Math.PI - 0.16,
         startR: 68,
@@ -207,11 +216,11 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
         life: 0.5,
         layer: back,
       });
-      sfx("dogon", c.x + 4, c.y - c.h / 2 - 64, { size: 176, rot: -0.09, life: 0.56 });
+      sfx("dogon", c.x + 4, c.y - c.h / 2 - 64, { size: 176, rot: -0.09, life: 0.56, layer: front });
 
       later(195, () => {
         if (n !== seq) return;
-        windRibbon(c.x + 74, c.y - 46, { len: 108, ang: -0.45, curl: -0.9, thick: 9.5, life: 0.42 });
+        windRibbon(c.x + 74, c.y - 46, { len: 108, ang: -0.45, curl: -0.9, thick: 9.5, life: 0.42, layer: front });
         windRibbon(c.x - 76, c.y + 42, {
           len: 102,
           ang: 2.72,
@@ -221,8 +230,8 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
           layer: back,
         });
         later(60, () => {
-          donut(c.x - 56, c.y + c.h / 2 - 4, { r: 16, vx: -28, vy: -20, life: 0.48 });
-          kira(c.x + c.w * 0.42, c.y - c.h * 0.36, { r: 14, life: 0.72 });
+          donut(c.x - 56, c.y + c.h / 2 - 4, { r: 16, vx: -28, vy: -20, life: 0.48, layer: front });
+          kira(c.x + c.w * 0.42, c.y - c.h * 0.36, { r: 14, life: 0.72, layer: front });
         });
       });
     }
@@ -240,7 +249,7 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={DROPZONE_PAD} style={props.style}>
       <View style={{ alignItems: "center", gap: 12 }} testID={props.testID}>
         <View
           ref={zoneNode}
@@ -338,6 +347,6 @@ export function SakugaDropzone(props: SakugaDropzoneProps): Child {
           />
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

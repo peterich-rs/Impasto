@@ -295,6 +295,86 @@ fn tracked_layer_and_binding_target_fall_back_to_full_record() -> Result<(), cra
 }
 
 #[test]
+fn motion_value_set_uses_retained_patch_when_disjoint_from_active_programs()
+-> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, DerivedOp, Easing, StartPolicy, TimelineSpec};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(8.0)?;
+    let static_bar = tree.decorated([20, 40, 60, 255], 4.0)?;
+    tree.set_size(static_bar, 120.0, 24.0)?;
+    let animated = tree.decorated([80, 120, 200, 255], 4.0)?;
+    tree.set_size(animated, 60.0, 40.0)?;
+    tree.add_child(root, static_bar)?;
+    tree.add_child(root, animated)?;
+
+    let bar_scale = tree.create_motion_value(0.25);
+    tree.bind_motion(bar_scale, static_bar, AnimProp::ScaleX)?;
+
+    let anim_x = tree.create_motion_value(0.0);
+    let anim_scale = tree.create_motion_value(1.0);
+    let coupled_scale = tree
+        .create_derived_value(DerivedOp::Mul(anim_x, anim_scale))
+        .expect("derived value");
+    tree.bind_motion(coupled_scale, animated, AnimProp::TranslateX)?;
+
+    tree.layout()?;
+    tree.record_layers()?;
+
+    // 1. With no active timelines, MotionValue.set() should fast-patch without full scene record.
+    let before = tree.layer_tree();
+    tree.motion_value_set(bar_scale, 0.6);
+    tree.record_layers()?;
+    let delta = tree
+        .take_scene_delta()
+        .expect("disjoint motion_value_set fast patch");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(delta.base_epoch, before.epoch);
+    tree.assert_full_scene_matches()?;
+
+    // 2. With an active timeline on `animated`, setting unrelated `bar_scale` still fast-patches.
+    let _timeline = tree.play_timeline(
+        TimelineSpec::Timing {
+            target: anim_x,
+            from: Some(0.0),
+            to: 100.0,
+            duration_ms: 300.0,
+            easing: Easing::Linear,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    tree.record_layers()?;
+    let active_scene = tree.layer_tree();
+    assert_eq!(active_scene.programs.len(), 1);
+
+    tree.motion_value_set(bar_scale, 0.85);
+    tree.record_layers()?;
+    let delta = tree
+        .take_scene_delta()
+        .expect("disjoint motion_value_set during active program");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(delta.base_epoch, active_scene.epoch);
+    tree.assert_full_scene_matches()?;
+
+    // 3. Setting an input coupled into the active timeline's derived subgraph marks programs stale.
+    tree.motion_value_set(anim_scale, 2.0);
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    let updated_scene = tree.layer_tree();
+    assert_eq!(updated_scene.programs.len(), 1);
+    let sample = updated_scene.programs[0]
+        .sample(150.0)
+        .expect("sampled updated program");
+    assert!((sample.binding_values[0] - 100.0).abs() < 1.0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
 fn platform_view_allows_unrelated_fast_patch_but_blocks_ancestor_clip_or_transform()
 -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::new());
@@ -600,6 +680,441 @@ fn flat_root_gaining_paint_props_falls_back_to_full_record() -> Result<(), crate
         );
         tree.assert_full_scene_matches()?;
     }
+    Ok(())
+}
+
+#[test]
+fn parallel_timeline_shared_derived_matches_ui_and_raster() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, DerivedOp, RestThreshold, StartPolicy, TimelineSpec};
+    use crate::scene::CompositorProgramRunner;
+
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 400.0, 80.0)?;
+    let root = tree.stack()?;
+    tree.set_size(root, 400.0, 40.0)?;
+
+    let ind_left = tree.decorated([255, 255, 255, 255], 6.0)?;
+    tree.set_size(ind_left, 14.0, 28.0)?;
+    let ind_mid = tree.decorated([255, 255, 255, 255], 0.0)?;
+    tree.set_size(ind_mid, 1.0, 28.0)?;
+    let ind_right = tree.decorated([255, 255, 255, 255], 6.0)?;
+    tree.set_size(ind_right, 14.0, 28.0)?;
+    for slice in [ind_left, ind_mid, ind_right] {
+        tree.add_child(root, slice)?;
+    }
+
+    let x_lead = tree.create_motion_value(0.0);
+    let x_trail = tree.create_motion_value(0.0);
+    let w_base = tree.create_motion_value(72.0);
+
+    let raw_lag = tree
+        .create_derived_value(DerivedOp::Sub(x_lead, x_trail))
+        .expect("raw_lag");
+    let lag_right = tree
+        .create_derived_value(DerivedOp::Clamp {
+            input: raw_lag,
+            min: 0.0,
+            max: 46.0,
+        })
+        .expect("lag_right");
+    let lag_left_neg = tree
+        .create_derived_value(DerivedOp::Clamp {
+            input: raw_lag,
+            min: -46.0,
+            max: 0.0,
+        })
+        .expect("lag_left_neg");
+    let lag_left = tree
+        .create_derived_value(DerivedOp::MulConst(lag_left_neg, -1.0))
+        .expect("lag_left");
+    let left_eff = tree
+        .create_derived_value(DerivedOp::Sub(x_lead, lag_right))
+        .expect("left_eff");
+    let base_right = tree
+        .create_derived_value(DerivedOp::Add(x_lead, w_base))
+        .expect("base_right");
+    let right_eff = tree
+        .create_derived_value(DerivedOp::Add(base_right, lag_left))
+        .expect("right_eff");
+    let width_eff = tree
+        .create_derived_value(DerivedOp::Sub(right_eff, left_eff))
+        .expect("width_eff");
+    let mid_x = tree
+        .create_derived_value(DerivedOp::AddConst(left_eff, 13.5))
+        .expect("mid_x");
+    let body_raw = tree
+        .create_derived_value(DerivedOp::SubConst(width_eff, 27.0))
+        .expect("body_raw");
+    let body_scale_x = tree
+        .create_derived_value(DerivedOp::Clamp {
+            input: body_raw,
+            min: 0.0,
+            max: 2000.0,
+        })
+        .expect("body_scale_x");
+    let right_x = tree
+        .create_derived_value(DerivedOp::SubConst(right_eff, 14.0))
+        .expect("right_x");
+
+    tree.bind_motion(left_eff, ind_left, AnimProp::TranslateX)?;
+    tree.bind_motion(mid_x, ind_mid, AnimProp::TranslateX)?;
+    tree.bind_motion(body_scale_x, ind_mid, AnimProp::ScaleX)?;
+    tree.bind_motion(right_x, ind_right, AnimProp::TranslateX)?;
+
+    tree.layout()?;
+    let _timeline = tree.play_timeline(
+        TimelineSpec::Parallel(vec![
+            TimelineSpec::Spring {
+                target: x_lead,
+                from: None,
+                to: 180.0,
+                stiffness: 320.0,
+                damping: 23.0,
+                mass: 1.0,
+                velocity: None,
+                threshold: RestThreshold::POINTS,
+            },
+            TimelineSpec::Sequence(vec![
+                TimelineSpec::Delay { duration_ms: 18.0 },
+                TimelineSpec::Spring {
+                    target: x_trail,
+                    from: None,
+                    to: 180.0,
+                    stiffness: 200.0,
+                    damping: 20.0,
+                    mass: 1.0,
+                    velocity: None,
+                    threshold: RestThreshold::POINTS,
+                },
+            ]),
+            TimelineSpec::Spring {
+                target: w_base,
+                from: None,
+                to: 96.0,
+                stiffness: 320.0,
+                damping: 26.0,
+                mass: 1.0,
+                velocity: None,
+                threshold: RestThreshold::POINTS,
+            },
+        ]),
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    tree.record_layers()?;
+    let scene = tree.layer_tree();
+    assert_eq!(scene.programs.len(), 1);
+    let program = &scene.programs[0];
+    let mut runner = CompositorProgramRunner::new(program);
+
+    for t in [16.0, 48.0, 80.0, 96.0, 112.0, 160.0] {
+        let sample = runner.sample(t).expect("compositor sample");
+        crate::tree::motion_graph::tick_motion_graph(&mut tree, t);
+
+        let mut raster_by_val = std::collections::HashMap::new();
+        for (binding, &value) in program.bindings.iter().zip(&sample.binding_values) {
+            raster_by_val.insert(binding.value, value);
+        }
+
+        let r_left = raster_by_val[&left_eff];
+        let r_mid = raster_by_val[&mid_x];
+        let r_body = raster_by_val[&body_scale_x];
+        let r_right = raster_by_val[&right_x];
+
+        for (id, raster_val) in [
+            (left_eff, r_left),
+            (mid_x, r_mid),
+            (body_scale_x, r_body),
+            (right_x, r_right),
+        ] {
+            let ui_val = tree.motion_value_get(id).expect("ui derived value");
+            assert!(
+                (raster_val - ui_val).abs() < 0.05,
+                "t={t}ms value {id:?} mismatch: raster={raster_val} ui={ui_val}"
+            );
+        }
+
+        assert!(r_body > 40.0, "t={t}ms body_scale_x collapsed: {r_body}");
+        let ui_w_base = tree.motion_value_get(w_base).expect("w_base");
+        let ui_width_eff = tree.motion_value_get(width_eff).expect("width_eff");
+        assert!(
+            ui_width_eff - ui_w_base <= 46.01,
+            "t={t}ms extra stretch exceeded cap: width_eff={ui_width_eff} w_base={ui_w_base}"
+        );
+        assert!(
+            (r_mid - (r_left + 13.5)).abs() < 1e-3,
+            "t={t}ms mid_x discontinuity: mid_x={r_mid} left_eff={r_left}"
+        );
+        assert!(
+            ((r_mid + r_body) - (r_right + 0.5)).abs() < 1e-3,
+            "t={t}ms right seam discontinuity: mid_x={r_mid} body={r_body} right_x={r_right}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, RestThreshold, StartPolicy, TimelineSpec};
+    use crate::scene::{CompositorProgramRunner, LayerKind, apply_compositor_programs};
+    use std::collections::HashMap;
+
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
+    let root = tree.stack()?;
+    let pill_wrap = tree.decorated([20, 40, 80, 255], 8.0)?;
+    tree.set_size(pill_wrap, 80.0, 32.0)?;
+    let pill_body = tree.decorated([200, 100, 160, 255], 8.0)?;
+    tree.set_size(pill_body, 80.0, 32.0)?;
+    tree.add_child(root, pill_wrap)?;
+    tree.add_child(pill_wrap, pill_body)?;
+
+    let sx = tree.create_motion_value(1.24);
+    let w_scale = tree.create_motion_value(0.8);
+    tree.bind_motion(sx, pill_wrap, AnimProp::ScaleX)?;
+    tree.bind_motion(w_scale, pill_body, AnimProp::ScaleX)?;
+
+    tree.layout()?;
+    let _t1 = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: sx,
+            from: Some(1.24),
+            to: 1.0,
+            stiffness: 460.0,
+            damping: 14.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    let _t2 = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: w_scale,
+            from: Some(0.8),
+            to: 1.35,
+            stiffness: 360.0,
+            damping: 18.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    tree.record_layers()?;
+    let scene = tree.layer_tree();
+    assert_eq!(scene.programs.len(), 2);
+
+    let wrap_layer = scene
+        .programs
+        .iter()
+        .flat_map(|p| p.bindings.iter())
+        .find(|b| b.value == sx)
+        .expect("pill_wrap binding")
+        .layer;
+    let body_layer = scene
+        .programs
+        .iter()
+        .flat_map(|p| p.bindings.iter())
+        .find(|b| b.value == w_scale)
+        .expect("pill_body binding")
+        .layer;
+    assert_ne!(wrap_layer, body_layer);
+
+    let mut runners: Vec<_> = scene
+        .programs
+        .iter()
+        .map(CompositorProgramRunner::new)
+        .collect();
+
+    for t in [32.0, 80.0, 140.0] {
+        let samples: Vec<_> = runners
+            .iter_mut()
+            .map(|r| r.sample(t).expect("runner sample"))
+            .collect();
+        let mut overrides = HashMap::new();
+        let mut shader_uniforms = HashMap::new();
+        assert!(apply_compositor_programs(
+            &scene.layers,
+            &scene.programs,
+            &samples,
+            &mut overrides,
+            &mut shader_uniforms,
+        ));
+        crate::tree::motion_graph::tick_motion_graph(&mut tree, t);
+
+        let LayerKind::Transform {
+            scale_x: wrap_sx, ..
+        } = overrides[&wrap_layer].kind
+        else {
+            panic!("expected Transform override for pill_wrap");
+        };
+        let LayerKind::Transform {
+            scale_x: body_sx, ..
+        } = overrides[&body_layer].kind
+        else {
+            panic!("expected Transform override for pill_body");
+        };
+
+        let ui_wrap_sx = tree.motion_value_get(sx).expect("ui sx");
+        let ui_body_sx = tree.motion_value_get(w_scale).expect("ui w_scale");
+        assert!(
+            (wrap_sx - ui_wrap_sx).abs() < 0.01,
+            "t={t}ms wrap scale mismatch: raster={wrap_sx} ui={ui_wrap_sx}"
+        );
+        assert!(
+            (body_sx - ui_body_sx).abs() < 0.01,
+            "t={t}ms body scale mismatch: raster={body_sx} ui={ui_body_sx}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn conflicting_derived_timelines_fall_back_to_ui_motion_graph() -> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, DerivedOp, RestThreshold, StartPolicy, TimelineSpec};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
+    let root = tree.stack()?;
+    let button = tree.decorated([20, 40, 80, 255], 8.0)?;
+    tree.set_size(button, 120.0, 44.0)?;
+    tree.add_child(root, button)?;
+
+    // Mirrors Sakuga `useSquashy`: `scaleX = (1 + (1 - squash) * 0.55) * pop`, `scaleY = squash * pop`.
+    let squash = tree.create_motion_value(1.0);
+    let pop = tree.create_motion_value(1.0);
+    let tilt = tree.create_motion_value(0.0);
+    let one = tree.create_motion_value(1.0);
+    let wide = tree.create_motion_value(0.55);
+    let one_minus_squash = tree
+        .create_derived_value(DerivedOp::Sub(one, squash))
+        .expect("one_minus_squash");
+    let spread = tree
+        .create_derived_value(DerivedOp::Mul(one_minus_squash, wide))
+        .expect("spread");
+    let widened = tree
+        .create_derived_value(DerivedOp::Add(one, spread))
+        .expect("widened");
+    let scale_x = tree
+        .create_derived_value(DerivedOp::Mul(widened, pop))
+        .expect("scale_x");
+    let scale_y = tree
+        .create_derived_value(DerivedOp::Mul(squash, pop))
+        .expect("scale_y");
+
+    tree.bind_motion(scale_x, button, AnimProp::ScaleX)?;
+    tree.bind_motion(scale_y, button, AnimProp::ScaleY)?;
+    tree.bind_motion(tilt, button, AnimProp::Rotate)?;
+    tree.layout()?;
+
+    // 1. Non-conflicting timelines on the same layer (`squash` -> scaleX/scaleY, `tilt` -> rotate)
+    // still compile into 2 off-thread CompositorPrograms.
+    let squash_tl = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: squash,
+            from: Some(0.6),
+            to: 1.0,
+            stiffness: 520.0,
+            damping: 15.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    let tilt_tl = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: tilt,
+            from: Some(0.1),
+            to: 0.0,
+            stiffness: 260.0,
+            damping: 10.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    tree.record_layers()?;
+    assert_eq!(
+        tree.layer_tree().programs.len(),
+        2,
+        "non-conflicting scale + rotate timelines on same layer should stay off-thread"
+    );
+
+    // 2. Adding a concurrent `pop` timeline shares derived `scaleX`/`scaleY` bindings with
+    // `squash`, so compilation must fall back to the unified UI MotionGraph rather than emitting
+    // overwriting Raster programs.
+    tree.stop_timeline(tilt_tl);
+    let _pop_tl = tree.play_timeline(
+        TimelineSpec::Spring {
+            target: pop,
+            from: Some(1.24),
+            to: 1.0,
+            stiffness: 300.0,
+            damping: 12.0,
+            mass: 1.0,
+            velocity: None,
+            threshold: RestThreshold::UNIT,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    tree.record_layers()?;
+    assert!(
+        tree.layer_tree().programs.is_empty(),
+        "shared derived bindings across active timelines must fall back to UI MotionGraph"
+    );
+
+    // UI MotionGraph evaluates the true product `squash(t) * pop(t)` at every timestamp.
+    for t in [48.0, 96.0, 128.0] {
+        crate::tree::motion_graph::tick_motion_graph(&mut tree, t);
+        let s = tree.motion_value_get(squash).expect("squash");
+        let p = tree.motion_value_get(pop).expect("pop");
+        let sy = tree.motion_value_get(scale_y).expect("scale_y");
+        let sx = tree.motion_value_get(scale_x).expect("scale_x");
+        assert!(
+            (sy - s * p).abs() < 1e-4,
+            "t={t}ms scaleY={sy} expected squash*pop={}",
+            s * p
+        );
+        let expected_sx = (1.0 + (1.0 - s) * 0.55) * p;
+        assert!(
+            (sx - expected_sx).abs() < 1e-4,
+            "t={t}ms scaleX={sx} expected={expected_sx}"
+        );
+    }
+
+    // 3. Stopping `squash` leaves only `pop`, which immediately re-enables off-thread compilation.
+    tree.stop_timeline(squash_tl);
+    tree.record_layers()?;
+    assert_eq!(
+        tree.layer_tree().programs.len(),
+        1,
+        "single remaining timeline should re-enable off-thread CompositorProgram"
+    );
+
     Ok(())
 }
 

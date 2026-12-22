@@ -14,9 +14,10 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
   SakugaIcon,
-  at,
+  SakugaLayerHost,
+  type SakugaPad,
+  atInLayer,
   createSakugaSpring,
   impactFlash,
   kira,
@@ -25,11 +26,13 @@ import {
   sfx,
   shards,
   triggerHaptic,
-  useSakugaBackLayer,
+  useSakugaLayers,
   useSquashy,
   writeSakugaClipboard,
   yutaponCubes,
 } from "../core/index.ts";
+
+const COPY_PAD: SakugaPad = { top: 180, right: 190, bottom: 220, left: 190 };
 
 export interface SakugaCopyProps {
   value?: string;
@@ -46,7 +49,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
   const inverted = signal(false);
   const aiming = signal(false);
   const tagMounted = signal(false);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const pillSq = useSquashy({ k: 520, d: 15, wide: 0.28 });
   const btnSc = createSakugaSpring(1, 540, 14);
@@ -93,9 +96,14 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
       pillSq.squash.to(1, { from: 0.78 });
       pillSq.pop.to(1, { from: 1.16, stiffness: 360, damping: 13 });
       btnSc.to(1, { from: 1.18 });
-      const c = at(pillNode());
-      impactFlash(c.x, c.y, { r: 108, life: 0.14, layer: back });
-      sfx("kasha", c.x - 18, c.y - 82, { size: 138, rot: -0.1, life: 0.14 });
+      const c = atInLayer(pillNode(), front);
+      const cb = atInLayer(pillNode(), back);
+      if (cb.valid) {
+        impactFlash(cb.x, cb.y, { r: 108, life: 0.14, layer: back });
+      }
+      if (c.valid) {
+        sfx("kasha", c.x - 18, c.y - 82, { size: 138, rot: -0.1, life: 0.14, layer: front });
+      }
       triggerHaptic("heavy");
     });
 
@@ -106,52 +114,60 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
       copied.set(true);
       tagMounted.set(true);
       tagSc.to(1);
-      const q = at(btnNode());
-      yutaponCubes(q.x - 28, q.y - 38, {
-        n: 3,
-        speed: 160,
-        size: 11,
-        life: 0.3,
-        grav: 210,
-        spread: 24,
-        dir: -2.15,
-        arc: 0.9,
-      });
-      yutaponCubes(q.x + 6, q.y + 38, {
-        n: 3,
-        speed: 155,
-        size: 11,
-        life: 0.3,
-        grav: 220,
-        spread: 26,
-        dir: 1.45,
-        arc: 1.1,
-      });
-      shards(q.x - 22, q.y - 28, {
-        n: 4,
-        speed: 170,
-        size: 4.8,
-        dir: -2.0,
-        arc: 1.2,
-        grav: 190,
-        life: 0.28,
-      });
-      shards(q.x + 14, q.y + 30, {
-        n: 4,
-        speed: 170,
-        size: 4.8,
-        dir: 1.2,
-        arc: 1.2,
-        grav: 190,
-        life: 0.28,
-      });
+      const q = atInLayer(btnNode(), front);
+      if (q.valid) {
+        yutaponCubes(q.x - 28, q.y - 38, {
+          n: 3,
+          speed: 160,
+          size: 11,
+          life: 0.3,
+          grav: 210,
+          spread: 24,
+          dir: -2.15,
+          arc: 0.9,
+          layer: front,
+        });
+        yutaponCubes(q.x + 6, q.y + 38, {
+          n: 3,
+          speed: 155,
+          size: 11,
+          life: 0.3,
+          grav: 220,
+          spread: 26,
+          dir: 1.45,
+          arc: 1.1,
+          layer: front,
+        });
+        shards(q.x - 22, q.y - 28, {
+          n: 4,
+          speed: 170,
+          size: 4.8,
+          dir: -2.0,
+          arc: 1.2,
+          grav: 190,
+          life: 0.28,
+          layer: front,
+        });
+        shards(q.x + 14, q.y + 30, {
+          n: 4,
+          speed: 170,
+          size: 4.8,
+          dir: 1.2,
+          arc: 1.2,
+          grav: 190,
+          life: 0.28,
+          layer: front,
+        });
+      }
     });
 
     later(580, () => {
       if (n !== seq) return;
-      const p = at(pillNode(), 1, 0);
-      kira(p.x - 2, p.y - 10, { r: 17, life: 0.85 });
-      later(55, () => kira(p.x + 14, p.y + 6, { r: 10, life: 0.68 }));
+      const p = atInLayer(pillNode(), front, 1, 0);
+      if (p.valid) {
+        kira(p.x - 2, p.y - 10, { r: 17, life: 0.85, layer: front });
+        later(55, () => kira(p.x + 14, p.y + 6, { r: 10, life: 0.68, layer: front }));
+      }
     });
 
     later(2400, () => {
@@ -168,7 +184,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={COPY_PAD} style={props.style}>
       <View
         ref={pillNode}
         role="button"
@@ -186,6 +202,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
           position: "relative",
           flexDirection: "row",
           alignItems: "center",
+          justifyContent: "space-between",
           gap: 10,
           paddingTop: 8,
           paddingBottom: 8,
@@ -202,6 +219,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
       >
         <If when={aiming()}>
           <Canvas
+            deferWhenOffscreen={false}
             ref={(node) => {
               bindMotion(node, { scale: brSc.value });
             }}
@@ -240,6 +258,8 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
         <Text
           value={props.value ?? "npx @impasto/sakuga"}
           style={{
+            flexShrink: 1,
+            minWidth: 0,
             fontSize: 13.5,
             fontWeight: "700",
             color: inverted() ? sakugaTokens().card : sakugaTokens().ink,
@@ -249,6 +269,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
         <View
           ref={btnNode}
           style={{
+            flexShrink: 0,
             paddingTop: 6,
             paddingBottom: 6,
             paddingLeft: 10,
@@ -307,6 +328,6 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
           </View>
         </If>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

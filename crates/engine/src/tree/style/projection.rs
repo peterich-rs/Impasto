@@ -671,11 +671,10 @@ pub(super) fn project_geometry(
         if perspective_set {
             transform.child_perspective = style.perspective.map(|p| p.0);
         }
-        let preserve_custom_pivot = !origin_set
-            && initial
-                .and_then(|t| t.pivot)
-                .is_some_and(|pivot| pivot != (0.0, 0.0, 0.5, 0.5));
-        (!transform.is_identity() || transform.child_perspective.is_some() || preserve_custom_pivot)
+        let has_custom_pivot = transform
+            .pivot
+            .is_some_and(|pivot| pivot != (0.0, 0.0, 0.5, 0.5));
+        (!transform.is_identity() || transform.child_perspective.is_some() || has_custom_pivot)
             .then_some(transform)
     } else {
         slot.initial.transform()

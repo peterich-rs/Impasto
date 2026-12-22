@@ -1,5 +1,5 @@
 import { type CanvasRenderingContext2D, Path2D } from "impasto";
-import { add, isCalm, registerFrame, type SakugaLayer } from "./clock.ts";
+import { add, isCalm, laterSynced, registerFrame, type SakugaLayer } from "./clock.ts";
 import { shape, ticks, type LayerOption } from "./fx-v1.ts";
 import { back, clamp, inn, lerp, out, rnd, TAU } from "./math.ts";
 import { drawPoly3D, MESH_CUBE, MESH_FRUSTUM, MESH_PYRAMID, oblique } from "./mesh3d.ts";
@@ -526,7 +526,12 @@ export function itanoContrail(
   const N = 46;
   const targetW = endW ?? cardW;
   const targetH = endH ?? cardH;
-  let arrived = false;
+  // Arrival can update the UI or spawn more particles, even if drawing is deferred.
+  if (onArrive) {
+    laterSynced(life * flightFrac * 1000, () => {
+      if (!layer || layer.connected) onArrive();
+    });
+  }
 
   const drawRibbon = (g: CanvasRenderingContext2D, k: number, t: number) => {
     const fk = clamp(k / flightFrac);
@@ -575,10 +580,6 @@ export function itanoContrail(
       const fk = clamp(k / flightFrac);
       const head = fk < 1 ? 0.5 - 0.5 * Math.cos(fk * Math.PI) : 1;
 
-      if (!arrived && k >= flightFrac) {
-        arrived = true;
-        onArrive?.();
-      }
       if (!trailLayer || trailLayer === layer) drawRibbon(g, k, t);
 
       if (k < flightFrac) {

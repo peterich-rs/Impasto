@@ -79,8 +79,10 @@ export function onPaletteInvalidated(listener: () => void): () => void {
 }
 
 function syncPalette(next: SakugaTuneState): void {
+  const paletteChanged = tune.theme !== next.theme || tune.accent !== next.accent;
   Object.assign(tune, next);
   setSpringStiffnessScale(next.stiffness);
+  if (!paletteChanged) return;
   const accent = next.accent || "#ff5fa8";
   if (next.theme === "manga-ink") {
     P.fill = "#ffffff";
@@ -106,15 +108,9 @@ export function sakugaTune(): SakugaTuneState {
 }
 
 export function setSakugaTune(patch: Partial<SakugaTuneState>): void {
-  const prev = tuneSignal();
-  const next: SakugaTuneState = { ...prev, ...patch };
-  const paletteChanged =
-    prev.theme !== next.theme || prev.accent !== next.accent;
+  const next = { ...tuneSignal(), ...patch };
   syncPalette(next);
   tuneSignal.set(next);
-  if (!paletteChanged) {
-    // Already synced non-palette fields in syncPalette
-  }
 }
 
 export function resetSakugaTune(): void {

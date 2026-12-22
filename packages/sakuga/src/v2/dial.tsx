@@ -1,14 +1,23 @@
 import {
+  type AnimationHandle,
   Canvas,
   type Child,
   type Node,
+  type OffscreenCanvas,
+  type ScrollController,
   Text,
   View,
   bindMotion,
   cleanup,
+  createOffscreenCanvas,
   effect,
   invalidateCanvas,
+  keyframes,
+  loop,
   motionValue,
+  parallel,
+  play,
+  sequence,
   signal,
   untracked,
   type StyleProp,
@@ -16,36 +25,96 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
+  SakugaLayerHost,
+  type SakugaPad,
   Spring,
   TAU,
   animeBolt,
-  at,
+  atInLayer,
   clamp,
   dialBackfire,
   inkBurst,
+  isCalm,
   later,
+  onPaletteInvalidated,
   puff,
   rnd,
   sakugaTokens,
   sfx,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
   useSakugaFrame,
+  useSakugaLayers,
   useSquashy,
   yutaponCubes,
 } from "../core/index.ts";
+import { useScrollVisibility } from "../core/visibility.ts";
+
+const DIAL_PAD: SakugaPad = { top: 210, right: 220, bottom: 240, left: 220 };
 
 const MIN_ANG = -124;
 const MAX_ANG = 124;
+const DIAL_W = 176;
+const DIAL_H = 148;
+const DIAL_CX = 88;
+const DIAL_CY = 88;
+const DIAL_R = 74;
 const degToRad = (d: number) => ((d - 90) * Math.PI) / 180;
 const valToAng = (v: number) => MIN_ANG + (clamp(v, 0, 2) / 2) * (MAX_ANG - MIN_ANG);
+
+const dialBezelCache = new Map<number, OffscreenCanvas>();
+
+function clearDialBezelCache(): void {
+  for (const off of dialBezelCache.values()) {
+    off.dispose();
+  }
+  dialBezelCache.clear();
+}
+
+onPaletteInvalidated(clearDialBezelCache);
+
+function getDialBezelOverlay(pixelRatio: number): OffscreenCanvas {
+  const scale = Math.max(1, Math.min(3, Math.round(pixelRatio || 1)));
+  const cached = dialBezelCache.get(scale);
+  if (cached) return cached;
+  const off = createOffscreenCanvas(DIAL_W * scale, DIAL_H * scale);
+  const ctx = off.getContext("2d");
+  ctx.scale(scale, scale);
+
+  // 25 tachometer ticks
+  ctx.strokeStyle = P.ink;
+  ctx.lineCap = "round";
+  for (let i = 0; i <= 24; i++) {
+    const a = MIN_ANG + (i / 24) * (MAX_ANG - MIN_ANG);
+    const rad = degToRad(a);
+    const major = i % 4 === 0;
+    const r0 = DIAL_R - (major ? 14 : 8);
+    const r1 = DIAL_R - 2;
+    ctx.lineWidth = major ? 2.8 : 1.7;
+    ctx.beginPath();
+    ctx.moveTo(DIAL_CX + Math.cos(rad) * r0, DIAL_CY + Math.sin(rad) * r0);
+    ctx.lineTo(DIAL_CX + Math.cos(rad) * r1, DIAL_CY + Math.sin(rad) * r1);
+    ctx.stroke();
+  }
+
+  // Outer bezel arc
+  ctx.beginPath();
+  ctx.arc(DIAL_CX, DIAL_CY, DIAL_R, degToRad(MIN_ANG), degToRad(MAX_ANG));
+  ctx.strokeStyle = P.ink;
+  ctx.lineWidth = 3.4;
+  ctx.lineCap = "round";
+  ctx.stroke();
+
+  off.commit();
+  dialBezelCache.set(scale, off);
+  return off;
+}
 
 export interface SakugaDialProps {
   value?: number;
   defaultValue?: number;
   onChange?: (value: number) => void;
+  scrollController?: ScrollController;
   testID?: string;
   style?: StyleProp<ViewStyle>;
 }
@@ -57,13 +126,64 @@ export function SakugaDial(props: SakugaDialProps): Child {
 
   const gaugeNode = signal<Node | null>(null);
   const dialCanvasNode = signal<Node | null>(null);
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
+  const visible = useScrollVisibility(gaugeNode, () => props.scrollController, 0);
 
   const ang = new Spring(valToAng(initialVal), 260, 14);
   const gaugeSq = useSquashy({ k: 520, d: 14, wide: 0.2 });
   const shakeX = motionValue(0);
   const shakeY = motionValue(0);
+  let shakeHandle: AnimationHandle | null = null;
+  let shakeKey = "off";
+
+  const stopShake = (reset = true) => {
+    if (shakeHandle) {
+      shakeHandle.stop();
+      shakeHandle = null;
+    }
+    if (reset && shakeKey !== "off") {
+      shakeX.set(0);
+      shakeY.set(0);
+    }
+    shakeKey = "off";
+  };
+
+  const makeShakeLoop = (amp: number) =>
+    loop(
+      parallel(
+        keyframes(shakeX, [0, amp, -amp, amp * 0.85, -amp * 0.85, 0], { duration: 184 }),
+        keyframes(shakeY, [amp * 0.7, -amp * 0.7, amp * 0.6, -amp * 0.6, amp * 0.7], {
+          duration: 170,
+        }),
+      ),
+    );
+
+  const syncShake = (steadyAmp: number, burst = false) => {
+    if (!untracked(visible) || isCalm() || (!burst && steadyAmp <= 0.15)) {
+      stopShake(true);
+      return;
+    }
+    const key = burst ? `burst:${steadyAmp.toFixed(2)}` : steadyAmp.toFixed(2);
+    if (!burst && shakeKey === key && shakeHandle) return;
+    stopShake(false);
+    shakeKey = key;
+    if (burst) {
+      const peak = steadyAmp + 5.5;
+      const mid = steadyAmp + 2.6;
+      const burstSpec = parallel(
+        keyframes(shakeX, [0, peak, -peak, mid, -mid, steadyAmp, 0], { duration: 420 }),
+        keyframes(shakeY, [peak * 0.7, -peak * 0.7, mid * 0.65, -mid * 0.65, 0], {
+          duration: 420,
+        }),
+      );
+      shakeHandle = play(steadyAmp > 0.15 ? sequence(burstSpec, makeShakeLoop(steadyAmp)) : burstSpec);
+    } else {
+      shakeHandle = play(makeShakeLoop(steadyAmp));
+    }
+  };
+
   cleanup(() => {
+    stopShake(false);
     shakeY.dispose();
     shakeX.dispose();
   });
@@ -87,27 +207,26 @@ export function SakugaDial(props: SakugaDialProps): Child {
   let trailAng = ang.x;
   let elapsed = 0;
   let fxAcc = 0;
-  let burstShake = 0;
   let burstCd = 0;
   let dragging = false;
   let seq = 0;
+  cleanup(() => { seq++; });
 
   const wake = useSakugaFrame((dt) => {
+    if (!visible()) {
+      ang.snap(ang.to);
+      trailAng = ang.to;
+      burstCd = 0;
+      redrawDial();
+      return false;
+    }
     elapsed += dt;
-    burstShake = Math.max(0, burstShake - dt * 2.2);
     burstCd = Math.max(0, burstCd - dt);
 
     const a = ang.step(dt);
     trailAng += (a - trailAng) * Math.min(1, dt * 11);
 
     const v = value();
-    const hotness = clamp((v - 1.1) / 0.9);
-    const shakeAmp = hotness * 3.2 + burstShake * 5.5;
-    const jx = shakeAmp > 0.15 ? Math.sin(elapsed * 68) * shakeAmp : 0;
-    const jy = shakeAmp > 0.15 ? Math.cos(elapsed * 74) * shakeAmp * 0.7 : 0;
-    shakeX.set(jx);
-    shakeY.set(jy);
-
     const springSettled =
       ang.isSettled(0.1, 0.5) &&
       Math.abs(a - trailAng) <= 0.2;
@@ -116,7 +235,7 @@ export function SakugaDial(props: SakugaDialProps): Child {
       trailAng = ang.to;
     }
 
-    if (Math.abs(ang.v) > 0.5 || Math.abs(a - trailAng) > 0.2 || hotness > 0.05 || springSettled) {
+    if (Math.abs(ang.v) > 0.5 || Math.abs(a - trailAng) > 0.2 || v >= 1.5 || springSettled) {
       redrawDial();
     }
 
@@ -125,44 +244,56 @@ export function SakugaDial(props: SakugaDialProps): Child {
       fxAcc += dt * (v >= 1.95 ? 7.5 : 3.2);
       if (fxAcc >= 1) {
         fxAcc -= 1;
-        const c = at(gaugeNode());
-        if (c.w > 0) {
+        const c = atInLayer(gaugeNode(), front);
+        if (c.valid && c.w > 0) {
           const rad = degToRad(a);
           const tipX = c.x + Math.cos(rad) * 58;
           const tipY = c.y + 14 + Math.sin(rad) * 58;
-          ticks(tipX, tipY, { dir: rad, n: 2, r: 8, len: 14, life: 0.2 });
+          ticks(tipX, tipY, { dir: rad, n: 2, r: 8, len: 14, life: 0.2, layer: front });
           if (v >= 1.9) {
             animeBolt(tipX, tipY, tipX + rnd(-55, 55), tipY - rnd(20, 65), {
               width: 9,
               color: "pink",
               life: 0.22,
+              layer: front,
             });
           } else {
-            puff(c.x + rnd(-64, 64), c.y - 42, { size: 7, n: 2, vy: -24, life: 0.34 });
+            puff(c.x + rnd(-64, 64), c.y - 42, { size: 7, n: 2, vy: -24, life: 0.34, layer: front });
           }
         }
       }
     }
-    return !springSettled || burstShake > 0 || burstCd > 0 || hotness > 0.05 || v >= 1.45;
+    return !springSettled || burstCd > 0 || v >= 1.45;
   });
 
-  if (initialVal > 1.1) {
-    wake();
-  }
+  effect(() => {
+    const vis = visible();
+    const v = value();
+    const steadyAmp = clamp((v - 1.1) / 0.9) * 3.2;
+    if (!vis) {
+      stopShake(true);
+      return;
+    }
+    if (shakeKey !== `burst:${steadyAmp.toFixed(2)}`) {
+      syncShake(steadyAmp, false);
+    }
+    if (v >= 1.45) wake();
+  });
 
   const fireOverdriveBurst = () => {
     if (burstCd > 0) return;
     burstCd = 0.55;
-    burstShake = 1.0;
+    const hotness = clamp((value() - 1.1) / 0.9);
+    syncShake(hotness * 3.2, true);
     gaugeSq.squash.to(1, { from: 0.78 });
     gaugeSq.pop.to(1, { from: 1.16, stiffness: 360, damping: 13 });
     wake();
-    const c = at(gaugeNode());
-    if (c.w > 0) {
+    const c = atInLayer(gaugeNode(), front);
+    if (c.valid && c.w > 0) {
       inkBurst(c.x, c.y + 8, { r: 126, spikes: 16, life: 0.42, doubleLayer: true, layer: back });
-      dialBackfire(c.x, c.y + 8, 74, { life: 0.44, big: true });
-      yutaponCubes(c.x, c.y + 8, { n: 8, speed: 240, size: 12.5, life: 0.52 });
-      sfx("dododo", c.x, c.y - 84, { size: 152, rot: -0.08, life: 0.62 });
+      dialBackfire(c.x, c.y + 8, 74, { life: 0.44, big: true, layer: front });
+      yutaponCubes(c.x, c.y + 8, { n: 8, speed: 240, size: 12.5, life: 0.52, layer: front });
+      sfx("dododo", c.x, c.y - 84, { size: 152, rot: -0.08, life: 0.62, layer: front });
     }
     triggerHaptic("heavy");
   };
@@ -173,17 +304,18 @@ export function SakugaDial(props: SakugaDialProps): Child {
     internal.set(next);
     ang.to = valToAng(next);
     wake();
-    redrawDial();
     props.onChange?.(next);
+    if (!visible()) return;
+    redrawDial();
 
-    const c = at(gaugeNode());
+    const c = atInLayer(gaugeNode(), front);
     if (next >= 2.0 && prev < 2.0) {
       fireOverdriveBurst();
-    } else if (next >= 1.6 && prev < 1.6 && c.w > 0) {
-      sfx("buon", c.x + 12, c.y - 72, { size: 118, rot: -0.08, life: 0.44 });
+    } else if (next >= 1.6 && prev < 1.6 && c.valid && c.w > 0) {
+      sfx("buon", c.x + 12, c.y - 72, { size: 118, rot: -0.08, life: 0.44, layer: front });
       triggerHaptic("medium");
-    } else if (Math.abs(next - prev) >= 0.4 && c.w > 0) {
-      sfx("byun", c.x - 10, c.y - 68, { size: 96, rot: -0.1, life: 0.34 });
+    } else if (Math.abs(next - prev) >= 0.4 && c.valid && c.w > 0) {
+      sfx("byun", c.x - 10, c.y - 68, { size: 96, rot: -0.1, life: 0.34, layer: front });
       triggerHaptic("light");
     }
   };
@@ -220,7 +352,7 @@ export function SakugaDial(props: SakugaDialProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={DIAL_PAD} style={props.style}>
       <View style={{ width: 210, alignItems: "center", gap: 10 }} testID={props.testID}>
         <View
           ref={gaugeNode}
@@ -262,17 +394,18 @@ export function SakugaDial(props: SakugaDialProps): Child {
           }}
         >
           <Canvas
+            deferWhenOffscreen={false}
             ref={dialCanvasNode}
             pointerEvents="none"
             style={{ width: 176, height: 148 }}
-            draw={(ctx) => {
-              const cx = 88;
-              const cy = 88;
-              const R = 74;
+            draw={(ctx, size) => {
+              const cx = DIAL_CX;
+              const cy = DIAL_CY;
+              const R = DIAL_R;
               const curAng = ang.x;
               const v = value();
 
-              ctx.clearRect(0, 0, 176, 148);
+              ctx.clearRect(0, 0, DIAL_W, DIAL_H);
 
               // Lavender outer shadow arc
               ctx.beginPath();
@@ -316,29 +449,8 @@ export function SakugaDial(props: SakugaDialProps): Child {
                 }
               }
 
-              // 25 tachometer ticks
-              ctx.strokeStyle = P.ink;
-              ctx.lineCap = "round";
-              for (let i = 0; i <= 24; i++) {
-                const a = MIN_ANG + (i / 24) * (MAX_ANG - MIN_ANG);
-                const rad = degToRad(a);
-                const major = i % 4 === 0;
-                const r0 = R - (major ? 14 : 8);
-                const r1 = R - 2;
-                ctx.lineWidth = major ? 2.8 : 1.7;
-                ctx.beginPath();
-                ctx.moveTo(cx + Math.cos(rad) * r0, cy + Math.sin(rad) * r0);
-                ctx.lineTo(cx + Math.cos(rad) * r1, cy + Math.sin(rad) * r1);
-                ctx.stroke();
-              }
-
-              // Outer bezel arc
-              ctx.beginPath();
-              ctx.arc(cx, cy, R, degToRad(MIN_ANG), degToRad(MAX_ANG));
-              ctx.strokeStyle = P.ink;
-              ctx.lineWidth = 3.4;
-              ctx.lineCap = "round";
-              ctx.stroke();
+              // Cached 25 tachometer ticks + outer bezel arc
+              ctx.drawImage(getDialBezelOverlay(size.pixelRatio), 0, 0, DIAL_W, DIAL_H);
 
               // High-RPM redline vibration ghost needle
               const jitter = v >= 1.5 ? Math.sin(elapsed * 85) * (v >= 1.95 ? 7 : 3.5) : 0;
@@ -461,6 +573,6 @@ export function SakugaDial(props: SakugaDialProps): Child {
           </View>
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

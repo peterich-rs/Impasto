@@ -19,8 +19,10 @@ import {
 import {
   P,
   SakugaIcon,
+  SakugaLocalCanvas,
+  type SakugaPad,
   Spring,
-  at,
+  atInLayer,
   clamp,
   kira,
   later,
@@ -30,7 +32,10 @@ import {
   ticks,
   triggerHaptic,
   useSakugaFrame,
+  useSakugaFrontLayer,
 } from "../core/index.ts";
+
+const PULL_REFRESH_PAD: SakugaPad = { top: 180, right: 200, bottom: 180, left: 200 };
 
 export interface SakugaPullRefreshProps {
   onRefresh?: (count: number) => void;
@@ -144,6 +149,7 @@ export function SakugaPullRefresh(props: SakugaPullRefreshProps): Child {
   const listNode = signal<Node | null>(null);
   const liquidCanvasNode = signal<Node | null>(null);
   const hint = signal("Pull down ↓");
+  const front = useSakugaFrontLayer();
 
   const pullYMV = motionValue(0);
   cleanup(() => pullYMV.dispose());
@@ -201,14 +207,18 @@ export function SakugaPullRefresh(props: SakugaPullRefreshProps): Child {
     recoil.v = -160;
     recoil.to = 0;
     wake();
-    const c = at(barNode(), 0.5, 1);
-    liquidBurst(c.x, c.y + 8, { halfW: 130, topH: 48, life: 0.52 });
-    sfx("basha", c.x + 4, c.y - 76, { size: 126, rot: -0.1, life: 0.46 });
+    const c = atInLayer(barNode(), front, 0.5, 1);
+    if (c.valid) {
+      liquidBurst(c.x, c.y + 8, { halfW: 130, topH: 48, life: 0.52, layer: front });
+      sfx("basha", c.x + 4, c.y - 76, { size: 126, rot: -0.1, life: 0.46, layer: front });
+    }
     triggerHaptic("heavy");
     later(420, () => {
-      const q = at(listNode(), 1, 0);
-      kira(q.x - 8, q.y + 4, { r: 14, life: 0.78 });
-      ticks(q.x + 4, q.y - 6, { dir: -0.7, n: 2, r: 4, len: 10 });
+      const q = atInLayer(listNode(), front, 1, 0);
+      if (q.valid) {
+        kira(q.x - 8, q.y + 4, { r: 14, life: 0.78, layer: front });
+        ticks(q.x + 4, q.y - 6, { dir: -0.7, n: 2, r: 4, len: 10, layer: front });
+      }
     });
     props.onRefresh?.(count);
   };
@@ -241,6 +251,7 @@ export function SakugaPullRefresh(props: SakugaPullRefreshProps): Child {
     >
       {/* Dynamic unified elastic liquid silhouette Canvas */}
       <Canvas
+        deferWhenOffscreen={false}
         ref={liquidCanvasNode}
         pointerEvents="none"
         style={{
@@ -416,6 +427,7 @@ export function SakugaPullRefresh(props: SakugaPullRefreshProps): Child {
           style={{ fontSize: 12.5, fontWeight: "700", color: sakugaTokens().ink }}
         />
       </View>
+      <SakugaLocalCanvas layer={front} pad={PULL_REFRESH_PAD} />
     </View>
   );
 }

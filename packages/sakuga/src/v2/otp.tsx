@@ -14,12 +14,15 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
-  SakugaBackLayer,
   SakugaIcon,
+  SakugaLayerHost,
+  type SakugaPad,
   animeBolt,
   at,
+  createLayerAnchor,
   createSakugaSpring,
   focusLines,
+  frontLayer,
   inkBurst,
   kira,
   later,
@@ -28,10 +31,12 @@ import {
   sfx,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
+  useSakugaLayers,
   useSquashy,
   yutaponCubes,
 } from "../core/index.ts";
+
+const OTP_PAD: SakugaPad = { top: 210, right: 230, bottom: 220, left: 230 };
 
 export interface SakugaOtpProps {
   length?: number;
@@ -60,7 +65,7 @@ export function SakugaOtp(props: SakugaOtpProps): Child {
   const rowNode = signal<Node | null>(null);
   const inputNode = signal<Node | null>(null);
   const cellNodes: (Node | null)[] = [null, null, null, null];
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
 
   const slotSq = SLOTS.map(() => useSquashy({ k: 480, d: 13, wide: 0.25 }));
   const badgeSc = createSakugaSpring(0, 440, 12);
@@ -83,39 +88,54 @@ export function SakugaOtp(props: SakugaOtpProps): Child {
   };
 
   const fireSlotHit = (i: number, nextCode: string) => {
-    const c = at(cellNodes[i]);
+    const anchor = createLayerAnchor(front);
+    const c = anchor.point(cellNodes[i]);
     slotSq[i].squash.to(1, { from: 0.72 });
     slotSq[i].pop.to(1, { from: 1.18, stiffness: 340, damping: 12 });
 
     if (i < 2) {
-      puff(c.x - 32, c.y - 32, { size: 9, n: 3, vx: -18, vy: -14, life: 0.21 });
-      puff(c.x + 32, c.y - 32, { size: 9, n: 3, vx: 18, vy: -14, life: 0.21 });
-      puff(c.x - 32, c.y + 32, { size: 9, n: 3, vx: -18, vy: 12, life: 0.21 });
-      puff(c.x + 32, c.y + 32, { size: 9, n: 3, vx: 18, vy: 12, life: 0.21 });
-      ticks(c.x, c.y - 34, { dir: -Math.PI / 2, n: 3, r: 6, len: 14, life: 0.25 });
-      if (i === 1) sfx("ka", c.x - 6, c.y - 68, { size: 96, rot: -0.08, life: 0.34 });
+      if (c.valid) {
+        puff(c.x - 32, c.y - 32, { size: 9, n: 3, vx: -18, vy: -14, life: 0.21, layer: front });
+        puff(c.x + 32, c.y - 32, { size: 9, n: 3, vx: 18, vy: -14, life: 0.21, layer: front });
+        puff(c.x - 32, c.y + 32, { size: 9, n: 3, vx: -18, vy: 12, life: 0.21, layer: front });
+        puff(c.x + 32, c.y + 32, { size: 9, n: 3, vx: 18, vy: 12, life: 0.21, layer: front });
+        ticks(c.x, c.y - 34, { dir: -Math.PI / 2, n: 3, r: 6, len: 14, life: 0.25, layer: front });
+        if (i === 1) sfx("ka", c.x - 6, c.y - 68, { size: 96, rot: -0.08, life: 0.34, layer: front });
+      }
       triggerHaptic("light");
     } else if (i === 2) {
-      const prevC = at(cellNodes[1]);
-      animeBolt(prevC.x, prevC.y, c.x, c.y, { width: 12, color: "pink", life: 0.32 });
-      animeBolt(c.x, c.y - 34, c.x + 48, c.y - 84, { width: 11, color: "lav", life: 0.32 });
-      sfx("bachi", c.x + 4, c.y - 72, { size: 112, rot: -0.1, life: 0.38 });
+      const prevC = anchor.point(cellNodes[1]);
+      if (prevC.valid && c.valid) {
+        animeBolt(prevC.x, prevC.y, c.x, c.y, { width: 12, color: "pink", life: 0.32, layer: front });
+      }
+      if (c.valid) {
+        animeBolt(c.x, c.y - 34, c.x + 48, c.y - 84, { width: 11, color: "lav", life: 0.32, layer: front });
+        sfx("bachi", c.x + 4, c.y - 72, { size: 112, rot: -0.1, life: 0.38, layer: front });
+      }
       triggerHaptic("medium");
     } else if (i === 3) {
-      const r = at(rowNode());
+      const r = anchor.point(rowNode());
+      const rs = at(rowNode());
       verified.set(true);
       badgeMounted.set(true);
       badgeSc.to(1);
       for (let k = 0; k < 3; k++) {
-        const a = at(cellNodes[k]);
-        const b = at(cellNodes[k + 1]);
-        animeBolt(a.x, a.y, b.x, b.y, { width: 13, color: "pink", life: 0.38 });
+        const a = anchor.point(cellNodes[k]);
+        const b = anchor.point(cellNodes[k + 1]);
+        if (a.valid && b.valid) {
+          animeBolt(a.x, a.y, b.x, b.y, { width: 13, color: "pink", life: 0.38, layer: front });
+        }
       }
-      inkBurst(r.x, r.y, { r: 156, spikes: 18, life: 0.42, doubleLayer: true, layer: back });
-      focusLines(r.x, r.y, { rx: 140, ry: 54, outer: 320, n: 32, life: 0.36 });
-      yutaponCubes(r.x, r.y, { n: 8, speed: 220, size: 11, life: 0.52 });
-      sfx("don", r.x, r.y - 82, { size: 156, rot: -0.08, life: 0.72 });
-      later(260, () => kira(r.x + r.w * 0.45, r.y - 26, { r: 16, life: 0.75 }));
+      if (r.valid) {
+        inkBurst(r.x, r.y, { r: 156, spikes: 18, life: 0.42, doubleLayer: true, layer: back });
+        yutaponCubes(r.x, r.y, { n: 8, speed: 220, size: 11, life: 0.52, layer: front });
+        sfx("don", r.x, r.y - 82, { size: 156, rot: -0.08, life: 0.72, layer: front });
+        later(260, () => kira(r.x + r.w * 0.45, r.y - 26, { r: 16, life: 0.75, layer: front }));
+      }
+      if (rs.w > 0) {
+        // Global frontLayer allowlist exception: full-screen speed lines (outer: 320, expanding to 400px on exit).
+        focusLines(rs.x, rs.y, { rx: 140, ry: 54, outer: 320, n: 32, life: 0.36, layer: frontLayer });
+      }
       triggerHaptic("heavy");
       props.onComplete?.(nextCode);
     }
@@ -152,7 +172,7 @@ export function SakugaOtp(props: SakugaOtpProps): Child {
   };
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={OTP_PAD} style={props.style}>
       <View style={{ alignItems: "center", gap: 10 }} testID={props.testID}>
         <View
           ref={rowNode}
@@ -264,6 +284,6 @@ export function SakugaOtp(props: SakugaOtpProps): Child {
           />
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

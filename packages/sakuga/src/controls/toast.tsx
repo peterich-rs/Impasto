@@ -12,8 +12,10 @@ import {
 } from "impasto";
 import {
   SakugaIcon,
+  SakugaLocalCanvas,
+  type SakugaPad,
   Spring,
-  at,
+  atInLayer,
   dotted,
   isCalm,
   lines,
@@ -26,8 +28,11 @@ import {
   triggerHaptic,
   skTransform,
   useSakugaFrame,
+  useSakugaFrontLayer,
   wob,
 } from "../core/index.ts";
+
+const TOAST_PAD: SakugaPad = { top: 170, right: 180, bottom: 170, left: 220 };
 
 export interface SakugaToastHandle {
   show(message?: string): void;
@@ -47,6 +52,7 @@ export function SakugaToast(props: SakugaToastProps): Child {
   const textSig = signal(untracked(() => props.message ?? "Saved successfully!"));
   const visible = signal(false);
   const transformSig = signal<string>("none");
+  const front = useSakugaFrontLayer();
 
   const xSp = new Spring(-280, 420, 26);
   const scSp = new Spring(1, 380, 28);
@@ -121,22 +127,38 @@ export function SakugaToast(props: SakugaToastProps): Child {
     if (state === 1 && Math.abs(x) < 12) {
       state = 2;
       at0 = t;
-      const c = at(toastNode());
-      lines(c.x - c.w / 2 - 4, c.y, { n: 9, dir: Math.PI, len: 70, spread: 18, life: 0.4 });
-      for (const u of [-0.5, -0.36, -0.2]) {
-        puff(c.x + c.w * u, c.y + c.h / 2 + 4, {
-          size: rnd(8, 12),
-          n: 4,
-          vx: -rnd(10, 30),
-          vy: -8,
-          life: rnd(0.7, 1),
+      const c = atInLayer(toastNode(), front);
+      if (c.valid) {
+        lines(c.x - c.w / 2 - 4, c.y, {
+          n: 9,
+          dir: Math.PI,
+          len: 70,
+          spread: 18,
+          life: 0.4,
+          layer: front,
         });
+        for (const u of [-0.5, -0.36, -0.2]) {
+          puff(c.x + c.w * u, c.y + c.h / 2 + 4, {
+            size: rnd(8, 12),
+            n: 4,
+            vx: -rnd(10, 30),
+            vy: -8,
+            life: rnd(0.7, 1),
+            layer: front,
+          });
+        }
+        puff(c.x + c.w / 2 + 8, c.y + 10, { size: 7, n: 3, vx: 20, life: 0.6, layer: front });
+        shards(c.x - c.w / 2, c.y + 12, {
+          n: 4,
+          size: 4,
+          dir: Math.PI + 0.5,
+          arc: 1.6,
+          layer: front,
+        });
+        ticks(c.x + 30, c.y + c.h / 2 + 12, { dir: 0.5, n: 2, r: 4, len: 16, layer: front });
+        sfx("zuza", c.x - 34, c.y - 58, { size: 124, rot: -0.1, ...dotted(), layer: front });
+        wob(c.x + c.w / 2 + 6, c.y, { dir: 1, layer: front });
       }
-      puff(c.x + c.w / 2 + 8, c.y + 10, { size: 7, n: 3, vx: 20, life: 0.6 });
-      shards(c.x - c.w / 2, c.y + 12, { n: 4, size: 4, dir: Math.PI + 0.5, arc: 1.6 });
-      ticks(c.x + 30, c.y + c.h / 2 + 12, { dir: 0.5, n: 2, r: 4, len: 16 });
-      sfx("zuza", c.x - 34, c.y - 58, { size: 124, rot: -0.1, ...dotted() });
-      wob(c.x + c.w / 2 + 6, c.y, { dir: 1 });
       triggerHaptic("medium");
     } else if (state === 2) {
       const remaining = (props.duration ?? 2.6) - (t - at0);
@@ -218,6 +240,7 @@ export function SakugaToast(props: SakugaToastProps): Child {
           }}
         />
       </View>
+      <SakugaLocalCanvas layer={front} pad={TOAST_PAD} />
     </View>
   );
 }

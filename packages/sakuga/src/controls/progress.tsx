@@ -1,14 +1,21 @@
 import {
+  type AnimationHandle,
   Canvas,
   type Child,
   type Node,
+  type ScrollController,
   Path2D,
   Text,
   View,
+  bindMotion,
   cleanup,
   effect,
   invalidateCanvas,
+  keyframes,
+  motionValue,
+  play,
   signal,
+  timing,
   untracked,
   type StyleProp,
   type ViewStyle,
@@ -16,12 +23,15 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
+  SakugaLayerHost,
+  type SakugaPad,
   Spring,
-  at,
+  atInLayer,
   blob,
   burst,
   clamp,
+  createSakugaSpring,
+  isCalm,
   lerp,
   lines,
   puff,
@@ -32,11 +42,57 @@ import {
   shards,
   ticks,
   triggerHaptic,
-  skPct,
-  skTransform,
-  useSakugaBackLayer,
   useSakugaFrame,
+  useSakugaLayers,
 } from "../core/index.ts";
+import { useScrollVisibility } from "../core/visibility.ts";
+
+const PROGRESS_PAD: SakugaPad = { top: 200, right: 210, bottom: 240, left: 200 };
+
+// Precompute the surged demo load curve once so fillScale runs on a native MotionTimeline
+// instead of calling MotionValue.set() from JS every frame.
+const DEMO_CURVE: readonly { timeMs: number; value: number }[] = (() => {
+  const pts: { timeMs: number; value: number }[] = [{ timeMs: 0, value: 0 }];
+  let t = 0;
+  let g = 0;
+  let cur = 0;
+  const dt = 1 / 60;
+  while (cur < 0.999 && t < 12) {
+    t += dt;
+    g = Math.min(1, g + dt * (0.14 + 0.115 * Math.sin(t * 2.1) + 0.07 * Math.sin(t * 4.7)));
+    cur = Math.min(g, cur + dt * clamp((g - cur) * 3, 0.12, 0.9));
+    if (pts.length === 0 || t * 1000 - pts[pts.length - 1].timeMs >= 260) {
+      pts.push({ timeMs: Math.round(t * 1000), value: cur });
+    }
+  }
+  pts.push({ timeMs: Math.round(t * 1000) + 16, value: 1 });
+  return pts;
+})();
+
+function buildDemoTimeline(fillScale: ReturnType<typeof motionValue>, fromP: number): AnimationHandle | null {
+  const startP = clamp(fromP);
+  if (startP >= 0.999) return null;
+  let idx = 0;
+  while (idx < DEMO_CURVE.length - 1 && DEMO_CURVE[idx + 1].value <= startP) {
+    idx += 1;
+  }
+  const baseMs = DEMO_CURVE[idx].timeMs;
+  const endMs = DEMO_CURVE[DEMO_CURVE.length - 1].timeMs;
+  const duration = Math.max(80, endMs - baseMs);
+  const stops: { offset: number; value: number; easing: "linear" }[] = [
+    { offset: 0, value: startP, easing: "linear" },
+  ];
+  for (let i = idx + 1; i < DEMO_CURVE.length; i++) {
+    const offset = clamp((DEMO_CURVE[i].timeMs - baseMs) / duration);
+    if (offset > stops[stops.length - 1].offset) {
+      stops.push({ offset, value: DEMO_CURVE[i].value, easing: "linear" });
+    }
+  }
+  if (stops[stops.length - 1].offset < 1) {
+    stops.push({ offset: 1, value: 1, easing: "linear" });
+  }
+  return play(keyframes(fillScale, stops, { duration }), { startPolicy: "absoluteTime" });
+}
 
 const LOBES: readonly (readonly [number, number, number])[] = [
   [0, -0.95, 1],
@@ -66,6 +122,7 @@ export interface SakugaProgressProps {
   width?: number;
   onDone?: () => void;
   onReady?: (handle: SakugaProgressHandle) => void;
+  scrollController?: ScrollController;
   testID?: string;
   style?: StyleProp<ViewStyle>;
 }
@@ -73,20 +130,42 @@ export interface SakugaProgressProps {
 export function SakugaProgress(props: SakugaProgressProps): Child {
   const boxNode = signal<Node | null>(null);
   const barNode = signal<Node | null>(null);
-  const fillPct = signal(0);
+  const fillNode = signal<Node | null>(null);
+  const tagWrapNode = signal<Node | null>(null);
+  const fillScale = motionValue(0);
+  const tagScale = createSakugaSpring(1, 500, 13);
+  let fillHandle: AnimationHandle | null = null;
+  const stopFillTimeline = () => {
+    if (fillHandle) {
+      fillHandle.stop();
+      fillHandle = null;
+    }
+  };
+  cleanup(() => {
+    stopFillTimeline();
+    fillScale.dispose();
+  });
+  effect(() => {
+    const node = fillNode();
+    if (node) return bindMotion(node, { scaleX: fillScale });
+  });
+  effect(() => {
+    const node = tagWrapNode();
+    if (node) return bindMotion(node, { scale: tagScale.value });
+  });
   const pctLabel = signal("0%");
-  const tagTransform = signal("skewX(-12deg) scale(1)");
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
+  const visible = useScrollVisibility(boxNode, () => props.scrollController, 80);
 
   let p = 0;
   let goal = 0;
+  let isDone = false;
   let doneAt = 0;
   let said = false;
   let t = 0;
   let acc = 0;
   let spd = 0;
   let lastPct = "0%";
-  let vis = false;
 
   const lobes = LOBES.map(([x, y, r], i) => ({
     x,
@@ -96,28 +175,39 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
     w: rnd(1.4, 2.6),
     i,
   }));
-  const pebbles = [0.14, 0.31, 0.5, 0.69, 0.87].map((u) => ({
-    u,
-    s: rnd(3.4, 5.6),
-    ph: rnd(6.28),
-    rot: rnd(-0.5, 0.5),
-    lift: new Spring(0, 70, 7),
-    pts: [
+  const pebbles = [0.14, 0.31, 0.5, 0.69, 0.87].map((u) => {
+    const s = rnd(3.4, 5.6);
+    const path = new Path2D();
+    [
       [-1, 0.4],
       [-0.5, -0.8],
       [0.5, -1],
       [1, 0.1],
       [0.3, 0.9],
-    ].map(([x, y]): [number, number] => [x * rnd(0.8, 1.2), y * rnd(0.8, 1.2)]),
-  }));
+    ].forEach(([x, y], idx) => {
+      const px = x * rnd(0.8, 1.2) * s;
+      const py = y * rnd(0.8, 1.2) * s;
+      if (idx === 0) path.moveTo(px, py);
+      else path.lineTo(px, py);
+    });
+    path.closePath();
+    return {
+      u,
+      s,
+      ph: rnd(6.28),
+      rot: rnd(-0.5, 0.5),
+      lift: new Spring(0, 70, 7),
+      path,
+    };
+  });
 
   const sizeSp = new Spring(0, 90, 13);
   const lagSp = new Spring(0, 120, 16);
   const ckSp = new Spring(0, 260, 13);
-  const tagSp = new Spring(1, 500, 13);
   const restSp = new Spring(0, 160, 14);
 
   const clearState = () => {
+    isDone = false;
     doneAt = 0;
     said = false;
   };
@@ -129,6 +219,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
   };
 
   const checkVisible = (): boolean => {
+    if (props.scrollController) return visible();
     const rect = boxNode()?.sceneRect();
     const vh = windowMetrics().height || 900;
     return Boolean(rect && rect.width > 0 && rect.y + rect.height > -80 && rect.y < vh + 80);
@@ -145,12 +236,11 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
   };
 
   const scheduleDemoWatch = () => {
-    if (!mounted || !props.demo || demoWatchTimer !== null) return;
+    if (props.scrollController || !mounted || !props.demo || demoWatchTimer !== null) return;
     demoWatchTimer = setTimeout(() => {
       demoWatchTimer = null;
       if (!mounted || !props.demo) return;
       if (checkVisible()) {
-        vis = true;
         wake();
       } else {
         scheduleDemoWatch();
@@ -163,39 +253,45 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
     stopDemoWatch();
   });
 
+  const ensureDemoFill = () => {
+    if (!props.demo || isDone || fillHandle) return;
+    if (isCalm()) {
+      fillScale.set(1);
+      p = 1;
+      return;
+    }
+    fillHandle = buildDemoTimeline(fillScale, p);
+  };
+
   const wake = useSakugaFrame((dt) => {
     t += dt;
-    vis = checkVisible();
+    const vis = checkVisible();
 
     if (props.demo && !vis) {
+      stopFillTimeline();
       scheduleDemoWatch();
       return false;
     }
     stopDemoWatch();
-
-    if (props.demo && !doneAt) {
-      goal = Math.min(
-        1,
-        goal + dt * (0.14 + 0.115 * Math.sin(t * 2.1) + 0.07 * Math.sin(t * 4.7)),
-      );
+    if (props.demo && !isDone) {
+      ensureDemoFill();
     }
 
     const was = p;
-    if (!doneAt && p < goal) {
-      p = Math.min(goal, p + dt * clamp((goal - p) * 3, 0.12, 0.9));
+    const live = clamp(fillScale.get());
+    if (!isDone) {
+      p = live;
     }
     spd = lerp(spd, dt > 0 ? (p - was) / dt : 0, Math.min(1, dt * 8));
 
-    const b = at(barNode());
-    const L = b.x - b.w / 2;
-    const lead = L + 4 + (b.w - 8) * p;
-    const top = b.y - b.h / 2;
-    const done = doneAt > 0;
+    const barW = props.width ?? 280;
+    const done = isDone;
+    const localLead = 4 + (barW - 8) * p;
 
     let overlaySpringsMoving = false;
     for (const q of pebbles) {
-      const px = b.w > 0 ? L + b.w * q.u : 0;
-      q.lift.to = !done && b.w > 0 && lead > px - 16 ? 1 : 0;
+      const px = barW > 0 ? barW * q.u : 0;
+      q.lift.to = !done && barW > 0 && localLead > px - 16 ? 1 : 0;
       q.lift.step(dt);
       if (q.lift.isSettled(0.005, 0.02)) {
         q.lift.snap(q.lift.to);
@@ -224,11 +320,18 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
     if (ckSp.isSettled(0.005, 0.02)) ckSp.snap(ckSp.to);
     else overlaySpringsMoving = true;
 
-    if (!doneAt && vis && b.w > 0) {
+    if (!isDone && vis && barW > 0) {
+      let cachedBar: ReturnType<typeof atInLayer> | null = null;
+      const getBar = () => (cachedBar ??= atInLayer(barNode(), front));
       if (p > 0.06 && spd > 0.02) {
         acc += dt * (4 + spd * 60);
         while (acc > 1) {
           acc -= 1;
+          const b = getBar();
+          if (!b.valid || b.w <= 0) break;
+          const L = b.x - b.w / 2;
+          const lead = L + 4 + (b.w - 8) * p;
+          const top = b.y - b.h / 2;
           const S = 10 + 25 * Math.sqrt(p);
           if (Math.random() < 0.5) {
             puff(lead - S * rnd(0.9, 1.6), top - S * rnd(0.1, 0.9), {
@@ -237,6 +340,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
               vx: -rnd(40, 90),
               vy: rnd(-12, 4),
               life: rnd(0.4, 0.7),
+              layer: front,
             });
           } else {
             lines(lead - S * 1.4, top - S * rnd(0.2, 1.3), {
@@ -245,6 +349,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
               len: 30 + spd * 160,
               spread: 3,
               life: 0.3,
+              layer: front,
             });
           }
           if (Math.random() < 0.16) {
@@ -254,25 +359,45 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
               r: 4,
               len: 8,
               life: 0.35,
+              layer: front,
             });
           }
         }
       }
       if (!said && p > 0.3 && p < 0.9) {
-        said = true;
-        sfx("gogo", b.x - 34, top - 66, { size: 150, rot: -0.1, life: 2.9 });
-        ticks(b.x + 52, top - 84, { dir: -0.5, n: 2, r: 4, len: 10, life: 0.6 });
-        ticks(L + 8, top - 40, { dir: Math.PI + 0.3, n: 2, r: 4, len: 10, life: 0.6 });
+        const b = getBar();
+        if (b.valid && b.w > 0) {
+          said = true;
+          const L = b.x - b.w / 2;
+          const top = b.y - b.h / 2;
+          sfx("gogo", b.x - 34, top - 66, { size: 150, rot: -0.1, life: 2.9, layer: front });
+          ticks(b.x + 52, top - 84, { dir: -0.5, n: 2, r: 4, len: 10, life: 0.6, layer: front });
+          ticks(L + 8, top - 40, {
+            dir: Math.PI + 0.3,
+            n: 2,
+            r: 4,
+            len: 10,
+            life: 0.6,
+            layer: front,
+          });
+        }
       }
     }
 
-    if (!doneAt && p >= 1) {
+    const canComplete = props.demo || goal >= 1;
+    if (!isDone && canComplete && p >= 0.999) {
+      p = 1;
+      isDone = true;
       doneAt = t;
+      stopFillTimeline();
+      fillScale.set(1);
+      const b = atInLayer(barNode(), front);
       const R = b.x + b.w / 2;
-      if (vis && b.w > 0) {
+      const top = b.y - b.h / 2;
+      if (vis && b.valid && b.w > 0) {
         burst(R - 74, b.y, { r: 92, spikes: 15, life: 0.5, layer: back });
-        burst(R - 60, b.y, { r: 40, life: 0.3 });
-        shards(R - 60, b.y, { n: 11, speed: 270, size: 7, life: 0.9, arc: 6.28 });
+        burst(R - 60, b.y, { r: 40, life: 0.3, layer: front });
+        shards(R - 60, b.y, { n: 11, speed: 270, size: 7, life: 0.9, arc: 6.28, layer: front });
         for (let i = 0; i < 7; i++) {
           const a = (i / 7) * 6.28 + rnd(0.5);
           puff(R - 70 + Math.cos(a) * 70, b.y + Math.sin(a) * 34, {
@@ -281,32 +406,25 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
             vx: Math.cos(a) * 46,
             vy: Math.sin(a) * 30 - 8,
             life: rnd(0.6, 1),
+            layer: front,
           });
         }
-        sfx("don", b.x - 26, top - 62, { size: 170, rot: -0.12, life: 1.05 });
+        sfx("don", b.x - 26, top - 62, { size: 170, rot: -0.12, life: 1.05, layer: front });
       }
-      tagSp.x = 1.5;
+      tagScale.to(1, { from: 1.5 });
       triggerHaptic("heavy");
       props.onDone?.();
-    } else if (props.demo && doneAt && t - doneAt > 3.6) {
+    } else if (props.demo && isDone && t - doneAt > 3.6) {
       reset();
     }
 
-    const n = doneAt ? 100 : Math.floor(p * 100);
-    const key = doneAt ? (props.doneLabel ?? "Complete ✓") : `${n}%`;
+    const n = isDone ? 100 : Math.floor(p * 100);
+    const key = isDone ? (props.doneLabel ?? "Complete ✓") : `${n}%`;
     if (key !== lastPct) {
       lastPct = key;
       pctLabel.set(key);
-      if (n % 5 === 0 && !doneAt) tagSp.x = 1.1;
+      if (n % 5 === 0 && !isDone) tagScale.to(1, { from: 1.1 });
     }
-    const ts = tagSp.step(dt);
-    const tagSettled = tagSp.isSettled(0.002, 0.01);
-    if (tagSettled) {
-      tagSp.snap(1);
-    }
-    const nextTagT = `skewX(-12deg) scale(${(tagSettled ? 1 : ts).toFixed(3)})`;
-    if (nextTagT !== tagTransform()) tagTransform.set(nextTagT);
-    if (Math.abs(p - fillPct()) > 0.001) fillPct.set(p);
 
     if (vis) {
       redrawFx();
@@ -316,23 +434,30 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
       return true;
     }
     return (
-      (!doneAt && p < goal - 0.0005) ||
+      (!isDone && p < goal - 0.0001) ||
       Math.abs(spd) > 0.005 ||
-      !tagSettled ||
       overlaySpringsMoving
     );
   });
 
   const setProgress = (n: number, instant = false) => {
     const clamped = clamp(n);
-    if (doneAt && clamped >= 1) return;
-    if (clamped < p - 0.001 || instant) {
-      if (clamped < p) clearState();
-      p = clamped;
-      if (Math.abs(p - fillPct()) > 0.001) fillPct.set(p);
-    }
+    if (isDone && clamped >= 1) return;
     goal = clamped;
-    if (p > 0 || goal > 0 || doneAt > 0 || !tagSp.isSettled(0.002, 0.01)) {
+    stopFillTimeline();
+    if (clamped < 1 && (clamped < p || isDone)) {
+      clearState();
+    }
+    if (clamped < p - 0.001 || instant || isCalm() || clamped <= p + 0.0005) {
+      p = clamped;
+      fillScale.set(p);
+    } else {
+      const durMs = Math.round(clamp((clamped - p) / 0.45, 0.16, 0.85) * 1000);
+      fillHandle = play(timing(fillScale, clamped, { duration: durMs, easing: "easeOut" }), {
+        startPolicy: "absoluteTime",
+      });
+    }
+    if (p > 0 || goal > 0 || isDone) {
       wake();
     } else {
       redrawFx();
@@ -341,10 +466,11 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
 
   const reset = () => {
     clearState();
+    stopFillTimeline();
     p = 0;
     goal = 0;
     spd = 0;
-    fillPct.set(0);
+    fillScale.set(0);
     pctLabel.set("0%");
     lastPct = "0%";
     for (const q of pebbles) q.lift.snap(0);
@@ -352,12 +478,11 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
     lagSp.snap(0);
     ckSp.snap(0);
     restSp.snap(0);
-    tagSp.snap(1);
-    tagTransform.set("skewX(-12deg) scale(1.000)");
+    tagScale.snap(1);
     redrawFx();
     if (props.demo) {
       if (checkVisible()) {
-        vis = true;
+        ensureDemoFill();
         wake();
       } else {
         scheduleDemoWatch();
@@ -378,9 +503,10 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
   effect(() => {
     if (props.demo) {
       if (checkVisible()) {
-        vis = true;
+        ensureDemoFill();
         wake();
       } else {
+        stopFillTimeline();
         scheduleDemoWatch();
       }
     } else {
@@ -389,7 +515,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
   });
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={PROGRESS_PAD} style={props.style}>
       <View
         ref={boxNode}
         role="progressbar"
@@ -420,69 +546,73 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
           }}
         >
           <View
+            ref={fillNode}
             style={{
-              position: "relative",
               height: "100%",
-              width: skPct(fillPct() * 100),
+              width: "100%",
+              transformOrigin: "0% 50%",
               backgroundColor: sakugaTokens().acc,
             }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              top: 5,
+              left: 22,
+              width: 9,
+              height: 11,
+              borderRadius: 2,
+              backgroundColor: "#ffffff",
+              opacity: 0.92,
+              transform: "skewX(-28deg)",
+            }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              top: 5,
+              left: 37,
+              width: 6,
+              height: 11,
+              borderRadius: 2,
+              backgroundColor: "#ffffff",
+              opacity: 0.92,
+              transform: "skewX(-28deg)",
+            }}
+          />
+        </View>
+
+        <View ref={tagWrapNode} style={{ marginTop: 58 }}>
+          <View
+            style={{
+              minWidth: 74,
+              alignItems: "center",
+              paddingTop: 3,
+              paddingBottom: 4,
+              paddingLeft: 13,
+              paddingRight: 13,
+              borderWidth: 2.5,
+              borderStyle: "solid",
+              borderColor: sakugaTokens().ink,
+              backgroundColor: sakugaTokens().card,
+              boxShadow: `5px 5px 0 ${sakugaTokens().acc}`,
+              transform: "skewX(-12deg)",
+            }}
           >
-            <View
+            <Text
+              value={pctLabel()}
               style={{
-                position: "absolute",
-                top: 5,
-                left: 22,
-                width: 9,
-                height: 11,
-                borderRadius: 2,
-                backgroundColor: "#ffffff",
-                opacity: 0.92,
-                transform: "skewX(-28deg)",
-              }}
-            />
-            <View
-              style={{
-                position: "absolute",
-                top: 5,
-                left: 37,
-                width: 6,
-                height: 11,
-                borderRadius: 2,
-                backgroundColor: "#ffffff",
-                opacity: 0.92,
-                transform: "skewX(-28deg)",
+                fontSize: 21,
+                fontWeight: "900",
+                fontStyle: "italic",
+                color: sakugaTokens().ink,
               }}
             />
           </View>
         </View>
-
-        <View
-          style={{
-            marginTop: 58,
-            paddingTop: 3,
-            paddingBottom: 4,
-            paddingLeft: 13,
-            paddingRight: 13,
-            borderWidth: 2.5,
-            borderStyle: "solid",
-            borderColor: sakugaTokens().ink,
-            backgroundColor: sakugaTokens().card,
-            boxShadow: `5px 5px 0 ${sakugaTokens().acc}`,
-            transform: skTransform(tagTransform()),
-          }}
-        >
-          <Text
-            value={pctLabel()}
-            style={{
-              fontSize: 21,
-              fontWeight: "900",
-              fontStyle: "italic",
-              color: sakugaTokens().ink,
-            }}
-          />
-        </View>
       </View>
       <Canvas
+        deferWhenOffscreen={false}
         ref={fxCanvasNode}
         pointerEvents="none"
         style={{
@@ -494,21 +624,21 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
         }}
         draw={(g, size) => {
           g.clearRect(0, 0, size.width, size.height);
-          const b = at(barNode());
-          const hostRect = fxCanvasNode()?.sceneRect();
-          if (b.w <= 0 || !hostRect) return;
-          const L = b.x - b.w / 2;
-          const R = b.x + b.w / 2;
-          const done = doneAt > 0;
-          const lead = L + 4 + (b.w - 8) * p;
-          const cy = b.y;
-          const gy = cy + b.h / 2 + 30;
+          const barW = size.width - 240;
+          if (barW <= 0) return;
+          const L = 120;
+          const R = L + barW;
+          const barCenterX = L + barW * 0.5;
+          const barH = 38;
+          const done = isDone;
+          const lead = L + 4 + (barW - 8) * p;
+          const cy = 120 + 70 + barH * 0.5;
+          const gy = cy + barH / 2 + 30;
           const reach = clamp(p * 1.25 + (done ? 1 : 0));
           const gx1 = lerp(L + 10, R - 10, reach);
           const tt = t;
 
           g.save();
-          g.translate(-hostRect.x, -hostRect.y);
           g.lineJoin = "round";
           g.lineCap = "round";
 
@@ -528,20 +658,14 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
           }
 
           for (const q of pebbles) {
-            const px = L + b.w * q.u;
+            const px = L + barW * q.u;
             const up = q.lift.x;
             if (reach < q.u - 0.04 && up < 0.01) continue;
             const y = gy - q.s * 0.7 - up * (7 + q.s * 1.5) + Math.sin(tt * 3 + q.ph) * 2 * up;
-            const path = new Path2D();
             g.save();
             g.translate(px, y);
             g.rotate(q.rot + up * Math.sin(tt * 2 + q.ph) * 0.5);
-            q.pts.forEach(([x, yy], idx) => {
-              if (idx === 0) path.moveTo(x * q.s, yy * q.s);
-              else path.lineTo(x * q.s, yy * q.s);
-            });
-            path.closePath();
-            shape(g, path, 1.1, q.s * 0.5);
+            shape(g, q.path, 1.1, q.s * 0.5);
             g.restore();
 
             if (up > 0.15 && up < 0.9 && q.lift.v > 0.6) {
@@ -614,8 +738,8 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
 
           const c = Math.max(0, ckSp.x);
           if (c > 0.02) {
-            const x = b.x + 4;
-            const y = cy - b.h / 2 - 56;
+            const x = barCenterX + 4;
+            const y = cy - barH / 2 - 56;
             g.save();
             g.translate(x, y);
             g.rotate((1 - c) * -0.5);
@@ -665,6 +789,6 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
           g.restore();
         }}
       />
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }
