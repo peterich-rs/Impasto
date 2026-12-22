@@ -23,9 +23,10 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
+  SakugaLayerHost,
+  type SakugaPad,
   Spring,
-  at,
+  atInLayer,
   blob,
   burst,
   clamp,
@@ -41,10 +42,12 @@ import {
   shards,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
   useSakugaFrame,
+  useSakugaLayers,
 } from "../core/index.ts";
 import { useScrollVisibility } from "../core/visibility.ts";
+
+const PROGRESS_PAD: SakugaPad = { top: 200, right: 210, bottom: 240, left: 200 };
 
 // Precompute the surged demo load curve once so fillScale runs on a native MotionTimeline
 // instead of calling MotionValue.set() from JS every frame.
@@ -151,7 +154,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
     if (node) return bindMotion(node, { scale: tagScale.value });
   });
   const pctLabel = signal("0%");
-  const back = useSakugaBackLayer();
+  const { back, front } = useSakugaLayers();
   const visible = useScrollVisibility(boxNode, () => props.scrollController, 80);
 
   let p = 0;
@@ -316,14 +319,14 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
     else overlaySpringsMoving = true;
 
     if (!doneAt && vis && barW > 0) {
-      let cachedBar: ReturnType<typeof at> | null = null;
-      const getBar = () => (cachedBar ??= at(barNode()));
+      let cachedBar: ReturnType<typeof atInLayer> | null = null;
+      const getBar = () => (cachedBar ??= atInLayer(barNode(), front));
       if (p > 0.06 && spd > 0.02) {
         acc += dt * (4 + spd * 60);
         while (acc > 1) {
           acc -= 1;
           const b = getBar();
-          if (b.w <= 0) break;
+          if (!b.valid || b.w <= 0) break;
           const L = b.x - b.w / 2;
           const lead = L + 4 + (b.w - 8) * p;
           const top = b.y - b.h / 2;
@@ -335,6 +338,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
               vx: -rnd(40, 90),
               vy: rnd(-12, 4),
               life: rnd(0.4, 0.7),
+              layer: front,
             });
           } else {
             lines(lead - S * 1.4, top - S * rnd(0.2, 1.3), {
@@ -343,6 +347,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
               len: 30 + spd * 160,
               spread: 3,
               life: 0.3,
+              layer: front,
             });
           }
           if (Math.random() < 0.16) {
@@ -352,19 +357,27 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
               r: 4,
               len: 8,
               life: 0.35,
+              layer: front,
             });
           }
         }
       }
       if (!said && p > 0.3 && p < 0.9) {
         const b = getBar();
-        if (b.w > 0) {
+        if (b.valid && b.w > 0) {
           said = true;
           const L = b.x - b.w / 2;
           const top = b.y - b.h / 2;
-          sfx("gogo", b.x - 34, top - 66, { size: 150, rot: -0.1, life: 2.9 });
-          ticks(b.x + 52, top - 84, { dir: -0.5, n: 2, r: 4, len: 10, life: 0.6 });
-          ticks(L + 8, top - 40, { dir: Math.PI + 0.3, n: 2, r: 4, len: 10, life: 0.6 });
+          sfx("gogo", b.x - 34, top - 66, { size: 150, rot: -0.1, life: 2.9, layer: front });
+          ticks(b.x + 52, top - 84, { dir: -0.5, n: 2, r: 4, len: 10, life: 0.6, layer: front });
+          ticks(L + 8, top - 40, {
+            dir: Math.PI + 0.3,
+            n: 2,
+            r: 4,
+            len: 10,
+            life: 0.6,
+            layer: front,
+          });
         }
       }
     }
@@ -373,13 +386,13 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
       p = 1;
       doneAt = t;
       stopFillTimeline();
-      const b = at(barNode());
+      const b = atInLayer(barNode(), front);
       const R = b.x + b.w / 2;
       const top = b.y - b.h / 2;
-      if (vis && b.w > 0) {
+      if (vis && b.valid && b.w > 0) {
         burst(R - 74, b.y, { r: 92, spikes: 15, life: 0.5, layer: back });
-        burst(R - 60, b.y, { r: 40, life: 0.3 });
-        shards(R - 60, b.y, { n: 11, speed: 270, size: 7, life: 0.9, arc: 6.28 });
+        burst(R - 60, b.y, { r: 40, life: 0.3, layer: front });
+        shards(R - 60, b.y, { n: 11, speed: 270, size: 7, life: 0.9, arc: 6.28, layer: front });
         for (let i = 0; i < 7; i++) {
           const a = (i / 7) * 6.28 + rnd(0.5);
           puff(R - 70 + Math.cos(a) * 70, b.y + Math.sin(a) * 34, {
@@ -388,9 +401,10 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
             vx: Math.cos(a) * 46,
             vy: Math.sin(a) * 30 - 8,
             life: rnd(0.6, 1),
+            layer: front,
           });
         }
-        sfx("don", b.x - 26, top - 62, { size: 170, rot: -0.12, life: 1.05 });
+        sfx("don", b.x - 26, top - 62, { size: 170, rot: -0.12, life: 1.05, layer: front });
       }
       tagScale.to(1, { from: 1.5 });
       triggerHaptic("heavy");
@@ -494,7 +508,7 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
   });
 
   return (
-    <SakugaBackLayer layer={back} style={props.style}>
+    <SakugaLayerHost back={back} front={front} pad={PROGRESS_PAD} style={props.style}>
       <View
         ref={boxNode}
         role="progressbar"
@@ -768,6 +782,6 @@ export function SakugaProgress(props: SakugaProgressProps): Child {
           g.restore();
         }}
       />
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

@@ -13,8 +13,10 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
+  SakugaLocalCanvas,
+  type SakugaPad,
   Spring,
-  at,
+  atInLayer,
   burst,
   clamp,
   lines,
@@ -28,8 +30,11 @@ import {
   ticks,
   triggerHaptic,
   useSakugaFrame,
+  useSakugaFrontLayer,
   wob,
 } from "../core/index.ts";
+
+const SLIDER_PAD: SakugaPad = { top: 190, right: 200, bottom: 180, left: 200 };
 
 export interface SakugaSliderProps {
   value?: number;
@@ -71,6 +76,7 @@ export function SakugaSlider(props: SakugaSliderProps): Child {
   const bubbleNode = signal<Node | null>(null);
   const fillNode = signal<Node | null>(null);
   const thumbOrigin = signal<string>("50% 50%");
+  const front = useSakugaFrontLayer();
 
   const thumbX = motionValue(initialPx);
   const thumbScaleX = motionValue(1);
@@ -147,44 +153,52 @@ export function SakugaSlider(props: SakugaSliderProps): Child {
 
     if (Math.abs(v) > 0.35) {
       acc += dt * Math.abs(v) * 20;
-      const c = at(thumbNode());
-      const dir = Math.sign(v);
-      const big = Math.min(1, Math.abs(v) / 2.4);
-      while (acc > 1) {
-        acc -= 1;
-        puff(c.x - dir * rnd(14, 30), c.y - rnd(2, 12) - big * 8, {
-          size: rnd(6, 9) + big * 9,
-          n: 4,
-          vx: -dir * rnd(26, 70),
-          vy: -rnd(22, 58) * (0.5 + big),
-          life: rnd(0.7, 1.15),
-        });
-        lines(c.x - dir * 16, c.y + rnd(-4, 12), {
-          n: 1,
-          dir: dir > 0 ? Math.PI : 0,
-          len: 50 + big * 50,
-          spread: 2,
-          life: 0.24,
-        });
-        if (Math.random() < 0.3) {
-          shards(c.x - dir * 20, c.y + 6, {
+      const emitSfx = Math.abs(v) > 1.5 && elapsed - said > 1.1;
+      if (acc > 1 || emitSfx) {
+        const c = atInLayer(thumbNode(), front);
+        const dir = Math.sign(v);
+        const big = Math.min(1, Math.abs(v) / 2.4);
+        while (acc > 1) {
+          acc -= 1;
+          if (!c.valid) continue;
+          puff(c.x - dir * rnd(14, 30), c.y - rnd(2, 12) - big * 8, {
+            size: rnd(6, 9) + big * 9,
+            n: 4,
+            vx: -dir * rnd(26, 70),
+            vy: -rnd(22, 58) * (0.5 + big),
+            life: rnd(0.7, 1.15),
+            layer: front,
+          });
+          lines(c.x - dir * 16, c.y + rnd(-4, 12), {
             n: 1,
-            size: 3.5,
-            speed: 120,
-            dir: dir > 0 ? Math.PI + 0.5 : -0.5,
-            arc: 1,
+            dir: dir > 0 ? Math.PI : 0,
+            len: 50 + big * 50,
+            spread: 2,
+            life: 0.24,
+            layer: front,
+          });
+          if (Math.random() < 0.3) {
+            shards(c.x - dir * 20, c.y + 6, {
+              n: 1,
+              size: 3.5,
+              speed: 120,
+              dir: dir > 0 ? Math.PI + 0.5 : -0.5,
+              arc: 1,
+              layer: front,
+            });
+          }
+        }
+        if (emitSfx && c.valid) {
+          said = elapsed;
+          sfx("shu", c.x - dir * 6, c.y - 78, {
+            size: 104,
+            life: 0.75,
+            rot: -0.16,
+            col: "#5a4fd8",
+            edge: "#ffffff",
+            layer: front,
           });
         }
-      }
-      if (Math.abs(v) > 1.5 && elapsed - said > 1.1) {
-        said = elapsed;
-        sfx("shu", c.x - dir * 6, c.y - 78, {
-          size: 104,
-          life: 0.75,
-          rot: -0.16,
-          col: "#5a4fd8",
-          edge: "#ffffff",
-        });
       }
     }
     return !settled;
@@ -209,34 +223,44 @@ export function SakugaSlider(props: SakugaSliderProps): Child {
   };
 
   const commitRelease = () => {
-    const c = at(thumbNode());
+    const c = atInLayer(thumbNode(), front);
     const dir = Math.sign(peak) || 1;
     if (Math.abs(peak) > 1.3) {
-      slash(c.x + dir * 34, c.y, {
-        len: 150,
-        ang: dir > 0 ? 0 : Math.PI,
-        thick: 12,
-        life: 0.5,
-        col: "#b8b3ff",
-      });
-      burst(c.x + dir * 4, c.y, { r: 24, spikes: 11, life: 0.28 });
-      shards(c.x + dir * 10, c.y, { n: 4, size: 4, dir: dir > 0 ? 0 : Math.PI, arc: 2.4 });
-      ticks(c.x + dir * 52, c.y - 30, {
-        dir: dir > 0 ? -0.6 : -2.5,
-        n: 3,
-        r: 4,
-        len: 10,
-      });
-      later(520, () => {
-        puff(c.x - dir * 60, c.y - 34, { size: 11, n: 4, vy: -10, life: 0.8 });
-        puff(c.x - dir * 22, c.y - 22, { size: 6, n: 3, vy: -8, life: 0.6 });
-        wob(c.x - dir * 82, c.y - 34, { dir: -1, r: 9 });
-      });
+      if (c.valid) {
+        slash(c.x + dir * 34, c.y, {
+          len: 150,
+          ang: dir > 0 ? 0 : Math.PI,
+          thick: 12,
+          life: 0.5,
+          col: "#b8b3ff",
+          layer: front,
+        });
+        burst(c.x + dir * 4, c.y, { r: 24, spikes: 11, life: 0.28, layer: front });
+        shards(c.x + dir * 10, c.y, {
+          n: 4,
+          size: 4,
+          dir: dir > 0 ? 0 : Math.PI,
+          arc: 2.4,
+          layer: front,
+        });
+        ticks(c.x + dir * 52, c.y - 30, {
+          dir: dir > 0 ? -0.6 : -2.5,
+          n: 3,
+          r: 4,
+          len: 10,
+          layer: front,
+        });
+        later(520, () => {
+          puff(c.x - dir * 60, c.y - 34, { size: 11, n: 4, vy: -10, life: 0.8, layer: front });
+          puff(c.x - dir * 22, c.y - 22, { size: 6, n: 3, vy: -8, life: 0.6, layer: front });
+          wob(c.x - dir * 82, c.y - 34, { dir: -1, r: 9, layer: front });
+        });
+      }
       triggerHaptic("medium");
     }
     const f = fracOf(currentVal());
-    if (f >= 1 || f <= 0) {
-      shards(c.x, c.y, { n: 5, dir: dir > 0 ? Math.PI : 0, arc: 2 });
+    if ((f >= 1 || f <= 0) && c.valid) {
+      shards(c.x, c.y, { n: 5, dir: dir > 0 ? Math.PI : 0, arc: 2, layer: front });
     }
     peak = 0;
     props.onChange?.(currentVal());
@@ -375,6 +399,7 @@ export function SakugaSlider(props: SakugaSliderProps): Child {
           transformOrigin: thumbOrigin(),
         }}
       />
+      <SakugaLocalCanvas layer={front} pad={SLIDER_PAD} />
     </View>
   );
 }

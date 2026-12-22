@@ -15,7 +15,9 @@ import {
 } from "impasto";
 import {
   SakugaIcon,
-  at,
+  SakugaLocalCanvas,
+  type SakugaPad,
+  atInLayer,
   clamp,
   createSakugaSpring,
   dotted,
@@ -30,7 +32,10 @@ import {
   slash,
   triggerHaptic,
   useSakugaFrame,
+  useSakugaFrontLayer,
 } from "../core/index.ts";
+
+const CHECKBOX_PAD: SakugaPad = { top: 160, right: 180, bottom: 200, left: 160 };
 
 export interface SakugaCheckboxProps {
   checked?: boolean;
@@ -51,6 +56,7 @@ export function SakugaCheckbox(props: SakugaCheckboxProps): Child {
   const isChecked = () => (props.checked !== undefined ? props.checked : internal());
   const boxNode = signal<Node | null>(null);
   const tickProgress = signal(initialChecked ? 1 : 0);
+  const front = useSakugaFrontLayer();
 
   const s = createSakugaSpring(1, 600, 13);
   const delta = subtract(1, s.value);
@@ -103,17 +109,26 @@ export function SakugaCheckbox(props: SakugaCheckboxProps): Child {
       wakeTick();
     }
 
-    const c = at(boxNode());
+    const c = atInLayer(boxNode(), front);
     if (!next) {
-      puff(c.x, c.y, { size: 7, n: 3, life: 0.4 });
+      if (c.valid) {
+        puff(c.x, c.y, { size: 7, n: 3, life: 0.4, layer: front });
+      }
       triggerHaptic("light");
     } else {
-      slash(c.x + 8, c.y + 2, { len: 150, ang: -0.42, thick: 13, life: 0.5 });
-      slash(c.x - 6, c.y + 12, { len: 110, ang: 2.72, thick: 7, life: 0.55 });
-      lines(c.x - 34, c.y + 26, { n: 6, dir: 2.75, len: 60, spread: 14 });
-      shards(c.x, c.y, { n: 6, speed: 190, size: 6, arc: 6.28, grav: 260 });
-      later(380, () => kira(c.x + 24, c.y - 22, { r: 9 }));
-      sfx("zuza", c.x + 30, c.y - 62, { size: 112, rot: -0.12, ...dotted() });
+      if (c.valid) {
+        slash(c.x + 8, c.y + 2, { len: 150, ang: -0.42, thick: 13, life: 0.5, layer: front });
+        slash(c.x - 6, c.y + 12, { len: 110, ang: 2.72, thick: 7, life: 0.55, layer: front });
+        lines(c.x - 34, c.y + 26, { n: 6, dir: 2.75, len: 60, spread: 14, layer: front });
+        shards(c.x, c.y, { n: 6, speed: 190, size: 6, arc: 6.28, grav: 260, layer: front });
+        later(380, () => kira(c.x + 24, c.y - 22, { r: 9, layer: front }));
+        sfx("zuza", c.x + 30, c.y - 62, {
+          size: 112,
+          rot: -0.12,
+          ...dotted(),
+          layer: front,
+        });
+      }
       triggerHaptic("medium");
     }
     props.onChange?.(next);
@@ -136,6 +151,7 @@ export function SakugaCheckbox(props: SakugaCheckboxProps): Child {
       }}
       style={[
         {
+          position: "relative",
           flexDirection: "row",
           alignItems: "center",
           gap: 12,
@@ -187,6 +203,7 @@ export function SakugaCheckbox(props: SakugaCheckboxProps): Child {
       >
         {props.children}
       </If>
+      <SakugaLocalCanvas layer={front} pad={CHECKBOX_PAD} />
     </View>
   );
 }

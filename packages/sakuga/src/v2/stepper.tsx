@@ -11,17 +11,22 @@ import {
   type ViewStyle,
 } from "impasto";
 import {
+  SakugaLocalCanvas,
+  type SakugaPad,
   afterimageRoll,
-  at,
   clamp,
+  createLayerAnchor,
   createSakugaSpring,
   later,
   puff,
   sakugaTokens,
   sfx,
   triggerHaptic,
+  useSakugaFrontLayer,
   useSquashy,
 } from "../core/index.ts";
+
+const STEPPER_PAD: SakugaPad = { top: 170, right: 180, bottom: 170, left: 180 };
 
 export interface SakugaStepperProps {
   value?: number;
@@ -49,6 +54,7 @@ export function SakugaStepper(props: SakugaStepperProps): Child {
   const minusNode = signal<Node | null>(null);
   const plusNode = signal<Node | null>(null);
   const hitSide = signal<-1 | 0 | 1>(0);
+  const front = useSakugaFrontLayer();
 
   const pillSq = useSquashy({ k: 480, d: 16, wide: 0.22 });
   const ny = createSakugaSpring(0, 520, 18);
@@ -82,25 +88,33 @@ export function SakugaStepper(props: SakugaStepperProps): Child {
     ny.to(0, { from: delta > 0 ? 18 : -18 });
     const dir = delta > 0 ? -1 : 1;
 
-    const nc = at(numNode());
-    const bc = at(delta > 0 ? plusNode() : minusNode());
-    afterimageRoll(nc.x, nc.y - 12, String(prev), String(next), {
-      dir,
-      dist: 96,
-      life: 0.48,
-    });
-    puff(bc.x + delta * 26, bc.y + 16, {
-      size: 7.0,
-      n: 3,
-      vx: delta * 18,
-      vy: 8,
-      life: 0.36,
-    });
-    sfx("kacha", nc.x + delta * 82, nc.y + dir * 48, {
-      size: 96,
-      rot: delta > 0 ? 0.14 : -0.14,
-      life: 0.44,
-    });
+    const anchor = createLayerAnchor(front);
+    const nc = anchor.point(numNode());
+    const bc = anchor.point(delta > 0 ? plusNode() : minusNode());
+    if (nc.valid) {
+      afterimageRoll(nc.x, nc.y - 12, String(prev), String(next), {
+        dir,
+        dist: 96,
+        life: 0.48,
+        layer: front,
+      });
+      sfx("kacha", nc.x + delta * 82, nc.y + dir * 48, {
+        size: 96,
+        rot: delta > 0 ? 0.14 : -0.14,
+        life: 0.44,
+        layer: front,
+      });
+    }
+    if (bc.valid) {
+      puff(bc.x + delta * 26, bc.y + 16, {
+        size: 7.0,
+        n: 3,
+        vx: delta * 18,
+        vy: 8,
+        life: 0.36,
+        layer: front,
+      });
+    }
     triggerHaptic("light");
     props.onChange?.(next);
   };
@@ -124,6 +138,7 @@ export function SakugaStepper(props: SakugaStepperProps): Child {
       }}
       style={[
         {
+          position: "relative",
           flexDirection: "row",
           alignItems: "center",
           borderWidth: sakugaTokens().borderWidth,
@@ -132,14 +147,21 @@ export function SakugaStepper(props: SakugaStepperProps): Child {
           borderRadius: 14,
           backgroundColor: sakugaTokens().card,
           boxShadow: sakugaTokens().shadow,
-          overflow: "hidden",
           opacity: props.disabled ? 0.5 : 1,
         },
         props.style,
       ]}
     >
       <View
-        ref={minusNode}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          borderRadius: Math.max(0, 14 - sakugaTokens().borderWidth),
+          overflow: "hidden",
+        }}
+      >
+        <View
+          ref={minusNode}
         role="button"
         accessibilityLabel="Decrease"
         onClick={() => nudge(-1)}
@@ -210,6 +232,8 @@ export function SakugaStepper(props: SakugaStepperProps): Child {
           }}
         />
       </View>
+      </View>
+      <SakugaLocalCanvas layer={front} pad={STEPPER_PAD} />
     </View>
   );
 }

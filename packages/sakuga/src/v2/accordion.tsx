@@ -13,11 +13,12 @@ import {
 } from "impasto";
 import {
   P,
-  SakugaBackLayer,
   SakugaIcon,
+  SakugaLayerHost,
+  type SakugaPad,
   Spring,
   add,
-  at,
+  atInLayer,
   back,
   capeVortex,
   clamp,
@@ -32,11 +33,13 @@ import {
   shards,
   ticks,
   triggerHaptic,
-  useSakugaBackLayer,
   skTransform,
   useSakugaFrame,
+  useSakugaLayers,
   windSpear,
 } from "../core/index.ts";
+
+const ACCORDION_PAD: SakugaPad = { top: 190, right: 220, bottom: 240, left: 220 };
 
 export interface SakugaAccordionRow {
   label: string;
@@ -70,7 +73,7 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
 
   const hdrNode = signal<Node | null>(null);
   const capeCanvasNode = signal<Node | null>(null);
-  const backLayer = useSakugaBackLayer();
+  const { back: backLayer, front } = useSakugaLayers();
 
   const redrawCape = () => {
     const node = untracked(capeCanvasNode);
@@ -138,27 +141,31 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
       { x: cx - 34, y: botY + 12, ang: 2.05, len: 36, w: 11 },
       { x: cx + 34, y: botY + 12, ang: 1.09, len: 36, w: 11 },
     ];
-    add(0.19, (g, k, t) => {
-      const sc = back(clamp(t / 0.06)) * (1 - inn(clamp((k - 0.5) / 0.5)));
-      if (sc < 0.08) return;
-      for (const s of specs) {
-        const ca = Math.cos(s.ang);
-        const sa = Math.sin(s.ang);
-        const nx = -sa;
-        const ny = ca;
-        const L = s.len * sc;
-        const W = s.w * sc;
-        const x1 = s.x + ca * L;
-        const y1 = s.y + sa * L;
-        g.beginPath();
-        g.moveTo(s.x, s.y);
-        g.lineTo(x1 + nx * W * 0.5, y1 + ny * W * 0.5);
-        g.lineTo(x1 - nx * W * 0.5, y1 - ny * W * 0.5);
-        g.closePath();
-        g.fillStyle = P.accent;
-        g.fill();
-      }
-    });
+    add(
+      0.19,
+      (g, k, t) => {
+        const sc = back(clamp(t / 0.06)) * (1 - inn(clamp((k - 0.5) / 0.5)));
+        if (sc < 0.08) return;
+        for (const s of specs) {
+          const ca = Math.cos(s.ang);
+          const sa = Math.sin(s.ang);
+          const nx = -sa;
+          const ny = ca;
+          const L = s.len * sc;
+          const W = s.w * sc;
+          const x1 = s.x + ca * L;
+          const y1 = s.y + sa * L;
+          g.beginPath();
+          g.moveTo(s.x, s.y);
+          g.lineTo(x1 + nx * W * 0.5, y1 + ny * W * 0.5);
+          g.lineTo(x1 - nx * W * 0.5, y1 - ny * W * 0.5);
+          g.closePath();
+          g.fillStyle = P.accent;
+          g.fill();
+        }
+      },
+      front,
+    );
   };
 
   const openAcc = () => {
@@ -168,7 +175,7 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
     rowsIn.set([false, false, false]);
     props.onToggle?.(true);
 
-    const c = at(hdrNode());
+    const c = atInLayer(hdrNode(), front);
     // Beat 2: Seam crack + spin-arrow + twin wind spears + シュッ!
     phase.set("cracking");
     rot.x = -90;
@@ -178,10 +185,21 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
     hSpr.x = 16;
     hSpr.to = 16;
     wake();
-    windSpear(c.x - 16, c.y + 32, { dir: -1, len: 146, thick: 9.0, life: 0.1 });
-    windSpear(c.x + 16, c.y + 32, { dir: 1, len: 146, thick: 9.0, life: 0.1 });
-    shards(c.x, c.y + 42, { n: 2, speed: 95, size: 5.0, dir: Math.PI / 2, arc: 0.8, grav: 240, life: 0.1 });
-    sfx("shu", c.x + 14, c.y - 46, { size: 96, rot: -0.09, life: 0.11 });
+    if (c.valid) {
+      windSpear(c.x - 16, c.y + 32, { dir: -1, len: 146, thick: 9.0, life: 0.1, layer: front });
+      windSpear(c.x + 16, c.y + 32, { dir: 1, len: 146, thick: 9.0, life: 0.1, layer: front });
+      shards(c.x, c.y + 42, {
+        n: 2,
+        speed: 95,
+        size: 5.0,
+        dir: Math.PI / 2,
+        arc: 0.8,
+        grav: 240,
+        life: 0.1,
+        layer: front,
+      });
+      sfx("shu", c.x + 14, c.y - 46, { size: 96, rot: -0.09, life: 0.11, layer: front });
+    }
     triggerHaptic("light");
 
     // Beat 3: Cape-whip 3D unfold + twin spiral wind vortices + wedges + バサッ!
@@ -196,12 +214,14 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
       rx.to = 0;
       hSpr.to = fullBodyH;
       wake();
-      const topY = c.y - c.h / 2;
-      const botY = topY + 48 + fullBodyH;
-      capeVortex(c.x - 118, botY - 40, { dir: -1, scale: 1.0, life: 0.28 });
-      capeVortex(c.x + 118, botY - 40, { dir: 1, scale: 1.0, life: 0.28 });
-      capeWedges(c.x, topY, botY);
-      sfx("basa", c.x + 2, topY - 46, { size: 138, rot: -0.08, life: 0.28 });
+      if (c.valid) {
+        const topY = c.y - c.h / 2;
+        const botY = topY + 48 + fullBodyH;
+        capeVortex(c.x - 118, botY - 40, { dir: -1, scale: 1.0, life: 0.28, layer: front });
+        capeVortex(c.x + 118, botY - 40, { dir: 1, scale: 1.0, life: 0.28, layer: front });
+        capeWedges(c.x, topY, botY);
+        sfx("basa", c.x + 2, topY - 46, { size: 138, rot: -0.08, life: 0.28, layer: front });
+      }
       triggerHaptic("medium");
     });
 
@@ -214,14 +234,25 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
         later(idx * 45, () => {
           if (n !== seq) return;
           rowsIn.update((prev) => prev.map((v, i) => (i === idx ? true : v)));
-          const hc = at(hdrNode());
-          lines(hc.x - hc.w * 0.52, hc.y + 42 + idx * 36, { n: 3, dir: 0, len: 34, spread: 8, life: 0.22 });
+          const hc = atInLayer(hdrNode(), front);
+          if (hc.valid) {
+            lines(hc.x - hc.w * 0.52, hc.y + 42 + idx * 36, {
+              n: 3,
+              dir: 0,
+              len: 34,
+              spread: 8,
+              life: 0.22,
+              layer: front,
+            });
+          }
         });
       });
       later(180, () => {
         if (n !== seq) return;
-        const hc = at(hdrNode());
-        kira(hc.x + hc.w * 0.44, hc.y - 26, { r: 14, life: 0.72 });
+        const hc = atInLayer(hdrNode(), front);
+        if (hc.valid) {
+          kira(hc.x + hc.w * 0.44, hc.y - 26, { r: 14, life: 0.72, layer: front });
+        }
       });
     });
   };
@@ -242,12 +273,22 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
     wake();
     props.onToggle?.(false);
 
-    const c = at(hdrNode());
-    puff(c.x - 106, c.y + 24, { size: 9, n: 3, vx: -24, vy: 4, life: 0.36 });
-    puff(c.x + 106, c.y + 24, { size: 9, n: 3, vx: 24, vy: 4, life: 0.36 });
-    donut(c.x, c.y + 34, { r: 28, vx: 0, vy: 10, tilt: 0, life: 0.56 });
-    ticks(c.x, c.y + 32, { dir: Math.PI / 2, n: 3, r: 8, len: 14, fan: 0.6, life: 0.32 });
-    sfx("pachin", c.x + 10, c.y + 68, { size: 104, rot: -0.06, life: 0.58 });
+    const c = atInLayer(hdrNode(), front);
+    if (c.valid) {
+      puff(c.x - 106, c.y + 24, { size: 9, n: 3, vx: -24, vy: 4, life: 0.36, layer: front });
+      puff(c.x + 106, c.y + 24, { size: 9, n: 3, vx: 24, vy: 4, life: 0.36, layer: front });
+      donut(c.x, c.y + 34, { r: 28, vx: 0, vy: 10, tilt: 0, life: 0.56, layer: front });
+      ticks(c.x, c.y + 32, {
+        dir: Math.PI / 2,
+        n: 3,
+        r: 8,
+        len: 14,
+        fan: 0.6,
+        life: 0.32,
+        layer: front,
+      });
+      sfx("pachin", c.x + 10, c.y + 68, { size: 104, rot: -0.06, life: 0.58, layer: front });
+    }
     triggerHaptic("light");
     later(120, () => {
       if (n !== seq) return;
@@ -259,7 +300,7 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
   const cardH = () => 48 + bodyHeight();
 
   return (
-    <SakugaBackLayer layer={backLayer} style={props.style}>
+    <SakugaLayerHost back={backLayer} front={front} pad={ACCORDION_PAD} style={props.style}>
       <View
         testID={props.testID}
         style={{
@@ -455,6 +496,6 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
           </Each>
         </View>
       </View>
-    </SakugaBackLayer>
+    </SakugaLayerHost>
   );
 }

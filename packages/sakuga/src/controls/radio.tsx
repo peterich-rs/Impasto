@@ -15,7 +15,9 @@ import {
 } from "impasto";
 import {
   type SakugaNativeSpring,
-  at,
+  SakugaLocalCanvas,
+  type SakugaPad,
+  atInLayer,
   createSakugaSpring,
   hollow,
   later,
@@ -25,7 +27,10 @@ import {
   sfx,
   ticks,
   triggerHaptic,
+  useSakugaFrontLayer,
 } from "../core/index.ts";
+
+const RADIO_PAD: SakugaPad = { top: 150, right: 170, bottom: 150, left: 170 };
 
 export interface SakugaRadioOption {
   value: string;
@@ -55,6 +60,7 @@ export function SakugaRadio(props: SakugaRadioProps): Child {
 
   const dotNodes = new Map<string, Node>();
   const entries = new Map<string, { spring: SakugaNativeSpring; scale: DerivedMotionValue }>();
+  const front = useSakugaFrontLayer();
 
   const ensureEntry = (val: string) => {
     let entry = entries.get(val);
@@ -91,12 +97,22 @@ export function SakugaRadio(props: SakugaRadioProps): Child {
     internal.set(val);
     const { spring } = ensureEntry(val);
     spring.to(1);
-    const c = at(dotNodes.get(val));
-    ticks(c.x, c.y, { dir: -2.3, n: 4, r: 20, len: 15, fan: 0.36, life: 0.5 });
-    lines(c.x - 26, c.y + 18, { n: 3, dir: 2.6, len: 26, spread: 6 });
-    puff(c.x + 26, c.y - 22, { size: 8, n: 3, vx: 16, vy: -14, life: 0.7 });
-    later(120, () => puff(c.x + 78, c.y + 2, { size: 7, n: 3, vx: 10, vy: -10, life: 0.6 }));
-    sfx("pon", c.x + 70, c.y - 76, { size: 86, rot: 0.06, life: 0.8, ...hollow() });
+    const c = atInLayer(dotNodes.get(val), front);
+    if (c.valid) {
+      ticks(c.x, c.y, { dir: -2.3, n: 4, r: 20, len: 15, fan: 0.36, life: 0.5, layer: front });
+      lines(c.x - 26, c.y + 18, { n: 3, dir: 2.6, len: 26, spread: 6, layer: front });
+      puff(c.x + 26, c.y - 22, { size: 8, n: 3, vx: 16, vy: -14, life: 0.7, layer: front });
+      later(120, () =>
+        puff(c.x + 78, c.y + 2, { size: 7, n: 3, vx: 10, vy: -10, life: 0.6, layer: front }),
+      );
+      sfx("pon", c.x + 70, c.y - 76, {
+        size: 86,
+        rot: 0.06,
+        life: 0.8,
+        ...hollow(),
+        layer: front,
+      });
+    }
     triggerHaptic("light");
     props.onChange?.(val);
   };
@@ -107,7 +123,7 @@ export function SakugaRadio(props: SakugaRadioProps): Child {
       testID={props.testID}
       accessibilityLabel={props.label ?? "Options"}
       focusGroup={{ orientation: "vertical", loop: true }}
-      style={[{ flexDirection: "column", gap: 12 }, props.style]}
+      style={[{ position: "relative", flexDirection: "column", gap: 12 }, props.style]}
     >
       <Each of={opts()} key={(o) => o.value}>
         {(opt) => {
@@ -173,6 +189,7 @@ export function SakugaRadio(props: SakugaRadioProps): Child {
           );
         }}
       </Each>
+      <SakugaLocalCanvas layer={front} pad={RADIO_PAD} />
     </View>
   );
 }

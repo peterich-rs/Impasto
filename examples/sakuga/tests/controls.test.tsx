@@ -1032,3 +1032,44 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
     resumeClock();
   }
 });
+
+test("SakugaInput and SakugaSlider preserve props.style widths", async () => {
+  resetSakugaTune();
+  await screen.viewport(1000, 600);
+
+  await screen.mount(() => (
+    <SakugaProvider>
+      <View style={{ padding: 40, gap: 24, flexDirection: "column", alignItems: "flex-start" }}>
+        <SakugaInput
+          testID="input-style-check"
+          label="Styled Input"
+          style={{ width: 320, fontSize: 18 }}
+        />
+        <SakugaSlider
+          testID="slider-style-check"
+          label="Styled Slider"
+          value={40}
+          style={{ width: 300 }}
+        />
+      </View>
+    </SakugaProvider>
+  ));
+
+  await screen.advanceFrames(4);
+
+  const inputId = await screen.byRole("textbox", { name: "Styled Input" });
+  const inputRect = screen.rect(inputId);
+  assert.ok(inputRect, "expected SakugaInput rect");
+  assert.ok(
+    Math.abs(inputRect.w - 320) <= 1,
+    `expected SakugaInput width ≈ 320, got ${inputRect.w}`,
+  );
+
+  const sliderId = await screen.byRole("slider", { name: "Styled Slider" });
+  const sliderRect = screen.rect(sliderId);
+  assert.ok(sliderRect, "expected SakugaSlider rect");
+  assert.ok(
+    Math.abs(sliderRect.w - 300) <= 1,
+    `expected SakugaSlider width ≈ 300, got ${sliderRect.w}`,
+  );
+});
