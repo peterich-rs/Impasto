@@ -75,6 +75,7 @@ export function SakugaIcon(props: SakugaIconProps): Child {
   const size = () => props.size ?? 18;
   return (
     <Canvas
+      deferWhenOffscreen={false}
       pointerEvents="none"
       style={{ width: size(), height: size() }}
       draw={(ctx, s) => {

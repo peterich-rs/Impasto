@@ -73,7 +73,7 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
   const up = new Spring(0, 420, 13);
   let pending = false;
   let dir = 1;
-  let initialized = false;
+  const initialized = signal(false);
 
   const measureTab = (idx: number) => {
     const bar = barNode()?.sceneRect();
@@ -83,10 +83,10 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
   };
 
   const syncInitialTab = () => {
-    if (initialized) return;
+    if (initialized()) return;
     const m = measureTab(selectedIdx());
     if (m) {
-      initialized = true;
+      initialized.set(true);
       sx.snap(m.left);
       sw.snap(m.width);
       indXMV.set(m.left);
@@ -186,7 +186,7 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
       role="tablist"
       testID={props.testID}
       accessibilityLabel={props.label ?? "Tabs"}
-      onLayout={syncInitialTab}
+      onLayout={initialized() ? undefined : syncInitialTab}
       style={[
         {
           position: "relative",

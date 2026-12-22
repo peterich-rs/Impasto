@@ -76,7 +76,7 @@ export function SakugaSegmented(props: SakugaSegmentedProps): Child {
 
   // Layout width spring runs only during width-changing segment hops.
   const tw = new Spring(64, 360, 18);
-  let initialized = false;
+  const initialized = signal(false);
   let seq = 0;
 
   effect(() => {
@@ -99,10 +99,10 @@ export function SakugaSegmented(props: SakugaSegmentedProps): Child {
   };
 
   const syncInitialPill = () => {
-    if (initialized) return;
+    if (initialized()) return;
     const m = measureItem(current());
     if (m) {
-      initialized = true;
+      initialized.set(true);
       tx.snap(m.x);
       tw.snap(m.w);
       pillW.set(m.w);
@@ -207,7 +207,7 @@ export function SakugaSegmented(props: SakugaSegmentedProps): Child {
         ref={barNode}
         role="tablist"
         testID={props.testID}
-        onLayout={syncInitialPill}
+        onLayout={initialized() ? undefined : syncInitialPill}
         style={{
           position: "relative",
           flexDirection: "row",

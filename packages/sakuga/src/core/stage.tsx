@@ -87,7 +87,6 @@ export function SakugaProvider(props: SakugaProviderProps): Child {
           detachFrontCanvas?.();
           detachFrontCanvas = attachSakugaLayerCanvas(frontLayer, node);
         }}
-        repaintBoundary
         pointerEvents="none"
         style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
         draw={(ctx, size) => {
@@ -152,6 +151,7 @@ export function SakugaBackLayer(props: SakugaBackLayerProps): Child {
   return (
     <Stack style={[{ position: "relative" }, props.style]}>
       <Canvas
+        deferWhenOffscreen={false}
         ref={canvasNode}
         pointerEvents="none"
         style={{

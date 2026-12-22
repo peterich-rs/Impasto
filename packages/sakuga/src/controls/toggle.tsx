@@ -32,6 +32,7 @@ export interface SakugaToggleProps {
   disabled?: boolean;
   label?: string;
   spriteSheet?: ImageAsset | string;
+  deferWhenOffscreen?: boolean;
   onChange?: (checked: boolean) => void;
   testID?: string;
   style?: StyleProp<ViewStyle>;
@@ -142,6 +143,7 @@ export function SakugaToggle(props: SakugaToggleProps): Child {
       ]}
     >
       <Canvas
+        deferWhenOffscreen={props.deferWhenOffscreen}
         ref={canvasNode}
         pointerEvents="none"
         style={{

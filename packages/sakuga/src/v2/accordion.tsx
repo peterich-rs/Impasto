@@ -271,6 +271,7 @@ export function SakugaAccordion(props: SakugaAccordionProps): Child {
       >
         {/* Dynamic billowing anime cape card frame + inner fold + crack Canvas */}
         <Canvas
+          deferWhenOffscreen={false}
           ref={capeCanvasNode}
           pointerEvents="none"
           style={{

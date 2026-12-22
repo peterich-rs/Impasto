@@ -1,8 +1,10 @@
 import {
   type Child,
   type Node,
+  type ScrollController,
   Text,
   View,
+  cleanup,
   effect,
   signal,
   untracked,
@@ -30,6 +32,7 @@ import {
   useSakugaFrame,
   useSquashy,
 } from "../core/index.ts";
+import { useScrollVisibility } from "../core/visibility.ts";
 
 export type SakugaAgentPhase = "idle" | "thinking" | "tool" | "streaming" | "done";
 
@@ -37,6 +40,7 @@ export interface SakugaAgentStatusProps {
   state?: SakugaAgentPhase;
   defaultState?: SakugaAgentPhase;
   onStateChange?: (state: SakugaAgentPhase) => void;
+  scrollController?: ScrollController;
   testID?: string;
   style?: StyleProp<ViewStyle>;
 }
@@ -58,9 +62,11 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
   const current = () => (props.state !== undefined ? props.state : internal());
   const pillNode = signal<Node | null>(null);
   const back = useSakugaBackLayer();
+  const visible = useScrollVisibility(pillNode, () => props.scrollController, 0);
 
   const sq = useSquashy({ k: 440, d: 15, wide: 0.25 });
   let turnSeq = 0;
+  cleanup(() => { turnSeq++; });
   let auraAcc = 0;
 
   effect(() => {
@@ -71,7 +77,7 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
 
   // Only wakes the shared Sakuga FrameClock while in the `thinking` phase to emit pebbles.
   const wakePebbles = useSakugaFrame((dt) => {
-    if (current() !== "thinking") return false;
+    if (!visible() || current() !== "thinking") return false;
     auraAcc += dt;
     if (auraAcc > 0.24) {
       auraAcc = 0;
@@ -90,7 +96,7 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
   });
 
   effect(() => {
-    if (current() === "thinking") {
+    if (visible() && current() === "thinking") {
       wakePebbles();
     }
   });
@@ -98,6 +104,7 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
   const setState = (st: SakugaAgentPhase) => {
     internal.set(st);
     props.onStateChange?.(st);
+    if (!visible()) return;
     const c = at(pillNode());
     sq.squash.to(1, { from: 0.84 });
     sq.pop.to(1, { from: 1.12, stiffness: 320, damping: 13 });
@@ -106,7 +113,6 @@ export function SakugaAgentStatus(props: SakugaAgentStatusProps): Child {
       stiffness: 260,
       damping: 12,
     });
-    if (st === "thinking") wakePebbles();
 
     if (st === "thinking") {
       auraSwirl(c.x, c.y + 12, c.w * 0.54, { life: 0.72, layer: back });

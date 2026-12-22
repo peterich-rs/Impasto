@@ -42,6 +42,7 @@ import {
   hasActiveSakugaWork,
   isClockRunning,
   later,
+  paintWord,
   pauseClock,
   resetSakugaTune,
   resumeClock,
@@ -402,6 +403,15 @@ test("SakugaGalleryApp switches filters, themes, and fires katakana SFX", async 
   await fire.click(await screen.byRole("button", { name: "SFX don" }));
   await screen.advanceFrames(3);
   await screen.byText("Fired katakana SFX: don");
+
+  const preview = paintWord("don");
+  assert.ok(preview);
+  await fire.click(await screen.byRole("button", { name: "Stiffness Hyper" }));
+  assert.equal(paintWord("don"), preview);
+  await fire.click(await screen.byRole("button", { name: "Manga Ink" }));
+  assert.notEqual(paintWord("don"), preview);
+  await fire.click(await screen.byRole("button", { name: "SFX bon" }));
+  await screen.byText("Fired katakana SFX: bon");
 });
 
 test("Real rAF clock drives animations to completion without manual advanceClock and sleeps at 0 FPS when idle", async () => {

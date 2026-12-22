@@ -255,6 +255,7 @@ export function SakugaHoldButton(props: SakugaHoldButtonProps): Child {
         {/* Stress cracks Canvas when charge > 55% */}
         <If when={cracksVisible()}>
           <Canvas
+            deferWhenOffscreen={false}
             ref={crackCanvasNode}
             pointerEvents="none"
             style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}

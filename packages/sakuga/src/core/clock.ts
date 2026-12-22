@@ -42,10 +42,36 @@ interface ScheduledTimer {
   fn: () => void;
 }
 
+interface DelayTimer {
+  remainingMs: number;
+  startedAtMs: number;
+  handle: ReturnType<typeof setTimeout> | null;
+  fn: () => void;
+  cancelled: boolean;
+}
+
 let nextLayerId = 1;
 const layers = new Set<SakugaLayer>();
 const frameCallbacks = new Set<SakugaFrameFn>();
-const timers: ScheduledTimer[] = [];
+const syncedTimers: ScheduledTimer[] = [];
+const delayTimers: DelayTimer[] = [];
+
+function wallNowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+function armDelayTimer(entry: DelayTimer): void {
+  if (entry.cancelled || clockPaused || entry.handle !== null) return;
+  entry.startedAtMs = wallNowMs();
+  const delay = Math.max(0, Math.ceil(entry.remainingMs));
+  entry.handle = setTimeout(() => {
+    entry.handle = null;
+    if (entry.cancelled) return;
+    const idx = delayTimers.indexOf(entry);
+    if (idx !== -1) delayTimers.splice(idx, 1);
+    entry.fn();
+  }, delay);
+}
 
 // Demand-driven shared FrameClock: single rAF, auto requestFrameRate("high"), 0 FPS idle sleep.
 const frameClock: FrameClock = createFrameClock({
@@ -127,19 +153,35 @@ export function hasActiveSakugaWork(): boolean {
 }
 
 export function pauseClock(): void {
+  if (!clockPaused) {
+    const now = wallNowMs();
+    for (const entry of delayTimers) {
+      if (entry.handle !== null) {
+        clearTimeout(entry.handle);
+        entry.handle = null;
+        entry.remainingMs = Math.max(0, entry.remainingMs - Math.max(0, now - entry.startedAtMs));
+      }
+    }
+  }
   clockPaused = true;
   frameClock.pause();
   stopLoop();
 }
 
 export function resumeClock(): void {
+  const wasPaused = clockPaused;
   clockPaused = false;
   frameClock.resume();
+  if (wasPaused) {
+    for (const entry of [...delayTimers]) {
+      armDelayTimer(entry);
+    }
+  }
   ensureRunning();
 }
 
 function hasActiveWork(): boolean {
-  if (timers.length > 0 || frameCallbacks.size > 0) return true;
+  if (syncedTimers.length > 0 || frameCallbacks.size > 0) return true;
   for (const L of layers) {
     if (L.live.length > 0 || L.dirty) return true;
   }
@@ -182,17 +224,35 @@ export function advanceClock(dt: number): void {
   if (!(dt >= 0)) return;
   clockNow += dt;
 
-  // Fire due timers in chronological order.
-  if (timers.length > 0) {
+  // Fire due animation-synced timers in chronological order.
+  if (syncedTimers.length > 0) {
     const due: ScheduledTimer[] = [];
-    for (let i = timers.length - 1; i >= 0; i--) {
-      if (timers[i].at <= clockNow) {
-        due.push(timers[i]);
-        timers.splice(i, 1);
+    for (let i = syncedTimers.length - 1; i >= 0; i--) {
+      if (syncedTimers[i].at <= clockNow) {
+        due.push(syncedTimers[i]);
+        syncedTimers.splice(i, 1);
       }
     }
     due.sort((a, b) => a.at - b.at);
     for (const q of due) q.fn();
+  }
+
+  // Under deterministic pauseClock() stepping, advance idle delay timers too.
+  if (clockPaused && delayTimers.length > 0) {
+    const dtMs = dt * 1000;
+    const due: DelayTimer[] = [];
+    for (let i = delayTimers.length - 1; i >= 0; i--) {
+      const entry = delayTimers[i];
+      entry.remainingMs -= dtMs;
+      if (entry.remainingMs <= 0) {
+        due.push(entry);
+        delayTimers.splice(i, 1);
+      }
+    }
+    due.sort((a, b) => a.remainingMs - b.remainingMs);
+    for (const entry of due) {
+      if (!entry.cancelled) entry.fn();
+    }
   }
 
   for (const cb of Array.from(frameCallbacks)) {
@@ -225,14 +285,45 @@ export function advanceClock(dt: number): void {
   }
 }
 
-/** Schedules a callback on the shared Sakuga clock (deterministic under pause/advance). */
+/**
+ * Schedules a delayed callback using a native timer when running (does not spin rAF or block
+ * off-thread compositor scrolling), while freezing and stepping deterministically under
+ * `pauseClock()` / `advanceClock()`.
+ */
 export function later(ms: number, fn: () => void): () => void {
+  const entry: DelayTimer = {
+    remainingMs: Math.max(0, ms),
+    startedAtMs: wallNowMs(),
+    handle: null,
+    fn,
+    cancelled: false,
+  };
+  delayTimers.push(entry);
+  if (!clockPaused) {
+    armDelayTimer(entry);
+  }
+  return () => {
+    entry.cancelled = true;
+    if (entry.handle !== null) {
+      clearTimeout(entry.handle);
+      entry.handle = null;
+    }
+    const idx = delayTimers.indexOf(entry);
+    if (idx !== -1) delayTimers.splice(idx, 1);
+  };
+}
+
+/**
+ * Schedules a callback strictly locked to the clamped animation clock (max 34ms/frame),
+ * for callbacks that must stay synchronized with active particle lifetimes (e.g. contrail arrival).
+ */
+export function laterSynced(ms: number, fn: () => void): () => void {
   const entry: ScheduledTimer = { at: clockNow + ms / 1000, fn };
-  timers.push(entry);
+  syncedTimers.push(entry);
   ensureRunning();
   return () => {
-    const idx = timers.indexOf(entry);
-    if (idx !== -1) timers.splice(idx, 1);
+    const idx = syncedTimers.indexOf(entry);
+    if (idx !== -1) syncedTimers.splice(idx, 1);
     if (!hasActiveWork()) {
       stopLoop();
     }
@@ -301,7 +392,15 @@ export function removeParticle(
 
 /** Clears all active particles and pending timers (useful between isolated tests). */
 export function clearAllFx(): void {
-  timers.length = 0;
+  syncedTimers.length = 0;
+  for (const entry of delayTimers) {
+    entry.cancelled = true;
+    if (entry.handle !== null) {
+      clearTimeout(entry.handle);
+      entry.handle = null;
+    }
+  }
+  delayTimers.length = 0;
   for (const L of layers) {
     L.live.length = 0;
     L.dirty = false;

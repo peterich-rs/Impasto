@@ -202,6 +202,7 @@ export function SakugaCopy(props: SakugaCopyProps): Child {
       >
         <If when={aiming()}>
           <Canvas
+            deferWhenOffscreen={false}
             ref={(node) => {
               bindMotion(node, { scale: brSc.value });
             }}

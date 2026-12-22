@@ -241,6 +241,7 @@ export function SakugaPullRefresh(props: SakugaPullRefreshProps): Child {
     >
       {/* Dynamic unified elastic liquid silhouette Canvas */}
       <Canvas
+        deferWhenOffscreen={false}
         ref={liquidCanvasNode}
         pointerEvents="none"
         style={{

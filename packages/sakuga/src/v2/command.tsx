@@ -57,7 +57,10 @@ export function SakugaCommand(props: SakugaCommandProps): Child {
   const statusText = signal("");
   const trigNode = signal<Node | null>(null);
   const panelNode = signal<Node | null>(null);
-  const inputNode = signal<Node | null>(null);
+  let inputNode: Node | null = null;
+  let cancelAutoClose: (() => void) | undefined;
+  cleanup(() => cancelAutoClose?.());
+
   const back = useSakugaBackLayer();
   const trigSq = useSquashy({ low: 0.8, wide: 0.28 });
   const panelSq = useSquashy({ low: 0.72, k: 460, d: 17, wide: 0.2 });
@@ -86,6 +89,10 @@ export function SakugaCommand(props: SakugaCommandProps): Child {
       const c = at(panelNode());
       if (c.w > 0) puff(c.x, c.y, { size: 12, n: 4, vy: -14, life: 0.5 });
     }
+    cancelAutoClose?.();
+    cancelAutoClose = undefined;
+    inputNode = null;
+    panelNode.set(null);
     open.set(false);
   };
 
@@ -107,23 +114,28 @@ export function SakugaCommand(props: SakugaCommandProps): Child {
     panelSq.squash.to(1, { from: 0.72 });
     panelSq.pop.to(1, { from: 1.15, stiffness: 340, damping: 14 });
     panelSq.tilt.to(0, { from: -3, stiffness: 280, damping: 12 });
-    later(32, () => {
-      inputNode()?.focus();
-      const c = at(panelNode());
-      if (c.w > 0) {
-        focusLines(c.x, c.y, {
-          rx: c.w * 0.56,
-          ry: c.h * 0.6,
-          outer: Math.max(c.w, c.h) * 1.48,
-          n: 56,
-          life: 0.38,
-        });
-        puff(c.x - c.w * 0.56, c.y + c.h * 0.08, { size: 9, n: 3, vx: -26, vy: -12, life: 0.42 });
-        puff(c.x + c.w * 0.56, c.y + c.h * 0.08, { size: 9, n: 3, vx: 26, vy: -12, life: 0.42 });
-        sfx("bashi", c.x, c.y - c.h / 2 - 44, { size: 152, rot: -0.07, life: 0.38 });
-      }
-      triggerHaptic("medium");
-    });
+  };
+
+  // Consume the ref on first layout so filtering or resizing cannot steal focus again.
+  const onInputLayout = () => {
+    if (!open() || !inputNode) return;
+    const input = inputNode;
+    inputNode = null;
+    input.focus();
+    const c = at(panelNode());
+    if (c.w > 0) {
+      focusLines(c.x, c.y, {
+        rx: c.w * 0.56,
+        ry: c.h * 0.6,
+        outer: Math.max(c.w, c.h) * 1.48,
+        n: 56,
+        life: 0.38,
+      });
+      puff(c.x - c.w * 0.56, c.y + c.h * 0.08, { size: 9, n: 3, vx: -26, vy: -12, life: 0.42 });
+      puff(c.x + c.w * 0.56, c.y + c.h * 0.08, { size: 9, n: 3, vx: 26, vy: -12, life: 0.42 });
+      sfx("bashi", c.x, c.y - c.h / 2 - 44, { size: 152, rot: -0.07, life: 0.38 });
+    }
+    triggerHaptic("medium");
   };
 
   const highlightRow = (idx: number) => {
@@ -184,8 +196,9 @@ export function SakugaCommand(props: SakugaCommandProps): Child {
       });
     }
     triggerHaptic("heavy");
+    cancelAutoClose?.();
+    cancelAutoClose = later(720, () => closePalette(true));
     props.onExecute?.(item);
-    later(720, () => closePalette(true));
   };
 
   return (
@@ -296,7 +309,10 @@ export function SakugaCommand(props: SakugaCommandProps): Child {
                   }}
                 >
                   <Input
-                    ref={inputNode}
+                    ref={(node) => {
+                      inputNode = node;
+                    }}
+                    onLayout={onInputLayout}
                     value={query()}
                     placeholder="Type a command..."
                     onChange={(v) => {

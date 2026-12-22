@@ -295,6 +295,86 @@ fn tracked_layer_and_binding_target_fall_back_to_full_record() -> Result<(), cra
 }
 
 #[test]
+fn motion_value_set_uses_retained_patch_when_disjoint_from_active_programs()
+-> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, DerivedOp, Easing, StartPolicy, TimelineSpec};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(8.0)?;
+    let static_bar = tree.decorated([20, 40, 60, 255], 4.0)?;
+    tree.set_size(static_bar, 120.0, 24.0)?;
+    let animated = tree.decorated([80, 120, 200, 255], 4.0)?;
+    tree.set_size(animated, 60.0, 40.0)?;
+    tree.add_child(root, static_bar)?;
+    tree.add_child(root, animated)?;
+
+    let bar_scale = tree.create_motion_value(0.25);
+    tree.bind_motion(bar_scale, static_bar, AnimProp::ScaleX)?;
+
+    let anim_x = tree.create_motion_value(0.0);
+    let anim_scale = tree.create_motion_value(1.0);
+    let coupled_scale = tree
+        .create_derived_value(DerivedOp::Mul(anim_x, anim_scale))
+        .expect("derived value");
+    tree.bind_motion(coupled_scale, animated, AnimProp::TranslateX)?;
+
+    tree.layout()?;
+    tree.record_layers()?;
+
+    // 1. With no active timelines, MotionValue.set() should fast-patch without full scene record.
+    let before = tree.layer_tree();
+    tree.motion_value_set(bar_scale, 0.6);
+    tree.record_layers()?;
+    let delta = tree
+        .take_scene_delta()
+        .expect("disjoint motion_value_set fast patch");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(delta.base_epoch, before.epoch);
+    tree.assert_full_scene_matches()?;
+
+    // 2. With an active timeline on `animated`, setting unrelated `bar_scale` still fast-patches.
+    let _timeline = tree.play_timeline(
+        TimelineSpec::Timing {
+            target: anim_x,
+            from: Some(0.0),
+            to: 100.0,
+            duration_ms: 300.0,
+            easing: Easing::Linear,
+        },
+        StartPolicy::AbsoluteTime,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    tree.record_layers()?;
+    let active_scene = tree.layer_tree();
+    assert_eq!(active_scene.programs.len(), 1);
+
+    tree.motion_value_set(bar_scale, 0.85);
+    tree.record_layers()?;
+    let delta = tree
+        .take_scene_delta()
+        .expect("disjoint motion_value_set during active program");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(delta.base_epoch, active_scene.epoch);
+    tree.assert_full_scene_matches()?;
+
+    // 3. Setting an input coupled into the active timeline's derived subgraph marks programs stale.
+    tree.motion_value_set(anim_scale, 2.0);
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    let updated_scene = tree.layer_tree();
+    assert_eq!(updated_scene.programs.len(), 1);
+    let sample = updated_scene.programs[0]
+        .sample(150.0)
+        .expect("sampled updated program");
+    assert!((sample.binding_values[0] - 100.0).abs() < 1.0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
 fn platform_view_allows_unrelated_fast_patch_but_blocks_ancestor_clip_or_transform()
 -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::new());
