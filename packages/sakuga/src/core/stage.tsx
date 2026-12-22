@@ -24,7 +24,7 @@ import {
   type SakugaLayer,
 } from "./clock.ts";
 import { clearBakedWords } from "./lettering.ts";
-import { setSakugaTune, tune, type SakugaTuneState } from "./theme.ts";
+import { sakugaTune, setSakugaTune, type SakugaTuneState } from "./theme.ts";
 
 export interface SakugaPortalEntry {
   readonly id: number;
@@ -177,7 +177,10 @@ export function useSakugaBackLayer(): SakugaLayer {
 
 export function SakugaLocalCanvas(props: { layer: SakugaLayer; pad?: SakugaPad }): Child {
   const canvasNode = signal<Node | null>(null);
-  const insets = () => normalizeSakugaPad(props.pad, tune.fxScale);
+  const insets = () => {
+    const t = sakugaTune();
+    return normalizeSakugaPad(props.pad, Math.max(t.fxScale, t.sfxSize));
+  };
 
   effect(() => {
     const node = canvasNode();

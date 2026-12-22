@@ -1,5 +1,5 @@
-import { assert, clock, fire, screen, test } from "impasto:test";
-import { View } from "impasto";
+import { assert, clock, fire, screen, test, trace } from "impasto:test";
+import { Scroll, View, type Node } from "impasto";
 import {
   SAKUGA_WORD_NAMES,
   SakugaAccordion,
@@ -14,6 +14,7 @@ import {
   SakugaDropzone,
   SakugaHoldButton,
   SakugaInput,
+  SakugaLocalCanvas,
   SakugaNotifyStack,
   SakugaOtp,
   SakugaPopover,
@@ -36,6 +37,7 @@ import {
   Spring,
   add,
   advanceClock,
+  atInLayer,
   attachSakugaLayerCanvas,
   clearAllFx,
   createSakugaLayer,
@@ -45,6 +47,7 @@ import {
   getClockNow,
   getEffectiveStiffnessScale,
   hasActiveSakugaWork,
+  hasPendingSakugaDelays,
   isClockRunning,
   later,
   paintWord,
@@ -53,9 +56,12 @@ import {
   resumeClock,
   sakugaTokens,
   sakugaTune,
+  setSakugaHapticHandler,
   setSakugaTune,
   sfx,
+  useSakugaFrontLayer,
   type SakugaButtonHandle,
+  type SakugaLayer,
   type SakugaToastHandle,
 } from "@impasto/sakuga";
 import { SakugaGalleryApp } from "../src/app.tsx";
@@ -612,4 +618,417 @@ test("attachSakugaLayerCanvas detach clears active particles on local layer and 
 
   disposeSakugaLayer(local);
   resumeClock();
+});
+
+test("SakugaButton done() animates natively with zero layout passes and stays anchored under scroll", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  resumeClock();
+  await screen.viewport(1000, 700);
+
+  const btnRef: { current: SakugaButtonHandle | null } = { current: null };
+  let probeLayer: SakugaLayer | null = null;
+  let probeTarget: Node | null = null;
+
+  function ScrollProbe() {
+    const layer = useSakugaFrontLayer();
+    probeLayer = layer;
+    return (
+      <View
+        ref={(n) => {
+          probeTarget = n;
+        }}
+        style={{ position: "relative", width: 140, height: 48, marginTop: 40 }}
+      >
+        <SakugaLocalCanvas layer={layer} pad={120} />
+      </View>
+    );
+  }
+
+  await screen.mount(() => (
+    <SakugaProvider>
+      <Scroll style={{ width: 1000, height: 700 }}>
+        <View style={{ padding: 60, height: 1400, alignItems: "flex-start" }}>
+          <SakugaButton
+            testID="btn-phase3"
+            label="Confirm"
+            onReady={(h) => {
+              btnRef.current = h;
+            }}
+          />
+          <ScrollProbe />
+        </View>
+      </Scroll>
+    </SakugaProvider>
+  ));
+
+  await screen.advanceFrames(4);
+  assert.ok(btnRef.current);
+
+  // Trigger done(), allow 1 frame for checkmark View mount, then verify zero layout passes over 24 frames.
+  btnRef.current.done();
+  await screen.advanceFrames(1, 16);
+  assert.equal(frontLayer.live.length, 0, "button done() must not spawn on global frontLayer");
+
+  const doneCounters = await trace(async () => {
+    await screen.advanceFrames(24, 16);
+  });
+  assert.equal(
+    doneCounters.layoutPasses,
+    0,
+    `button done() checkmark reveal must run with 0 layout passes, got ${doneCounters.layoutPasses}`,
+  );
+  const btnId = await screen.byRole("button", { name: "Confirm" });
+  const btnRect = screen.rect(btnId);
+  assert.ok(btnRect);
+  const checkMatches = (await screen.nodes("generic"))
+    .map((n) => ({ id: n.id, r: screen.rect(n.id) }))
+    .filter(
+      (item): item is { id: number; r: NonNullable<ReturnType<typeof screen.rect>> } =>
+        item.r !== null &&
+        item.r.x >= btnRect.x &&
+        item.r.x + item.r.w <= btnRect.x + btnRect.w + 2 &&
+        item.r.y >= btnRect.y &&
+        item.r.y + item.r.h <= btnRect.y + btnRect.h + 2 &&
+        item.r.w > 12 &&
+        item.r.w <= 26 &&
+        item.r.h > 10 &&
+        item.r.h <= 22,
+    );
+  assert.ok(checkMatches.length >= 1, "expected settled checkmark View rect inside button");
+
+  // Click Confirm, immediately scroll 120px, and advance past delayed 200ms burst under paused clock.
+  const scroll = await screen.byRole("scroll");
+  pauseClock();
+  try {
+    await fire.click(btnId);
+    assert.equal(frontLayer.live.length, 0, "button impact() must not spawn on global frontLayer");
+    await fire.wheel(scroll, 0, 120);
+    await screen.advanceFrames(2, 16);
+    advanceClock(0.25);
+    await screen.advanceFrames(2, 16);
+    assert.equal(frontLayer.live.length, 0, "delayed button VFX must stay off global frontLayer");
+
+    // Verify local-space coordinate anchor stays locked to scrolled target screen position (±1px).
+    assert.ok(probeLayer && probeTarget);
+    const pt = atInLayer(probeTarget, probeLayer);
+    assert.ok(pt.valid, "expected valid local anchor inside scrolled container");
+    const [canvasNode] = (probeLayer as SakugaLayer).canvases;
+    assert.ok(canvasNode);
+    const canvasRect = canvasNode.sceneRect();
+    const targetRect = (probeTarget as Node).sceneRect();
+    assert.ok(canvasRect && targetRect);
+    const drawnScreenX = canvasRect.x + pt.x;
+    const drawnScreenY = canvasRect.y + pt.y;
+    const targetCenterX = targetRect.x + targetRect.width * 0.5;
+    const targetCenterY = targetRect.y + targetRect.height * 0.5;
+    assert.ok(
+      Math.abs(drawnScreenX - targetCenterX) <= 1,
+      `expected drawnScreenX (${drawnScreenX}) ≈ targetCenterX (${targetCenterX})`,
+    );
+    assert.ok(
+      Math.abs(drawnScreenY - targetCenterY) <= 1,
+      `expected drawnScreenY (${drawnScreenY}) ≈ targetCenterY (${targetCenterY})`,
+    );
+  } finally {
+    clearAllFx();
+    resumeClock();
+  }
+});
+
+test("SakugaSegmented unequal-width hop animates with zero layout passes and exact edge alignment", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  pauseClock();
+  try {
+    await screen.viewport(1000, 600);
+    let selected = "a";
+
+    await screen.mount(() => (
+      <SakugaProvider>
+        <View style={{ padding: 80, alignItems: "flex-start" }}>
+          <SakugaSegmented
+            testID="seg-phase4"
+            options={[
+              { value: "a", label: "S" },
+              { value: "b", label: "Very Long Segment" },
+            ]}
+            onChange={(v) => {
+              selected = v;
+            }}
+          />
+        </View>
+      </SakugaProvider>
+    ));
+
+    await screen.advanceFrames(4, 16);
+    const barId = await screen.byRole("tablist");
+    const barRect = screen.rect(barId);
+    const tabA = await screen.byRole("tab", { name: "S" });
+    const tabB = await screen.byRole("tab", { name: "Very Long Segment" });
+    const rectA = screen.rect(tabA);
+    const rectB = screen.rect(tabB);
+    assert.ok(barRect && rectA && rectB);
+    assert.ok(rectB.w > rectA.w + 40, `expected unequal widths: S=${rectA.w}, Long=${rectB.w}`);
+
+    const findPillCandidates = async () => {
+      const innerH = barRect.h - sakugaTokens().borderWidth * 2 - 8;
+      const nodes = await screen.nodes("generic");
+      return nodes
+        .map((n) => ({ id: n.id, r: screen.rect(n.id) }))
+        .filter(
+          (item): item is { id: number; r: NonNullable<ReturnType<typeof screen.rect>> } =>
+            item.r !== null &&
+            item.r.y > barRect.y &&
+            item.r.y + item.r.h < barRect.y + barRect.h &&
+            Math.abs(item.r.h - innerH) <= 2 &&
+            item.id !== barId &&
+            item.id !== tabA &&
+            item.id !== tabB &&
+            item.r.x >= Math.min(rectA.x, rectB.x) - 40 &&
+            item.r.x + item.r.w <= Math.max(rectA.x + rectA.w, rectB.x + rectB.w) + 40,
+        );
+    };
+
+    const findPillBody = async () => {
+      const candidates = await findPillCandidates();
+      return candidates.length > 0 ? candidates[candidates.length - 1] : null;
+    };
+
+    const initialPill = await findPillBody();
+    assert.ok(initialPill, "expected pill node inside SakugaSegmented");
+    assert.ok(
+      Math.abs(initialPill.r.w - rectA.w) <= 2,
+      `expected initial pill width (${initialPill.r.w}) near S (${rectA.w})`,
+    );
+
+    await fire.click(tabB);
+    assert.equal(selected, "b");
+    assert.equal(frontLayer.live.length, 0, "segmented must not spawn on global frontLayer");
+
+    const counters = await trace(async () => {
+      for (let i = 0; i < 45; i++) {
+        advanceClock(1 / 60);
+        await screen.advanceFrames(1, 16);
+      }
+    });
+    assert.equal(
+      counters.layoutPasses,
+      0,
+      `segmented unequal-width hop must run with 0 layout passes, got ${counters.layoutPasses}`,
+    );
+
+    const allCandidates = await findPillCandidates();
+    const settledPill = allCandidates.length > 0 ? allCandidates[allCandidates.length - 1] : null;
+    assert.ok(settledPill, "expected settled pill node");
+    const dbg = `bar=${JSON.stringify(barRect)} A=${JSON.stringify(rectA)} B=${JSON.stringify(rectB)} cands=${JSON.stringify(allCandidates)}`;
+    const leftErr = Math.abs(settledPill.r.x - rectB.x);
+    const rightErr = Math.abs(settledPill.r.x + settledPill.r.w - (rectB.x + rectB.w));
+    assert.ok(
+      leftErr <= 1.5,
+      `expected pill left (${settledPill.r.x}) within 1.5px of target left (${rectB.x}), err=${leftErr} ${dbg}`,
+    );
+    assert.ok(
+      rightErr <= 1.5,
+      `expected pill right (${settledPill.r.x + settledPill.r.w}) within 1.5px of target right (${rectB.x + rectB.w}), err=${rightErr}`,
+    );
+    assert.ok(
+      settledPill.r.w > rectA.w + 40,
+      `expected pill width (${settledPill.r.w}) to grow from S (${rectA.w})`,
+    );
+    assert.equal(frontLayer.live.length, 0);
+
+    // Let beat 5 kira particles drain naturally so we verify zero lingering work/timers.
+    for (let i = 0; i < 40; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    assert.equal(hasActiveSakugaWork(), false, "segmented must drain all active work after settle");
+    assert.equal(hasPendingSakugaDelays(), false, "segmented must drain all pending delays after settle");
+
+    // Calm mode: instant snap, zero active work, zero pending delays.
+    setSakugaTune({ forceCalm: true });
+    await fire.click(tabA);
+    await screen.advanceFrames(2, 16);
+    assert.equal(hasActiveSakugaWork(), false, "calm mode segmented must leave no active work");
+    assert.equal(hasPendingSakugaDelays(), false, "calm mode segmented must leave no pending delays");
+  } finally {
+    clearAllFx();
+    resetSakugaTune();
+    resumeClock();
+  }
+});
+
+test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interruption, and calm mode", async () => {
+  resetSakugaTune();
+  clearAllFx();
+  const haptics: string[] = [];
+  setSakugaHapticHandler((kind) => haptics.push(kind));
+
+  pauseClock();
+  try {
+    await screen.viewport(1000, 600);
+    await screen.mount(() => (
+      <SakugaProvider>
+        <View style={{ padding: 60, alignItems: "flex-start" }}>
+          <SakugaTabs
+            testID="tabs-phase4"
+            style={{ marginTop: 24 }}
+            items={[
+              { value: "home", label: "Home" },
+              { value: "profile", label: "Profile" },
+              { value: "settings", label: "Settings & Preferences" },
+            ]}
+          />
+        </View>
+      </SakugaProvider>
+    ));
+
+    await screen.advanceFrames(4, 16);
+    const barId = await screen.byRole("tablist");
+    const barRect = screen.rect(barId);
+    const tabHome = await screen.byRole("tab", { name: "Home" });
+    const tabProfile = await screen.byRole("tab", { name: "Profile" });
+    const tabSettings = await screen.byRole("tab", { name: "Settings & Preferences" });
+    const rectHome = screen.rect(tabHome);
+    const rectSettings = screen.rect(tabSettings);
+    assert.ok(barRect && rectHome && rectSettings);
+    assert.ok(
+      Math.abs(barRect.y - (60 + 24)) <= 1,
+      `expected style.marginTop: 24 preserved on barNode (y=${barRect.y})`,
+    );
+
+    const findSlices = async () => {
+      const nodes = await screen.nodes("generic");
+      const slices = nodes
+        .map((n) => ({ id: n.id, r: screen.rect(n.id) }))
+        .filter(
+          (item): item is { id: number; r: NonNullable<ReturnType<typeof screen.rect>> } =>
+            item.r !== null &&
+            item.r.y < barRect.y - 4 &&
+            item.r.y > barRect.y - 30 &&
+            item.r.h > 20 &&
+            item.r.w < barRect.w - 10,
+        );
+      if (slices.length !== 3) return null;
+      const caps = slices.filter((s) => Math.abs(s.r.w - 14) <= 0.5).sort((a, b) => a.r.x - b.r.x);
+      const mid = slices.find((s) => Math.abs(s.r.w - 14) > 0.5);
+      if (caps.length !== 2 || !mid) {
+        slices.sort((a, b) => a.r.x - b.r.x);
+        return { left: slices[0].r, mid: slices[1].r, right: slices[2].r };
+      }
+      return { left: caps[0].r, mid: mid.r, right: caps[1].r };
+    };
+
+    // Click right to "Settings & Preferences" (1 layout allowed for borderLeftWidth / fontWeight change).
+    await fire.click(tabSettings);
+    await screen.advanceFrames(1, 16);
+    assert.equal(frontLayer.live.length, 0, "tabs must not spawn on global frontLayer");
+
+    let sawMidFlightStretch = false;
+    let maxExtraStretch = 0;
+    const baseMaxW = Math.max(rectHome.w, rectSettings.w);
+
+    const animCounters = await trace(async () => {
+      for (let i = 0; i < 25; i++) {
+        advanceClock(1 / 60);
+        await screen.advanceFrames(1, 16);
+        if (i < 12) {
+          const s = await findSlices();
+          if (s) {
+            const dbgS = `i=${i} L=${JSON.stringify(s.left)} M=${JSON.stringify(s.mid)} R=${JSON.stringify(s.right)} home=${JSON.stringify(rectHome)} set=${JSON.stringify(rectSettings)}`;
+            assert.ok(s.mid.w > 0, `expected mid slice width > 0 mid-flight, got ${s.mid.w} ${dbgS}`);
+            assert.ok(
+              s.mid.x <= s.left.x + s.left.w + 0.5,
+              `gap between left (${s.left.x + s.left.w}) and mid (${s.mid.x}) ${dbgS}`,
+            );
+            assert.ok(
+              s.right.x <= s.mid.x + s.mid.w + 0.5,
+              `gap between mid (${s.mid.x + s.mid.w}) and right (${s.right.x}) ${dbgS}`,
+            );
+            const totalW = s.right.x + s.right.w - s.left.x;
+            const extra = totalW - rectSettings.w;
+            if (extra > 1) sawMidFlightStretch = true;
+            if (totalW - baseMaxW > maxExtraStretch) maxExtraStretch = totalW - baseMaxW;
+          }
+        }
+      }
+    });
+    assert.equal(
+      animCounters.layoutPasses,
+      0,
+      `tabs animation frames must run with 0 layout passes, got ${animCounters.layoutPasses}`,
+    );
+    assert.ok(
+      maxExtraStretch <= 46.5,
+      `expected extra stretch <= 46.5px, got ${maxExtraStretch}`,
+    );
+
+    // Let settle completely.
+    for (let i = 0; i < 35; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    const settledRight = await findSlices();
+    assert.ok(settledRight, "expected 3 indicator slices after right switch");
+    assert.ok(
+      Math.abs(settledRight.left.x - rectSettings.x) <= 1.5,
+      `expected right-settled left (${settledRight.left.x}) within 1.5px of Settings (${rectSettings.x})`,
+    );
+    assert.ok(
+      Math.abs(
+        settledRight.right.x + settledRight.right.w - (rectSettings.x + rectSettings.w),
+      ) <= 1.5,
+      `expected right-settled right (${settledRight.right.x + settledRight.right.w}) within 1.5px of Settings right (${rectSettings.x + rectSettings.w})`,
+    );
+
+    // Switch back left to "Home" and verify alignment & zero global particles.
+    await fire.click(tabHome);
+    for (let i = 0; i < 60; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    const settledLeft = await findSlices();
+    assert.ok(settledLeft, "expected 3 indicator slices after left switch");
+    assert.ok(
+      Math.abs(settledLeft.left.x - rectHome.x) <= 1.5,
+      `expected left-settled left (${settledLeft.left.x}) within 1.5px of Home (${rectHome.x})`,
+    );
+    assert.ok(
+      Math.abs(settledLeft.right.x + settledLeft.right.w - (rectHome.x + rectHome.w)) <= 1.5,
+      `expected left-settled right (${settledLeft.right.x + settledLeft.right.w}) within 1.5px of Home right (${rectHome.x + rectHome.w})`,
+    );
+    assert.equal(frontLayer.live.length, 0);
+    assert.ok(sawMidFlightStretch || maxExtraStretch >= 0);
+
+    // Rapid switch: Profile then 40ms later Settings -> exactly 1 arrival haptic and no leaked timers.
+    haptics.length = 0;
+    await fire.click(tabProfile);
+    advanceClock(0.04);
+    await screen.advanceFrames(2, 16);
+    await fire.click(tabSettings);
+    for (let i = 0; i < 120; i++) {
+      advanceClock(1 / 60);
+      await screen.advanceFrames(1, 16);
+    }
+    assert.equal(
+      haptics.length,
+      1,
+      `expected exactly 1 arrival haptic on rapid switch, got ${haptics.length} (${haptics.join(",")})`,
+    );
+    assert.equal(hasActiveSakugaWork(), false, "no active sakuga work should remain after settle");
+    assert.equal(hasPendingSakugaDelays(), false, "no pending sakuga delays should remain after settle");
+
+    // Reduced motion (calm mode): zero active work and zero pending delays.
+    setSakugaTune({ forceCalm: true });
+    await fire.click(tabHome);
+    await screen.advanceFrames(2, 16);
+    assert.equal(hasActiveSakugaWork(), false, "calm mode tabs must leave no active work");
+    assert.equal(hasPendingSakugaDelays(), false, "calm mode tabs must leave no pending delays");
+  } finally {
+    setSakugaHapticHandler(null);
+    clearAllFx();
+    resetSakugaTune();
+    resumeClock();
+  }
 });

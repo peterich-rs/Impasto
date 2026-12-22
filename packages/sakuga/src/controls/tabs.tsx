@@ -1,27 +1,40 @@
 import {
+  type AnimationHandle,
   type Child,
   type Node,
   Text,
   View,
+  add,
   bindMotion,
   cleanup,
   effect,
   motionValue,
+  multiply,
+  parallel,
+  play,
   signal,
+  spring,
+  subtract,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
 import {
-  Spring,
-  at,
+  SakugaLocalCanvas,
+  type SakugaPad,
+  atInLayer,
+  createSakugaSpring,
+  estimateSpringArrivalMs,
+  getEffectiveStiffnessScale,
+  isCalm,
   later,
   lines,
   puff,
   sakugaTokens,
+  sampleDampedSpring,
   ticks,
   triggerHaptic,
-  useSakugaFrame,
+  useSakugaFrontLayer,
 } from "../core/index.ts";
 
 export interface SakugaTabItem {
@@ -45,35 +58,113 @@ const DEFAULT_TABS: readonly SakugaTabItem[] = [
   { value: "settings", label: "Settings" },
 ];
 
+const CAP_W = 14;
+const MAX_STRETCH = 46;
+const OVERLAP = 0.5;
+const TABS_PAD: SakugaPad = { top: 150, right: 170, bottom: 130, left: 170 };
+
 export function SakugaTabs(props: SakugaTabsProps): Child {
   const items = () => props.items ?? DEFAULT_TABS;
   const internal = signal(untracked(() => props.defaultSelected ?? props.selected ?? 0));
   const selectedIdx = () => (props.selected !== undefined ? props.selected : internal());
 
+  const front = useSakugaFrontLayer();
   const barNode = signal<Node | null>(null);
-  const indNode = signal<Node | null>(null);
+  const indWrapNode = signal<Node | null>(null);
+  const indLeftNode = signal<Node | null>(null);
+  const indMidNode = signal<Node | null>(null);
+  const indRightNode = signal<Node | null>(null);
   const tabNodes = new Map<number, Node>();
-  const indW = signal(72);
+  const initialized = signal(false);
 
-  const indXMV = motionValue(0);
-  const indYMV = motionValue(0);
+  const xLead = motionValue(0);
+  const xTrail = motionValue(0);
+  const wBase = motionValue(72);
+  const up = createSakugaSpring(0, 420, 13);
+
+  const rawLag = subtract(xLead, xTrail);
+  const lagRight = rawLag.clamp(0, MAX_STRETCH);
+  const lagLeftNeg = rawLag.clamp(-MAX_STRETCH, 0);
+  const lagLeft = multiply(lagLeftNeg, -1);
+  const leftEff = subtract(xLead, lagRight);
+  const baseRight = add(xLead, wBase);
+  const rightEff = add(baseRight, lagLeft);
+  const widthEff = subtract(rightEff, leftEff);
+  const midX = add(leftEff, CAP_W - OVERLAP);
+  const bodyScaleX = subtract(widthEff, (CAP_W - OVERLAP) * 2).clamp(0, 2000);
+  const rightX = subtract(rightEff, CAP_W);
+
+  let seq = 0;
+  let lastIdx = untracked(() => selectedIdx());
+  let slideHandle: AnimationHandle | null = null;
+  let cancelArrive: (() => void) | null = null;
+  let cancelSecondPuff: (() => void) | null = null;
+  let leadFrom = 0;
+  let leadTo = 0;
+  let leadV0 = 0;
+  let leadK = 320;
+  let leadD = 23;
+  let leadStartedMs = 0;
+
+  const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+  const stopSlide = () => {
+    if (slideHandle) {
+      const h = slideHandle;
+      slideHandle = null;
+      h.stop();
+    }
+  };
+
+  const cancelTimers = () => {
+    if (cancelArrive) {
+      cancelArrive();
+      cancelArrive = null;
+    }
+    if (cancelSecondPuff) {
+      cancelSecondPuff();
+      cancelSecondPuff = null;
+    }
+  };
+
   cleanup(() => {
-    indYMV.dispose();
-    indXMV.dispose();
+    stopSlide();
+    cancelTimers();
+    rightX.dispose();
+    bodyScaleX.dispose();
+    midX.dispose();
+    widthEff.dispose();
+    rightEff.dispose();
+    baseRight.dispose();
+    leftEff.dispose();
+    lagLeft.dispose();
+    lagLeftNeg.dispose();
+    lagRight.dispose();
+    rawLag.dispose();
+    wBase.dispose();
+    xTrail.dispose();
+    xLead.dispose();
   });
 
   effect(() => {
-    const node = indNode();
-    if (!node) return;
-    return bindMotion(node, { translateX: indXMV, translateY: indYMV });
+    const node = indWrapNode();
+    return node ? bindMotion(node, { translateY: up.value }) : undefined;
   });
 
-  const sx = new Spring(0, 320, 23);
-  const sw = new Spring(72, 320, 26);
-  const up = new Spring(0, 420, 13);
-  let pending = false;
-  let dir = 1;
-  const initialized = signal(false);
+  effect(() => {
+    const node = indLeftNode();
+    return node ? bindMotion(node, { translateX: leftEff }) : undefined;
+  });
+
+  effect(() => {
+    const node = indMidNode();
+    return node ? bindMotion(node, { translateX: midX, scaleX: bodyScaleX }) : undefined;
+  });
+
+  effect(() => {
+    const node = indRightNode();
+    return node ? bindMotion(node, { translateX: rightX }) : undefined;
+  });
 
   const measureTab = (idx: number) => {
     const bar = barNode()?.sceneRect();
@@ -87,79 +178,141 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
     const m = measureTab(selectedIdx());
     if (m) {
       initialized.set(true);
-      sx.snap(m.left);
-      sw.snap(m.width);
-      indXMV.set(m.left);
-      indW.set(m.width);
+      lastIdx = selectedIdx();
+      xLead.set(m.left);
+      xTrail.set(m.left);
+      wBase.set(m.width);
+      leadFrom = m.left;
+      leadTo = m.left;
+      leadV0 = 0;
     }
   };
 
-  const wake = useSakugaFrame((dt) => {
-    syncInitialTab();
-    const x = sx.step(dt);
-    const baseW = sw.step(dt);
-    const stretch = Math.min(46, Math.abs(sx.v) * 0.06);
-    const w = baseW + stretch;
-    const u = up.step(dt);
-    const drawX = x - (sx.v < 0 ? 0 : stretch);
+  const animateTo = (clamped: number) => {
+    const m = measureTab(clamped);
+    const n = ++seq;
+    cancelTimers();
+    lastIdx = clamped;
 
-    indXMV.set(drawX);
-    indYMV.set(u);
-    if (Math.abs(w - indW()) > 0.1) {
-      indW.set(w);
+    const curX = xLead.get();
+    const curV = slideHandle
+      ? sampleDampedSpring(
+          leadFrom,
+          leadV0,
+          leadTo,
+          leadK,
+          leadD,
+          Math.max(0, (nowMs() - leadStartedMs) / 1000),
+        ).v
+      : 0;
+    const dir = m ? Math.sign(m.left - leadTo) || Math.sign(m.left - curX) || 1 : 1;
+
+    stopSlide();
+
+    if (isCalm()) {
+      if (m) {
+        xLead.set(m.left);
+        xTrail.set(m.left);
+        wBase.set(m.width);
+        leadFrom = m.left;
+        leadTo = m.left;
+        leadV0 = 0;
+      }
+      up.snap(0);
+      return;
     }
 
-    if (pending && Math.abs(x - sx.to) < 3) {
-      pending = false;
-      up.x = -7;
-      const c = at(tabNodes.get(selectedIdx()));
-      ticks(c.x, c.y - c.h / 2 - 12, {
-        dir: -Math.PI / 2,
-        n: 3,
-        r: 4,
-        len: 15,
-        fan: 0.5,
-        life: 0.5,
-      });
-      puff(c.x - dir * (c.w / 2 + 12), c.y - 6, {
-        size: 9,
-        n: 4,
-        vx: -dir * 20,
-        vy: -12,
-        life: 0.7,
-      });
-      later(90, () =>
-        puff(c.x - dir * (c.w / 2 + 20), c.y + 14, {
-          size: 6,
-          n: 3,
-          vx: -dir * 14,
-          life: 0.55,
-        }),
+    if (m) {
+      const km = getEffectiveStiffnessScale();
+      const dm = Math.sqrt(km);
+      leadFrom = curX;
+      leadTo = m.left;
+      leadV0 = curV;
+      leadK = 320 * km;
+      leadD = 23 * dm;
+      leadStartedMs = nowMs();
+
+      const handle = play(
+        parallel(
+          spring(xLead, m.left, { stiffness: 320 * km, damping: 23 * dm, velocity: curV }),
+          spring(xTrail, m.left, { stiffness: 320 * km, damping: 23 * dm, delay: 18 }),
+          spring(wBase, m.width, { stiffness: 320 * km, damping: 26 * dm }),
+        ),
+        { startPolicy: "absoluteTime" },
       );
-      lines(c.x - dir * (c.w / 2), c.y, {
-        n: 4,
-        dir: dir > 0 ? Math.PI : 0,
-        len: 34,
-        spread: 10,
+      slideHandle = handle;
+      void handle.finished.then(() => {
+        if (slideHandle === handle) slideHandle = null;
       });
-      triggerHaptic("light");
+
+      const arriveMs = estimateSpringArrivalMs({
+        from: curX,
+        to: m.left,
+        velocity: curV,
+        stiffness: 320,
+        damping: 23,
+        stiffnessScale: km,
+        threshold: 3,
+      });
+      const targetNode = tabNodes.get(clamped);
+      const targetLocal = atInLayer(targetNode, front);
+
+      cancelArrive = later(arriveMs, () => {
+        cancelArrive = null;
+        if (n !== seq) return;
+        up.to(0, { from: -7 });
+        const c = targetLocal.valid ? targetLocal : atInLayer(targetNode, front);
+        if (c.valid) {
+          ticks(c.x, c.y - c.h / 2 - 12, {
+            dir: -Math.PI / 2,
+            n: 3,
+            r: 4,
+            len: 15,
+            fan: 0.5,
+            life: 0.5,
+            layer: front,
+          });
+          puff(c.x - dir * (c.w / 2 + 12), c.y - 6, {
+            size: 9,
+            n: 4,
+            vx: -dir * 20,
+            vy: -12,
+            life: 0.7,
+            layer: front,
+          });
+          cancelSecondPuff = later(90, () => {
+            cancelSecondPuff = null;
+            if (n !== seq) return;
+            puff(c.x - dir * (c.w / 2 + 20), c.y + 14, {
+              size: 6,
+              n: 3,
+              vx: -dir * 14,
+              life: 0.55,
+              layer: front,
+            });
+          });
+          lines(c.x - dir * (c.w / 2), c.y, {
+            n: 4,
+            dir: dir > 0 ? Math.PI : 0,
+            len: 34,
+            spread: 10,
+            layer: front,
+          });
+        }
+        triggerHaptic("light");
+      });
     }
 
-    const settled =
-      !pending &&
-      sx.isSettled(0.1, 0.5) &&
-      sw.isSettled(0.1, 0.5) &&
-      up.isSettled(0.1, 0.5);
-    if (settled) {
-      sx.snap(sx.to);
-      sw.snap(sw.to);
-      up.snap(up.to);
-      indXMV.set(sx.to);
-      indW.set(sw.to);
-      indYMV.set(up.to);
-      return false;
-    }
-    return true;
+    up.to(0, { from: -5 });
+  };
+
+  effect(() => {
+    const ext = props.selected;
+    if (ext === undefined || !initialized()) return;
+    const list = items();
+    const clamped = Math.max(0, Math.min(list.length - 1, ext));
+    if (clamped === lastIdx) return;
+    animateTo(clamped);
   });
 
   const go = (i: number) => {
@@ -167,18 +320,14 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
     const clamped = Math.max(0, Math.min(list.length - 1, i));
     if (clamped === selectedIdx()) return;
     syncInitialTab();
-    internal.set(clamped);
-    const m = measureTab(clamped);
-    if (m) {
-      dir = Math.sign(m.left - sx.to) || 1;
-      sx.to = m.left;
-      sw.to = m.width;
+    if (props.selected === undefined) {
+      internal.set(clamped);
     }
-    pending = true;
-    up.x = -5;
-    wake();
+    animateTo(clamped);
     props.onChange?.(clamped, list[clamped]);
   };
+
+  const bw = () => sakugaTokens().borderWidth;
 
   return (
     <View
@@ -202,25 +351,76 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
         props.style,
       ]}
     >
-      {/* Raised sliding indicator */}
+      {/* 3-slice raised sliding indicator */}
       <View
-        ref={indNode}
+        ref={indWrapNode}
         pointerEvents="none"
         style={{
           position: "absolute",
           top: -11,
           bottom: -1,
           left: -sakugaTokens().borderWidth,
-          width: indW(),
-          borderWidth: sakugaTokens().borderWidth,
-          borderBottomWidth: 0,
-          borderStyle: "solid",
-          borderColor: sakugaTokens().ink,
-          borderTopLeftRadius: 13,
-          borderTopRightRadius: 13,
-          backgroundColor: sakugaTokens().card,
+          right: 0,
         }}
-      />
+      >
+        <View
+          ref={indLeftNode}
+          testID={props.testID ? `${props.testID}-slice-left` : undefined}
+          style={{
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: CAP_W,
+            borderTopWidth: bw(),
+            borderLeftWidth: bw(),
+            borderRightWidth: 0,
+            borderBottomWidth: 0,
+            borderStyle: "solid",
+            borderColor: sakugaTokens().ink,
+            borderTopLeftRadius: 13,
+            backgroundColor: sakugaTokens().card,
+          }}
+        />
+        <View
+          ref={indMidNode}
+          testID={props.testID ? `${props.testID}-slice-mid` : undefined}
+          style={{
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: 1,
+            transformOrigin: "0% 50%",
+            borderTopWidth: bw(),
+            borderLeftWidth: 0,
+            borderRightWidth: 0,
+            borderBottomWidth: 0,
+            borderStyle: "solid",
+            borderColor: sakugaTokens().ink,
+            backgroundColor: sakugaTokens().card,
+          }}
+        />
+        <View
+          ref={indRightNode}
+          testID={props.testID ? `${props.testID}-slice-right` : undefined}
+          style={{
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: CAP_W,
+            borderTopWidth: bw(),
+            borderRightWidth: bw(),
+            borderLeftWidth: 0,
+            borderBottomWidth: 0,
+            borderStyle: "solid",
+            borderColor: sakugaTokens().ink,
+            borderTopRightRadius: 13,
+            backgroundColor: sakugaTokens().card,
+          }}
+        />
+      </View>
 
       <Each of={items()} key={(it) => it.value}>
         {(item, index) => {
@@ -269,6 +469,7 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
           );
         }}
       </Each>
+      <SakugaLocalCanvas layer={front} pad={TABS_PAD} />
     </View>
   );
 }
