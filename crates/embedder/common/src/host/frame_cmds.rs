@@ -5,14 +5,14 @@ use engine::session::{FrameTime, ScriptInvalidation};
 
 use super::ui_frame::{on_frame, skipped_frame};
 use super::{
-    Acks, UiHost, arm, compositor_animation, effective_frame_rate_policy, refresh_wake,
+    Acks, UiEngine, arm, compositor_animation, effective_frame_rate_policy, refresh_wake,
     session_call_result,
 };
 use crate::command::{Command, FrameToken};
 use crate::error::BootError;
 
 pub(super) fn handle(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     command: Command,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
@@ -36,7 +36,7 @@ pub(super) fn handle(
 ///
 /// Returns `None` when the caller should fall through to `Command::Wake`.
 pub(super) fn deadline(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     ticket: u64,
     acks: &Arc<Acks>,
 ) -> Option<Result<bool, BootError>> {
@@ -71,7 +71,7 @@ pub(super) fn deadline(
 }
 
 fn prefetch_compositor_window(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     generation: u64,
     time: FrameTime,
     acks: &Arc<Acks>,
@@ -87,7 +87,7 @@ fn prefetch_compositor_window(
 }
 
 fn commit_compositor_state(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     generation: u64,
     snapshot: Option<Arc<CompositorSnapshot>>,
     time: Option<FrameTime>,
@@ -109,7 +109,7 @@ fn commit_compositor_state(
     Ok(false)
 }
 
-fn wake(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<bool, BootError> {
+fn wake(runtime: &mut UiEngine, acks: &Arc<Acks>) -> Result<bool, BootError> {
     if runtime.input.is_paused() {
         return Ok(false);
     }
@@ -179,7 +179,7 @@ pub(super) fn wake_time(now: f64, last_vsync: Option<FrameTime>) -> FrameTime {
 }
 
 fn frame(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     token: FrameToken,
     time: FrameTime,
     acks: &Arc<Acks>,

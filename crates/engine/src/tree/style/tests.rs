@@ -460,7 +460,7 @@ fn outset_outline_is_not_culled_by_ancestor_clip() -> Result<(), Error> {
 }
 
 #[test]
-fn retained_paint_slot_radius_change_refreshes_outline_corners() -> Result<(), Error> {
+fn retained_rect_radius_change_refreshes_outline_corners() -> Result<(), Error> {
     let mut tree = Tree::new(MonoShaper::default());
     let root = tree.view()?;
     let card = tree.sized(60.0, 30.0)?;
@@ -469,7 +469,7 @@ fn retained_paint_slot_radius_change_refreshes_outline_corners() -> Result<(), E
     tree.layout()?;
     tree.record_layers()?;
 
-    // Arm the node's PaintSlot on a color mutation, then mutate corner radius.
+    // Arm the node's RectPaint on a color mutation, then mutate corner radius.
     tree.set_class_str(card, "bg-blue-500 outline-2 rounded-[4px]")?;
     tree.record_layers()?;
     tree.set_class_str(card, "bg-blue-500 outline-2 rounded-[10px]")?;

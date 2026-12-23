@@ -5,7 +5,7 @@ use std::hint::black_box;
 use std::rc::Rc;
 use std::time::Instant;
 
-use common::{TestHost, assert_idle, computed, get, render_effect, reset_graph, set, signal};
+use common::{TestBackend, assert_idle, computed, get, render_effect, reset_graph, set, signal};
 use impasto_reactive::{dispose_owner, flush, flush_with, with_root};
 
 const DEPTHS: [usize; 3] = [32, 128, 512];
@@ -119,7 +119,7 @@ fn effect_write_deep_memo_chain() {
         let writer_hits = Rc::new(Cell::new(0_u64));
         let leaf_hits = Rc::new(Cell::new(0_u64));
         let last = Rc::new(Cell::new(0_i64));
-        let (root, trigger) = with_root(TestHost, || {
+        let (root, trigger) = with_root(TestBackend, || {
             let trigger = signal(0);
             let source = signal(0);
             let writer_hits = Rc::clone(&writer_hits);
@@ -137,7 +137,7 @@ fn effect_write_deep_memo_chain() {
             });
             trigger
         });
-        flush(TestHost);
+        flush(TestBackend);
         assert_idle();
 
         let base_writer = writer_hits.get();
@@ -146,14 +146,14 @@ fn effect_write_deep_memo_chain() {
         assert!(base_leaf >= 1);
 
         let (stats, last_val, total_steps) = run_bench(|v| {
-            flush_with(TestHost, || set(trigger, v));
+            flush_with(TestBackend, || set(trigger, v));
         });
         let expected_last = last_val + 1 + i64::try_from(depth).unwrap_or(0);
         assert_eq!(black_box(last.get()), expected_last);
         assert_eq!(writer_hits.get() - base_writer, total_steps);
         assert_eq!(leaf_hits.get() - base_leaf, total_steps);
         print_stats("effect_write_deep_memo_chain", depth, &stats);
-        dispose_owner(TestHost, root);
+        dispose_owner(TestBackend, root);
     }
 }
 
@@ -163,7 +163,7 @@ fn run_unchanged_gate(depth: usize, speculative_memo_tail: bool) {
     let leaf_hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(-1_i64));
     let sink = Rc::new(Cell::new(-1_i64));
-    let (root, trigger) = with_root(TestHost, || {
+    let (root, trigger) = with_root(TestBackend, || {
         let trigger = signal(0);
         let source = signal(0);
         let aux = signal(0);
@@ -190,7 +190,7 @@ fn run_unchanged_gate(depth: usize, speculative_memo_tail: bool) {
         });
         trigger
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     let base_writer = writer_hits.get();
@@ -203,7 +203,7 @@ fn run_unchanged_gate(depth: usize, speculative_memo_tail: bool) {
     }
 
     let (stats, _last_val, total_steps) = run_bench(|v| {
-        flush_with(TestHost, || set(trigger, v));
+        flush_with(TestBackend, || set(trigger, v));
     });
     assert_eq!(writer_hits.get() - base_writer, total_steps);
     assert_eq!(leaf_hits.get(), 1);
@@ -217,7 +217,7 @@ fn run_unchanged_gate(depth: usize, speculative_memo_tail: bool) {
         "effect_write_unchanged_gate[clean_tail]"
     };
     print_stats(label, depth, &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 #[test]

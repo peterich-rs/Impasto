@@ -50,7 +50,7 @@ pub(crate) struct WindowBindings {
     pub(crate) initial_url: Option<String>,
     pub(crate) session: crate::WindowSession,
     pub(crate) restoration: Option<crate::Restoration>,
-    pub(crate) diagnostics: Option<Arc<crate::DiagnosticsHub>>,
+    pub(crate) diagnostics: Option<Arc<crate::DiagnosticsStore>>,
     pub(crate) snapshot: crate::diagnostics::snapshot::SnapshotConfig,
 }
 

@@ -12,22 +12,22 @@ use super::{Installed, elapsed_ms, lock};
 use crate::TaskRunner;
 use crate::command::{SurfaceId, SurfaceTarget};
 use crate::diagnostics::telemetry::{ScheduleTiming, mono_ns};
-use crate::diagnostics::{CaptureFrame, TelemetryHub};
+use crate::diagnostics::{CaptureFrame, DiagnosticsStore};
 use crate::error::BootError;
 use crate::images::{self, ImageCache, ImageHandle, ImageLoader, ImageReady};
 use crate::scheduler::{FrameStep, Gpu};
-use crate::surface::{Changed, Destroyed, OpenRetry, PendingMetrics, Ready, SurfaceHost};
-use crate::task_runner::RunnerSlot;
+use crate::surface::{Changed, Destroyed, OpenRetry, PendingMetrics, Ready, SurfaceLifecycle};
+use crate::task_runner::ThreadBound;
 use crate::timing::FrameTiming;
 
 mod frame;
 
 use frame::render_layers;
 
-pub(super) struct RasterHostConfig {
+pub(super) struct RasterEngineConfig {
     pub(super) aliases: Arc<Mutex<images::AliasIndex>>,
     pub(super) raster: Rc<RefCell<raster::Rasterizer>>,
-    pub(super) surfaces: SurfaceHost,
+    pub(super) surfaces: SurfaceLifecycle,
     pub(super) open_surface: crate::OpenSurface,
     pub(super) load_image: ImageLoader,
     pub(super) upload: Arc<Mutex<Option<raster::TextureFactory>>>,
@@ -46,12 +46,12 @@ pub(super) enum SurfaceOpenResult {
     Failed(raster::Status),
 }
 
-pub(super) struct RasterHost {
+pub(super) struct RasterEngine {
     aliases: Arc<Mutex<images::AliasIndex>>,
     alias_guards: HashMap<Arc<str>, Option<Arc<dyn std::any::Any + Send + Sync>>>,
     raster: Rc<RefCell<raster::Rasterizer>>,
     external_gpu: HashMap<String, images::ExternalGpuFrame>,
-    surfaces: SurfaceHost,
+    surfaces: SurfaceLifecycle,
     open_surface: crate::OpenSurface,
     installed: Option<Installed>,
     needs_present: bool,
@@ -69,8 +69,8 @@ pub(super) struct RasterHost {
     performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
 }
 
-impl RasterHost {
-    pub(super) fn new(config: RasterHostConfig) -> Self {
+impl RasterEngine {
+    pub(super) fn new(config: RasterEngineConfig) -> Self {
         Self {
             aliases: config.aliases,
             alias_guards: HashMap::new(),
@@ -541,7 +541,7 @@ impl RasterHost {
     }
 }
 
-impl Drop for RasterHost {
+impl Drop for RasterEngine {
     fn drop(&mut self) {
         self.external_gpu.clear();
         self.alias_guards.clear();
@@ -553,14 +553,14 @@ impl Drop for RasterHost {
 }
 
 pub(super) enum RasterPort {
-    Local(Box<RasterHost>),
-    Remote(Arc<RunnerSlot<RasterHost>>),
+    Local(Box<RasterEngine>),
+    Remote(Arc<ThreadBound<RasterEngine>>),
 }
 
 impl RasterPort {
     pub(super) fn with<R: Send + 'static>(
         &mut self,
-        work: impl FnOnce(&mut RasterHost) -> R + Send + 'static,
+        work: impl FnOnce(&mut RasterEngine) -> R + Send + 'static,
     ) -> Result<R, BootError> {
         match self {
             Self::Local(raster) => Ok(work(raster)),
@@ -577,7 +577,7 @@ impl RasterPort {
         }
     }
 
-    pub(super) fn post(&mut self, work: impl FnOnce(&mut RasterHost) + Send + 'static) {
+    pub(super) fn post(&mut self, work: impl FnOnce(&mut RasterEngine) + Send + 'static) {
         match self {
             Self::Local(raster) => work(raster),
             Self::Remote(slot) => {
@@ -602,7 +602,7 @@ impl RasterPort {
     }
 
     #[cfg(test)]
-    pub(super) fn local(&mut self) -> &mut RasterHost {
+    pub(super) fn local(&mut self) -> &mut RasterEngine {
         match self {
             Self::Local(raster) => raster,
             Self::Remote(_) => panic!("test uses a local raster"),
@@ -621,7 +621,7 @@ pub(super) struct FrameSubmission {
     pub(super) frame_started: Instant,
     pub(super) ui_work: Duration,
     pub(super) schedule: Option<ScheduleTiming>,
-    pub(super) telemetry: Option<Arc<TelemetryHub>>,
+    pub(super) telemetry: Option<Arc<DiagnosticsStore>>,
     pub(super) runtime_sample: Option<engine::session::RuntimeSample>,
     pub(super) session_ms: f64,
     pub(super) gesture_ms: f64,
@@ -642,7 +642,6 @@ pub(super) struct FrameSubmission {
     pub(super) layers_changed: bool,
     pub(super) reloads: Vec<String>,
     pub(super) census: Option<Arc<engine::semantics::ImageCensus>>,
-    pub(super) hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
     pub(super) compositor_epoch: Option<u64>,
     pub(super) compositor_frame: bool,
     pub(super) animated_effects: bool,
@@ -678,7 +677,7 @@ pub(super) struct RasterCompletion {
 }
 
 pub(super) fn raster_frame(
-    graphics: &mut RasterHost,
+    graphics: &mut RasterEngine,
     mut submission: FrameSubmission,
     _separate: bool,
     before_present: impl FnOnce(),
@@ -729,7 +728,7 @@ pub(super) fn raster_frame(
 }
 
 pub(super) fn image_statuses(
-    graphics: &RasterHost,
+    graphics: &RasterEngine,
     observations: Vec<engine::session::ImageObservation>,
     scale: f32,
 ) -> Vec<(engine::session::ImageObservation, ImageLoadStatus)> {
@@ -757,7 +756,7 @@ pub(super) fn image_statuses(
         .collect()
 }
 
-fn recover_device(graphics: &mut RasterHost) -> Result<(), BootError> {
+fn recover_device(graphics: &mut RasterEngine) -> Result<(), BootError> {
     if graphics.device_recoveries >= 2 {
         return Err(BootError::Engine(raster::Status::DeviceLost));
     }
@@ -781,7 +780,7 @@ fn recover_device(graphics: &mut RasterHost) -> Result<(), BootError> {
 }
 
 pub(super) fn install_scene(
-    graphics: &mut RasterHost,
+    graphics: &mut RasterEngine,
     submission: &FrameSubmission,
 ) -> Result<(Option<raster::SubmitInfo>, f64), BootError> {
     let Some(tree) = submission.tree.as_ref() else {
@@ -847,8 +846,8 @@ pub(super) fn install_scene(
                 %status,
                 "scene submit failed"
             );
-            if let Some(hub) = submission.hub.as_ref() {
-                hub.error(
+            if let Some(devtools) = submission.telemetry.as_ref() {
+                devtools.error(
                     "engine",
                     &format!("scene submit failed: {status}"),
                     None,
@@ -863,7 +862,7 @@ pub(super) fn install_scene(
 }
 
 pub(super) fn images_ready(
-    graphics: &mut RasterHost,
+    graphics: &mut RasterEngine,
     requirements: &[(Arc<str>, bool)],
     scale: f32,
     census: Option<&engine::semantics::ImageCensus>,
@@ -930,7 +929,7 @@ pub(super) fn images_ready(
     !waiting
 }
 
-fn note_step(runtime: &mut RasterHost, step: FrameStep) {
+fn note_step(runtime: &mut RasterEngine, step: FrameStep) {
     let gpu = runtime.gpu;
     if runtime.last_step == Some((step, gpu)) {
         return;

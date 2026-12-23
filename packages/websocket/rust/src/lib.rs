@@ -15,7 +15,7 @@ mod ios;
 mod socket;
 mod trace;
 
-use socket::{SocketSession, SocketSlotTracker, WebSocketSettings, WebSocketTransport};
+use socket::{ConnectionLimiter, SocketSession, WebSocketSettings, WebSocketTransport};
 
 #[derive(Debug, ImpastoError)]
 #[impasto(scope = "websocket", code_fn = "Self::classify")]
@@ -149,7 +149,7 @@ impl NativeWebSocketHandle {
 struct WebSocketPlugin {
     context: PluginContext,
     registry: Sessions,
-    tracker: SocketSlotTracker,
+    limiter: ConnectionLimiter,
     transport: Option<Arc<dyn WebSocketTransport>>,
     diagnostics: Option<Arc<dyn DiagnosticsSink>>,
     hosted: bool,
@@ -164,7 +164,7 @@ impl WebSocketPlugin {
         Ok(Self {
             context: ctx.clone(),
             registry: Arc::default(),
-            tracker: SocketSlotTracker::default(),
+            limiter: ConnectionLimiter::default(),
             transport,
             diagnostics: ctx.diagnostics_sink(),
             hosted: ctx.is_hosted(),
@@ -229,7 +229,7 @@ impl WebSocketPlugin {
             url,
             protocols.unwrap_or_default(),
             settings.unwrap_or_default(),
-            &self.tracker,
+            &self.limiter,
             self.transport.clone(),
             self.diagnostics.clone(),
         )

@@ -4,10 +4,10 @@ use devtools_protocol::{Channel, ChannelCursors, ChannelUpdate, FrameRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::hub::{
+use super::store::{
     DiagError, LogEntry, NetEntry, NetState, RepaintUpdate, Ring, RuntimeUpdate, SeqField,
 };
-use super::{TelemetryHub, remote_frame, remote_views};
+use super::{DiagnosticsStore, remote_frame, remote_views};
 
 #[derive(Deserialize)]
 pub(super) struct Subscribe {
@@ -17,7 +17,7 @@ pub(super) struct Subscribe {
 }
 
 pub(super) struct Subscription {
-    hub: Arc<TelemetryHub>,
+    hub: Arc<DiagnosticsStore>,
     repaint_requested: bool,
     repaint_active: bool,
     channels: Vec<Channel>,
@@ -297,7 +297,7 @@ impl RawBatch {
 }
 
 impl Subscription {
-    pub(super) fn new(hub: Arc<TelemetryHub>) -> Self {
+    pub(super) fn new(hub: Arc<DiagnosticsStore>) -> Self {
         Self {
             hub,
             channels: Vec::new(),
@@ -321,7 +321,7 @@ impl Subscription {
         }
     }
 
-    pub(super) fn subscribe(&mut self, request: Subscribe, hub: &TelemetryHub) -> Value {
+    pub(super) fn subscribe(&mut self, request: Subscribe, hub: &DiagnosticsStore) -> Value {
         for channel in [Channel::Runtime, Channel::Resources, Channel::Network] {
             let previous = self.channels.contains(&channel);
             let next = request.channels.contains(&channel);
@@ -342,7 +342,7 @@ impl Subscription {
         serde_json::to_value(raw.as_params()).unwrap_or_else(|_| Value::Object(Default::default()))
     }
 
-    pub(super) fn update_text(&mut self, hub: &TelemetryHub) -> Option<String> {
+    pub(super) fn update_text(&mut self, hub: &DiagnosticsStore) -> Option<String> {
         let revision = hub.revision();
         if self.channels.is_empty() || self.revision == Some(revision) {
             return None;
@@ -361,7 +361,7 @@ impl Subscription {
         .ok()
     }
 
-    fn collect_raw(&mut self, hub: &TelemetryHub, initial: bool) -> RawBatch {
+    fn collect_raw(&mut self, hub: &DiagnosticsStore, initial: bool) -> RawBatch {
         let mut batch = RawBatch::default();
         for &channel in &self.channels {
             let cursor = self.cursors.cursor(channel);

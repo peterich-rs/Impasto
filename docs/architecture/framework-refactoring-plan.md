@@ -53,17 +53,17 @@ The initial stabilization work landed in three tightly scoped fixes (PR 1–3). 
 ## 4. Phase 1 — Rule 2 Embedder Boundary Cleanup & CI Guards (P0, 4 PRs)
 
 ### PR 1A (Done): Eliminate All Production Library `IMPASTO_*` Env Reads + Add CI Guard
-- **`embedder/common`**: Replaced all 20 production env reads across `host/boot.rs`, `timing.rs`, `plugins.rs`, and `diagnostics/{hub,telemetry,remote,discovery,snapshot}.rs` with explicit [`HostConfig`](../../crates/embedder/common/src/config.rs) (parsed at the platform boundary via `HostConfig::from_lookup(|k| std::env::var_os(k))`) attached to `Boot`. Removed `diagnostics/hub.rs::start_trace` and `FpsReporter::from_env`.
+- **`embedder/common`**: Replaced all 20 production env reads across `host/boot.rs`, `timing.rs`, `plugins.rs`, and `diagnostics/{store,telemetry,remote,discovery,snapshot}.rs` with explicit [`HostConfig`](../../crates/embedder/common/src/config.rs) (parsed at the platform boundary via `HostConfig::from_lookup(|k| std::env::var_os(k))`) attached to `Boot`. Removed `diagnostics/store.rs::start_trace` and `FpsReporter::from_env`.
 - **`runtime-js`**: Removed `IMPASTO_TRACE` from [player/mod.rs](../../crates/runtime-js/src/player/mod.rs); macOS, iOS, and Android hosts inject tracing explicitly via `Session::set_trace`.
 - **`impasto` network header redaction (kept release-build safety guard)**: Added `DiagnosticsSink::capture_raw_headers()` (default `false`) read by `RequestTrace` (covering both `packages/http` and `embedder/common/src/images/remote.rs`), while retaining `cfg!(debug_assertions)` inside [crates/impasto/src/network/mod.rs](../../crates/impasto/src/network/mod.rs) with tests covering mixed header casing, default redaction, debug opt-in, and forced release redaction.
 - **CI guard**: Extended [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py) (`check_no_library_env_reads`) to forbid `std::env::var`/`var_os` in non-test source of `reactive`, `style`, `engine`, `javascript`, `runtime-js`, `impasto`, and `embedder/common`, with unit coverage in [test-repo-invariants.py](../../tools/test-repo-invariants.py).
 
 ### PR 1B (Done): Inject Pre-Boot Runtime Owner (X8) & Fix `install_panic_hook`
 - **X8 (pre-boot ownership and shutdown order)**:
-  - Replaced `static RT: OnceLock` / `rt()` / `handle()` in [rt.rs](../../crates/embedder/common/src/rt.rs) with an explicitly owned `HostRuntime` + `WeakHostRuntime` + `RuntimeLimits`, with deterministic `Drop` shutdown (`shutdown_background` on Tokio threads, `shutdown_timeout(250ms)` otherwise) in `Shell::finish` after UI/raster threads exit.
-  - Replaced all 9 `rt()` call sites across `exec.rs`, `watchdog.rs`, `plugins.rs`, `host/image_loader.rs`, `diagnostics/remote.rs`, and `host/boot.rs`, and updated macOS, iOS (`ImpastoIOSWindowGroup` shares `WeakHostRuntime`), and Android (`shared_host_runtime()`).
+  - Replaced `static RT: OnceLock` / `rt()` / `handle()` in [rt.rs](../../crates/embedder/common/src/rt.rs) with an explicitly owned `WorkerPool` + `WeakWorkerPool` + `RuntimeLimits`, with deterministic `Drop` shutdown (`shutdown_background` on Tokio threads, `shutdown_timeout(250ms)` otherwise) in `WindowRuntime::finish` after UI/raster threads exit.
+  - Replaced all 9 `rt()` call sites across `exec.rs`, `watchdog.rs`, `plugins.rs`, `host/image_loader.rs`, `diagnostics/remote.rs`, and `host/boot.rs`, and updated macOS, iOS (`ImpastoIOSWindowGroup` shares `WeakWorkerPool`), and Android (`shared_worker_pool()`).
   - **Verification**: Covered startup cancellation, startup failure, and continuing task execution on surviving windows after closing one window (`host::boot::tests`, `host::tests::closing_during_preparation`, and `impasto-embedder-macos`).
-- **Panic hook**: Replaced `OnceLock<Option<Arc<DiagnosticsHub>>>` in [host/boot.rs](../../crates/embedder/common/src/host/boot.rs) with `RwLock<Vec<Weak<DiagnosticsHub>>>` + `Once` so hubs are never leaked and multiple hosts receive panic events.
+- **Panic hook**: Replaced `OnceLock<Option<Arc<DiagnosticsStore>>>` in [host/boot.rs](../../crates/embedder/common/src/host/boot.rs) with `RwLock<Vec<Weak<DiagnosticsStore>>>` + `Once` so hubs are never leaked and multiple hosts receive panic events.
 
 ### PR 1C (Done): Deduplicate Platform Script Entry (X6, Keeping Bytecode Trust Boundary) & `Boot.plugins` (X7)
 - **X6 (in `crates/runtime-js`, preserving `TrustedBytecode<'a>`)**:
@@ -72,7 +72,7 @@ The initial stabilization work landed in three tightly scoped fixes (PR 1–3). 
 - **X7**: Removed `PLUGINS: OnceLock<Installed>` from `embedder/common` and the duplicate `INSTALLED: OnceLock` wrapper on iOS; introduced `PluginBundle` (`verified` / `bundled`) on `Boot.plugins` across macOS, iOS, Android, and [cli/src/plugins/generated.rs](../../crates/cli/src/plugins/generated.rs). Also added `impasto-camera` to `crates/embedder/bundled`, removed the redundant direct `impasto-camera` dependency from `crates/cli`, and enforced bundled-plugin completeness via `check_bundled_plugins_complete` in [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py).
 
 ### PR 1D (Done): Coordinate `DiskImageCache` by Canonical Directory & Move `COLOR_CACHE`
-- **`DiskImageCache`** ([disk_cache.rs](../../crates/embedder/common/src/images/disk_cache.rs)): Coordinated the I/O lock, 32 fetch stripes, and `clear_gen` by **canonicalized cache directory** (`Weak<DirectoryCoordinator>`) with poison recovery, verified with concurrent clear/late write-back across two instances sharing one directory and independent concurrency across distinct directories.
+- **`DiskImageCache`** ([disk_cache.rs](../../crates/embedder/common/src/images/disk_cache.rs)): Coordinated the I/O lock, 32 fetch stripes, and `clear_gen` by **canonicalized cache directory** (`Weak<DirectoryLocks>`) with poison recovery, verified with concurrent clear/late write-back across two instances sharing one directory and independent concurrency across distinct directories.
 - **`COLOR_CACHE`** ([paint.rs](../../crates/engine/src/canvas/paint.rs), [record.rs](../../crates/engine/src/canvas/record.rs)): Removed `thread_local! COLOR_CACHE`, moved `ColorCache` onto `Recorder`, and parsed `Gradient::add_color_stop` directly via `parse_color`.
 
 - **Gate**: `just check` + `just devtools-desktop` + (when toolchains are available) `just ios-build-check` / `just android-build-check`.
@@ -144,9 +144,9 @@ Following Section 1, **defer** full migration of these three items unless a dedi
 - Split [android_vulkan/](../../crates/raster/src/android_vulkan/mod.rs) (`ahb`, `swapchain`) with three-stage recovery and [metal/](../../crates/raster/src/metal/mod.rs) (`import`, `present`, `slices`, `timing`).
 
 ### 4E (Done): `crates/embedder/common` Encapsulation (Gated by `just vsync-check`)
-- Encapsulated `RasterHost`'s state behind explicit transition methods, extracted inline `dispatch_command` arms into their command modules, and replaced implicit `use super::` imports.
+- Encapsulated `RasterEngine`'s state behind explicit transition methods, extracted inline `dispatch_command` arms into their command modules, and replaced implicit `use super::` imports.
 - Preserved the TLA+ vsync ownership model (`just vsync-check` passing) and kept `.agents/skills/verify-vsync-ownership/SKILL.md` aligned with `HEAD`.
-- Split [diagnostics/remote/](../../crates/embedder/common/src/diagnostics/remote/mod.rs) (`session_rpc`, `frame_rpc`, `trace_rpc`, `ui_rpc`, `net_rpc`) and [diagnostics/trace_export/](../../crates/embedder/common/src/diagnostics/trace_export/mod.rs) (`builder`, `frames`, `spans`, `intern`), and tightened `note_layers`/`set_profile` synchronization in `diagnostics/hub.rs`.
+- Split [diagnostics/remote/](../../crates/embedder/common/src/diagnostics/remote/mod.rs) (`session_rpc`, `frame_rpc`, `trace_rpc`, `ui_rpc`, `net_rpc`) and [diagnostics/trace_export/](../../crates/embedder/common/src/diagnostics/trace_export/mod.rs) (`builder`, `frames`, `spans`, `intern`), and tightened `note_layers`/`set_profile` synchronization in `diagnostics/store.rs`.
 
 ### 4F (Done): Module-Level Hotspot Decomposition & `impl Tree` Convergence (Waves 1–4)
 
@@ -159,7 +159,7 @@ To eliminate the remaining 1,500–2,400-line monoliths and the cognitive load o
 
 - **Wave 1 (Foundations — Done)**:
   - **PR-A (Done — Phase 3A)**: Added typed `#[repr(u8)] enum EventKind` + `EventPhase` + `EventMask(u64)` in [event_kind.rs](../../crates/engine/src/input/event_kind.rs) and `EventRoute` in [bindings.rs](../../crates/runtime-js/src/player/vm/bindings.rs); split `References` in [vm/mod.rs](../../crates/runtime-js/src/player/vm/mod.rs) into `EventRouter`, `ImagePipeline`, `NavigationHooks`, and `ShaderRegistry`.
-  - **PR-B (Done — `embedder/common` image pipeline convergence)**: Split `images.rs` into [images/mod.rs](../../crates/embedder/common/src/images/mod.rs) (`types`, `assets`, `cache`, `upload`, `disk_cache`, `remote`, `animated`, `aliases`), migrated `host/image_loader.rs` into [images/service/mod.rs](../../crates/embedder/common/src/images/service/mod.rs) (`jobs`, `pipeline`, `tests`) behind `ImageSink` (zero `crate::host` imports in `images/`), and wired `HostImageSink` in [host/cache_cmds.rs](../../crates/embedder/common/src/host/cache_cmds.rs).
+  - **PR-B (Done — `embedder/common` image pipeline convergence)**: Split `images.rs` into [images/mod.rs](../../crates/embedder/common/src/images/mod.rs) (`types`, `assets`, `cache`, `upload`, `disk_cache`, `remote`, `animated`, `aliases`), migrated `host/image_loader.rs` into [images/service/mod.rs](../../crates/embedder/common/src/images/service/mod.rs) (`jobs`, `pipeline`, `tests`) behind `ImageSink` (zero `crate::host` imports in `images/`), and wired `InboxImageSink` in [host/cache_cmds.rs](../../crates/embedder/common/src/host/cache_cmds.rs).
   - **PR-C (Done — `crates/cli` domain layout)**: Reorganized the 38 flat files under `crates/cli/src/` into acyclic domain directories (`project/`, `plugins/`, `platforms/{android,ios}/`, `workflow/`, `quality/`, `diagnostics/`), extracting `project/ios_config.rs` to break the `ios` ↔ `app`/`sync`/`build` cycle, and split `project/migrate/` and `workflow/plan/`.
 
 - **Wave 2 (`crates/engine/src/tree/` hotspot decomposition & `impl Tree` reduction — Done)**:

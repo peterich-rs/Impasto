@@ -11,7 +11,7 @@ use rquickjs::qjs;
 use rustc_hash::FxHashSet;
 
 use super::reactive::{
-    self, JsHost, finish, graph, memo_pinned, new_signal, provide, read_children, set_signal,
+    self, JsBackend, finish, graph, memo_pinned, new_signal, provide, read_children, set_signal,
 };
 
 type JsValue = qjs::JSValue;
@@ -209,7 +209,7 @@ unsafe extern "C" fn loading_provide_scope(
             crate::runtime::quickjs::ffi_counters::dup_value(cx, mount_children).into(),
             UNDEFINED,
         );
-        r::update_computation(JsHost(cx), id);
+        r::update_computation(JsBackend(cx), id);
         UNDEFINED
     }
 }

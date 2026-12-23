@@ -7,7 +7,7 @@ use impasto::{DiagnosticsSource, PluginContext, abi::PluginValue};
 
 use crate::config::{EditorConfig, TraceCaptureConfig};
 
-use super::{DiagnosticsHub, PhaseSample};
+use super::{DiagnosticsStore, PhaseSample};
 
 /// Extra host facts the hub does not own.
 #[derive(Clone)]
@@ -83,7 +83,7 @@ fn since_arg(args: &[PluginValue]) -> u64 {
     }
 }
 
-fn logs_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
+fn logs_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
     let guard = hub.logs.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
@@ -106,7 +106,7 @@ fn logs_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValu
     ]))
 }
 
-fn errors_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
+fn errors_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
     let guard = hub.errors.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
@@ -135,7 +135,7 @@ fn errors_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginVa
     ]))
 }
 
-fn network_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
+fn network_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
     let guard = hub.network.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
@@ -241,7 +241,7 @@ fn phase_map(phase: PhaseSample) -> PluginValue {
     ])
 }
 
-fn frames_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
+fn frames_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
     let refresh_rate = hub.refresh_rate();
     let actual_refresh_rate = hub.actual_refresh_rate();
@@ -407,7 +407,7 @@ fn frames_channel(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginVa
     ]))
 }
 
-fn gpu_timing(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
+fn gpu_timing(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let number = since_arg(args);
     let timing = hub
         .frames
@@ -444,7 +444,7 @@ fn gpu_timing(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue,
 }
 
 fn start_trace(
-    hub: &Arc<DiagnosticsHub>,
+    hub: &Arc<DiagnosticsStore>,
     trace_capture: TraceCaptureConfig,
 ) -> Result<PluginValue, String> {
     let at = super::telemetry::mono_ns();
@@ -455,7 +455,7 @@ fn start_trace(
         .ok_or_else(|| "trace recording already active".into())
 }
 
-fn finish_trace(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
+fn finish_trace(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     hub.finish_trace(since_arg(args))
         .map(|path| PluginValue::Str(path.to_string_lossy().into_owned()))
         .map_err(|error| error.to_string())
@@ -470,7 +470,10 @@ fn edge_map(left: f32, top: f32, right: f32, bottom: f32) -> PluginValue {
     ])
 }
 
-fn platform_method(hub: &DiagnosticsHub, context: &DevtoolsContext) -> Result<PluginValue, String> {
+fn platform_method(
+    hub: &DiagnosticsStore,
+    context: &DevtoolsContext,
+) -> Result<PluginValue, String> {
     let metrics = hub.metrics();
     let app_state = match context.app_state.lifecycle() {
         impasto::Lifecycle::Resumed => "active",
@@ -566,7 +569,7 @@ fn quickjs_pin() -> &'static str {
     "quickjs-jit-0.14.2"
 }
 
-fn flags_pair(hub: &DiagnosticsHub) -> Result<PluginValue, String> {
+fn flags_pair(hub: &DiagnosticsStore) -> Result<PluginValue, String> {
     let flags = hub.flags();
     Ok(map(vec![
         ("layoutScan", PluginValue::Bool(flags.layout_scan)),
@@ -578,7 +581,7 @@ fn flags_pair(hub: &DiagnosticsHub) -> Result<PluginValue, String> {
     ]))
 }
 
-fn set_flags(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, String> {
+fn set_flags(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let value = args.first().cloned().unwrap_or(PluginValue::Null);
     let PluginValue::Map(pairs) = value else {
         return Ok(PluginValue::Null);
@@ -603,7 +606,7 @@ fn set_flags(hub: &DiagnosticsHub, args: &[PluginValue]) -> Result<PluginValue, 
     Ok(PluginValue::Null)
 }
 
-fn clear_logs(hub: &DiagnosticsHub) -> Result<PluginValue, String> {
+fn clear_logs(hub: &DiagnosticsStore) -> Result<PluginValue, String> {
     hub.clear_logs();
     Ok(PluginValue::Null)
 }
@@ -619,7 +622,7 @@ pub(crate) struct SnapshotConfig {
 }
 
 pub(crate) fn source(
-    hub: Arc<DiagnosticsHub>,
+    hub: Arc<DiagnosticsStore>,
     context: PluginContext,
     config: SnapshotConfig,
 ) -> DiagnosticsSource {

@@ -546,7 +546,7 @@ impl FrameListener for WorkEdge {
 
 /// Copies a frame into the telemetry hub on the owning raster queue.
 pub(crate) fn record_frame(
-    hub: &crate::diagnostics::TelemetryHub,
+    hub: &crate::diagnostics::DiagnosticsStore,
     timing: &FrameTiming,
     phases: &engine::session::FramePhases,
 ) {

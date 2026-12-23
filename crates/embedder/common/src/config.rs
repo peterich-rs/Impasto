@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::diagnostics::hub::CaptureOptions;
+use crate::diagnostics::store::CaptureOptions;
 use crate::diagnostics::telemetry::TelemetryProfile;
 use crate::diagnostics::timeline::TraceDetail;
 

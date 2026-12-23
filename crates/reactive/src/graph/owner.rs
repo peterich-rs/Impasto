@@ -10,7 +10,11 @@ pub(super) struct Cleaning {
 }
 
 impl Cleaning {
-    pub(super) fn start<H: Host>(graph: &mut Graph<H>, id: u32, disposing: bool) -> (Self, bool) {
+    pub(super) fn start<H: Backend>(
+        graph: &mut Graph<H>,
+        id: u32,
+        disposing: bool,
+    ) -> (Self, bool) {
         let generation = graph.generation(id);
         let was_active = graph.nodes[id as usize].is_active();
         let mut was_suspended = false;
@@ -45,11 +49,11 @@ impl Cleaning {
     }
 }
 
-pub(super) fn clean_node<H: Host>(h: H, id: u32) {
+pub(super) fn clean_node<H: Backend>(h: H, id: u32) {
     clean_tree(h, id, false);
 }
 
-pub(super) fn clean_tree<H: Host>(h: H, id: u32, disposing: bool) {
+pub(super) fn clean_tree<H: Backend>(h: H, id: u32, disposing: bool) {
     let mut parents = Vec::new();
     let (mut frame, was_suspended) = Cleaning::start(g(h), id, disposing);
     if was_suspended {
@@ -101,7 +105,7 @@ pub(super) fn clean_tree<H: Host>(h: H, id: u32, disposing: bool) {
 }
 
 /// Disposes node `id`. A node with a handle keeps its value until the handle goes.
-pub fn dispose<H: Host>(h: H, id: u32) {
+pub fn dispose<H: Backend>(h: H, id: u32) {
     if is_node(id)
         && g(h)
             .nodes
@@ -112,7 +116,7 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     }
 }
 
-pub(super) fn finish_disposal<H: Host>(h: H, id: u32) {
+pub(super) fn finish_disposal<H: Backend>(h: H, id: u32) {
     let graph = g(h);
     graph.unlink_observers(id);
     let node = &mut graph.nodes[id as usize];
@@ -130,7 +134,7 @@ pub(super) fn finish_disposal<H: Host>(h: H, id: u32) {
 }
 
 /// Disposes a just-created computation and removes it from its parent's owned list.
-pub fn rollback_computation<H: Host>(h: H, id: u32) {
+pub fn rollback_computation<H: Backend>(h: H, id: u32) {
     let graph = g(h);
     let owner = graph.owner_of(id);
     if is_node(owner) {
@@ -146,7 +150,7 @@ pub fn rollback_computation<H: Host>(h: H, id: u32) {
 
 /// Runs a render binding once, retaining its computation only when it has
 /// dependencies or owns state that has to survive until disposal.
-pub fn render_binding<H: Host>(h: H, func: H::Func) {
+pub fn render_binding<H: Backend>(h: H, func: H::Func) {
     let graph = g(h);
     if graph.owner == DISPOSED {
         h.free_func(func);
@@ -183,7 +187,7 @@ pub fn render_binding<H: Host>(h: H, func: H::Func) {
 /// while connected to an active observer or explicit pin. With `handle`,
 /// something outside the graph names it and it keeps its value after it is
 /// disposed, until [`Graph::drop_handle`]; without, it is freed when disposed.
-pub fn memo<H: Host>(
+pub fn memo<H: Backend>(
     h: H,
     func: H::Func,
     value: H::Value,
@@ -204,7 +208,7 @@ pub fn memo<H: Host>(
 /// Makes an effect of `func` under the current owner. A render effect runs
 /// at once (inside a round too); a user effect waits for the round to end
 /// or is queued for the next [`flush`].
-pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 {
+pub fn effect<H: Backend>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 {
     debug_assert!(matches!(kind, Kind::Effect | Kind::UserEffect));
     let graph = g(h);
     let gone = graph.owner == DISPOSED;
@@ -232,15 +236,15 @@ pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 
     id
 }
 
-pub(super) struct Scope<H: Host> {
-    pub(super) host: H,
+pub(super) struct Scope<H: Backend> {
+    pub(super) backend: H,
     pub(super) owner: Option<SavedOwner>,
     pub(super) listener: Option<SavedOwner>,
 }
 
-impl<H: Host> Drop for Scope<H> {
+impl<H: Backend> Drop for Scope<H> {
     fn drop(&mut self) {
-        let graph = g(self.host);
+        let graph = g(self.backend);
         if let Some(listener) = self.listener {
             graph.leave_listener(listener);
         }
@@ -251,9 +255,9 @@ impl<H: Host> Drop for Scope<H> {
 }
 
 /// Runs `f` with no listener (untracked).
-pub fn untracked<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+pub fn untracked<H: Backend, R>(h: H, f: impl FnOnce() -> R) -> R {
     let _scope = Scope {
-        host: h,
+        backend: h,
         owner: None,
         listener: Some(g(h).enter_listener(NONE)),
     };
@@ -262,10 +266,10 @@ pub fn untracked<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
 
 /// Runs `f` under owner `owner` with no listener, as a root runs (what `f`
 /// makes runs at once).
-pub fn with_owner<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> R {
+pub fn with_owner<H: Backend, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> R {
     let graph = g(h);
     let _scope = Scope {
-        host: h,
+        backend: h,
         owner: Some(graph.enter_owner(owner)),
         listener: Some(graph.enter_listener(NONE)),
     };
@@ -278,14 +282,14 @@ pub fn with_owner<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> R {
 ///
 /// Under [`DISPOSED`] there is no root: `f` runs there too (what it makes
 /// goes at once) and the root is `DISPOSED`, which disposing ignores.
-pub fn with_root<H: Host, R>(h: H, f: impl FnOnce() -> R) -> (u32, R) {
+pub fn with_root<H: Backend, R>(h: H, f: impl FnOnce() -> R) -> (u32, R) {
     let id = new_root(h);
     (id, with_owner(h, id, f))
 }
 
 /// The root [`with_root`] runs under: a new one, or [`DISPOSED`].
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-pub(super) fn new_root<H: Host>(h: H) -> u32 {
+pub(super) fn new_root<H: Backend>(h: H) -> u32 {
     let graph = g(h);
     if graph.owner == DISPOSED {
         DISPOSED
@@ -296,11 +300,11 @@ pub(super) fn new_root<H: Host>(h: H) -> u32 {
 
 /// [`with_root`] as if run under `owner`: what is made later (a list's
 /// rows) sees that owner's context.
-pub fn with_root_under<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (u32, R) {
+pub fn with_root_under<H: Backend, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (u32, R) {
     let graph = g(h);
     let live = graph.is_live_owner(owner);
     let _scope = Scope {
-        host: h,
+        backend: h,
         owner: Some(graph.enter_owner(if live { owner } else { NONE })),
         listener: None,
     };
@@ -311,17 +315,17 @@ pub fn with_root_under<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (
 /// made: a root made under one owner, whose context it sees, that cannot
 /// outlive another. Nothing when either is gone. The root may still go
 /// first on its own.
-pub fn dispose_with<H: Host>(h: H, root: u32, owner: u32) {
+pub fn dispose_with<H: Backend>(h: H, root: u32, owner: u32) {
     g(h).add_companion(root, owner);
 }
 
 /// Disposes owner `id`, untracked.
-pub fn dispose_owner<H: Host>(h: H, id: u32) {
+pub fn dispose_owner<H: Backend>(h: H, id: u32) {
     untracked(h, || dispose(h, id));
 }
 
 /// Whether handle `(id, generation)` names a live, undisposed owner.
-pub fn is_owner_live<H: Host>(h: H, id: u32, generation: u32) -> bool {
+pub fn is_owner_live<H: Backend>(h: H, id: u32, generation: u32) -> bool {
     let graph = g(h);
     graph.is_live_owner(id) && graph.live(id, generation, u32::MAX)
 }

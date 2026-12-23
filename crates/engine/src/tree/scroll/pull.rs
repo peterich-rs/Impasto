@@ -81,7 +81,7 @@ pub(in crate::tree) fn set_list_container_extent(tree: &mut Tree, id: NodeId, w:
         tree.motion.bump_scroll_geometry_epoch();
         tree.semantics_geometry_changed(Some(id));
         if sized_paint
-            || crate::tree::record::uses_paint_slot(tree, id)
+            || crate::tree::record::uses_retained_rect(tree, id)
             || tree.scene.shader_effects.contains_key(&id)
             || tree.store.platform_views.contains(&id)
             || tree.motion.scroll_bindings.contains_key(&id)

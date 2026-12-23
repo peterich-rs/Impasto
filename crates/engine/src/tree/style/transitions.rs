@@ -166,7 +166,7 @@ pub(super) fn apply_presentation(
                 && old_alpha == next.paint.alpha
                 && crate::tree::record::update_clip_path_slot(tree, id)
         } else {
-            rect_only && crate::tree::record::update_rect_slot(tree, id)
+            rect_only && crate::tree::record::update_retained_rect(tree, id)
                 || clip_only && crate::tree::record::update_clip_radius(tree, id)
                 || alpha
                     .is_some_and(|alpha| crate::tree::record::update_opacity_slot(tree, id, alpha))

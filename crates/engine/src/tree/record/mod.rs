@@ -28,10 +28,10 @@ use paint_prep::{
 pub(in crate::tree) use pictures::{invalidate_subtree_layers, sweep_subtree_layers};
 use retained::{LayerKey, OwnerCommands, RunOwnerKind};
 pub(in crate::tree) use retained::{
-    arm_paint_slot_for_motion, begin_text_layout_delta, forget_paint_slot, invalidate_layer_delta,
-    queue_list_cell_origin_patch, queue_list_cell_picture_patch, queue_picture_patch,
-    queue_scroll_patch, update_clip_path_slot, update_clip_radius, update_opacity_slot,
-    update_rect_slot, update_transform_slot, uses_paint_slot,
+    arm_retained_rect_for_motion, begin_text_layout_delta, forget_retained_rect,
+    invalidate_layer_delta, queue_list_cell_origin_patch, queue_list_cell_picture_patch,
+    queue_picture_patch, queue_scroll_patch, update_clip_path_slot, update_clip_radius,
+    update_opacity_slot, update_retained_rect, update_transform_slot, uses_retained_rect,
 };
 pub(in crate::tree) use state::SceneState;
 use state::{FlatList, PaintClip, RecordAt, RunScope, SubtreeLayers, SweepFrame};

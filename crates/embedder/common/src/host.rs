@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use engine::session::FrameTime;
 
 use crate::command::{Command, SurfaceId};
-use crate::diagnostics::TelemetryHub;
+use crate::diagnostics::DiagnosticsStore;
 use crate::error::BootError;
 use crate::images::{self, ImageService};
 use crate::input::Input;
@@ -21,7 +21,7 @@ use crate::task_runner::TaskRunner;
 use crate::{Services, TaskHandle};
 
 mod boot;
-use boot::Shell;
+use boot::WindowRuntime;
 pub(crate) use boot::host_os_version;
 pub use boot::{start, start_async, start_async_with_exit, start_on};
 
@@ -29,8 +29,8 @@ mod cache_cmds;
 mod compositor_animation;
 mod frame_cmds;
 mod idle_gc;
-mod raster_host;
-use raster_host::{RasterHost, RasterPort};
+mod raster_engine;
+use raster_engine::{RasterEngine, RasterPort};
 mod session_cmds;
 mod surface_cmds;
 mod ui_frame;
@@ -171,7 +171,7 @@ pub struct Link {
     done: Mutex<Option<Receiver<Result<(), BootError>>>>,
     acks: Arc<Acks>,
     cancelled: Arc<AtomicBool>,
-    shell: Arc<Mutex<Option<Arc<Shell>>>>,
+    shell: Arc<Mutex<Option<Arc<WindowRuntime>>>>,
 }
 
 impl Link {
@@ -320,7 +320,7 @@ struct PendingCacheClear {
     disk_done: bool,
 }
 
-pub(super) struct ImageCoordinator {
+pub(super) struct ImageState {
     requirements: Arc<[(Arc<str>, bool)]>,
     observations: HashSet<(engine::NodeId, u64)>,
     status_dirty: bool,
@@ -330,7 +330,7 @@ pub(super) struct ImageCoordinator {
     service: Option<Arc<ImageService>>,
 }
 
-impl ImageCoordinator {
+impl ImageState {
     fn new(aliases: Arc<Mutex<images::AliasIndex>>, service: Option<Arc<ImageService>>) -> Self {
         Self {
             requirements: Arc::default(),
@@ -344,7 +344,7 @@ impl ImageCoordinator {
     }
 }
 
-pub(super) struct CompositorCoordinator {
+pub(super) struct CompositorState {
     cadence: compositor_animation::FrameCadence,
     mode: Arc<compositor_animation::CompositorMode>,
     enabled: bool,
@@ -355,7 +355,7 @@ pub(super) struct CompositorCoordinator {
     handoff_ready: bool,
 }
 
-impl CompositorCoordinator {
+impl CompositorState {
     fn new(mode: Arc<compositor_animation::CompositorMode>, enabled: bool) -> Self {
         Self {
             cadence: compositor_animation::FrameCadence::default(),
@@ -370,7 +370,7 @@ impl CompositorCoordinator {
     }
 }
 
-pub(super) struct SurfaceCoordinator {
+pub(super) struct SurfaceState {
     active: Option<SurfaceId>,
     try_open: bool,
     revision: u64,
@@ -379,7 +379,7 @@ pub(super) struct SurfaceCoordinator {
     raster_dirty: bool,
 }
 
-impl SurfaceCoordinator {
+impl SurfaceState {
     fn new() -> Self {
         Self {
             active: None,
@@ -416,8 +416,8 @@ impl AccessibilityState {
     }
 }
 
-pub(super) struct DiagnosticsBridge {
-    telemetry: Option<Arc<TelemetryHub>>,
+pub(super) struct DiagnosticsState {
+    telemetry: Option<Arc<DiagnosticsStore>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     _remote: Option<crate::diagnostics::remote::Server>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -428,7 +428,6 @@ pub(super) struct DiagnosticsBridge {
     sampler_owner: Option<u64>,
     last_runtime_sample: Option<Instant>,
     inspect: Option<std::path::PathBuf>,
-    hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
     inspect_dir: Option<std::path::PathBuf>,
     inspect_written: bool,
     dump_list: bool,
@@ -438,10 +437,9 @@ pub(super) struct DiagnosticsBridge {
     diag_armed: bool,
 }
 
-impl DiagnosticsBridge {
+impl DiagnosticsState {
     fn new(
-        telemetry: Option<Arc<TelemetryHub>>,
-        hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
+        telemetry: Option<Arc<DiagnosticsStore>>,
         inspect: Option<std::path::PathBuf>,
         inspect_dir: Option<std::path::PathBuf>,
         dump_list: bool,
@@ -460,7 +458,6 @@ impl DiagnosticsBridge {
             sampler_owner: None,
             last_runtime_sample: None,
             inspect,
-            hub,
             inspect_dir,
             inspect_written: false,
             dump_list,
@@ -502,7 +499,7 @@ impl DiagnosticsBridge {
         {
             self.telemetry
                 .as_deref()
-                .is_some_and(TelemetryHub::reads_runtime)
+                .is_some_and(DiagnosticsStore::reads_runtime)
         }
         #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
         {
@@ -515,7 +512,7 @@ impl DiagnosticsBridge {
         {
             self.telemetry
                 .as_deref()
-                .is_some_and(TelemetryHub::reads_resources)
+                .is_some_and(DiagnosticsStore::reads_resources)
         }
         #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
         {
@@ -534,7 +531,7 @@ impl DiagnosticsBridge {
             let tracks_repaints = self
                 .telemetry
                 .as_deref()
-                .is_some_and(TelemetryHub::tracks_repaints);
+                .is_some_and(DiagnosticsStore::tracks_repaints);
             session.begin_repaint_frame(tracks_repaints, frame_number);
             if tracks_repaints && let Some(schedule) = schedule.as_mut() {
                 schedule.repainted_view_count = Some(0);
@@ -671,7 +668,7 @@ pub(super) struct StartupTimings {
     pub(super) surface_ready_at_ms: Option<f64>,
 }
 
-pub(crate) struct UiHost {
+pub(crate) struct UiEngine {
     shaper: Rc<RefCell<raster::SkiaShaper>>,
     graphics: RasterPort,
     frames: FramePipeline,
@@ -694,19 +691,19 @@ pub(crate) struct UiHost {
     wake: WakeTimer,
     idle_gc: idle_gc::IdleGc,
     busy: Arc<crate::watchdog::Busy>,
-    images: ImageCoordinator,
-    compositor: CompositorCoordinator,
-    surface: SurfaceCoordinator,
+    images: ImageState,
+    compositor: CompositorState,
+    surface: SurfaceState,
     accessibility: AccessibilityState,
-    diagnostics: DiagnosticsBridge,
+    diagnostics: DiagnosticsState,
     performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
     startup: Option<StartupTimings>,
 }
 
-impl UiHost {
+impl UiEngine {
     fn update_raster<R: Send + 'static>(
         &mut self,
-        work: impl FnOnce(&mut RasterHost) -> R + Send + 'static,
+        work: impl FnOnce(&mut RasterEngine) -> R + Send + 'static,
         apply: impl FnOnce(&mut Self, R) + Send + 'static,
     ) {
         let result = self.update_raster_checked(work, move |runtime, result| {
@@ -718,7 +715,7 @@ impl UiHost {
 
     fn update_raster_checked<R: Send + 'static>(
         &mut self,
-        work: impl FnOnce(&mut RasterHost) -> R + Send + 'static,
+        work: impl FnOnce(&mut RasterEngine) -> R + Send + 'static,
         apply: impl FnOnce(&mut Self, R) -> Result<(), BootError> + Send + 'static,
     ) -> Result<(), BootError> {
         match &mut self.graphics {
@@ -741,7 +738,7 @@ impl UiHost {
     }
 }
 
-impl UiHost {
+impl UiEngine {
     fn cancel_vsync(&mut self) {
         if let Some(token) = self.scheduler.cancel() {
             self.vsync.cancel_if_token(token);
@@ -749,7 +746,7 @@ impl UiHost {
     }
 }
 
-impl Drop for UiHost {
+impl Drop for UiEngine {
     fn drop(&mut self) {
         self.idle_gc.cancel();
         self.compositor.mode.cancel(self.vsync.as_ref());
@@ -792,7 +789,7 @@ impl FramePipeline {
     }
 }
 
-fn publish_back_ownership(runtime: &mut UiHost) {
+fn publish_back_ownership(runtime: &mut UiEngine) {
     if let Some(session) = runtime.session.as_mut() {
         session_call(|| {
             if let Some(enabled) = session.take_back_enabled() {
@@ -816,7 +813,11 @@ fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
     }
 }
 
-fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Result<bool, BootError> {
+fn on_command(
+    runtime: &mut UiEngine,
+    command: Command,
+    acks: &Arc<Acks>,
+) -> Result<bool, BootError> {
     runtime.busy.enter(crate::command::command_tag(&command));
     if let Command::Deadline { ticket } = command {
         let outcome = frame_cmds::deadline(runtime, ticket, acks);
@@ -876,7 +877,7 @@ fn on_command(runtime: &mut UiHost, command: Command, acks: &Arc<Acks>) -> Resul
 }
 
 fn dispatch_command(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     command: Command,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
@@ -973,7 +974,7 @@ fn next_frame_number() -> u64 {
     NEXT_FRAME.fetch_add(1, Ordering::Relaxed)
 }
 
-fn end_frame(runtime: &mut UiHost, again: bool, stop: bool) -> bool {
+fn end_frame(runtime: &mut UiEngine, again: bool, stop: bool) -> bool {
     if stop {
         runtime.cancel_vsync();
         runtime.wake.set(None);
@@ -991,7 +992,7 @@ fn end_frame(runtime: &mut UiHost, again: bool, stop: bool) -> bool {
     false
 }
 
-fn refresh_wake(runtime: &mut UiHost) {
+fn refresh_wake(runtime: &mut UiEngine) {
     /// Grace window before firing a background motion deadline when display frames stall.
     const OCCLUDED_MOTION_GRACE_MS: f64 = 50.0;
     let last_vsync = runtime.last_vsync;
@@ -1096,7 +1097,7 @@ impl Drop for WakeTimer {
     }
 }
 
-fn arm(runtime: &mut UiHost) {
+fn arm(runtime: &mut UiEngine) {
     if runtime.compositor.generation.is_none()
         && let Some(token) = runtime.scheduler.request()
     {
@@ -1105,7 +1106,7 @@ fn arm(runtime: &mut UiHost) {
     }
 }
 
-pub(super) fn effective_frame_rate_policy(runtime: &UiHost) -> engine::session::FrameRatePolicy {
+pub(super) fn effective_frame_rate_policy(runtime: &UiEngine) -> engine::session::FrameRatePolicy {
     let default_policy = match runtime.power_source {
         crate::PowerSource::External => engine::session::FrameRatePolicy::High,
         crate::PowerSource::Battery => engine::session::FrameRatePolicy::Display,
@@ -1117,7 +1118,7 @@ pub(super) fn effective_frame_rate_policy(runtime: &UiHost) -> engine::session::
         .unwrap_or(default_policy)
 }
 
-fn ui_frame_rate(runtime: &mut UiHost) -> crate::FrameRateHint {
+fn ui_frame_rate(runtime: &mut UiEngine) -> crate::FrameRateHint {
     let policy = effective_frame_rate_policy(runtime);
     runtime.compositor.mode.set_policy(policy);
     let interactive = runtime.queue_placement == "ui-boot"
@@ -1152,17 +1153,17 @@ fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
 }
 
 /// Releases GPU caches and refuses acquire until a later submit rebuilds them.
-fn flush_gpu(runtime: &mut UiHost, reason: &'static str) {
+fn flush_gpu(runtime: &mut UiEngine, reason: &'static str) {
     tracing::info!(target: "impasto::render::gpu", reason, "gpu flush");
     runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
-    runtime.graphics.post(RasterHost::flush_gpu);
+    runtime.graphics.post(RasterEngine::flush_gpu);
     runtime.surface.present_retry_at = None;
     runtime.wake.set(None);
 }
 
-fn note_scale(runtime: &mut UiHost, next: f32) {
+fn note_scale(runtime: &mut UiEngine, next: f32) {
     if (next - runtime.surface.point_scale).abs() > f32::EPSILON {
-        runtime.graphics.post(RasterHost::clear_installed_scene);
+        runtime.graphics.post(RasterEngine::clear_installed_scene);
     }
     runtime.surface.point_scale = next;
 }

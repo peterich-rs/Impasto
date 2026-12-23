@@ -24,7 +24,7 @@ use tracing_subscriber::layer::{Context, Filter};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
-use crate::diagnostics::{DiagnosticsHub, LogEntry, LogSource};
+use crate::diagnostics::{DiagnosticsStore, LogEntry, LogSource};
 
 #[cfg(not(target_os = "ios"))]
 const XLOG_QUEUE: usize = 256;
@@ -424,22 +424,22 @@ impl LogSink for XlogSink {
 }
 
 static INSTALLED: OnceLock<()> = OnceLock::new();
-static LOG_HUBS: LazyLock<RwLock<Vec<Weak<DiagnosticsHub>>>> =
+static LOG_HUBS: LazyLock<RwLock<Vec<Weak<DiagnosticsStore>>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 
-fn register_hub(hub: Arc<DiagnosticsHub>) {
+fn register_store(store: Arc<DiagnosticsStore>) {
     let mut hubs = LOG_HUBS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     hubs.retain(|entry| entry.strong_count() > 0);
-    let weak = Arc::downgrade(&hub);
+    let weak = Arc::downgrade(&store);
     if !hubs.iter().any(|entry| entry.ptr_eq(&weak)) {
         hubs.push(weak);
     }
 }
 
-fn dispatch_log_to_hubs(record: &LogRecord) {
-    let hubs: Vec<Arc<DiagnosticsHub>> = {
+fn dispatch_log_to_stores(record: &LogRecord) {
+    let hubs: Vec<Arc<DiagnosticsStore>> = {
         let guard = LOG_HUBS
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -450,8 +450,8 @@ fn dispatch_log_to_hubs(record: &LogRecord) {
     }
     let at_ms = crate::timing::mono_ms();
     let source = LogSource::from_target(record.target);
-    for hub in hubs {
-        hub.push_log(LogEntry {
+    for store in hubs {
+        store.push_log(LogEntry {
             seq: 0,
             at_ms,
             level: record.level,
@@ -464,25 +464,25 @@ fn dispatch_log_to_hubs(record: &LogRecord) {
     }
 }
 
-struct RegisteredHubsSink;
+struct DiagnosticsStoreSink;
 
-impl LogSink for RegisteredHubsSink {
+impl LogSink for DiagnosticsStoreSink {
     fn write(&self, record: &LogRecord, _line: &str) {
-        dispatch_log_to_hubs(record);
+        dispatch_log_to_stores(record);
     }
 }
 
 /// Installs the process subscriber once and registers `devtools` for log fan-out.
 /// The optional file sink is available on desktop and Android.
-pub fn install(log_dir: Option<&std::path::Path>, devtools: Option<Arc<DiagnosticsHub>>) {
+pub fn install(log_dir: Option<&std::path::Path>, devtools: Option<Arc<DiagnosticsStore>>) {
     if let Some(devtools) = devtools {
-        register_hub(devtools);
+        register_store(devtools);
     }
     if INSTALLED.set(()).is_err() {
         return;
     }
     let mut sinks: Vec<Arc<dyn LogSink>> =
-        vec![Arc::new(ConsoleSink), Arc::new(RegisteredHubsSink)];
+        vec![Arc::new(ConsoleSink), Arc::new(DiagnosticsStoreSink)];
     #[cfg(target_os = "ios")]
     let _ = log_dir;
     #[cfg(not(target_os = "ios"))]
@@ -616,15 +616,15 @@ mod tests {
 
     #[test]
     fn second_window_hub_receives_logs_after_first_window_drops() {
-        let hub1 = Arc::new(DiagnosticsHub::new());
-        let weak1 = Arc::downgrade(&hub1);
-        register_hub(Arc::clone(&hub1));
+        let store1 = Arc::new(DiagnosticsStore::new());
+        let weak1 = Arc::downgrade(&store1);
+        register_store(Arc::clone(&store1));
         assert!(weak1.upgrade().is_some());
-        drop(hub1);
+        drop(store1);
         assert!(weak1.upgrade().is_none());
 
-        let hub2 = Arc::new(DiagnosticsHub::new());
-        install(None, Some(Arc::clone(&hub2)));
+        let store2 = Arc::new(DiagnosticsStore::new());
+        install(None, Some(Arc::clone(&store2)));
 
         let record = LogRecord {
             level: Level::INFO,
@@ -633,9 +633,9 @@ mod tests {
             fields: Vec::new(),
             frame: None,
         };
-        dispatch_log_to_hubs(&record);
+        dispatch_log_to_stores(&record);
 
-        let (_, logs) = hub2.logs_since(0);
+        let (_, logs) = store2.logs_since(0);
         assert!(logs.iter().any(|entry| entry.message == "window-two-log"));
         let registry = LOG_HUBS
             .read()

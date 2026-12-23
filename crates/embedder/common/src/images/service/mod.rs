@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{DecodeTarget, ImageDecoder, ImageHandle, ImageLoader, ImageReady, scale_bucket};
-use crate::TelemetryHub;
+use crate::DiagnosticsStore;
 use crate::error::BootError;
 use crate::images::disk_cache::DiskImageCache;
 
@@ -44,24 +44,24 @@ pub(super) struct AnimatedSpec {
 }
 
 pub(crate) fn start(
-    runtime: &crate::HostRuntime,
+    pool: &crate::WorkerPool,
     registry: impasto::image::ImageRegistry,
     decoder: Arc<dyn ImageDecoder>,
     sink: Arc<dyn ImageSink>,
     upload: Arc<Mutex<Option<raster::TextureFactory>>>,
-    telemetry: Option<Arc<TelemetryHub>>,
+    telemetry: Option<Arc<DiagnosticsStore>>,
     cache_directory: Option<&std::path::Path>,
 ) -> Result<(ImageLoader, Arc<ImageService>), BootError> {
     use tracing::Instrument as _;
 
-    let handle = runtime.handle();
+    let handle = pool.handle();
     let loader = Arc::new(Loader {
         registry,
         decoder,
         upload,
         telemetry,
         cache: cache_directory.map(|dir| Arc::new(DiskImageCache::new(dir))),
-        slots: runtime.decode_slots(),
+        slots: pool.decode_slots(),
         prefetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PREFETCHES)),
         jobs: Mutex::new(HashMap::new()),
         sink: Arc::clone(&sink),

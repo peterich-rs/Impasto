@@ -18,9 +18,9 @@ use crate::events::{Event, Events};
 
 /// A retain acquired on the UIKit thread. Only the render thread dereferences
 /// the address, and the final release is dispatched back to UIKit.
-pub(crate) struct LayerLease(usize);
+pub(crate) struct RetainedLayer(usize);
 
-impl LayerLease {
+impl RetainedLayer {
     /// The caller provides a live CAMetalLayer on its UIKit thread.
     pub(crate) unsafe fn retain(layer: *mut c_void) -> Option<Self> {
         // SAFETY: the C caller supplies a live CAMetalLayer.
@@ -33,7 +33,7 @@ impl LayerLease {
     }
 }
 
-impl Drop for LayerLease {
+impl Drop for RetainedLayer {
     fn drop(&mut self) {
         let address = self.0;
         DispatchQueue::main().exec_async(move || {
@@ -46,12 +46,12 @@ impl Drop for LayerLease {
 }
 
 #[derive(Default)]
-pub(crate) struct SurfaceGate {
+pub(crate) struct SurfaceStatus {
     pub(crate) active: AtomicU64,
     pub(crate) visible: AtomicBool,
 }
 
-impl SurfaceGate {
+impl SurfaceStatus {
     fn allows(&self, id: SurfaceId) -> bool {
         self.active.load(Ordering::Acquire) == id.0 && self.visible.load(Ordering::Acquire)
     }
@@ -60,7 +60,7 @@ impl SurfaceGate {
 pub(crate) struct MetalSurface {
     target: SurfaceTarget,
     surface: RenderSurface,
-    gate: Arc<SurfaceGate>,
+    status: Arc<SurfaceStatus>,
     events: Arc<Events>,
     visible_frame: Arc<AtomicBool>,
     submitted: bool,
@@ -71,7 +71,7 @@ impl MetalSurface {
     pub(crate) fn open(
         raster: &mut Rasterizer,
         target: SurfaceTarget,
-        gate: Arc<SurfaceGate>,
+        status: Arc<SurfaceStatus>,
         events: Arc<Events>,
         compositor: Arc<Compositor>,
     ) -> Result<Self, Status> {
@@ -83,7 +83,7 @@ impl MetalSurface {
         let result = Self {
             target,
             surface,
-            gate,
+            status,
             events,
             visible_frame: Arc::new(AtomicBool::new(false)),
             submitted: false,
@@ -95,16 +95,16 @@ impl MetalSurface {
 
     fn draw(&mut self, engine: &mut Rasterizer, pixels: PixelSize) -> Result<Presented, Status> {
         let id = self.target.id;
-        if !self.gate.allows(id) {
+        if !self.status.allows(id) {
             return Err(Status::AcquireMiss);
         }
 
         engine.prepare_metal_surface(&mut self.surface, pixels)?;
-        // SAFETY: this surface's registry lease is active.
+        // SAFETY: this surface's retained layer is alive.
         let layer = unsafe { &*self.target.layer.0.cast::<CAMetalLayer>() };
         layer.setAllowsNextDrawableTimeout(true);
         engine.present(&mut self.surface, pixels)?;
-        if !self.submitted && self.gate.allows(id) {
+        if !self.submitted && self.status.allows(id) {
             self.submitted = true;
             self.events.send(Event::FrameSubmitted, id.0, None);
         }
@@ -112,7 +112,7 @@ impl MetalSurface {
     }
 
     fn install_observer(&self) {
-        // SAFETY: this surface's registry lease is active.
+        // SAFETY: this surface's retained layer is alive.
         let layer = unsafe { &*self.target.layer.0.cast::<CAMetalLayer>() };
         if !layer.respondsToSelector(sel!(impastoSetDrawableObserver:)) {
             return;
@@ -120,10 +120,10 @@ impl MetalSurface {
         let id = self.target.id;
         let visible = Arc::clone(&self.visible_frame);
         let events = Arc::downgrade(&self.events);
-        let gate = Arc::clone(&self.gate);
+        let status = Arc::clone(&self.status);
         let observer = RcBlock::new(
             move |drawable: NonNull<ProtocolObject<dyn CAMetalDrawable>>| {
-                if visible.load(Ordering::Acquire) || !gate.allows(id) {
+                if visible.load(Ordering::Acquire) || !status.allows(id) {
                     return;
                 }
                 // SAFETY: the layer passes a retained drawable to this block.
@@ -135,12 +135,12 @@ impl MetalSurface {
                 }
                 let visible = Arc::clone(&visible);
                 let events = std::sync::Weak::clone(&events);
-                let gate = Arc::clone(&gate);
+                let status = Arc::clone(&status);
                 let handler =
                     RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
                         // SAFETY: Metal retains the drawable for the duration of the callback.
                         if unsafe { drawable.as_ref() }.presentedTime() > 0.0
-                            && gate.allows(id)
+                            && status.allows(id)
                             && !visible.swap(true, Ordering::AcqRel)
                             && let Some(events) = events.upgrade()
                         {
@@ -163,7 +163,7 @@ impl MetalSurface {
         views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<Presented, Status> {
         let id = self.target.id;
-        if !self.gate.allows(id) {
+        if !self.status.allows(id) {
             return Err(Status::AcquireMiss);
         }
         let ordered = engine.platform_views();
@@ -184,7 +184,7 @@ impl MetalSurface {
             .collect::<Result<Vec<_>, _>>();
         engine.note_metal_acquire(acquire_started.elapsed());
         let drawables = drawables?;
-        if !self.gate.allows(id) {
+        if !self.status.allows(id) {
             return Err(Status::AcquireMiss);
         }
         let mut batch = engine.begin_metal_slices(&self.surface)?;
@@ -202,7 +202,7 @@ impl MetalSurface {
             }?;
         }
         engine.wait_for_metal_schedule(batch)?;
-        if !self.gate.allows(id) {
+        if !self.status.allows(id) {
             return Err(Status::AcquireMiss);
         }
         let views = if targets.resets { &[] } else { views };
@@ -216,7 +216,7 @@ fn acquire(
     layer: NativePtr,
     pixels: PixelSize,
 ) -> Result<Retained<ProtocolObject<dyn CAMetalDrawable>>, Status> {
-    // SAFETY: the caller owns or borrows a layer lease until acquisition returns.
+    // SAFETY: the caller owns or borrows a retained layer until acquisition returns.
     let layer = unsafe { &*layer.0.cast::<CAMetalLayer>() };
     layer.setAllowsNextDrawableTimeout(true);
     let drawable = layer.nextDrawable().ok_or(Status::AcquireMiss)?;

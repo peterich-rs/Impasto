@@ -20,13 +20,13 @@ const BUDGET: u64 = 128 * 1024 * 1024;
 const MAX_METADATA: usize = 4096;
 const LOCKS: usize = 32;
 
-struct DirectoryCoordinator {
+struct DirectoryLocks {
     io: Mutex<()>,
     fetch: [Arc<tokio::sync::Mutex<()>>; LOCKS],
     clear_gen: AtomicU64,
 }
 
-impl DirectoryCoordinator {
+impl DirectoryLocks {
     fn new() -> Self {
         Self {
             io: Mutex::new(()),
@@ -36,12 +36,12 @@ impl DirectoryCoordinator {
     }
 }
 
-static COORDINATORS: LazyLock<Mutex<HashMap<PathBuf, Weak<DirectoryCoordinator>>>> =
+static DIRECTORY_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<DirectoryLocks>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Canonicalizes a target directory even if the leaf directory does not exist yet,
 /// resolving symlinks on the longest existing ancestor so distinct instances
-/// targeting the same physical cache share one coordinator.
+/// targeting the same physical cache share one locks.
 fn canonical_directory_key(directory: &Path) -> PathBuf {
     if let Ok(canonical) = directory.canonicalize() {
         return canonical;
@@ -67,24 +67,24 @@ fn canonical_directory_key(directory: &Path) -> PathBuf {
     base
 }
 
-fn coordinator_for(directory: &Path) -> Arc<DirectoryCoordinator> {
+fn locks_for(directory: &Path) -> Arc<DirectoryLocks> {
     let key = canonical_directory_key(directory);
-    let mut table = COORDINATORS
+    let mut table = DIRECTORY_LOCKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     table.retain(|_, weak| weak.strong_count() > 0);
     if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
         return existing;
     }
-    let coordinator = Arc::new(DirectoryCoordinator::new());
-    table.insert(key, Arc::downgrade(&coordinator));
-    coordinator
+    let locks = Arc::new(DirectoryLocks::new());
+    table.insert(key, Arc::downgrade(&locks));
+    locks
 }
 
 #[derive(Clone)]
 pub(crate) struct DiskImageCache {
     directory: PathBuf,
-    coordinator: Arc<DirectoryCoordinator>,
+    locks: Arc<DirectoryLocks>,
 }
 
 #[derive(Clone)]
@@ -162,19 +162,16 @@ impl CachedImage {
 impl DiskImageCache {
     pub(crate) fn new(root: &Path) -> Self {
         let directory = root.join("impasto-images-v1");
-        let coordinator = coordinator_for(&directory);
-        Self {
-            directory,
-            coordinator,
-        }
+        let locks = locks_for(&directory);
+        Self { directory, locks }
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.coordinator.clear_gen.load(Ordering::Acquire)
+        self.locks.clear_gen.load(Ordering::Acquire)
     }
 
     pub(super) async fn fetch_guard(&self, key: &CacheKey) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.coordinator.fetch[key.stripe()])
+        Arc::clone(&self.locks.fetch[key.stripe()])
             .lock_owned()
             .await
     }
@@ -183,11 +180,11 @@ impl DiskImageCache {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             let _guard = cache
-                .coordinator
+                .locks
                 .io
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.coordinator.clear_gen.fetch_add(1, Ordering::AcqRel);
+            cache.locks.clear_gen.fetch_add(1, Ordering::AcqRel);
             if !cache.directory.exists() {
                 return Ok(());
             }
@@ -209,7 +206,7 @@ impl DiskImageCache {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = cache
-                .coordinator
+                .locks
                 .io
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -243,13 +240,11 @@ impl DiskImageCache {
         let cache = self.clone();
         let _ = tokio::task::spawn_blocking(move || -> io::Result<()> {
             let _guard = cache
-                .coordinator
+                .locks
                 .io
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if entry.is_some()
-                && cache.coordinator.clear_gen.load(Ordering::Acquire) != expected_gen
-            {
+            if entry.is_some() && cache.locks.clear_gen.load(Ordering::Acquire) != expected_gen {
                 return Ok(());
             }
             let path = cache.directory.join(key.name);
@@ -376,7 +371,7 @@ mod tests {
         // Construct a second instance via an unnormalized path pointing to the same physical directory.
         let unnormalized = dir.path().join(".");
         let second = DiskImageCache::new(&unnormalized);
-        assert!(Arc::ptr_eq(&first.coordinator, &second.coordinator));
+        assert!(Arc::ptr_eq(&first.locks, &second.locks));
 
         let url = url::Url::parse("https://example.test/shared.png").unwrap();
         let key = CacheKey::new(&url).unwrap();
@@ -420,7 +415,7 @@ mod tests {
         let dir_b = tempfile::tempdir().unwrap();
         let cache_a = DiskImageCache::new(dir_a.path());
         let cache_b = DiskImageCache::new(dir_b.path());
-        assert!(!Arc::ptr_eq(&cache_a.coordinator, &cache_b.coordinator));
+        assert!(!Arc::ptr_eq(&cache_a.locks, &cache_b.locks));
 
         let url = url::Url::parse("https://example.test/same-stripe.png").unwrap();
         let key = CacheKey::new(&url).unwrap();

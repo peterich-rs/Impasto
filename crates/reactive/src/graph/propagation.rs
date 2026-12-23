@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<H: Host> Graph<H> {
+impl<H: Backend> Graph<H> {
     pub(super) fn queue_observer(&mut self, id: u32) {
         let (kind, generation) = {
             let n = &self.nodes[id as usize];
@@ -30,7 +30,7 @@ impl<H: Host> Graph<H> {
     }
 }
 
-pub(super) fn invalidate_observer<H: Host>(graph: &mut Graph<H>, observer: u32) {
+pub(super) fn invalidate_observer<H: Backend>(graph: &mut Graph<H>, observer: u32) {
     let action = {
         let node = &mut graph.nodes[observer as usize];
         if node.is_disposed() || node.kind == Kind::Free {
@@ -50,7 +50,7 @@ pub(super) fn invalidate_observer<H: Host>(graph: &mut Graph<H>, observer: u32) 
     graph.queue_observer(observer);
 }
 
-pub(super) fn propagate_direct_change<H: Host>(graph: &mut Graph<H>, id: u32, bump_epoch: bool) {
+pub(super) fn propagate_direct_change<H: Backend>(graph: &mut Graph<H>, id: u32, bump_epoch: bool) {
     graph.begin_logical_cache();
     if bump_epoch {
         graph.scheduler.bump_epoch();
@@ -71,7 +71,7 @@ pub(super) fn propagate_direct_change<H: Host>(graph: &mut Graph<H>, id: u32, bu
 }
 
 /// Marks all direct observers of `id` stale and propagates downstream.
-pub(super) fn notify_all_observers<H: Host>(h: H, id: u32) {
+pub(super) fn notify_all_observers<H: Backend>(h: H, id: u32) {
     let notify = {
         let graph = g(h);
         if !graph.edges.has_observers(graph.nodes.as_slice(), id) {
@@ -90,7 +90,7 @@ pub(super) fn notify_all_observers<H: Host>(h: H, id: u32) {
 
 /// Wakes every transitive observer of `id` that called [`probe_pending`] on its last run,
 /// without disturbing ordinary clean memos/effects that keep showing the previous value.
-pub(super) fn notify_pending_observers<H: Host>(h: H, id: u32) {
+pub(super) fn notify_pending_observers<H: Backend>(h: H, id: u32) {
     let notify = {
         let graph = g(h);
         if graph.pending_trackers == 0 || !graph.edges.has_observers(graph.nodes.as_slice(), id) {

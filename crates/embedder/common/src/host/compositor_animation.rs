@@ -7,18 +7,18 @@ use std::time::Instant;
 use engine::scene::{CompositorProp, CompositorSnapshot, CompositorTrack};
 use engine::session::{FrameRatePolicy, FrameTime};
 
-use super::raster_host::{
-    FrameSubmission, RasterCompletion, RasterHost, images_ready, install_scene, raster_frame,
+use super::raster_engine::{
+    FrameSubmission, RasterCompletion, RasterEngine, images_ready, install_scene, raster_frame,
 };
 use super::{
-    UiHost, end_frame, lock, ms_to_ns, next_frame_number, refresh_wake, target_present_ns,
+    UiEngine, end_frame, lock, ms_to_ns, next_frame_number, refresh_wake, target_present_ns,
 };
 use crate::FrameRateHint;
 use crate::command::{Command, FrameToken, SurfaceId};
 use crate::diagnostics::telemetry::{FrameTrigger, ScheduleTiming, mono_ns_at};
 use crate::error::BootError;
 use crate::queue::Inbox;
-use crate::task_runner::RunnerSlot;
+use crate::task_runner::ThreadBound;
 use crate::timing::{FpsReporter, FrameListener};
 
 // Keep callback tokens positive in platforms that transport them as signed longs.
@@ -61,8 +61,7 @@ struct Plan {
     topology: &'static str,
     vsync: Option<Arc<dyn crate::Vsync>>,
     fps: Option<Arc<Mutex<FpsReporter>>>,
-    telemetry: Option<Arc<crate::diagnostics::TelemetryHub>>,
-    hub: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
+    telemetry: Option<Arc<crate::diagnostics::DiagnosticsStore>>,
 }
 
 #[derive(Default)]
@@ -237,7 +236,7 @@ impl CompositorMode {
 
     pub(super) fn route(
         self: &Arc<Self>,
-        slot: &Arc<RunnerSlot<RasterHost>>,
+        slot: &Arc<ThreadBound<RasterEngine>>,
         inbox: &Arc<Inbox>,
         token: FrameToken,
         time: FrameTime,
@@ -266,7 +265,7 @@ impl CompositorMode {
 
     fn frame(
         &self,
-        graphics: &mut RasterHost,
+        graphics: &mut RasterEngine,
         inbox: &Inbox,
         token: FrameToken,
         time: FrameTime,
@@ -463,7 +462,7 @@ impl CompositorMode {
 
     fn install_window(
         &self,
-        graphics: &mut RasterHost,
+        graphics: &mut RasterEngine,
         token: FrameToken,
         generation: u64,
         time: FrameTime,
@@ -524,7 +523,6 @@ impl CompositorMode {
             vsync: old_plan.vsync.clone(),
             fps: old_plan.fps.clone(),
             telemetry: old_plan.telemetry.clone(),
-            hub: old_plan.hub.clone(),
         });
         if let Some(run) = lock(&self.active).as_mut()
             && run.generation == generation
@@ -549,7 +547,7 @@ impl CompositorMode {
 }
 
 /// Allows the next raster sample to request another UI turn while rows settle.
-pub(super) fn defer_window(runtime: &UiHost, generation: u64) {
+pub(super) fn defer_window(runtime: &UiEngine, generation: u64) {
     if let Some(run) = lock(&runtime.compositor.mode.active).as_mut()
         && run.generation == generation
         && matches!(run.window, ListWindow::Preparing)
@@ -559,7 +557,7 @@ pub(super) fn defer_window(runtime: &UiHost, generation: u64) {
 }
 
 /// A newly decoded asset for a pending window can be installed without stopping the old one.
-pub(super) fn prefetch_image(runtime: &UiHost, source: &str) -> bool {
+pub(super) fn prefetch_image(runtime: &UiEngine, source: &str) -> bool {
     let active = lock(&runtime.compositor.mode.active);
     active.as_ref().is_some_and(|run| {
         runtime.compositor.generation == Some(run.generation)
@@ -626,7 +624,6 @@ impl Plan {
             layers_changed: false,
             reloads: Vec::new(),
             census: None,
-            hub: self.hub.clone(),
             compositor_epoch: None,
             compositor_frame: true,
             animated_effects: false,
@@ -636,7 +633,7 @@ impl Plan {
 }
 
 /// Give Raster display-link ownership only after all preceding UI frames are installed.
-pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> bool {
+pub(super) fn activate(runtime: &mut UiEngine, completion: &RasterCompletion) -> bool {
     let submission = &completion.submission;
     if submission.compositor_epoch != Some(runtime.compositor.epoch) {
         return false;
@@ -687,7 +684,6 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
             vsync: Some(Arc::clone(&runtime.vsync)),
             fps: runtime.diagnostics.fps.clone(),
             telemetry: runtime.diagnostics.telemetry.clone(),
-            hub: runtime.diagnostics.hub.clone(),
         },
         completion.surface,
         policy,
@@ -700,7 +696,7 @@ pub(super) fn activate(runtime: &mut UiHost, completion: &RasterCompletion) -> b
 }
 
 /// Cancel callbacks and commit the latest completed sample without waiting for Raster.
-pub(super) fn stop(runtime: &mut UiHost, announced: Option<Arc<CompositorSnapshot>>) -> bool {
+pub(super) fn stop(runtime: &mut UiEngine, announced: Option<Arc<CompositorSnapshot>>) -> bool {
     let Some(generation) = runtime.compositor.generation.take() else {
         return false;
     };
@@ -717,7 +713,7 @@ pub(super) fn stop(runtime: &mut UiHost, announced: Option<Arc<CompositorSnapsho
         if !active.plan.tree.tracks.is_empty() || !active.plan.tree.programs.is_empty() {
             // The raster queue invalidates its sampled tree before the next UI submission.
             runtime.surface.raster_dirty = true;
-            runtime.graphics.post(RasterHost::clear_installed_scene);
+            runtime.graphics.post(RasterEngine::clear_installed_scene);
         }
         active.latest
     });
@@ -756,7 +752,6 @@ mod tests {
             vsync: None,
             fps: None,
             telemetry: None,
-            hub: None,
         }
     }
 
@@ -811,12 +806,12 @@ mod tests {
 
     #[test]
     fn raster_vsync_submission_carries_its_trigger_and_target() {
-        use crate::diagnostics::{TelemetryHub, telemetry::FrameTrigger};
+        use crate::diagnostics::{DiagnosticsStore, telemetry::FrameTrigger};
         use engine::session::FrameTime;
         use std::time::Instant;
 
         let plan = Plan {
-            telemetry: Some(Arc::new(TelemetryHub::new())),
+            telemetry: Some(Arc::new(DiagnosticsStore::new())),
             ..plan()
         };
         let time = FrameTime {

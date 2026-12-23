@@ -353,7 +353,7 @@ impl<'a> Playback<'a> {
 
         match &layer.kind {
             LayerKind::Paint(slot) => {
-                self.draw_paint_slot(slot);
+                self.draw_retained_rect(slot);
                 self.render_children(layer);
             }
             LayerKind::Fill {

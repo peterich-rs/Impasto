@@ -4,33 +4,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use super::cache_cmds::HostImageSink;
-use super::raster_host::{RasterHost, RasterHostConfig, RasterPort};
+use super::cache_cmds::InboxImageSink;
+use super::raster_engine::{RasterEngine, RasterEngineConfig, RasterPort};
 use super::{
-    AccessibilityState, Acks, CompositorCoordinator, DiagnosticsBridge, ExitGuard, FramePipeline,
-    ImageCoordinator, Link, Poster, StartupTimings, SurfaceCoordinator, UiHost, WakeTimer,
+    AccessibilityState, Acks, CompositorState, DiagnosticsState, ExitGuard, FramePipeline,
+    ImageState, Link, Poster, StartupTimings, SurfaceState, UiEngine, WakeTimer,
     compositor_animation, console_log, elapsed_ms, frame_listeners, idle_gc, lock, on_command,
     publish_back_ownership, surface_cmds,
 };
 use crate::command::{Command, SurfaceId};
-use crate::diagnostics::TelemetryHub;
+use crate::diagnostics::DiagnosticsStore;
 use crate::diagnostics::telemetry::{TelemetryProfile, mono_ns};
 use crate::error::BootError;
 use crate::images::{self, ImageDecoder, ImageLoader};
 use crate::input::Input;
 use crate::queue::Inbox;
 use crate::scheduler::FrameScheduler;
-use crate::surface::SurfaceHost;
-use crate::task_runner::{RunnerSlot, ThreadRole, WorkerTaskRunner};
+use crate::surface::SurfaceLifecycle;
+use crate::task_runner::{ThreadBound, ThreadRole, WorkerTaskRunner};
 use crate::{Boot, Launch, SwitchableTaskRunner, TaskRunner, TaskRunners, ThreadTaskRunner};
 
 static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
-static PANIC_HUBS: std::sync::LazyLock<
-    std::sync::RwLock<Vec<std::sync::Weak<crate::diagnostics::DiagnosticsHub>>>,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(Vec::new()));
+static PANIC_HUBS: std::sync::LazyLock<std::sync::RwLock<Vec<std::sync::Weak<DiagnosticsStore>>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(Vec::new()));
 
 fn dispatch_panic_to_hubs(payload: &str, backtrace: &str) {
-    let hubs: Vec<Arc<crate::diagnostics::DiagnosticsHub>> = {
+    let hubs: Vec<Arc<DiagnosticsStore>> = {
         let guard = PANIC_HUBS
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -48,7 +47,7 @@ fn dispatch_panic_to_hubs(payload: &str, backtrace: &str) {
 
 /// Panics reach every active diagnostics hub before the default hook so
 /// Android logcat and the devtools panel keep the payload without leaking hubs.
-fn install_panic_hook(hub: Arc<crate::diagnostics::DiagnosticsHub>) {
+fn install_panic_hook(hub: Arc<DiagnosticsStore>) {
     {
         let mut hubs = PANIC_HUBS
             .write()
@@ -120,7 +119,7 @@ pub(crate) fn host_os_version() -> String {
         })
         .clone()
 }
-pub fn start(runtime: crate::HostRuntime, boot: Boot) -> Result<Link, BootError> {
+pub fn start(runtime: crate::WorkerPool, boot: Boot) -> Result<Link, BootError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let (link, startup, guard) = new_link(Box::new(move |result| {
         let _ = ready_tx.send(result);
@@ -140,7 +139,7 @@ pub fn start(runtime: crate::HostRuntime, boot: Boot) -> Result<Link, BootError>
 
 /// Starts a host with an explicit topology, including a manual event loop.
 pub fn start_on(
-    runtime: crate::HostRuntime,
+    runtime: crate::WorkerPool,
     boot: Boot,
     runners: TaskRunners,
 ) -> Result<Link, BootError> {
@@ -214,7 +213,7 @@ pub(super) fn new_link(on_started: StartupCallback) -> (Link, Startup, ExitGuard
 
 /// Prepares boot inputs on an I/O worker and creates the session on its UI runner.
 pub fn start_async(
-    runtime: crate::HostRuntime,
+    runtime: crate::WorkerPool,
     prepare: impl FnOnce() -> Result<Boot, BootError> + Send + 'static,
     on_started: impl FnOnce(Result<(), BootError>) + Send + 'static,
 ) -> Result<Link, BootError> {
@@ -223,7 +222,7 @@ pub fn start_async(
 
 /// Notifies the caller after thread-affine resources and the inbox are closed.
 pub fn start_async_with_exit(
-    runtime: crate::HostRuntime,
+    runtime: crate::WorkerPool,
     prepare: impl FnOnce() -> Result<Boot, BootError> + Send + 'static,
     on_started: impl FnOnce(Result<(), BootError>) + Send + 'static,
     on_exit: impl FnOnce(Result<(), BootError>) + Send + 'static,
@@ -256,9 +255,9 @@ pub fn start_async_with_exit(
 
 fn launch_boot(
     boot: Result<Boot, BootError>,
-    host_runtime: crate::HostRuntime,
+    worker_pool: crate::WorkerPool,
     runners: Option<TaskRunners>,
-    slot: &Mutex<Option<Arc<Shell>>>,
+    slot: &Mutex<Option<Arc<WindowRuntime>>>,
     mut startup: Startup,
     guard: ExitGuard,
     on_exit: StartupCallback,
@@ -267,7 +266,7 @@ fn launch_boot(
         boot.and_then(|boot| {
             let (runners, handoff, owned_threads) = match runners {
                 Some(runners) => (runners, None, None),
-                None => task_runners(&boot, &host_runtime)?,
+                None => task_runners(&boot, &worker_pool)?,
             };
             Ok((boot, runners, handoff, owned_threads))
         })
@@ -276,7 +275,7 @@ fn launch_boot(
     let (boot, runners, handoff, owned_threads) = match initialized {
         Ok(pair) => pair,
         Err(error) => {
-            drop(host_runtime);
+            drop(worker_pool);
             guard.finish(Err(error.clone()));
             startup.report(Err(error.clone()));
             on_exit(Err(error));
@@ -284,14 +283,14 @@ fn launch_boot(
         }
     };
     let ui = Arc::clone(&runners.ui);
-    let shell = Arc::new(Shell {
+    let shell = Arc::new(WindowRuntime {
         inbox: Arc::clone(&guard.inbox),
         acks: Arc::clone(&guard.acks),
-        ui: RunnerSlot::new(Arc::clone(&ui)),
+        ui: ThreadBound::new(Arc::clone(&ui)),
         remote_raster: Mutex::default(),
         handoff,
         owned_threads,
-        host_runtime: Mutex::new(Some(host_runtime.clone())),
+        worker_pool: Mutex::new(Some(worker_pool.clone())),
         cancelled: Arc::clone(&startup.cancelled),
         queued: AtomicBool::new(false),
         draining: AtomicBool::new(false),
@@ -309,7 +308,7 @@ fn launch_boot(
                 boot,
                 fonts,
                 collect_fonts_ms,
-                &host_runtime,
+                &worker_pool,
                 &shell,
                 runners,
                 &startup,
@@ -347,13 +346,13 @@ pub(super) type OwnedThreads = (Arc<ThreadTaskRunner>, Arc<ThreadTaskRunner>);
 
 fn task_runners(
     boot: &Boot,
-    host_runtime: &crate::HostRuntime,
+    worker_pool: &crate::WorkerPool,
 ) -> Result<(TaskRunners, Option<PlatformHandoff>, Option<OwnedThreads>), BootError> {
     let thread = |name, role| {
         ThreadTaskRunner::start_with_role(name, role)
             .map_err(|error| BootError::Platform(error.to_string()))
     };
-    let io = Arc::new(WorkerTaskRunner::new(host_runtime.handle()));
+    let io = Arc::new(WorkerTaskRunner::new(worker_pool.handle()));
     let background = thread("ui-boot", ThreadRole::UiBoot)?;
     let raster = thread("raster", ThreadRole::Render)?;
     let ui_runner = Arc::clone(&background) as Arc<dyn TaskRunner>;
@@ -390,14 +389,14 @@ pub(super) struct PlatformHandoff {
     pub(super) pending: Mutex<Option<MigratedUi>>,
 }
 
-pub(super) struct MigratedUi(UiHost);
+pub(super) struct MigratedUi(UiEngine);
 
 #[expect(
     unsafe_code,
     reason = "transfers the unique, quiescent platform UI host"
 )]
-// SAFETY: only Shell::migrate constructs this after extracting the only
-// RunnerSlot owner and disarming the idle session. Launch::migrating guarantees
+// SAFETY: only WindowRuntime::migrate constructs this after extracting the only
+// ThreadBound owner and disarming the idle session. Launch::migrating guarantees
 // that the session and its callbacks form a closed ownership graph with the
 // host's shaper and VM. Platform services and plugin handles are Send, listeners
 // are host-owned, and RasterPort is remote. The destination installs the value
@@ -405,7 +404,7 @@ pub(super) struct MigratedUi(UiHost);
 unsafe impl Send for MigratedUi {}
 
 impl MigratedUi {
-    fn install(self, shell: &Shell, target: &dyn TaskRunner) {
+    fn install(self, shell: &WindowRuntime, target: &dyn TaskRunner) {
         let mut ui = self.0;
         ui.queue_placement = "platform-ui";
         if let Some(session) = &mut ui.session {
@@ -415,21 +414,21 @@ impl MigratedUi {
     }
 }
 
-pub(super) struct Shell {
+pub(super) struct WindowRuntime {
     pub(super) inbox: Arc<Inbox>,
     pub(super) acks: Arc<Acks>,
-    pub(super) ui: RunnerSlot<UiHost>,
-    pub(super) remote_raster: Mutex<Option<Arc<RunnerSlot<RasterHost>>>>,
+    pub(super) ui: ThreadBound<UiEngine>,
+    pub(super) remote_raster: Mutex<Option<Arc<ThreadBound<RasterEngine>>>>,
     pub(super) handoff: Option<PlatformHandoff>,
     pub(super) owned_threads: Option<OwnedThreads>,
-    pub(super) host_runtime: Mutex<Option<crate::HostRuntime>>,
+    pub(super) worker_pool: Mutex<Option<crate::WorkerPool>>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) queued: AtomicBool,
     pub(super) draining: AtomicBool,
     pub(super) exit: Mutex<Option<(ExitGuard, StartupCallback)>>,
 }
 
-impl Shell {
+impl WindowRuntime {
     pub(super) fn schedule(self: &Arc<Self>) {
         if !self.queued.swap(true, Ordering::AcqRel) {
             let shell = Arc::clone(self);
@@ -459,7 +458,7 @@ impl Shell {
 
     fn drain_commands(
         &self,
-        runtime: &mut UiHost,
+        runtime: &mut UiEngine,
         mut remaining: usize,
     ) -> Result<bool, BootError> {
         use crate::queue::Work;
@@ -562,7 +561,7 @@ impl Shell {
     }
 
     // UIKit/Android can synchronously retire a window from within a platform
-    // callback while UiHost is already borrowed. Raster only publishes back
+    // callback while UiEngine is already borrowed. Raster only publishes back
     // to the UI queue, so this acknowledgement never needs the main loop.
     pub(super) fn retire_surface_on_raster(&self, id: SurfaceId) -> bool {
         let Some(slot) = lock(&self.remote_raster).clone() else {
@@ -608,7 +607,7 @@ impl Shell {
             ui.close();
             raster.close();
         }
-        lock(&self.host_runtime).take();
+        lock(&self.worker_pool).take();
         let exit = lock(&self.exit).take();
         if let Some((guard, on_exit)) = exit {
             guard.finish(result.clone());
@@ -621,11 +620,11 @@ fn run_boot(
     boot: Boot,
     fonts: StartupFonts,
     collect_fonts_ms: f64,
-    host_runtime: &crate::HostRuntime,
-    shell: &Arc<Shell>,
+    worker_pool: &crate::WorkerPool,
+    shell: &Arc<WindowRuntime>,
     runners: TaskRunners,
     startup: &Startup,
-) -> Result<UiHost, BootError> {
+) -> Result<UiEngine, BootError> {
     let inbox = &shell.inbox;
     let trace_path = boot.config.trace_output_path.clone();
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -645,7 +644,7 @@ fn run_boot(
     );
     let telemetry = boot.devtools.clone().or_else(|| {
         (profile != TelemetryProfile::Off || trace_path.is_some() || remote_enabled)
-            .then(|| Arc::new(TelemetryHub::new()))
+            .then(|| Arc::new(DiagnosticsStore::new()))
     });
     if let Some(hub) = &telemetry {
         hub.set_profile(profile);
@@ -656,13 +655,13 @@ fn run_boot(
     if telemetry.is_some() || boot.inspect.is_some() || boot.inspect_dir.is_some() {
         mono_ns();
     }
-    let capture_runner = host_runtime.background_runner();
+    let capture_runner = worker_pool.background_runner();
     crate::log_sub::install(boot.log_dir.as_deref(), telemetry.clone());
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     let remote = match (remote, telemetry.clone()) {
         (Some(config), Some(hub)) => {
             match crate::diagnostics::remote::Server::start(
-                host_runtime.handle(),
+                worker_pool.handle(),
                 config,
                 &boot.config.devtools,
                 boot.services.app_display_name(),
@@ -691,10 +690,10 @@ fn run_boot(
         }
     });
     let (load_image, image_service) = images::service::start(
-        host_runtime,
+        worker_pool,
         registry.clone(),
         Arc::clone(&boot.decoder),
-        Arc::new(HostImageSink::new(Arc::downgrade(inbox))),
+        Arc::new(InboxImageSink::new(Arc::downgrade(inbox))),
         Arc::clone(&upload),
         telemetry.clone(),
         boot.plugin_services.paths.cache_dir().ok(),
@@ -710,7 +709,7 @@ fn run_boot(
         boot,
         fonts,
         collect_fonts_ms,
-        host_runtime,
+        worker_pool,
         shell,
         startup,
         runners,
@@ -744,7 +743,7 @@ struct RenderLinks {
     registry: impasto::image::ImageRegistry,
     load_image: ImageLoader,
     image_service: Arc<images::ImageService>,
-    telemetry: Option<Arc<TelemetryHub>>,
+    telemetry: Option<Arc<DiagnosticsStore>>,
     enable_gpu_timing: bool,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     remote: Option<crate::diagnostics::remote::Server>,
@@ -808,7 +807,6 @@ struct RasterSpawnConfig<'a> {
     runtime: tokio::runtime::Handle,
     open: Box<dyn FnOnce(raster::FontLibrary) -> Result<raster::Rasterizer, raster::Status> + Send>,
     open_surface: crate::OpenSurface,
-    devtools: Option<Arc<crate::diagnostics::DiagnosticsHub>>,
     split: bool,
     runners: &'a TaskRunners,
     inbox: &'a Arc<Inbox>,
@@ -825,7 +823,6 @@ fn spawn_raster_port(
         runtime,
         open,
         open_surface,
-        devtools,
         split,
         runners,
         inbox,
@@ -836,7 +833,12 @@ fn spawn_raster_port(
     } = config;
     let raster_busy = Arc::new(crate::watchdog::Busy::new());
     if split {
-        crate::watchdog::spawn(&runtime, "raster", Arc::downgrade(&raster_busy), devtools);
+        crate::watchdog::spawn(
+            &runtime,
+            "raster",
+            Arc::downgrade(&raster_busy),
+            links.telemetry.clone(),
+        );
     }
     let raster_clock = Arc::clone(&runners.raster);
     let surface_gate = inbox.surface_gate();
@@ -858,9 +860,9 @@ fn spawn_raster_port(
         }
         let open_ms = elapsed_ms(started);
         Ok::<_, BootError>((
-            RasterHost::new(RasterHostConfig {
+            RasterEngine::new(RasterEngineConfig {
                 raster: Rc::new(RefCell::new(raster)),
-                surfaces: SurfaceHost::with_gate(surface_gate),
+                surfaces: SurfaceLifecycle::with_gate(surface_gate),
                 open_surface,
                 aliases: raster_aliases,
                 load_image,
@@ -873,7 +875,9 @@ fn spawn_raster_port(
         ))
     };
     if split {
-        let slot = Arc::new(RunnerSlot::<RasterHost>::new(Arc::clone(&runners.raster)));
+        let slot = Arc::new(ThreadBound::<RasterEngine>::new(Arc::clone(
+            &runners.raster,
+        )));
         let target = Arc::clone(&slot);
         let wakeup_slot = Arc::downgrade(&slot);
         let wakeup_runner = Arc::clone(&runners.raster);
@@ -888,7 +892,7 @@ fn spawn_raster_port(
             let flag = Arc::clone(&pending_poll);
             wakeup_runner.post(Box::new(move || {
                 flag.store(false, Ordering::Release);
-                slot.with(RasterHost::poll_retired_leases);
+                slot.with(RasterEngine::poll_retired_leases);
             }));
         });
         let (ready, response) = mpsc::sync_channel(1);
@@ -955,7 +959,7 @@ fn build_module_config(
 
 fn bind_vsync_routing(
     vsync: &Arc<dyn crate::Vsync>,
-    shell: &Arc<Shell>,
+    shell: &Arc<WindowRuntime>,
     runners: &TaskRunners,
     graphics: &RasterPort,
     compositor_mode: &Arc<compositor_animation::CompositorMode>,
@@ -1002,12 +1006,12 @@ fn open_ui(
     boot: Boot,
     fonts: StartupFonts,
     collect_fonts_ms: f64,
-    host_runtime: &crate::HostRuntime,
-    shell: &Arc<Shell>,
+    worker_pool: &crate::WorkerPool,
+    shell: &Arc<WindowRuntime>,
     startup: &Startup,
     runners: TaskRunners,
     links: RenderLinks,
-) -> Result<UiHost, BootError> {
+) -> Result<UiEngine, BootError> {
     startup.checkpoint()?;
     let inbox = &shell.inbox;
     let services = boot.services;
@@ -1018,10 +1022,9 @@ fn open_ui(
     let aliases = Arc::new(Mutex::new(images::AliasIndex::default()));
     let performance_hint = services.performance_hint();
     let (graphics, raster_ready, local_raster_open_ms) = spawn_raster_port(RasterSpawnConfig {
-        runtime: host_runtime.handle(),
+        runtime: worker_pool.handle(),
         open: boot.open_raster,
         open_surface: boot.open_surface,
-        devtools: boot.devtools.clone(),
         split,
         runners: &runners,
         inbox,
@@ -1071,14 +1074,14 @@ fn open_ui(
         services: boot.plugin_services,
         bindings,
         inbox,
-        runtime_handle: host_runtime.handle(),
+        runtime_handle: worker_pool.handle(),
         io: Arc::clone(&runners.io),
         main: has_platform_runner.then(|| Arc::clone(&runners.platform)),
     })?;
     let plugins_attach_ms = elapsed_ms(plugins_started);
     let registry = Arc::new(registry);
     let host = build_module_config(
-        host_runtime.handle(),
+        worker_pool.handle(),
         Arc::clone(&registry),
         &runners,
         inbox,
@@ -1127,7 +1130,7 @@ fn open_ui(
     bind_vsync_routing(&boot.vsync, shell, &runners, &graphics, &compositor_mode);
     let busy = Arc::new(crate::watchdog::Busy::new());
     crate::watchdog::spawn(
-        &host_runtime.handle(),
+        &worker_pool.handle(),
         "ui",
         Arc::downgrade(&busy),
         boot.devtools.clone(),
@@ -1144,9 +1147,8 @@ fn open_ui(
         "ui-boot"
     };
     let compositor_enabled = split && boot.config.compositor_enabled;
-    let mut diagnostics = DiagnosticsBridge::new(
+    let mut diagnostics = DiagnosticsState::new(
         links.telemetry,
-        boot.devtools,
         boot.inspect,
         boot.inspect_dir,
         boot.dump_list,
@@ -1159,7 +1161,7 @@ fn open_ui(
     );
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     diagnostics.attach_remote(links.remote, boot.config.devtools.console_eval);
-    Ok(UiHost {
+    Ok(UiEngine {
         shaper,
         graphics,
         frames: FramePipeline::default(),
@@ -1181,9 +1183,9 @@ fn open_ui(
         wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
         idle_gc: idle_gc::IdleGc::default(),
         busy,
-        images: ImageCoordinator::new(aliases, Some(links.image_service)),
-        compositor: CompositorCoordinator::new(compositor_mode, compositor_enabled),
-        surface: SurfaceCoordinator::new(),
+        images: ImageState::new(aliases, Some(links.image_service)),
+        compositor: CompositorState::new(compositor_mode, compositor_enabled),
+        surface: SurfaceState::new(),
         accessibility: AccessibilityState::new(false),
         diagnostics,
         performance_hint,
@@ -1212,8 +1214,8 @@ mod tests {
 
     #[test]
     fn panic_hook_dispatches_to_multiple_hubs_without_leaking_dropped_ones() {
-        let first = Arc::new(crate::diagnostics::DiagnosticsHub::new());
-        let second = Arc::new(crate::diagnostics::DiagnosticsHub::new());
+        let first = Arc::new(crate::diagnostics::DiagnosticsStore::new());
+        let second = Arc::new(crate::diagnostics::DiagnosticsStore::new());
         let first_weak = Arc::downgrade(&first);
 
         install_panic_hook(Arc::clone(&first));
@@ -1238,10 +1240,10 @@ mod tests {
         drop(first);
         assert!(
             first_weak.upgrade().is_none(),
-            "panic hook registry must not leak the first DiagnosticsHub"
+            "panic hook registry must not leak the first DiagnosticsStore"
         );
 
-        let third = Arc::new(crate::diagnostics::DiagnosticsHub::new());
+        let third = Arc::new(crate::diagnostics::DiagnosticsStore::new());
         install_panic_hook(Arc::clone(&third));
         dispatch_panic_to_hubs("boom-remaining", "bt-2");
         assert!(
@@ -1261,8 +1263,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_host_runtime_survives_startup_failure_and_window_close_until_last_owner_drops() {
-        let runtime = crate::HostRuntime::new().expect("host runtime");
+    fn shared_worker_pool_survives_startup_failure_and_window_close_until_last_owner_drops() {
+        let runtime = crate::WorkerPool::new().expect("host runtime");
         let weak = runtime.downgrade();
         let timeout = Duration::from_secs(5);
 
@@ -1290,7 +1292,7 @@ mod tests {
         ));
         let _ = link1.shutdown_and_join();
 
-        // Surviving window still runs tasks on the shared HostRuntime.
+        // Surviving window still runs tasks on the shared WorkerPool.
         let (done_tx, done_rx) = mpsc::channel();
         runtime.handle().spawn(async move {
             let _ = done_tx.send(42u32);
@@ -1298,7 +1300,7 @@ mod tests {
         assert_eq!(done_rx.recv_timeout(timeout).expect("surviving task"), 42);
         assert!(weak.upgrade().is_some());
 
-        // Dropping the last strong HostRuntime releases the pool cleanly.
+        // Dropping the last strong WorkerPool releases the pool cleanly.
         drop(runtime);
         assert!(weak.upgrade().is_none());
     }

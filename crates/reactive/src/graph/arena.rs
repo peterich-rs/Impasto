@@ -2,8 +2,8 @@
 
 use super::*;
 
-impl<H: Host> Graph<H> {
-    /// An empty graph with the host's state `data`.
+impl<H: Backend> Graph<H> {
+    /// An empty graph with the backend's state `data`.
     pub fn new(data: H::Data) -> Self {
         Graph {
             nodes: Vec::new(),
@@ -670,7 +670,7 @@ impl<H: Host> Graph<H> {
     }
 
     /// Adds cleanup `f` to the current owner; gives it back without one
-    /// (and under [`DISPOSED`], where the host runs it at once).
+    /// (and under [`DISPOSED`], where the backend runs it at once).
     pub fn on_cleanup(&mut self, f: H::Cleanup) -> Result<(), H::Cleanup> {
         if !is_node(self.owner) {
             return Err(f);
@@ -723,7 +723,7 @@ impl<H: Host> Graph<H> {
         }
     }
 
-    /// Whether there is paint work waiting for the host.
+    /// Whether there is paint work waiting for the backend.
     pub fn has_paints(&self) -> bool {
         !self.paints.is_empty()
     }
@@ -752,7 +752,7 @@ impl<H: Host> Graph<H> {
         }
     }
 
-    /// Whether the host is running deferred paint work.
+    /// Whether the backend is running deferred paint work.
     pub fn is_painting(&self) -> bool {
         self.painting
     }
@@ -801,7 +801,7 @@ impl<H: Host> Graph<H> {
         held
     }
 
-    /// Frees every value the graph holds, for a teardown (no host code runs
+    /// Frees every value the graph holds, for a teardown (no backend code runs
     /// from here on but releasing).
     pub fn free_all(&mut self, h: H) {
         for n in &mut self.nodes {
@@ -898,9 +898,9 @@ pub(super) fn shrink_spare<T>(v: &mut Vec<T>) {
 #[inline]
 #[allow(
     unsafe_code,
-    reason = "Host::graph projects the single-threaded context opaque pointer"
+    reason = "Backend::graph projects the single-threaded context opaque pointer"
 )]
-pub(crate) fn g<'a, H: Host>(h: H) -> &'a mut Graph<H> {
-    // SAFETY: borrows are short and end before a host call can access the graph.
+pub(crate) fn g<'a, H: Backend>(h: H) -> &'a mut Graph<H> {
+    // SAFETY: borrows are short and end before a backend call can access the graph.
     unsafe { h.graph() }
 }

@@ -103,7 +103,7 @@ impl Default for SamplerConfig {
 pub struct RuntimeCounts {
     pub promises: usize,
     pub timers: usize,
-    pub tickets: usize,
+    pub module_loads: usize,
     pub rejections: usize,
     pub listeners: usize,
     pub requests: usize,
@@ -112,7 +112,7 @@ pub struct RuntimeCounts {
     pub peak_promises: usize,
     pub peak_timers: usize,
     pub peak_listeners: usize,
-    pub peak_tickets: usize,
+    pub peak_module_loads: usize,
     pub peak_rejections: usize,
     pub peak_requests: usize,
     pub peak_queued_events: usize,

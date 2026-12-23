@@ -151,7 +151,7 @@ pub(super) fn retire(tree: &mut Tree, index: u32) {
     tree.drop_style(index);
     tree.store.inline_objects.remove(&id);
     crate::tree::shader::remove_shader_effect(tree, id);
-    crate::tree::record::forget_paint_slot(tree, id);
+    crate::tree::record::forget_retained_rect(tree, id);
     crate::tree::scroll::forget_scroll_rules(tree, id);
     tree.scene.retire_node(id);
     tree.interaction.retire_slot(id, index);

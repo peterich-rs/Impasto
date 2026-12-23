@@ -125,16 +125,16 @@ pub(crate) trait WebSocketTransport: Send + Sync {
     ) -> Result<(), String>;
 }
 
-pub struct SocketSlotTracker(Arc<AtomicUsize>);
+pub struct ConnectionLimiter(Arc<AtomicUsize>);
 
-impl Default for SocketSlotTracker {
+impl Default for ConnectionLimiter {
     fn default() -> Self {
         Self(Arc::new(AtomicUsize::new(0)))
     }
 }
 
-impl SocketSlotTracker {
-    pub(crate) fn acquire(&self) -> Result<SlotTicket, String> {
+impl ConnectionLimiter {
+    pub(crate) fn acquire(&self) -> Result<ConnectionPermit, String> {
         let mut current = self.0.load(Ordering::Acquire);
         loop {
             if current >= MAX_SOCKETS {
@@ -146,7 +146,7 @@ impl SocketSlotTracker {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(SlotTicket(Arc::clone(&self.0))),
+                Ok(_) => return Ok(ConnectionPermit(Arc::clone(&self.0))),
                 Err(actual) => current = actual,
             }
         }
@@ -158,9 +158,9 @@ impl SocketSlotTracker {
     }
 }
 
-pub(crate) struct SlotTicket(Arc<AtomicUsize>);
+pub(crate) struct ConnectionPermit(Arc<AtomicUsize>);
 
-impl Drop for SlotTicket {
+impl Drop for ConnectionPermit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -198,7 +198,7 @@ pub struct SocketSession {
     cancel: CancelToken,
     close_notify: Arc<Notify>,
     pending_close: PendingClose,
-    pending_run: Mutex<Option<(SlotTicket, PendingSocketRun)>>,
+    pending_run: Mutex<Option<(ConnectionPermit, PendingSocketRun)>>,
 }
 
 impl SocketSession {
@@ -206,7 +206,7 @@ impl SocketSession {
         url: String,
         protocols: Vec<String>,
         settings: WebSocketSettings,
-        tracker: &SocketSlotTracker,
+        limiter: &ConnectionLimiter,
         transport: Option<Arc<dyn WebSocketTransport>>,
         devtools: Option<Arc<dyn DiagnosticsSink>>,
     ) -> Result<Arc<Self>, String> {
@@ -219,7 +219,7 @@ impl SocketSession {
         {
             return Err("invalid WebSocket heartbeat interval".to_owned());
         }
-        let ticket = tracker.acquire()?;
+        let permit = limiter.acquire()?;
         let (tx, rx) = mpsc::channel(CMD_CHANNEL_CAP);
         let id = impasto::network::next_token();
 
@@ -233,7 +233,7 @@ impl SocketSession {
             close_notify: Arc::new(Notify::new()),
             pending_close: Arc::new(Mutex::new(None)),
             pending_run: Mutex::new(Some((
-                ticket,
+                permit,
                 PendingSocketRun {
                     url,
                     protocols,
@@ -375,7 +375,7 @@ impl SocketSession {
     }
 
     async fn start_stream_with_sink<S: BlockingEventSink>(&self, sink: S) -> Result<(), String> {
-        let (ticket, run) = self
+        let (permit, run) = self
             .pending_run
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -391,7 +391,7 @@ impl SocketSession {
             sink_cancel: sink.cancellation(),
             close_notify: Arc::clone(&self.close_notify),
             pending_close: Arc::clone(&self.pending_close),
-            ticket: Mutex::new(Some(ticket)),
+            permit: Mutex::new(Some(permit)),
         };
         run_socket(run, shared, sink, handle).await;
         Ok(())
@@ -407,15 +407,15 @@ struct SocketShared {
     sink_cancel: CancelToken,
     close_notify: Arc<Notify>,
     pending_close: PendingClose,
-    ticket: Mutex<Option<SlotTicket>>,
+    permit: Mutex<Option<ConnectionPermit>>,
 }
 
 impl SocketShared {
     fn mark_closed(&self) {
         // JavaScript can open a replacement as soon as it sees the close
         // event. Release the slot before publishing that event.
-        let ticket = self.ticket.lock().unwrap_or_else(|p| p.into_inner()).take();
-        drop(ticket);
+        let permit = self.permit.lock().unwrap_or_else(|p| p.into_inner()).take();
+        drop(permit);
         self.ready_state.store(READY_CLOSED, Ordering::Release);
     }
 
@@ -1206,16 +1206,16 @@ mod tests {
 
     #[test]
     fn socket_slot_tracker_enforces_max_sockets_and_releases_on_drop() {
-        let tracker = SocketSlotTracker::default();
+        let limiter = ConnectionLimiter::default();
         let mut held = Vec::new();
         for _ in 0..MAX_SOCKETS {
-            held.push(tracker.acquire().expect("slot available"));
+            held.push(limiter.acquire().expect("slot available"));
         }
-        assert_eq!(tracker.active_count(), MAX_SOCKETS);
-        assert!(tracker.acquire().is_err());
+        assert_eq!(limiter.active_count(), MAX_SOCKETS);
+        assert!(limiter.acquire().is_err());
         held.pop();
-        assert_eq!(tracker.active_count(), MAX_SOCKETS - 1);
-        assert!(tracker.acquire().is_ok());
+        assert_eq!(limiter.active_count(), MAX_SOCKETS - 1);
+        assert!(limiter.acquire().is_ok());
     }
 
     #[test]
@@ -1298,12 +1298,12 @@ mod tests {
             }
         }
 
-        let tracker = SocketSlotTracker::default();
+        let limiter = ConnectionLimiter::default();
         let session = SocketSession::open(
             "ws://127.0.0.1:9/chat".to_owned(),
             Vec::new(),
             WebSocketSettings::default(),
-            &tracker,
+            &limiter,
             Some(Arc::new(PreOpenCloseTransport)),
             None,
         )
@@ -1325,7 +1325,7 @@ mod tests {
             closer.await.expect("closer task");
         });
         assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(limiter.active_count(), 0);
         let events: Vec<_> = rx.try_iter().collect();
         assert!(
             matches!(
@@ -1370,12 +1370,12 @@ mod tests {
         }
 
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tracker = SocketSlotTracker::default();
+        let limiter = ConnectionLimiter::default();
         let session = SocketSession::open(
             "ws://127.0.0.1:9/chat".to_owned(),
             Vec::new(),
             WebSocketSettings::default(),
-            &tracker,
+            &limiter,
             Some(Arc::new(RacingOpenTransport {
                 entered: Arc::clone(&entered),
             })),
@@ -1434,12 +1434,12 @@ mod tests {
             }
         }
 
-        let tracker = SocketSlotTracker::default();
+        let limiter = ConnectionLimiter::default();
         let session = SocketSession::open(
             "ws://127.0.0.1:9/chat".to_owned(),
             Vec::new(),
             WebSocketSettings::default(),
-            &tracker,
+            &limiter,
             Some(Arc::new(PanicTransport)),
             None,
         )
@@ -1456,7 +1456,7 @@ mod tests {
                 .expect("stream completes");
         });
         assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(limiter.active_count(), 0);
         let events: Vec<_> = rx.try_iter().collect();
         assert!(
             matches!(
@@ -1499,12 +1499,12 @@ mod tests {
             }
         }
 
-        let tracker = SocketSlotTracker::default();
+        let limiter = ConnectionLimiter::default();
         let session = SocketSession::open(
             "ws://127.0.0.1:9/chat".to_owned(),
             Vec::new(),
             WebSocketSettings::default(),
-            &tracker,
+            &limiter,
             Some(Arc::new(LocalCloseTransport)),
             None,
         )
@@ -1534,7 +1534,7 @@ mod tests {
         let events = client.join().expect("client thread");
         assert_eq!(session.protocol(), "chat");
         assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(limiter.active_count(), 0);
         assert!(
             matches!(
                 events.as_slice(),

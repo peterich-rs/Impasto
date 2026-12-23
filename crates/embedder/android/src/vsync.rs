@@ -6,11 +6,11 @@ use embedder::{FrameRateHint, FrameTime, FrameToken, Vsync};
 
 type Schedule = dyn Fn(u64, Option<(FrameToken, FrameRateHint)>) + Send + Sync;
 
-type FrameSink = Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>;
+type VsyncCallback = Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>;
 
 #[derive(Default)]
 struct ClockState {
-    post: Option<FrameSink>,
+    post: Option<VsyncCallback>,
     pending: Option<FrameToken>,
     order: u64,
 }
@@ -74,7 +74,7 @@ impl FrameClock {
 }
 
 impl Vsync for FrameClock {
-    fn bind(&self, post_frame: FrameSink) {
+    fn bind(&self, post_frame: VsyncCallback) {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())

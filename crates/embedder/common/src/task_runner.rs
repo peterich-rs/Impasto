@@ -303,7 +303,7 @@ pub(crate) struct WorkerTaskRunner {
 
 thread_local! {
     static WORKER: Cell<Option<TaskQueueId>> = const { Cell::new(None) };
-    static SLOTS: RefCell<HashMap<TaskQueueId, Box<dyn Any>>> = RefCell::default();
+    static BOUND_STATES: RefCell<HashMap<TaskQueueId, Box<dyn Any>>> = RefCell::default();
 }
 
 impl WorkerTaskRunner {
@@ -591,13 +591,13 @@ fn runner_lock<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The queue carries only an identifier. The state and all its borrows stay
 /// on the owner thread, including construction and destruction.
-pub(crate) struct RunnerSlot<T: 'static> {
+pub(crate) struct ThreadBound<T: 'static> {
     runner: Arc<dyn TaskRunner>,
     id: TaskQueueId,
     state: PhantomData<fn() -> T>,
 }
 
-impl<T> RunnerSlot<T> {
+impl<T> ThreadBound<T> {
     pub(crate) fn new(runner: Arc<dyn TaskRunner>) -> Self {
         Self {
             runner,
@@ -612,7 +612,7 @@ impl<T> RunnerSlot<T> {
 
     pub(crate) fn clear(&self) {
         assert!(self.runner.runs_on_current_thread());
-        let value = SLOTS.with_borrow_mut(|slots| slots.remove(&self.id));
+        let value = BOUND_STATES.with_borrow_mut(|slots| slots.remove(&self.id));
         drop(value);
     }
 
@@ -624,9 +624,9 @@ impl<T> RunnerSlot<T> {
     pub(crate) fn extract(&self, source: &dyn TaskRunner) -> Option<T> {
         assert!(
             source.runs_on_current_thread(),
-            "slot extraction must run on the source queue"
+            "thread-bound extraction must run on the source queue"
         );
-        SLOTS.with_borrow_mut(|slots| {
+        BOUND_STATES.with_borrow_mut(|slots| {
             let value = slots.get(&self.id)?.downcast_ref::<Rc<RefCell<T>>>()?;
             if Rc::strong_count(value) != 1 {
                 return None;
@@ -640,18 +640,21 @@ impl<T> RunnerSlot<T> {
     pub(crate) fn install_migrated(&self, target: &dyn TaskRunner, value: T) {
         assert!(
             target.runs_on_current_thread(),
-            "slot installation must run on the destination queue"
+            "thread-bound installation must run on the destination queue"
         );
-        let previous = SLOTS
+        let previous = BOUND_STATES
             .with_borrow_mut(|slots| slots.insert(self.id, Box::new(Rc::new(RefCell::new(value)))));
-        assert!(previous.is_none(), "runner slot was already installed");
+        assert!(
+            previous.is_none(),
+            "thread-bound state was already installed"
+        );
     }
 
     pub(crate) fn with<R>(&self, work: impl FnOnce(&mut T) -> R) -> Option<R> {
         assert!(self.runner.runs_on_current_thread());
         // Clone a thread-local reference and release the map borrow before
         // running work, so independent slots can be accessed inline.
-        let state = SLOTS.with_borrow(|slots| {
+        let state = BOUND_STATES.with_borrow(|slots| {
             slots
                 .get(&self.id)?
                 .downcast_ref::<Rc<RefCell<T>>>()
@@ -662,11 +665,11 @@ impl<T> RunnerSlot<T> {
     }
 }
 
-impl<T> Drop for RunnerSlot<T> {
+impl<T> Drop for ThreadBound<T> {
     fn drop(&mut self) {
         let id = self.id;
         let remove = move || {
-            let value = SLOTS.try_with(|slots| slots.borrow_mut().remove(&id));
+            let value = BOUND_STATES.try_with(|slots| slots.borrow_mut().remove(&id));
             drop(value);
         };
         if self.runner.runs_on_current_thread() {
@@ -719,7 +722,7 @@ mod tests {
         let source = ThreadTaskRunner::start("test-ui-boot").unwrap();
         let platform = Arc::new(ManualTaskRunner::default());
         let queue = Arc::new(SwitchableTaskRunner::new(source));
-        let slot = Arc::new(RunnerSlot::new(Arc::clone(&queue) as Arc<dyn TaskRunner>));
+        let slot = Arc::new(ThreadBound::new(Arc::clone(&queue) as Arc<dyn TaskRunner>));
         let id = queue.queue_id();
         let timeout = Duration::from_secs(5);
         let long_delay = Duration::from_secs(30);
@@ -795,7 +798,7 @@ mod tests {
         }
 
         let runner = ThreadTaskRunner::start("slot-test").unwrap();
-        let slot = Arc::new(RunnerSlot::new(Arc::clone(&runner) as Arc<dyn TaskRunner>));
+        let slot = Arc::new(ThreadBound::new(Arc::clone(&runner) as Arc<dyn TaskRunner>));
         let (done, ended) = mpsc::channel();
         let (ready, initialized) = mpsc::channel();
         runner.post(Box::new({

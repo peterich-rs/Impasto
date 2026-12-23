@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{
-    TestHost, assert_idle, computed, get, graph, paint, render_effect, reset_graph, set, signal,
+    TestBackend, assert_idle, computed, get, graph, paint, render_effect, reset_graph, set, signal,
     user_effect,
 };
 use impasto_reactive::{
@@ -140,7 +140,7 @@ fn render_effect_subscribers_zero_alloc() {
         reset_graph();
         let hits = Rc::new(Cell::new(0_u64));
         let last = Rc::new(Cell::new(-1_i64));
-        let (root, sig) = with_root(TestHost, || {
+        let (root, sig) = with_root(TestBackend, || {
             let s = signal(0);
             for _ in 0..count {
                 let hits = Rc::clone(&hits);
@@ -152,20 +152,20 @@ fn render_effect_subscribers_zero_alloc() {
             }
             s
         });
-        flush(TestHost);
+        flush(TestBackend);
         assert_idle();
 
         let rounds = 8_u64;
         let label_fw = format!("render_effect[{count}]_flush_with");
         measure_steady_state(&label_fw, rounds, |v| {
-            flush_with(TestHost, || set(sig, v));
+            flush_with(TestBackend, || set(sig, v));
         });
         assert_idle();
 
         let label_wf = format!("render_effect[{count}]_write_flush");
         measure_steady_state(&label_wf, rounds, |v| {
             set(sig, v + 10_000);
-            flush(TestHost);
+            flush(TestBackend);
         });
         assert_idle();
 
@@ -173,7 +173,7 @@ fn render_effect_subscribers_zero_alloc() {
         let expected_hits = (1 + (WARMUP_ROUNDS + rounds) * 2) * count as u64;
         assert_eq!(hits.get(), expected_hits);
         assert_eq!(last.get(), 10_107);
-        dispose_owner(TestHost, root);
+        dispose_owner(TestBackend, root);
     }
 }
 
@@ -182,7 +182,7 @@ fn user_effect_subscribers_zero_alloc() {
         reset_graph();
         let hits = Rc::new(Cell::new(0_u64));
         let last = Rc::new(Cell::new(-1_i64));
-        let (root, sig) = with_root(TestHost, || {
+        let (root, sig) = with_root(TestBackend, || {
             let s = signal(0);
             for _ in 0..count {
                 let hits = Rc::clone(&hits);
@@ -194,21 +194,21 @@ fn user_effect_subscribers_zero_alloc() {
             }
             s
         });
-        flush(TestHost);
+        flush(TestBackend);
         assert_idle();
 
         let rounds = 8_u64;
         let label = format!("user_effect[{count}]_write_flush");
         measure_steady_state(&label, rounds, |v| {
             set(sig, v);
-            flush(TestHost);
+            flush(TestBackend);
         });
         assert_idle();
 
         let expected_hits = (1 + WARMUP_ROUNDS + rounds) * count as u64;
         assert_eq!(hits.get(), expected_hits);
         assert_eq!(last.get(), 107);
-        dispose_owner(TestHost, root);
+        dispose_owner(TestBackend, root);
     }
 }
 
@@ -217,7 +217,7 @@ fn memos_with_render_effects_zero_alloc() {
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(-1_i64));
-    let (root, sig) = with_root(TestHost, || {
+    let (root, sig) = with_root(TestBackend, || {
         let s = signal(0);
         for i in 0..100_i64 {
             let m = computed(move || get(s) + i);
@@ -230,24 +230,24 @@ fn memos_with_render_effects_zero_alloc() {
         }
         s
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let rounds = 8_u64;
     measure_steady_state("memos[100]_single_write_flush", rounds, |v| {
         set(sig, v);
-        flush(TestHost);
+        flush(TestBackend);
     });
     assert_idle();
     assert_eq!(hits.get(), (1 + WARMUP_ROUNDS + rounds) * 100);
     assert_eq!(last.get(), 107);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 
     // 64 batched writes updating 64 of 100 memo+render-effect pairs.
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let last_updated = Rc::new(Cell::new(-1_i64));
     let last_untouched = Rc::new(Cell::new(-1_i64));
-    let (root, signals) = with_root(TestHost, || {
+    let (root, signals) = with_root(TestBackend, || {
         let mut sigs = Vec::with_capacity(100);
         for i in 0..100_i64 {
             let s = signal(i);
@@ -268,10 +268,10 @@ fn memos_with_render_effects_zero_alloc() {
         }
         sigs
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     measure_steady_state("memos[100]_batched_64_writes", rounds, |v| {
-        flush_with(TestHost, || {
+        flush_with(TestBackend, || {
             for &s in &signals[..64] {
                 set(s, v);
             }
@@ -285,7 +285,7 @@ fn memos_with_render_effects_zero_alloc() {
     assert_eq!(hits.get(), 100 + 63 + (WARMUP_ROUNDS - 1 + rounds) * 64);
     assert_eq!(last_updated.get(), 107 * 2);
     assert_eq!(last_untouched.get(), 99 * 2);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn run_paints_consecutive_frames_zero_alloc() {
@@ -293,7 +293,7 @@ fn run_paints_consecutive_frames_zero_alloc() {
         reset_graph();
         let hits = Rc::new(Cell::new(0_u64));
         let last = Rc::new(Cell::new(-1_i64));
-        let (root, sig) = with_root(TestHost, || {
+        let (root, sig) = with_root(TestBackend, || {
             let s = signal(0);
             for _ in 0..count {
                 let hits = Rc::clone(&hits);
@@ -305,21 +305,21 @@ fn run_paints_consecutive_frames_zero_alloc() {
             }
             s
         });
-        run_paints(TestHost);
+        run_paints(TestBackend);
         assert_idle();
 
         let rounds = 8_u64;
         let label = format!("run_paints[{count}]_consecutive_frames");
         measure_steady_state(&label, rounds, |v| {
             set(sig, v);
-            flush(TestHost);
-            run_paints(TestHost);
+            flush(TestBackend);
+            run_paints(TestBackend);
         });
         assert_idle();
 
         assert_eq!(hits.get(), (1 + WARMUP_ROUNDS + rounds) * count as u64);
         assert_eq!(last.get(), 107);
-        dispose_owner(TestHost, root);
+        dispose_owner(TestBackend, root);
     }
 }
 
@@ -327,7 +327,7 @@ fn deep_memo_chain_512_zero_alloc() {
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(0_i64));
-    let (root, sig) = with_root(TestHost, || {
+    let (root, sig) = with_root(TestBackend, || {
         let s = signal(0);
         let leaf = (0..512).fold(s, |prev, _| computed(move || get(prev) + 1));
         let hits = Rc::clone(&hits);
@@ -338,24 +338,24 @@ fn deep_memo_chain_512_zero_alloc() {
         });
         s
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     let rounds = 8_u64;
     measure_steady_state("deep_memo_chain[512]_flush_with", rounds, |v| {
-        flush_with(TestHost, || set(sig, v));
+        flush_with(TestBackend, || set(sig, v));
     });
     assert_idle();
 
     measure_steady_state("deep_memo_chain[512]_write_flush", rounds, |v| {
         set(sig, v + 10_000);
-        flush(TestHost);
+        flush(TestBackend);
     });
     assert_idle();
 
     assert_eq!(hits.get(), 1 + (WARMUP_ROUNDS + rounds) * 2);
     assert_eq!(last.get(), 10_107 + 512);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn deep_active_chain_10000_steady_zero_alloc() {
@@ -363,7 +363,7 @@ fn deep_active_chain_10000_steady_zero_alloc() {
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(0_i64));
-    let (root, sig) = with_root(TestHost, || {
+    let (root, sig) = with_root(TestBackend, || {
         let s = signal(0);
         let leaf = (0..DEPTH).fold(s, |prev, _| {
             let m = computed(move || get(prev) + 1);
@@ -378,25 +378,25 @@ fn deep_active_chain_10000_steady_zero_alloc() {
         });
         s
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     let rounds = 4_u64;
     measure_steady_state("deep_active_chain[10000]_flush_with", rounds, |v| {
-        flush_with(TestHost, || set(sig, v));
+        flush_with(TestBackend, || set(sig, v));
     });
     assert_idle();
 
     measure_steady_state("deep_active_chain[10000]_write_flush", rounds, |v| {
         set(sig, v + 10_000);
-        flush(TestHost);
+        flush(TestBackend);
     });
     assert_idle();
 
     let depth_i64 = i64::try_from(DEPTH).unwrap_or(0);
     assert_eq!(hits.get(), 1 + (WARMUP_ROUNDS + rounds) * 2);
     assert_eq!(last.get(), 10_103 + depth_i64);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn dynamic_two_branch_toggle_zero_alloc() {
@@ -404,7 +404,7 @@ fn dynamic_two_branch_toggle_zero_alloc() {
     let branch_a_hits = Rc::new(Cell::new(0_u64));
     let branch_b_hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(0_i64));
-    let (root, cond) = with_root(TestHost, || {
+    let (root, cond) = with_root(TestBackend, || {
         let cond = signal(0);
         let a = signal(10);
         let b = signal(20);
@@ -423,18 +423,18 @@ fn dynamic_two_branch_toggle_zero_alloc() {
         });
         cond
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     // Warm both branches explicitly before measuring steady-state toggling.
     set(cond, 1);
-    flush(TestHost);
+    flush(TestBackend);
     set(cond, 0);
-    flush(TestHost);
+    flush(TestBackend);
     set(cond, 1);
-    flush(TestHost);
+    flush(TestBackend);
     set(cond, 0);
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     // Initial mount: B=1. Explicit warmup: A=2, B=2 (totals A=2, B=3, cond=0).
@@ -442,7 +442,7 @@ fn dynamic_two_branch_toggle_zero_alloc() {
     // flush_with warmup (1,2,3 -> 1,0,1): A+=2, B+=1, ends at cond=1.
     // flush_with measured (100..116 -> 0,1,...,0,1): A+=8, B+=8, ends at cond=1.
     measure_steady_state("dynamic_2_branch_toggle_flush_with", rounds, |v| {
-        flush_with(TestHost, || set(cond, v & 1));
+        flush_with(TestBackend, || set(cond, v & 1));
     });
     assert_idle();
 
@@ -450,14 +450,14 @@ fn dynamic_two_branch_toggle_zero_alloc() {
     // write_flush measured (100..116 -> 0,1,...,0,1): A+=8, B+=8, ends at cond=1.
     measure_steady_state("dynamic_2_branch_toggle_write_flush", rounds, |v| {
         set(cond, v & 1);
-        flush(TestHost);
+        flush(TestBackend);
     });
     assert_idle();
 
     assert_eq!(branch_a_hits.get(), 2 + 2 + 8 + 1 + 8);
     assert_eq!(branch_b_hits.get(), 3 + 1 + 8 + 1 + 8);
     assert_eq!(last.get(), 10);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn probe_pending_and_paint_depends_on_zero_alloc_steady_state() {
@@ -465,7 +465,7 @@ fn probe_pending_and_paint_depends_on_zero_alloc_steady_state() {
     reset_graph();
     let seen_pending = Rc::new(Cell::new(false));
     let seen_val = Rc::new(Cell::new(0_i64));
-    let (root, sig) = with_root(TestHost, || {
+    let (root, sig) = with_root(TestBackend, || {
         let s = signal(0);
         let m1 = computed(move || get(s) + 1);
         let m2 = computed(move || get(m1) + 1);
@@ -473,28 +473,28 @@ fn probe_pending_and_paint_depends_on_zero_alloc_steady_state() {
         let sp = Rc::clone(&seen_pending);
         let sv = Rc::clone(&seen_val);
         render_effect(move || {
-            let (v, p) = probe_pending(TestHost, || get(m3));
+            let (v, p) = probe_pending(TestBackend, || get(m3));
             sv.set(v);
             sp.set(p);
         });
         s
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let rounds = 8_u64;
     measure_steady_state("probe_pending_no_active_async", rounds, |v| {
         set(sig, v);
-        flush(TestHost);
+        flush(TestBackend);
     });
     assert!(!seen_pending.get());
     assert_eq!(seen_val.get(), 110);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 
     // 2. probe_pending WITH an active async pending node in the subgraph (`has_pending_in_subgraph` DFS).
     reset_graph();
     let seen_pending = Rc::new(Cell::new(false));
     let seen_val = Rc::new(Cell::new(0_i64));
-    let (root, (sig, async_leaf)) = with_root(TestHost, || {
+    let (root, (sig, async_leaf)) = with_root(TestBackend, || {
         let s = signal(0);
         let async_leaf = computed(|| {
             graph().data.pending = true;
@@ -506,28 +506,28 @@ fn probe_pending_and_paint_depends_on_zero_alloc_steady_state() {
         let sp = Rc::clone(&seen_pending);
         let sv = Rc::clone(&seen_val);
         render_effect(move || {
-            let (v, p) = probe_pending(TestHost, || get(join));
+            let (v, p) = probe_pending(TestBackend, || get(join));
             sv.set(v);
             sp.set(p);
         });
         (s, async_leaf)
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_eq!(graph().async_state(async_leaf), AsyncState::PendingInitial);
     assert_idle();
     measure_steady_state("probe_pending_with_active_async", rounds, |v| {
         set(sig, v);
-        flush(TestHost);
+        flush(TestBackend);
     });
     assert!(seen_pending.get());
     assert_eq!(seen_val.get(), 215);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 
     // 3. notify_pending_observers on PendingRefresh -> Ready (two-phase visit_epoch traversal).
     reset_graph();
     let seen_pending = Rc::new(Cell::new(false));
     let wake_hits = Rc::new(Cell::new(0_u64));
-    let (root, (tick, async_src)) = with_root(TestHost, || {
+    let (root, (tick, async_src)) = with_root(TestBackend, || {
         let tick = signal(0);
         let async_src = computed(move || {
             let t = get(tick);
@@ -545,27 +545,27 @@ fn probe_pending_and_paint_depends_on_zero_alloc_steady_state() {
         let sp = Rc::clone(&seen_pending);
         let wh = Rc::clone(&wake_hits);
         render_effect(move || {
-            let (_, p) = probe_pending(TestHost, || get(join));
+            let (_, p) = probe_pending(TestBackend, || get(join));
             sp.set(p);
             wh.set(wh.get() + 1);
         });
         (tick, async_src)
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_eq!(graph().async_state(async_src), AsyncState::Ready);
     assert_idle();
     measure_steady_state("notify_pending_observers_refresh_ready", rounds, |v| {
         set(tick, v);
-        flush(TestHost);
+        flush(TestBackend);
         let Some(token) = graph().data.last_token.take() else {
             panic!("missing async token");
         };
-        resolve_async(TestHost, token, 0);
-        flush(TestHost);
+        resolve_async(TestBackend, token, 0);
+        flush(TestBackend);
     });
     assert!(!seen_pending.get());
     assert_eq!(wake_hits.get(), 1 + (WARMUP_ROUNDS + rounds) * 2);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 
     // 4. paint_depends_on during run_top with a Paint ancestor.
     // `m` is owned by `paint`, and `paint` reads `mid(m)`. Writing even values keeps
@@ -574,7 +574,7 @@ fn probe_pending_and_paint_depends_on_zero_alloc_steady_state() {
     reset_graph();
     let paint_val = Rc::new(Cell::new(0_i64));
     let m_runs = Rc::new(Cell::new(0_u64));
-    let (root, sig) = with_root(TestHost, || {
+    let (root, sig) = with_root(TestBackend, || {
         let s = signal(0);
         let pv = Rc::clone(&paint_val);
         let mr = Rc::clone(&m_runs);
@@ -589,23 +589,23 @@ fn probe_pending_and_paint_depends_on_zero_alloc_steady_state() {
         });
         s
     });
-    run_paints(TestHost);
+    run_paints(TestBackend);
     assert_idle();
     measure_steady_state("paint_depends_on_run_top", rounds, |v| {
         set(sig, v * 2);
-        flush(TestHost);
-        run_paints(TestHost);
+        flush(TestBackend);
+        run_paints(TestBackend);
     });
     assert_eq!(paint_val.get(), 1);
     assert_eq!(m_runs.get(), 1 + WARMUP_ROUNDS + rounds);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn auto_batch_4000_writes_100_memos_zero_alloc() {
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(-1_i64));
-    let (root, sig) = with_root(TestHost, || {
+    let (root, sig) = with_root(TestBackend, || {
         let s = signal(0);
         for i in 0..100_i64 {
             let m = computed(move || get(s) + i);
@@ -618,21 +618,21 @@ fn auto_batch_4000_writes_100_memos_zero_alloc() {
         }
         s
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     // Warm up capacity with the same 4,000-write batch shape before measuring.
     for v in 1..=4_000_i64 {
         set(sig, v);
     }
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     let before = AllocSnap::now();
     for v in 4_001..=8_000_i64 {
         set(sig, v);
     }
-    flush(TestHost);
+    flush(TestBackend);
     let after = AllocSnap::now();
     let alloc_delta = after.alloc_delta(before);
     let dealloc_delta = after.dealloc_delta(before);
@@ -652,14 +652,14 @@ fn auto_batch_4000_writes_100_memos_zero_alloc() {
     assert_idle();
     assert_eq!(hits.get(), 300);
     assert_eq!(last.get(), 8_000);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn dual_chain_128_zero_alloc() {
     reset_graph();
     let out_a = Rc::new(Cell::new(0_i64));
     let out_b = Rc::new(Cell::new(0_i64));
-    let (root, sig) = with_root(TestHost, || {
+    let (root, sig) = with_root(TestBackend, || {
         let s = signal(0);
         let leaf_a = (0..128).fold(s, |prev, _| computed(move || get(prev) + 1));
         let leaf_b = (0..128).fold(s, |prev, _| computed(move || get(prev) + 1));
@@ -669,20 +669,20 @@ fn dual_chain_128_zero_alloc() {
         render_effect(move || ob.set(get(leaf_b)));
         s
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     measure_steady_state("dual_chain[128]_flush_with", 8, |v| {
-        flush_with(TestHost, || set(sig, v));
+        flush_with(TestBackend, || set(sig, v));
     });
     assert_eq!((out_a.get(), out_b.get()), (107 + 128, 107 + 128));
     assert_idle();
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn reverse_batch_128_zero_alloc() {
     reset_graph();
     let out = Rc::new(Cell::new(0_i64));
-    let (root, sigs) = with_root(TestHost, || {
+    let (root, sigs) = with_root(TestBackend, || {
         let mut sigs = Vec::with_capacity(128);
         let mut prev_memo: Option<u32> = None;
         for _ in 0..128 {
@@ -702,10 +702,10 @@ fn reverse_batch_128_zero_alloc() {
         render_effect(move || out.set(get(leaf)));
         sigs
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     measure_steady_state("reverse_batch[128]_flush_with", 8, |v| {
-        flush_with(TestHost, || {
+        flush_with(TestBackend, || {
             for &s in sigs.iter().rev() {
                 set(s, v);
             }
@@ -713,13 +713,13 @@ fn reverse_batch_128_zero_alloc() {
     });
     assert_eq!(out.get(), 107 * 128);
     assert_idle();
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn stable_upstream_tail_change_512_zero_alloc() {
     reset_graph();
     let out = Rc::new(Cell::new(0_i64));
-    let (root, (stable, tail)) = with_root(TestHost, || {
+    let (root, (stable, tail)) = with_root(TestBackend, || {
         let stable = signal(10_i64);
         let tail = signal(0_i64);
         let prefix = (0..512).fold(stable, |prev, _| {
@@ -732,17 +732,17 @@ fn stable_upstream_tail_change_512_zero_alloc() {
         render_effect(move || out.set(get(final_memo)));
         (stable, tail)
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     measure_steady_state("stable_upstream_tail[512]_flush_with", 8, |v| {
-        flush_with(TestHost, || set(tail, v));
+        flush_with(TestBackend, || set(tail, v));
     });
     assert_eq!(out.get(), 10 + 512 + 107);
     assert_idle();
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
     for s in [stable, tail] {
         if let Some(held) = graph().drop_handle(s) {
-            held.free(TestHost);
+            held.free(TestBackend);
         }
     }
 }

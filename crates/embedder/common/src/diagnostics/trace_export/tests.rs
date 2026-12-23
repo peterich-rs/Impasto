@@ -7,10 +7,10 @@ use prost::Message;
 use raster::{GpuFrameTiming, GpuPassKind, GpuPassTiming, GpuSample, GpuTimingStatus};
 
 use super::encode;
-use crate::diagnostics::hub::{FrameSample, TraceCapture};
 use crate::diagnostics::pftrace::{
     EVENT_TYPE_COUNTER, EVENT_TYPE_SLICE_BEGIN, EVENT_TYPE_SLICE_END, Trace,
 };
+use crate::diagnostics::store::{FrameSample, TraceCapture};
 use crate::diagnostics::telemetry::ScheduleTiming;
 use crate::diagnostics::timeline::{CapturedSpan, Queue};
 

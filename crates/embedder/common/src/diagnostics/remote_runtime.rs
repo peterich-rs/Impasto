@@ -60,7 +60,7 @@ pub(crate) fn resources(snapshot: JsResourcesSnapshot) -> Value {
         "counts": {
             "promises": counts.promises,
             "timers": counts.timers,
-            "tickets": counts.tickets,
+            "module_loads": counts.module_loads,
             "rejections": counts.rejections,
             "listeners": counts.listeners,
             "requests": counts.requests,
@@ -69,7 +69,7 @@ pub(crate) fn resources(snapshot: JsResourcesSnapshot) -> Value {
             "peak_promises": counts.peak_promises,
             "peak_timers": counts.peak_timers,
             "peak_listeners": counts.peak_listeners,
-            "peak_tickets": counts.peak_tickets,
+            "peak_module_loads": counts.peak_module_loads,
             "peak_rejections": counts.peak_rejections,
             "peak_requests": counts.peak_requests,
             "peak_queued_events": counts.peak_queued_events,

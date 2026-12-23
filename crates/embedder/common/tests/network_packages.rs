@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::{Either, select};
 use futures_util::{SinkExt as _, StreamExt as _};
-use impasto_embedder::{DiagnosticsHub, NetKind};
+use impasto_embedder::{DiagnosticsStore, NetKind};
 use javascript::host::{MethodExec, ModuleRegistry, PluginResult, Settle, Work};
 use javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime, monotonic_ms};
 use tokio::net::TcpListener as TokioTcpListener;
@@ -74,7 +74,7 @@ impl MethodExec for TestExec {
     }
 }
 
-fn run_bundled_module(bundled_js: &str, hub: Option<Arc<DiagnosticsHub>>) -> Result<(), String> {
+fn run_bundled_module(bundled_js: &str, hub: Option<Arc<DiagnosticsStore>>) -> Result<(), String> {
     let worker = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let _runtime = worker.enter();
     let mut context = impasto::PluginContext::default();
@@ -345,7 +345,7 @@ if (!abortedOk) throw new Error("AbortController did not cancel in-flight HTTP r
     );
 
     let bundled = TempBundle::pack("http_packages", &source);
-    let hub = Arc::new(DiagnosticsHub::new());
+    let hub = Arc::new(DiagnosticsStore::new());
     hub.set_network_capture(true);
     let result = run_bundled_module(&bundled, Some(Arc::clone(&hub)));
     release_hang.store(true, Ordering::Relaxed);
@@ -535,7 +535,7 @@ for (const socket of pool) {{
     );
 
     let bundled = TempBundle::pack("websocket_packages", &source);
-    let hub = Arc::new(DiagnosticsHub::new());
+    let hub = Arc::new(DiagnosticsStore::new());
     hub.set_network_capture(true);
     let outcome = run_bundled_module(&bundled, Some(Arc::clone(&hub)));
     let _ = stop_tx.send(true);

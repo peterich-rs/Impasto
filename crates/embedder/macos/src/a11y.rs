@@ -35,7 +35,7 @@ pub struct VisibleNode {
     pub selection: Option<(u32, u32)>,
 }
 
-impl Drop for A11yHost {
+impl Drop for A11yElementCache {
     fn drop(&mut self) {
         for node in self.elements.get_mut().values() {
             node.detach();
@@ -391,12 +391,12 @@ fn accessible_children(nodes: &[Retained<A11yNode>]) -> Retained<NSArray<AnyObje
 }
 
 /// Main-thread cache of AppKit elements, keyed by [`engine::semantics::SemanticsId`].
-pub(crate) struct A11yHost {
+pub(crate) struct A11yElementCache {
     elements: RefCell<HashMap<u64, Retained<A11yNode>>>,
     roots: RefCell<Vec<Retained<A11yNode>>>,
 }
 
-impl A11yHost {
+impl A11yElementCache {
     pub(crate) fn new() -> Self {
         Self {
             elements: RefCell::new(HashMap::new()),

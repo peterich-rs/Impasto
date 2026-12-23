@@ -12,12 +12,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::ui_rpc::ui_reply;
 use super::{Agent, Config, Server, listen};
-use crate::diagnostics::TelemetryHub;
+use crate::diagnostics::DiagnosticsStore;
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-fn test_agent(token: Arc<str>, hub: &Arc<TelemetryHub>) -> Arc<Agent> {
+fn test_agent(token: Arc<str>, hub: &Arc<DiagnosticsStore>) -> Arc<Agent> {
     Arc::new(Agent {
         token,
         hub: Arc::clone(hub),
@@ -88,9 +88,9 @@ async fn call_binary(
 
 #[test]
 fn batches_channels_with_independent_resets_and_returns_binary_replies() {
-    let runtime = crate::HostRuntime::new().unwrap();
+    let runtime = crate::WorkerPool::new().unwrap();
     runtime.handle().block_on(async {
-        let hub = Arc::new(TelemetryHub::new());
+        let hub = Arc::new(DiagnosticsStore::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/devtools", listener.local_addr().unwrap());
         let _server = Server {
@@ -146,10 +146,10 @@ fn batches_channels_with_independent_resets_and_returns_binary_replies() {
 
 #[test]
 fn subscription_backfills_gpu_and_exports_a_trace() {
-    let _capture = crate::diagnostics::hub::CAPTURE_TEST_LOCK.lock().unwrap();
-    let runtime = crate::HostRuntime::new().unwrap();
+    let _capture = crate::diagnostics::store::CAPTURE_TEST_LOCK.lock().unwrap();
+    let runtime = crate::WorkerPool::new().unwrap();
     runtime.handle().block_on(async {
-        let hub = Arc::new(TelemetryHub::new());
+        let hub = Arc::new(DiagnosticsStore::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/devtools", listener.local_addr().unwrap());
         let config = Config::parse("8765", TOKEN).unwrap();

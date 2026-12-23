@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use impasto::os::{NativeChannel, NativeEventChannel};
 
-static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static CHANNELS: Mutex<Vec<(u64, Weak<NativeChannel>)>> = Mutex::new(Vec::new());
 static EVENTS: Mutex<Vec<(u64, NativeEventChannel)>> = Mutex::new(Vec::new());
 static WINDOWS: Mutex<Vec<(u64, embedder::Poster)>> = Mutex::new(Vec::new());
@@ -45,7 +45,7 @@ pub(crate) fn accessibility_view(
     None
 }
 
-pub(crate) struct Host {
+pub(crate) struct NativeConnection {
     id: u64,
     legacy_open: Option<crate::OpenUrl>,
     closed: Rc<Cell<bool>>,
@@ -54,11 +54,11 @@ pub(crate) struct Host {
     events: Option<NativeEventChannel>,
 }
 
-impl Host {
+impl NativeConnection {
     pub(crate) fn new(legacy_open: Option<crate::OpenUrl>, callbacks: Option<Callbacks>) -> Self {
-        let host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
+        let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         if let Some(callbacks) = callbacks {
-            APPKIT_CALLBACKS.with(|entries| entries.borrow_mut().push((host_id, callbacks)));
+            APPKIT_CALLBACKS.with(|entries| entries.borrow_mut().push((connection_id, callbacks)));
         }
         let channel = callbacks.and_then(|callbacks| {
             let request = callbacks.service_request?;
@@ -89,7 +89,7 @@ impl Host {
             });
             let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
             channels.retain(|(_, weak)| weak.strong_count() > 0);
-            channels.push((host_id, Arc::downgrade(&channel)));
+            channels.push((connection_id, Arc::downgrade(&channel)));
             Some(channel)
         });
         let events = channel
@@ -99,10 +99,10 @@ impl Host {
             EVENTS
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .push((host_id, events));
+                .push((connection_id, events));
         }
         Self {
-            id: host_id,
+            id: connection_id,
             legacy_open,
             closed: Rc::default(),
             callbacks,
@@ -174,26 +174,27 @@ impl Host {
         if self.closed.replace(true) {
             return;
         }
-        let host_id = self.id;
+        let connection_id = self.id;
         if let Some(channel) = self.channel.take() {
             channel.close();
             CHANNELS
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .retain(|(id, weak)| *id != host_id && weak.strong_count() > 0);
+                .retain(|(id, weak)| *id != connection_id && weak.strong_count() > 0);
         }
         if let Some(events) = self.events.take() {
             events.close();
             EVENTS
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .retain(|(id, _)| *id != host_id);
+                .retain(|(id, _)| *id != connection_id);
         }
-        APPKIT_CALLBACKS.with(|entries| entries.borrow_mut().retain(|(id, _)| *id != host_id));
+        APPKIT_CALLBACKS
+            .with(|entries| entries.borrow_mut().retain(|(id, _)| *id != connection_id));
         WINDOWS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|(id, _)| *id != host_id);
+            .retain(|(id, _)| *id != connection_id);
     }
 }
 
@@ -233,7 +234,7 @@ unsafe extern "C" fn impasto_macos_service_event(
     })
 }
 
-impl Drop for Host {
+impl Drop for NativeConnection {
     fn drop(&mut self) {
         self.close_channels();
         if let Some(callbacks) = self.callbacks.take()
@@ -438,8 +439,8 @@ mod tests {
         use std::future::Future as _;
         use std::task::{Context, Poll, Waker};
 
-        let mut host_a = Host::new(None, Some(test_callbacks()));
-        let mut host_b = Host::new(None, Some(test_callbacks()));
+        let mut host_a = NativeConnection::new(None, Some(test_callbacks()));
+        let mut host_b = NativeConnection::new(None, Some(test_callbacks()));
         let channel_a = host_a.channel().expect("host_a channel");
         let channel_b = host_b.channel().expect("host_b channel");
 

@@ -6,12 +6,12 @@ use std::sync::Arc;
 use engine::session::FrameTime;
 use engine::session::{Metrics, PlatformSettings};
 
-use super::raster_host::RasterHost;
-use super::{UiHost, arm, flush_gpu, refresh_wake, session_call};
+use super::raster_engine::RasterEngine;
+use super::{UiEngine, arm, flush_gpu, refresh_wake, session_call};
 use crate::command::Command;
 use crate::error::BootError;
 
-pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
+pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
     match command {
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         Command::Devtools { query, reply } => {
@@ -60,7 +60,7 @@ pub(super) fn handle(runtime: &mut UiHost, command: Command) -> Result<bool, Boo
     }
 }
 
-fn input(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
+fn input(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
     match command {
         Command::Pointer(event) => {
             if matches!(event.phase, engine::input::Phase::Down)
@@ -93,7 +93,7 @@ fn input(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
     Ok(false)
 }
 
-fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
+fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
     match command {
         Command::Lifecycle(state) => lifecycle(runtime, state),
         Command::BackGesture(event) => {
@@ -170,10 +170,10 @@ fn session(runtime: &mut UiHost, command: Command) -> Result<bool, BootError> {
     Ok(false)
 }
 
-fn metrics_cmd(runtime: &mut UiHost, metrics: Metrics) {
+fn metrics_cmd(runtime: &mut UiEngine, metrics: Metrics) {
     super::note_scale(runtime, metrics.device_pixel_ratio);
-    if let Some(hub) = runtime.diagnostics.hub.as_ref() {
-        hub.note_metrics(metrics);
+    if let Some(devtools) = runtime.diagnostics.telemetry.as_ref() {
+        devtools.note_metrics(metrics);
     }
     if runtime.input.set_metrics(metrics) {
         runtime.surface.raster_dirty = true;
@@ -181,7 +181,7 @@ fn metrics_cmd(runtime: &mut UiHost, metrics: Metrics) {
     }
 }
 
-fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
+fn lifecycle(runtime: &mut UiEngine, state: engine::session::Lifecycle) {
     if let Some(plugins) = &runtime.plugins {
         plugins.lifecycle(state);
     }
@@ -196,7 +196,7 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             if let Some(service) = runtime.images.service.as_ref() {
                 service.pause_animations();
             }
-            runtime.graphics.post(RasterHost::persist_pipeline_cache);
+            runtime.graphics.post(RasterEngine::persist_pipeline_cache);
             flush_gpu(runtime, "trim");
             runtime.idle_gc.cancel();
             runtime.input.pause()
@@ -223,7 +223,7 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
             }
             runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
             runtime.surface.raster_dirty = true;
-            runtime.update_raster(RasterHost::resume_and_rearm_surface, |ui, rearmed| {
+            runtime.update_raster(RasterEngine::resume_and_rearm_surface, |ui, rearmed| {
                 if rearmed {
                     ui.surface.try_open = true;
                     if !ui.input.is_paused() {
@@ -253,7 +253,7 @@ fn lifecycle(runtime: &mut UiHost, state: engine::session::Lifecycle) {
     refresh_wake(runtime);
 }
 
-fn settings_cmd(runtime: &mut UiHost, settings: &PlatformSettings) {
+fn settings_cmd(runtime: &mut UiEngine, settings: &PlatformSettings) {
     if let Some(session) = runtime.session.as_mut() {
         session_call(|| session.settings(settings));
         if session.wants_frame() {
@@ -262,7 +262,7 @@ fn settings_cmd(runtime: &mut UiHost, settings: &PlatformSettings) {
     }
 }
 
-fn launch_url(runtime: &mut UiHost, url: String) {
+fn launch_url(runtime: &mut UiEngine, url: String) {
     if url.is_empty() {
         return;
     }
@@ -278,7 +278,11 @@ fn launch_url(runtime: &mut UiHost, url: String) {
 }
 
 #[cfg(debug_assertions)]
-fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'static str, String> {
+fn update_source(
+    runtime: &mut UiEngine,
+    patch: bool,
+    source: &str,
+) -> Result<&'static str, String> {
     let session = runtime
         .session
         .as_mut()
@@ -311,7 +315,7 @@ fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'st
         runtime.input.reset_for_source_update();
         runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
         runtime.surface.raster_dirty = true;
-        runtime.graphics.post(RasterHost::invalidate_pictures);
+        runtime.graphics.post(RasterEngine::invalidate_pictures);
         runtime.accessibility.semantics = None;
         runtime.diagnostics.diag_armed = false;
         let services = &*runtime.services;
@@ -329,7 +333,7 @@ fn update_source(runtime: &mut UiHost, patch: bool, source: &str) -> Result<&'st
 
 #[cfg(debug_assertions)]
 fn development(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     action: crate::dev_channel::Action,
 ) -> Result<&'static str, String> {
     use crate::dev_channel::{Action, runtime_overlay};
@@ -395,7 +399,7 @@ fn development(
 }
 
 /// Session-side IO completion: deliver the event, arm a frame if the session asks.
-fn io_done(runtime: &mut UiHost, dispatch: impl FnOnce(&mut dyn engine::session::Session)) {
+fn io_done(runtime: &mut UiEngine, dispatch: impl FnOnce(&mut dyn engine::session::Session)) {
     if let Some(session) = runtime.session.as_mut() {
         session_call(|| dispatch(session.as_mut()));
         let wants_frame = session.wants_frame();
@@ -407,7 +411,10 @@ fn io_done(runtime: &mut UiHost, dispatch: impl FnOnce(&mut dyn engine::session:
 }
 
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
-fn devtools(runtime: &mut UiHost, query: crate::command::DevtoolsQuery) -> Result<Vec<u8>, String> {
+fn devtools(
+    runtime: &mut UiEngine,
+    query: crate::command::DevtoolsQuery,
+) -> Result<Vec<u8>, String> {
     use crate::command::DevtoolsQuery;
 
     let session = runtime.session.as_mut().ok_or("session closed")?;

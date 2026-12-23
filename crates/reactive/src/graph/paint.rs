@@ -4,7 +4,7 @@ use super::*;
 use arena::{recycle_buf, take_buf};
 
 /// Queues a paint effect under the current owner.
-pub fn paint_effect<H: Host>(h: H, func: H::Func, value: H::Value) -> u32 {
+pub fn paint_effect<H: Backend>(h: H, func: H::Func, value: H::Value) -> u32 {
     let graph = g(h);
     let gone = graph.owner == DISPOSED;
     let id = graph.computation(Kind::Paint, func, value);
@@ -17,10 +17,10 @@ pub fn paint_effect<H: Host>(h: H, func: H::Func, value: H::Value) -> u32 {
 }
 
 /// Runs the paints already queued. Work created during paint waits for the next call.
-pub fn run_paints<H: Host>(h: H) {
-    struct Painting<H: Host>(H);
+pub fn run_paints<H: Backend>(h: H) {
+    struct Painting<H: Backend>(H);
 
-    impl<H: Host> Drop for Painting<H> {
+    impl<H: Backend> Drop for Painting<H> {
         fn drop(&mut self) {
             g(self.0).painting = false;
         }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::retained::{clip_kind, rect_slot};
+use super::retained::{clip_kind, retained_rect};
 use super::{
     FlatList, NodeId, PaintClip, PaintKind, RunScope, Tree, intersect, outside, paint_kind,
     positive_sigma,
@@ -539,9 +539,9 @@ pub(super) fn emit_layer(
             .command([at.0, at.1, w, h], radius, corners),
         );
     }
-    let uses_paint_slot = super::retained::uses_paint_slot(tree, id);
-    if uses_paint_slot && let Some(node) = tree.get(id) {
-        let slot = rect_slot(node, [abs.0, abs.1, w, h]);
+    let uses_retained_rect = super::retained::uses_retained_rect(tree, id);
+    if uses_retained_rect && let Some(node) = tree.get(id) {
+        let slot = retained_rect(node, [abs.0, abs.1, w, h]);
         let layer = super::pictures::note_layer(tree, id, crate::scene::LayerKind::Paint(slot));
         tree.scene.retained.paint.insert(id, layer);
         if let Some(links) = tree.scene.motion_layers.get_mut(&id) {
@@ -647,7 +647,7 @@ pub(super) fn emit_layer(
         super::pictures::close_run(tree);
         // A standalone paint slot can replace a single flat child run
         // while preserving the run's picture ID and paint order.
-        if uses_paint_slot
+        if uses_retained_rect
             && !super::retained::subtree_has_platform_view(tree, id)
             && !hosts_rows
             && super::pictures::subtree_flat(tree, id)
@@ -661,7 +661,7 @@ pub(super) fn emit_layer(
                     space: abs,
                     child_abs: abs,
                     segment,
-                    kind: super::RunOwnerKind::PaintSlot,
+                    kind: super::RunOwnerKind::RetainedRect,
                 },
                 picture,
                 layer,

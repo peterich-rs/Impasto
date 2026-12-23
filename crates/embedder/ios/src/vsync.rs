@@ -8,7 +8,7 @@ use engine::session::FrameTime;
 
 use crate::events::{Event, Events};
 
-type FrameSink = Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>;
+type VsyncCallback = Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>;
 
 #[derive(Default)]
 struct DisplayLinkState {
@@ -18,7 +18,7 @@ struct DisplayLinkState {
 
 pub(crate) struct DisplayLink {
     events: Arc<Events>,
-    sink: OnceLock<FrameSink>,
+    callback: OnceLock<VsyncCallback>,
     maximum_rate: AtomicU32,
     state: Mutex<DisplayLinkState>,
 }
@@ -27,7 +27,7 @@ impl DisplayLink {
     pub(crate) fn new(events: Arc<Events>) -> Self {
         Self {
             events,
-            sink: OnceLock::new(),
+            callback: OnceLock::new(),
             maximum_rate: AtomicU32::new(60),
             state: Mutex::new(DisplayLinkState::default()),
         }
@@ -59,17 +59,17 @@ impl DisplayLink {
             }
             state.pending = None;
         }
-        if let Some(sink) = self.sink.get() {
+        if let Some(callback) = self.callback.get() {
             let fallback_hz = f64::from(self.maximum_rate.load(Ordering::Relaxed));
             let time = sanitize_vsync_frame_time(seconds, target_seconds, 0.0, fallback_hz);
-            sink(token, time);
+            callback(token, time);
         }
     }
 }
 
 impl Vsync for DisplayLink {
-    fn bind(&self, sink: FrameSink) {
-        let _ = self.sink.set(sink);
+    fn bind(&self, callback: VsyncCallback) {
+        let _ = self.callback.set(callback);
     }
 
     fn request_frame(&self, token: FrameToken) {
@@ -167,9 +167,9 @@ mod tests {
         ));
         let clock = DisplayLink::new(events);
         let delivered = Arc::new(Mutex::new(Vec::new()));
-        let delivered_sink = Arc::clone(&delivered);
+        let delivered_callback = Arc::clone(&delivered);
         clock.bind(Arc::new(move |token, _| {
-            delivered_sink
+            delivered_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(token);

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{
-    TestHost, assert_idle, computed, func, get, graph, paint, render_effect, reset_graph, set,
+    TestBackend, assert_idle, computed, func, get, graph, paint, render_effect, reset_graph, set,
     signal,
 };
 use impasto_reactive::{Equals, Kind, NONE, dispose_owner, flush, run_paints, with_root};
@@ -220,7 +220,7 @@ fn measure_mixed_ui_graph() {
     let sink = Rc::new(Cell::new(0_i64));
     let before = AllocSnap::now();
     reset_peak_live_bytes();
-    let (root, signals) = with_root(TestHost, || {
+    let (root, signals) = with_root(TestBackend, || {
         let mut signals = Vec::with_capacity(ROWS * 2);
         let mut group_memos = Vec::with_capacity(PAINT_GROUP);
         for row in 0..ROWS {
@@ -248,12 +248,12 @@ fn measure_mixed_ui_graph() {
         }
         signals
     });
-    flush(TestHost);
-    run_paints(TestHost);
+    flush(TestBackend);
+    run_paints(TestBackend);
     assert_idle();
     set(signals[0], 999);
-    flush(TestHost);
-    run_paints(TestHost);
+    flush(TestBackend);
+    run_paints(TestBackend);
     assert_idle();
 
     let mounted = AllocSnap::now();
@@ -264,9 +264,9 @@ fn measure_mixed_ui_graph() {
     let mounted_allocs = mounted.alloc_delta(before);
     let slots_mounted = graph().slots();
 
-    dispose_owner(TestHost, root);
-    flush(TestHost);
-    run_paints(TestHost);
+    dispose_owner(TestBackend, root);
+    flush(TestBackend);
+    run_paints(TestBackend);
     assert_idle();
     graph().compact();
     let unmounted = AllocSnap::now();
@@ -275,7 +275,7 @@ fn measure_mixed_ui_graph() {
 
     for sig in signals {
         if let Some(held) = graph().drop_handle(sig) {
-            held.free(TestHost);
+            held.free(TestBackend);
         }
     }
     assert_eq!(
@@ -309,7 +309,7 @@ fn measure_mixed_ui_graph() {
 #[ignore]
 fn memory_ledger_suite() {
     let (node, node_edges, edges_store, sched_state) =
-        impasto_reactive::Graph::<TestHost>::layout_sizes();
+        impasto_reactive::Graph::<TestBackend>::layout_sizes();
     println!(
         "LEDGER_HEADER scheduler_kind={} edge_storage_kind={} test_host_node_bytes={node} node_edges_bytes={node_edges} edges_store_bytes={edges_store} sched_state_bytes={sched_state}",
         scheduler_kind(),

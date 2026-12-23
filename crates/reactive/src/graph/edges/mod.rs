@@ -15,7 +15,7 @@ pub(crate) trait HasNodeEdges<E> {
     fn is_memo(&self, id: u32) -> bool;
 }
 
-impl<H: Host> HasNodeEdges<<ActiveEdges as DependencyStorage>::NodeEdges> for [Node<H>] {
+impl<H: Backend> HasNodeEdges<<ActiveEdges as DependencyStorage>::NodeEdges> for [Node<H>] {
     #[inline]
     fn edges(&self, id: u32) -> &<ActiveEdges as DependencyStorage>::NodeEdges {
         &self[id as usize].edges
@@ -163,7 +163,7 @@ pub(crate) trait DependencyStorage {
     fn assert_global_invariants(&self);
 }
 
-impl<H: Host> Graph<H> {
+impl<H: Backend> Graph<H> {
     #[inline]
     pub(crate) fn dec_speculative_memo_edges(&mut self, count: u32) {
         if count > 0 {

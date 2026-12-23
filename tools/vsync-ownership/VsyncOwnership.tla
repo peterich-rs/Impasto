@@ -23,11 +23,11 @@ VARIABLES
     schedInFlight,     \* FrameScheduler::in_flight
     schedPending,      \* FrameScheduler::pending
 
-    \* UiHost & FramePipeline (crates/embedder/common/src/host.rs:674-704, 764-793)
-    uiCompGen,         \* UiHost::compositor.generation
+    \* UiEngine & FramePipeline (crates/embedder/common/src/host.rs:674-704, 764-793)
+    uiCompGen,         \* UiEngine::compositor.generation
     uiFramesInFlight,  \* FramePipeline::in_flight (0..1)
     uiPaused,          \* Input::is_paused()
-    uiSurfaceOpen,     \* UiHost::surface.active.is_some()
+    uiSurfaceOpen,     \* UiEngine::surface.active.is_some()
 
     \* CompositorMode (crates/embedder/common/src/host/compositor_animation.rs:30-36)
     compExpected,      \* CompositorMode::expected
@@ -40,7 +40,7 @@ VARIABLES
     rasterPc,          \* "idle" or "rendering" inside CompositorMode::frame
     rasterTok,         \* Token argument to CompositorMode::frame
     rasterGen,         \* Snapshot of run.generation read at compositor_animation.rs:279-284
-    rasterSurfaceOpen, \* RasterHost::surfaces.is_open() (crates/embedder/common/src/host/raster_host.rs)
+    rasterSurfaceOpen, \* RasterEngine::surfaces.is_open() (crates/embedder/common/src/host/raster_engine.rs)
 
     \* Cross-thread queues (queue.rs Inbox, ui_frame.rs, compositor_animation.rs)
     inboxFrames,       \* SUBSET UiToks: Command::Frame in Inbox::commands
@@ -230,7 +230,7 @@ StopCompositorStep(curVsync) ==
           activeGen |-> NONE,
           vsync |-> IF compExpected /= NONE /\ curVsync = compExpected THEN NONE ELSE curVsync ]
 
-\* Effect of UiHost::cancel_vsync (host.rs:745-749) + FrameScheduler::cancel (scheduler.rs:183-186).
+\* Effect of UiEngine::cancel_vsync (host.rs:745-749) + FrameScheduler::cancel (scheduler.rs:183-186).
 CancelUiVsyncStep(curVsync) ==
     IF schedArmed /= NONE THEN
         [ armed |-> NONE,

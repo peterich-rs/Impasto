@@ -7,8 +7,8 @@ use super::{
     COUNTER_TRACK_BASE_UUID, FALLBACK_RASTER_TRACK_UUID, FALLBACK_UI_TRACK_UUID,
     GPU_SUMMARY_TRACK_UUID, PLATFORM_TRACK_UUID, PROCESS_TRACK_UUID, QUEUE_TRACK_UUID,
 };
-use crate::diagnostics::hub::TraceCapture;
 use crate::diagnostics::pftrace::{COUNTER_UNIT_COUNT, COUNTER_UNIT_SIZE_BYTES};
+use crate::diagnostics::store::TraceCapture;
 use crate::diagnostics::timeline::{FieldValue, Queue};
 
 impl Builder {

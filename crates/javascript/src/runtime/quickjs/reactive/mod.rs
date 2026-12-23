@@ -71,13 +71,13 @@ impl From<JsValue> for JsFunc {
     }
 }
 
-/// The graph's host: QuickJS values, functions as computations, equality
+/// The graph's backend: QuickJS values, functions as computations, equality
 /// functions and cleanups, reached through the context's state.
 #[derive(Clone, Copy)]
-pub(crate) struct JsHost(pub(crate) *mut JsContext);
+pub(crate) struct JsBackend(pub(crate) *mut JsContext);
 
 /// The graph JS runs on.
-pub(crate) type Graph = r::Graph<JsHost>;
+pub(crate) type Graph = r::Graph<JsBackend>;
 
 /// Controls how out-of-round reactive writes schedule their flush.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -89,7 +89,7 @@ pub enum FlushMode {
     HostScheduled,
 }
 
-/// What the JS host keeps in the graph.
+/// What the JS backend keeps in the graph.
 pub(crate) struct JsData {
     classes: Classes,
     pub(super) store: Option<store::StoreClasses>,
@@ -139,11 +139,11 @@ impl Drop for JsFrame {
 
 #[expect(
     unsafe_code,
-    reason = "the native graph host projects the installed context state"
+    reason = "the native graph backend projects the installed context state"
 )]
 // SAFETY: the graph is reached through the context's state, and the
 // generic graph and the natives here take only short borrows of it.
-unsafe impl r::Host for JsHost {
+unsafe impl r::Backend for JsBackend {
     type Value = JsValue;
     type Func = JsFunc;
     type Equals = JsValue;
@@ -456,7 +456,7 @@ unsafe impl r::Host for JsHost {
     reason = "QuickJS FFI operates on values owned by the live context"
 )]
 unsafe extern "C" fn flush_job(cx: *mut JsContext, _argc: c_int, _argv: *mut JsValue) -> JsValue {
-    r::flush(JsHost(cx));
+    r::flush(JsBackend(cx));
     finish(cx, UNDEFINED)
 }
 
@@ -498,7 +498,7 @@ mod tests {
             .build_unstarted()
             .map_err(|_| rquickjs::Error::Unknown)?;
         runtime.extension().with(|ctx| {
-            let host = JsHost(ctx.as_raw().as_ptr());
+            let host = JsBackend(ctx.as_raw().as_ptr());
             for _ in 0..(1 << 21) {
                 // SAFETY: This VM is active and the graph borrow ends before disposal.
                 let root = unsafe { graph(host.0) }.root();

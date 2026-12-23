@@ -200,7 +200,7 @@ pub(in crate::tree) fn renders_layer_node(tree: &Tree, id: NodeId) -> bool {
             || node
                 .paint_flags()
                 .contains(PaintFlags::PICTURE_FROM_BOUNDARY)
-    }) || crate::tree::record::uses_paint_slot(tree, id)
+    }) || crate::tree::record::uses_retained_rect(tree, id)
         || has_compositor_motion_layer(tree, id)
 }
 

@@ -24,7 +24,7 @@ pub(super) struct Classes {
 )]
 pub(crate) unsafe fn graph<'a>(cx: *mut JsContext) -> &'a mut Graph {
     // SAFETY: as the caller promises.
-    unsafe { r::Host::graph(JsHost(cx)) }
+    unsafe { r::Backend::graph(JsBackend(cx)) }
 }
 
 /// Packs a node id and its generation into an opaque pointer (never null:
@@ -80,7 +80,7 @@ pub(super) fn take_exception(cx: *mut JsContext) {
 }
 
 pub(in crate::runtime::quickjs) fn should_abort(cx: *mut JsContext) -> bool {
-    r::Host::should_abort(JsHost(cx))
+    r::Backend::should_abort(JsBackend(cx))
 }
 
 #[expect(
@@ -182,7 +182,7 @@ pub(super) unsafe fn route_exception_for_owner(
     cx: *mut JsContext,
     owner: (u32, u32),
     exception: JsValue,
-    async_memo: Option<(JsHost, r::AsyncToken)>,
+    async_memo: Option<(JsBackend, r::AsyncToken)>,
 ) {
     // SAFETY: caller guarantees `cx` is live and `exception` is owned on it.
     unsafe {
@@ -252,7 +252,7 @@ pub(super) fn deliver_caught(cx: *mut JsContext) {
             }
             return;
         }
-        r::flush_with(JsHost(cx), || {
+        r::flush_with(JsBackend(cx), || {
             for (boundary, error) in caught {
                 let mut items = [error];
                 // SAFETY: the array takes the error.
@@ -363,7 +363,7 @@ pub(super) unsafe extern "C" fn signal_call(
                 }
             };
             let stored_err = if let Some(generation) = err_candidate {
-                if !r::is_dependency_invalidated(JsHost(cx), id) {
+                if !r::is_dependency_invalidated(JsBackend(cx), id) {
                     // SAFETY: re-borrow after `is_dependency_invalidated`, which may run upstream memos.
                     unsafe {
                         let g = graph(cx);
@@ -393,7 +393,7 @@ pub(super) unsafe extern "C" fn signal_call(
                     return qjs::JS_Throw(cx, err);
                 }
             }
-            match r::read_outcome(JsHost(cx), id) {
+            match r::read_outcome(JsBackend(cx), id) {
                 r::ReadOutcome::Value(value) => finish(cx, value),
                 r::ReadOutcome::Suspended => {
                     // SAFETY: `suspended_sentinel` is a live graph-owned object on `cx`.
@@ -633,7 +633,7 @@ pub(super) fn signal_object(
     unsafe_code,
     reason = "all values belong to this runtime and have left the graph"
 )]
-pub(in crate::runtime::quickjs) fn release_held(held: r::Held<JsHost>, rt: *mut qjs::JSRuntime) {
+pub(in crate::runtime::quickjs) fn release_held(held: r::Held<JsBackend>, rt: *mut qjs::JSRuntime) {
     let r::Held {
         value,
         func,

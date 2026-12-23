@@ -53,7 +53,7 @@ pub(in crate::tree) fn sweep_subtree_layers(tree: &mut Tree, id: NodeId) -> bool
                 || renders
                 || tree.store.platform_views.contains(&current)
                 || tree.motion.scroll_bindings.contains_key(&current)
-                || super::retained::uses_paint_slot(tree, current)
+                || super::retained::uses_retained_rect(tree, current)
                 || tree.has_compositor_motion_layer(current);
             owners |= stored.picture_owners || tree.is_picture_owner(current);
             child = tree.get(current).and_then(|node| node.next());

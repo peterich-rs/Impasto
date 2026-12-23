@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use engine::scene::{BlendMode, Command, CornerShape, PaintSlot};
+use engine::scene::{BlendMode, Command, CornerShape, RetainedRect};
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
     AlphaType, ClipOp, Color, FilterMode, MipmapMode, Paint, Rect, SamplingOptions, TileMode,
@@ -21,7 +21,7 @@ use super::text::draw_shaped_paragraph;
 use super::{Playback, PushEntry, is_backface_culled};
 
 impl<'a> Playback<'a> {
-    pub(super) fn draw_paint_slot(&mut self, slot: &PaintSlot) {
+    pub(super) fn draw_retained_rect(&mut self, slot: &RetainedRect) {
         self.draw_rect_full(
             slot.bounds,
             slot.radius,

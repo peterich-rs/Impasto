@@ -69,10 +69,10 @@ fn run_budget_case(entry: &str) {
             runtime.drive(0).expect_err("interrupt").message
         }
         "module" => {
-            let ticket = runtime.start_module("loop").expect("module ticket");
+            let load = runtime.start_module("loop").expect("module load");
             match runtime.drive(0) {
                 Err(error) => error.message,
-                Ok(_) => match runtime.take_module_result(ticket).expect("result") {
+                Ok(_) => match runtime.take_module_result(load).expect("result") {
                     Some(ModuleOutcome::Rejected(error)) => error.message,
                     _ => panic!("module must reject"),
                 },

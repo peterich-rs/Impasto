@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{AnimatedSpec, ImageSink, lock};
-use crate::TelemetryHub;
+use crate::DiagnosticsStore;
 use crate::images::animated::AnimatedStream;
 use crate::images::disk_cache::DiskImageCache;
 use crate::images::{ImageDecoder, ImageError, ImageHandle, ImageReady, ImageRequest};
@@ -61,7 +61,7 @@ pub(super) struct Loader {
     pub(super) registry: impasto::image::ImageRegistry,
     pub(super) decoder: Arc<dyn ImageDecoder>,
     pub(super) upload: Arc<Mutex<Option<raster::TextureFactory>>>,
-    pub(super) telemetry: Option<Arc<TelemetryHub>>,
+    pub(super) telemetry: Option<Arc<DiagnosticsStore>>,
     pub(super) cache: Option<Arc<DiskImageCache>>,
     pub(super) slots: Arc<tokio::sync::Semaphore>,
     pub(super) prefetch_slots: Arc<tokio::sync::Semaphore>,

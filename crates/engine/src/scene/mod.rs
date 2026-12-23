@@ -38,8 +38,8 @@ pub(crate) use compositor_track::{compositor_alpha, list_scroll_prediction};
 pub use corners::CornerShape;
 pub use image::ContentMode;
 pub use layer::{
-    HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, LayerTreeError, PaintBounds,
-    PaintSlot, Picture, PictureCacheMeta, PictureFlags, PictureId, PictureUpdate, SELF_PICTURE,
+    HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, LayerTreeError, PaintBounds, Picture,
+    PictureCacheMeta, PictureFlags, PictureId, PictureUpdate, RetainedRect, SELF_PICTURE,
     SceneChanges, SceneDelta,
 };
 pub use paint::{

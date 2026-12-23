@@ -449,8 +449,8 @@ pub(super) struct RuntimeUpdate {
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
 seq_field!(RuntimeUpdate);
 
-/// Process-local telemetry store, shared by the host and its consumers.
-pub struct TelemetryHub {
+/// Process-local diagnostics store: ring buffers shared by the UI and raster engines.
+pub struct DiagnosticsStore {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) repaints: Mutex<Ring<RepaintUpdate>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -471,7 +471,7 @@ pub struct TelemetryHub {
     network_readers: AtomicU64,
     capture_phase: AtomicU8,
     capture_gpu: AtomicBool,
-    capture: Mutex<Option<CaptureSlot>>,
+    capture: Mutex<Option<ActiveCapture>>,
     capture_changed: Condvar,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     latest_capture: Mutex<Option<Arc<TraceCapture>>>,
@@ -500,13 +500,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-impl Default for TelemetryHub {
+impl Default for DiagnosticsStore {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TelemetryHub {
+impl DiagnosticsStore {
     pub fn new() -> Self {
         Self {
             #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -979,7 +979,7 @@ impl TelemetryHub {
         }
         let id = NEXT_TRACE.fetch_add(1, Ordering::Relaxed);
         let timeline = TimelineRecording::begin(id, options.detail, options.js_sampling)?;
-        *capture = Some(CaptureSlot {
+        *capture = Some(ActiveCapture {
             archive: TraceCapture {
                 id,
                 destination,
@@ -1137,15 +1137,13 @@ impl TelemetryHub {
     }
 }
 
-pub type DiagnosticsHub = TelemetryHub;
-
-impl impasto::DiagnosticsSink for TelemetryHub {
+impl impasto::DiagnosticsSink for DiagnosticsStore {
     fn capture_raw_headers(&self) -> bool {
         self.raw_headers.load(Ordering::Relaxed)
     }
 
     fn is_network_capture_active(&self) -> bool {
-        TelemetryHub::is_network_capture_active(self)
+        DiagnosticsStore::is_network_capture_active(self)
     }
 
     fn record(&self, source: &str, event: &str, payload: impasto::abi::PluginValue) {
@@ -1188,7 +1186,7 @@ pub(crate) struct CaptureOptions {
     pub js_sampling: bool,
 }
 
-struct CaptureSlot {
+struct ActiveCapture {
     archive: TraceCapture,
     timeline: Arc<TimelineRecording>,
     in_flight: usize,
@@ -1196,7 +1194,7 @@ struct CaptureSlot {
 
 /// Holds the capture open while an admitted frame is in the host pipeline.
 pub(crate) struct CaptureFrame {
-    hub: Weak<TelemetryHub>,
+    hub: Weak<DiagnosticsStore>,
     id: u64,
 }
 
@@ -1260,7 +1258,7 @@ mod tests {
     #[test]
     fn stopping_capture_accepts_gpu_readback_from_an_admitted_frame() {
         let _serial = CAPTURE_TEST_LOCK.lock().unwrap();
-        let hub = Arc::new(TelemetryHub::new());
+        let hub = Arc::new(DiagnosticsStore::new());
         let id = hub
             .begin_capture(
                 None,
@@ -1315,7 +1313,7 @@ mod tests {
     fn gpu_backfill_marks_over_budget_on_the_same_frame_revision() {
         use raster::{GpuFrameTiming, GpuSample, GpuTimingStatus, GpuTimingUpdate};
 
-        let hub = TelemetryHub::new();
+        let hub = DiagnosticsStore::new();
         let sample = GpuSample {
             frame_id: 15,
             device_generation: 3,
@@ -1354,7 +1352,7 @@ mod tests {
     fn late_gpu_update_keeps_frame_selection_and_advances_the_cursor() {
         use raster::{GpuSample, GpuTimingStatus, GpuTimingUpdate};
 
-        let hub = TelemetryHub::new();
+        let hub = DiagnosticsStore::new();
         hub.push_frame(FrameSample {
             number: 42,
             gpu: GpuSample {
@@ -1401,7 +1399,7 @@ mod tests {
 
     #[test]
     fn error_entries_stay_off_the_log_channel() {
-        let hub = DiagnosticsHub::new();
+        let hub = DiagnosticsStore::new();
         hub.error("listener", "boom", Some("at f"), Some(12));
         assert_eq!(lock(&hub.errors).revision(), 1);
         assert_eq!(lock(&hub.logs).revision(), 0);
@@ -1414,7 +1412,7 @@ mod tests {
 
     #[test]
     fn tail_returns_only_new_entries() {
-        let hub = DiagnosticsHub::new();
+        let hub = DiagnosticsStore::new();
         hub.push_log(entry(0, "one"));
         hub.push_log(entry(0, "two"));
         let first = {
@@ -1433,7 +1431,7 @@ mod tests {
 
     #[test]
     fn revision_only_grows() {
-        let hub = DiagnosticsHub::new();
+        let hub = DiagnosticsStore::new();
         let start = hub.revision();
         hub.push_log(entry(0, "x"));
         hub.push_frame(FrameSample::default());
@@ -1444,7 +1442,7 @@ mod tests {
 
     #[test]
     fn net_entries_get_their_seq_from_the_ring() {
-        let hub = DiagnosticsHub::new();
+        let hub = DiagnosticsStore::new();
         hub.record_net(NetEntry {
             seq: 0,
             at_ms: 1.0,
@@ -1472,7 +1470,7 @@ mod tests {
     fn exiting_deep_inspect_clears_layers_under_concurrent_writes() {
         use std::sync::atomic::AtomicBool;
 
-        let hub = Arc::new(TelemetryHub::new());
+        let hub = Arc::new(DiagnosticsStore::new());
         let tree = Arc::new(engine::scene::LayerTree::empty());
         let running = Arc::new(AtomicBool::new(true));
         let writers: Vec<_> = (0..4)

@@ -43,8 +43,7 @@ pub use config::{
 pub use diagnostics::telemetry::{ScheduleTiming, TelemetryProfile, mono_ns};
 pub use diagnostics::timeline::TraceDetail;
 pub use diagnostics::{
-    DiagnosticsHub, FrameSample, LogEntry, LogSource, NetEntry, NetKind, NetState, PhaseSample,
-    TelemetryHub,
+    DiagnosticsStore, FrameSample, LogEntry, LogSource, NetEntry, NetKind, NetState, PhaseSample,
 };
 pub use engine::session::{FrameTime, Lifecycle};
 pub use error::{BootError, SessionError};
@@ -69,7 +68,7 @@ pub use plugins::{PluginBundle, PluginServices};
 pub use present::{AfterPresent, after_present};
 pub use ptr::NativePtr;
 pub use restoration::Restoration;
-pub use rt::{HostRuntime, RuntimeLimits, WeakHostRuntime};
+pub use rt::{RuntimeLimits, WeakWorkerPool, WorkerPool};
 pub use semantics::{ProjectedNode, content_extent, project, scroll_step};
 pub use surface::pixel_size;
 pub use task_runner::{
@@ -393,7 +392,7 @@ pub struct Boot {
     pub log_dir: Option<std::path::PathBuf>,
     /// Enable the in-app devtools: hub, network recording, and the panic
     /// hook. `None` leaves the process with zero diagnostics overhead.
-    pub devtools: Option<Arc<DiagnosticsHub>>,
+    pub devtools: Option<Arc<DiagnosticsStore>>,
     /// Bundle source map text for the devtools error page.
     pub devtools_source_map: Option<Arc<String>>,
     /// Directory for one richer `frame.json` after the first successful present.
@@ -429,8 +428,8 @@ impl Boot {
 
     /// Turns devtools on. The caller keeps the hub to register the module
     /// on its own; `start` wires recording and the panic hook.
-    pub fn with_devtools(mut self) -> Arc<DiagnosticsHub> {
-        let hub = Arc::new(DiagnosticsHub::new());
+    pub fn with_devtools(mut self) -> Arc<DiagnosticsStore> {
+        let hub = Arc::new(DiagnosticsStore::new());
         self.devtools = Some(Arc::clone(&hub));
         hub
     }

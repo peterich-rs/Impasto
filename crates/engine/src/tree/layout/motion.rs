@@ -329,7 +329,7 @@ pub(in crate::tree) fn animate_color_with_origin(
         prop,
         crate::motion::AnimProp::BackgroundColor | crate::motion::AnimProp::BorderColor
     ) {
-        super::super::record::arm_paint_slot_for_motion(tree, node);
+        super::super::record::arm_retained_rect_for_motion(tree, node);
     }
     let endpoints = (
         crate::scene::srgb_bytes_to_linear(from),
@@ -457,7 +457,7 @@ fn apply_color_motion(
                 return true;
             };
             node.write_paint(|paint| paint.fill = Some(rgba));
-            if !super::super::record::update_rect_slot(tree, id) {
+            if !super::super::record::update_retained_rect(tree, id) {
                 tree.mark_repaint(id);
             }
             false
@@ -467,7 +467,7 @@ fn apply_color_motion(
                 return true;
             };
             node.write_paint(|paint| paint.borders.colors = [rgba; 4]);
-            if !super::super::record::update_rect_slot(tree, id) {
+            if !super::super::record::update_retained_rect(tree, id) {
                 tree.mark_repaint(id);
             }
             false

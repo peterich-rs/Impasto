@@ -429,7 +429,7 @@ mod store {
         Ok(())
     }
 
-    /// Process-wide coordinator keyed by canonical cache directory path.
+    /// Process-wide shared cache keyed by canonical cache directory path.
     pub(crate) struct PipelineCacheCoordinator {
         root: PathBuf,
         #[cfg(test)]
@@ -440,7 +440,7 @@ mod store {
         writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
-    static COORDINATORS: LazyLock<Mutex<HashMap<PathBuf, Weak<PipelineCacheCoordinator>>>> =
+    static SHARED_CACHES: LazyLock<Mutex<HashMap<PathBuf, Weak<PipelineCacheCoordinator>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     impl PipelineCacheCoordinator {
@@ -458,7 +458,7 @@ mod store {
             disk_budget_bytes: u64,
         ) -> Arc<Self> {
             let key = canonical_directory_key(directory);
-            let mut table = lock(&COORDINATORS);
+            let mut table = lock(&SHARED_CACHES);
             table.retain(|_, weak| weak.strong_count() > 0);
             if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
                 return existing;
@@ -468,7 +468,7 @@ mod store {
                 wake: Condvar::new(),
                 drained: Condvar::new(),
             });
-            let coordinator = Arc::new(Self {
+            let shared = Arc::new(Self {
                 root: key.clone(),
                 #[cfg(test)]
                 disk_budget_bytes,
@@ -477,15 +477,15 @@ mod store {
                 queue: Arc::clone(&queue),
                 writer: Mutex::new(None),
             });
-            let weak_coord = Arc::downgrade(&coordinator);
+            let weak_coord = Arc::downgrade(&shared);
             let root = key.clone();
             let handle = std::thread::Builder::new()
                 .name("impasto-pipeline-cache".to_owned())
                 .spawn(move || writer_loop(root, queue, weak_coord, disk_budget_bytes))
                 .ok();
-            *lock(&coordinator.writer) = handle;
-            table.insert(key, Arc::downgrade(&coordinator));
-            coordinator
+            *lock(&shared.writer) = handle;
+            table.insert(key, Arc::downgrade(&shared));
+            shared
         }
 
         pub(crate) fn open_partition(
@@ -504,7 +504,7 @@ mod store {
             }
             let dir = self.root.join(id.dir_name());
             let partition = Arc::new(PartitionCache {
-                coordinator: Arc::clone(self),
+                shared: Arc::clone(self),
                 id: id.clone(),
                 dir,
                 memory: Mutex::new(MemoryCache::new(memory_budget_bytes)),
@@ -591,7 +591,7 @@ mod store {
     fn writer_loop(
         root: PathBuf,
         queue: Arc<WriterQueue>,
-        coordinator: Weak<PipelineCacheCoordinator>,
+        shared: Weak<PipelineCacheCoordinator>,
         disk_budget_bytes: u64,
     ) {
         cleanup_stale_temp_files(&root);
@@ -624,8 +624,8 @@ mod store {
                     writes_since_prune = writes_since_prune.saturating_add(1);
                     if writes_since_prune >= 16 {
                         writes_since_prune = 0;
-                        let coord = coordinator.upgrade();
-                        prune_disk(&root, coord.as_deref(), disk_budget_bytes);
+                        let shared = shared.upgrade();
+                        prune_disk(&root, shared.as_deref(), disk_budget_bytes);
                     }
                 }
             }
@@ -635,8 +635,8 @@ mod store {
                 queue.drained.notify_all();
             }
         }
-        let coord = coordinator.upgrade();
-        prune_disk(&root, coord.as_deref(), disk_budget_bytes);
+        let shared = shared.upgrade();
+        prune_disk(&root, shared.as_deref(), disk_budget_bytes);
     }
 
     fn cleanup_stale_temp_files(root: &Path) {
@@ -667,7 +667,7 @@ mod store {
         }
     }
 
-    fn prune_disk(root: &Path, coordinator: Option<&PipelineCacheCoordinator>, budget_bytes: u64) {
+    fn prune_disk(root: &Path, shared: Option<&PipelineCacheCoordinator>, budget_bytes: u64) {
         let Ok(entries) = fs::read_dir(root) else {
             return;
         };
@@ -680,7 +680,7 @@ mod store {
                 continue;
             }
             let dir_name = entry.file_name().to_string_lossy().into_owned();
-            let active = coordinator.is_some_and(|c| c.is_partition_active(&dir_name));
+            let active = shared.is_some_and(|c| c.is_partition_active(&dir_name));
             let Ok(sub) = fs::read_dir(&path) else {
                 continue;
             };
@@ -726,7 +726,7 @@ mod store {
 
     /// Partition-scoped in-memory + disk cache bound to one GPU/driver/OS fingerprint.
     pub(crate) struct PartitionCache {
-        coordinator: Arc<PipelineCacheCoordinator>,
+        shared: Arc<PipelineCacheCoordinator>,
         id: PartitionId,
         dir: PathBuf,
         memory: Mutex<MemoryCache>,
@@ -834,9 +834,9 @@ mod store {
                 true,
                 false,
             );
-            let queued =
-                self.coordinator
-                    .enqueue_write(self.id.clone(), key_hash, key_arc, val_arc);
+            let queued = self
+                .shared
+                .enqueue_write(self.id.clone(), key_hash, key_arc, val_arc);
             let mut stats = lock(&self.stats);
             stats.stores = stats.stores.saturating_add(1);
             if !queued {
@@ -849,13 +849,13 @@ mod store {
         }
 
         pub(crate) fn flush_writes(&self) {
-            self.coordinator.flush_writes();
+            self.shared.flush_writes();
         }
     }
 
     impl Drop for PartitionCache {
         fn drop(&mut self) {
-            self.coordinator.release_lease(&self.id);
+            self.shared.release_lease(&self.id);
         }
     }
 
@@ -956,9 +956,9 @@ mod store {
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     impl PersistentCacheHandle {
         pub(crate) fn open(directory: &Path, backend: &str, fingerprint: &str) -> Option<Self> {
-            let coordinator = PipelineCacheCoordinator::open(directory);
+            let shared = PipelineCacheCoordinator::open(directory);
             let partition_id = PartitionId::compute(backend, fingerprint);
-            let partition = coordinator.open_partition(partition_id, DEFAULT_MEMORY_BUDGET_BYTES);
+            let partition = shared.open_partition(partition_id, DEFAULT_MEMORY_BUDGET_BYTES);
             let ctx_ptr = Arc::into_raw(Arc::clone(&partition))
                 .cast_mut()
                 .cast::<c_void>();
@@ -1026,9 +1026,9 @@ mod store {
         #[test]
         fn corrupt_and_truncated_entries_degrade_to_miss_and_unlink() {
             let dir = temp_cache_dir("corrupt");
-            let coord = PipelineCacheCoordinator::open(&dir);
+            let shared = PipelineCacheCoordinator::open(&dir);
             let pid = PartitionId::compute("test", "fp-corrupt");
-            let part = coord.open_partition(pid, 1024 * 1024);
+            let part = shared.open_partition(pid, 1024 * 1024);
 
             let key = b"shader-key-1";
             let key_hash = hash_key(key);
@@ -1050,16 +1050,16 @@ mod store {
             assert!(!path.exists());
 
             drop(part);
-            drop(coord);
+            drop(shared);
             let _ = fs::remove_dir_all(&dir);
         }
 
         #[test]
         fn memory_lru_enforces_byte_budget_and_partition_isolation() {
             let dir = temp_cache_dir("lru");
-            let coord = PipelineCacheCoordinator::open(&dir);
-            let p1 = coord.open_partition(PartitionId::compute("mtl", "gpu-a"), 64);
-            let p2 = coord.open_partition(PartitionId::compute("mtl", "gpu-b"), 64);
+            let shared = PipelineCacheCoordinator::open(&dir);
+            let p1 = shared.open_partition(PartitionId::compute("mtl", "gpu-a"), 64);
+            let p2 = shared.open_partition(PartitionId::compute("mtl", "gpu-b"), 64);
 
             p1.store(b"k1", &[1u8; 32]);
             p1.store(b"k2", &[2u8; 32]);
@@ -1072,7 +1072,7 @@ mod store {
 
             drop(p1);
             drop(p2);
-            drop(coord);
+            drop(shared);
             let _ = fs::remove_dir_all(&dir);
         }
 
@@ -1080,26 +1080,26 @@ mod store {
         fn active_partition_lease_protects_live_window_from_pruning() {
             let dir = temp_cache_dir("lease");
             // Tiny 120-byte disk budget to force pruning.
-            let coord = PipelineCacheCoordinator::open_with_budgets(&dir, 4096, 120);
+            let shared = PipelineCacheCoordinator::open_with_budgets(&dir, 4096, 120);
             let active_id = PartitionId::compute("mtl", "active-gpu");
             let stale_id = PartitionId::compute("mtl", "stale-gpu");
 
-            let stale = coord.open_partition(stale_id, 4096);
+            let stale = shared.open_partition(stale_id, 4096);
             stale.store(b"stale-k", &[9u8; 64]);
             stale.flush_writes();
             drop(stale); // Lease released.
 
-            let active = coord.open_partition(active_id, 4096);
+            let active = shared.open_partition(active_id, 4096);
             active.store(b"active-k", &[7u8; 64]);
             active.flush_writes();
 
-            coord.prune_disk_now();
+            shared.prune_disk_now();
             // Active partition entry must survive; inactive stale entry should be pruned first.
             let active_file = active.dir.join(key_filename(&hash_key(b"active-k")));
             assert!(active_file.exists());
 
             drop(active);
-            drop(coord);
+            drop(shared);
             let _ = fs::remove_dir_all(&dir);
         }
 

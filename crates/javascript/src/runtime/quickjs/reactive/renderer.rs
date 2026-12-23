@@ -34,9 +34,9 @@ pub(super) fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) 
     let id = g.computation(Kind::Effect, run.into(), UNDEFINED);
     let generation = g.generation(id);
     if gone {
-        r::dispose(JsHost(cx), id);
+        r::dispose(JsBackend(cx), id);
     } else {
-        r::update_computation(JsHost(cx), id);
+        r::update_computation(JsBackend(cx), id);
     }
     (id, generation)
 }
@@ -116,7 +116,7 @@ pub(crate) fn bind_safe(
             apply,
         })
     };
-    r::render_binding(JsHost(cx), func);
+    r::render_binding(JsBackend(cx), func);
 }
 
 /// A new signal object holding `value` (borrowed).
@@ -209,7 +209,7 @@ pub(crate) fn set_signal(cx: *mut JsContext, obj: JsValue, value: JsValue) {
         node_of(cx, obj, class)
     };
     if let Some(id) = id {
-        r::write(JsHost(cx), id, value);
+        r::write(JsBackend(cx), id, value);
     } else {
         // SAFETY: This call owns the unused value.
         unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, value) };
@@ -283,7 +283,7 @@ pub(crate) fn memo_pinned(cx: *mut JsContext, func: JsValue) -> JsValue {
         let obj = match attach(cx, obj, id) {
             Ok(obj) => obj,
             Err(exception) => {
-                r::rollback_computation(JsHost(cx), id);
+                r::rollback_computation(JsBackend(cx), id);
                 return exception;
             }
         };
@@ -291,11 +291,11 @@ pub(crate) fn memo_pinned(cx: *mut JsContext, func: JsValue) -> JsValue {
         g.set_handle(id);
         g.pin_active(id);
         if gone {
-            r::dispose(JsHost(cx), id);
+            r::dispose(JsBackend(cx), id);
         } else {
-            r::update_computation(JsHost(cx), id);
+            r::update_computation(JsBackend(cx), id);
             if exhausted(cx) {
-                r::rollback_computation(JsHost(cx), id);
+                r::rollback_computation(JsBackend(cx), id);
                 crate::runtime::quickjs::ffi_counters::free_value(cx, obj);
                 let error = graph(cx).data.error.take();
                 if let Some(error) = error {
@@ -320,29 +320,29 @@ pub(crate) fn set_flush_mode(cx: *mut JsContext, mode: FlushMode) {
 
 /// Drains pending memo updates and effects synchronously.
 pub(crate) fn flush_now(cx: *mut JsContext) {
-    r::flush(JsHost(cx));
+    r::flush(JsBackend(cx));
 }
 
 /// Runs `f` with writes auto-batched, then drains pending updates and effects synchronously.
 pub(crate) fn flush_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
-    r::flush_with(JsHost(cx), f)
+    r::flush_with(JsBackend(cx), f)
 }
 
 /// Runs `f` with no listener (untracked).
 pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
-    r::untracked(JsHost(cx), f)
+    r::untracked(JsBackend(cx), f)
 }
 
 /// Runs `f` in a new root owner, under the current one (context passes
 /// through it); returns the root and `f`'s result. The root is disposed
 /// with [`dispose_owner`].
 pub(crate) fn with_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R) {
-    r::with_root(JsHost(cx), f)
+    r::with_root(JsBackend(cx), f)
 }
 
 /// Runs `f` under an existing owner, without making an independent root.
 pub(crate) fn with_owner<R>(cx: *mut JsContext, owner: u32, f: impl FnOnce() -> R) -> R {
-    r::with_owner(JsHost(cx), owner, f)
+    r::with_owner(JsBackend(cx), owner, f)
 }
 
 /// [`with_root`] as if run under `owner`, inheriting its context.
@@ -351,7 +351,7 @@ pub(crate) fn with_root_under<R>(
     owner: u32,
     f: impl FnOnce() -> R,
 ) -> (u32, R) {
-    r::with_root_under(JsHost(cx), owner, f)
+    r::with_root_under(JsBackend(cx), owner, f)
 }
 
 /// Disposes owner `id` (a root from [`with_root`]), untracked, surfacing any
@@ -363,7 +363,7 @@ pub(crate) fn with_root_under<R>(
 pub(crate) fn dispose_owner(cx: *mut JsContext, id: u32) -> JsValue {
     // SAFETY: short borrow of the installed graph on its owner thread.
     let previous = unsafe { graph(cx) }.data.error.take();
-    r::dispose_owner(JsHost(cx), id);
+    r::dispose_owner(JsBackend(cx), id);
     // SAFETY: short borrow of the installed graph on its owner thread.
     let disposal = unsafe { graph(cx) }.data.error.take();
     if let Some(previous) = previous {
@@ -417,7 +417,7 @@ pub(super) fn generation(cx: *mut JsContext, id: u32) -> u32 {
 pub(super) fn write_if_live(cx: *mut JsContext, id: u32, generation: u32, value: JsValue) {
     // SAFETY: the slot may have disappeared while user code ran.
     if unsafe { graph(cx) }.live(id, generation, u32::MAX) {
-        r::write(JsHost(cx), id, value);
+        r::write(JsBackend(cx), id, value);
     } else {
         // SAFETY: the updater returned this owned value.
         unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, value) };
@@ -743,7 +743,7 @@ pub(in crate::runtime::quickjs) fn start_resource(
             )
         };
         if qjs::JS_IsException(result) && graph(cx).live(id, generation, u32::MAX) {
-            r::rollback_computation(JsHost(cx), id);
+            r::rollback_computation(JsBackend(cx), id);
         }
         if !qjs::JS_IsException(result) {
             crate::runtime::quickjs::ffi_counters::free_value(cx, obj);
@@ -762,7 +762,7 @@ pub(in crate::runtime::quickjs) fn write_signal(
     value: JsValue,
 ) -> rquickjs::Result<()> {
     if let Ok(id) = this_signal(cx, obj) {
-        r::write(JsHost(cx), id, value);
+        r::write(JsBackend(cx), id, value);
         Ok(())
     } else {
         // SAFETY: a failed brand check leaves an exception pending; value is owned.

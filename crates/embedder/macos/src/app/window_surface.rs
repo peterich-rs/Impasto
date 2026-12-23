@@ -7,7 +7,7 @@ use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowButton, NSWindowStyleMas
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_quartz_core::CAMetalLayer;
 
-use super::Host;
+use super::AppDelegate;
 use crate::pointer::scene_f32;
 
 fn measure_window_chrome(window: &NSWindow, view: &NSView) -> (Insets, Rect, bool) {
@@ -123,7 +123,7 @@ pub(super) fn metal_layer(frame: CGRect, scale: f64) -> Retained<CAMetalLayer> {
     layer
 }
 
-impl Host {
+impl AppDelegate {
     pub(super) fn update_drawable(&self, scale: f64) -> CGSize {
         let window = &self.ivars().window;
         let mut size = window
