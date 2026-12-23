@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     opaque,
-    reactive::{self, JsHost, finish, graph, new_function, release_held},
+    reactive::{self, JsBackend, finish, graph, new_function, release_held},
     selector::{SelectorKey, make_key},
 };
 
@@ -601,7 +601,7 @@ fn track_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAt
             id
         }
     };
-    let v = r::read(JsHost(cx), sig_id);
+    let v = r::read(JsBackend(cx), sig_id);
     // SAFETY: `v` is the owned inline version value returned by `r::read`.
     unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, v) };
 }
@@ -630,7 +630,7 @@ fn track_own_keys(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>) {
             id
         }
     };
-    let v = r::read(JsHost(cx), sig_id);
+    let v = r::read(JsBackend(cx), sig_id);
     // SAFETY: `v` is the owned inline version value returned by `r::read`.
     unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, v) };
 }
@@ -652,7 +652,7 @@ fn bump_prop(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>, atom: qjs::JSAto
         // SAFETY: short borrow to verify signal liveness.
         && unsafe { graph(cx) }.live(id, generation, u32::MAX)
     {
-        r::write(JsHost(cx), id, js_i32(version));
+        r::write(JsBackend(cx), id, js_i32(version));
     }
 }
 
@@ -673,7 +673,7 @@ fn bump_own_keys(cx: *mut JsContext, node: &Rc<RefCell<StoreNode>>) {
         // SAFETY: short borrow to verify signal liveness.
         && unsafe { graph(cx) }.live(id, generation, u32::MAX)
     {
-        r::write(JsHost(cx), id, js_i32(version));
+        r::write(JsBackend(cx), id, js_i32(version));
     }
 }
 

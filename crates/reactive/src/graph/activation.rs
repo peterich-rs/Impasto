@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<H: Host> Graph<H> {
+impl<H: Backend> Graph<H> {
     #[inline]
     pub(super) fn begin_logical_cache(&mut self) {
         self.logical_cache = LogicalCache::Armed;

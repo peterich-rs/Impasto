@@ -39,7 +39,7 @@ use crate::config::{DevtoolsConfig, DevtoolsMode};
 use crate::host::Poster;
 
 use super::remote_stream::Subscription;
-use super::{TelemetryHub, discovery};
+use super::{DiagnosticsStore, discovery};
 
 const REQUEST_LIMIT: usize = 64 * 1024;
 const CLIENT_LIMIT: usize = 4;
@@ -110,7 +110,7 @@ impl Server {
         config: Config,
         devtools: &DevtoolsConfig,
         bundle_name: Option<&str>,
-        hub: Arc<TelemetryHub>,
+        hub: Arc<DiagnosticsStore>,
         poster: Poster,
     ) -> io::Result<Self> {
         let _enter = runtime.enter();
@@ -156,7 +156,7 @@ impl Drop for Server {
 
 pub(super) struct Agent {
     token: Arc<str>,
-    pub(super) hub: Arc<TelemetryHub>,
+    pub(super) hub: Arc<DiagnosticsStore>,
     pub(super) poster: Option<Poster>,
     name: String,
     os: String,
@@ -326,7 +326,7 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
         return;
     }
     let mut subscription = Subscription::new(Arc::clone(hub));
-    let mut lease = ui_rpc::UiLease::default();
+    let mut ui_owner = ui_rpc::UiOwner::default();
     let mut recording = None;
     let mut captures = JoinSet::new();
     let mut updates = interval(UPDATE_INTERVAL);
@@ -359,7 +359,7 @@ async fn serve(stream: TcpStream, agent: Arc<Agent>) {
                 &message,
                 &mut subscription,
                 &mut recording,
-                &mut lease,
+                &mut ui_owner,
                 &mut captures,
             ),
             Next::Incoming(Some(Ok(Message::Ping(data)))) => {
@@ -391,7 +391,7 @@ fn handle_request(
     message: &str,
     subscription: &mut Subscription,
     recording: &mut Option<trace_rpc::Capture>,
-    lease: &mut ui_rpc::UiLease,
+    ui_owner: &mut ui_rpc::UiOwner,
     pending: &mut JoinSet<Message>,
 ) -> Option<Message> {
     let Ok(rpc) = serde_json::from_str::<Value>(message) else {
@@ -424,7 +424,7 @@ fn handle_request(
         | "js.resources"
         | "js.run_gc"
         | "js.eval"
-        | "js.set_sampler_config" => ui_rpc::handle(&ctx, lease, pending),
+        | "js.set_sampler_config" => ui_rpc::handle(&ctx, ui_owner, pending),
         "net.get_body" | "net.get_ws_frames" => Some(net_rpc::handle(&ctx)),
         "trace.start" | "trace.stop" | "trace.export_pftrace" | "trace.get_frame_spans" => {
             trace_rpc::handle(&ctx, recording, pending)

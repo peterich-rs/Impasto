@@ -111,7 +111,7 @@ impl fmt::Display for JsError {
 impl std::error::Error for JsError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ModuleTicket {
+pub struct ModuleLoadId {
     runtime: RuntimeKey,
     id: u64,
 }
@@ -168,7 +168,7 @@ enum Phase {
 }
 
 type Log = Box<dyn Fn(u8, &str)>;
-type HostPolicy = dyn for<'js> Fn(&Ctx<'js>) -> rquickjs::Result<()>;
+type ContextInitHook = dyn for<'js> Fn(&Ctx<'js>) -> rquickjs::Result<()>;
 pub type CompletionFactory = Arc<dyn Fn(u64) -> Settle + Send + Sync>;
 pub type PostDelivery = Arc<dyn Fn(Delivery) + Send + Sync>;
 pub type TransportClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -183,9 +183,9 @@ pub(crate) struct State {
     limits: RuntimeLimits,
     drive_policy: DrivePolicy,
     modules: Rc<ModuleTable>,
-    tickets: RefCell<FxHashMap<u64, TrackedModule>>,
+    loads: RefCell<FxHashMap<u64, TrackedModule>>,
     listeners: RefCell<Vec<(String, String, Saved)>>,
-    ticket_peak: Cell<usize>,
+    load_peak: Cell<usize>,
     listener_peak: Cell<usize>,
     log: Log,
     user_timing: Option<UserTimingHook>,
@@ -321,7 +321,7 @@ impl Runtime {
                 .iter()
                 .filter(|timer| timer.active)
                 .count(),
-            tickets: state.tickets.borrow().len(),
+            module_loads: state.loads.borrow().len(),
             rejections: state.vm.rejections.borrow().len(),
             listeners: state.listeners.borrow().len(),
             requests: resources.requests(),
@@ -329,7 +329,7 @@ impl Runtime {
             queued_bytes: bytes,
             peak_promises: state.vm.promise_peak.get(),
             peak_timers: state.scheduler.peak.get(),
-            peak_tickets: state.ticket_peak.get(),
+            peak_module_loads: state.load_peak.get(),
             peak_listeners: state.listener_peak.get(),
             peak_rejections: state.vm.rejection_peak.get(),
             peak_requests: resources.peak,
@@ -371,7 +371,7 @@ impl Runtime {
             .map_err(|error| JsError::new(ErrorKind::Script, error.to_string()))
     }
 
-    pub fn start_module(&mut self, name: &str) -> Result<ModuleTicket, JsError> {
+    pub fn start_module(&mut self, name: &str) -> Result<ModuleLoadId, JsError> {
         let state = &self.state;
         state.ensure_open()?;
         if !state.modules.contains(name) {
@@ -404,7 +404,7 @@ impl Runtime {
         &mut self,
         compiled: &crate::compiler::bytecode::CompiledBytecode,
         name: &str,
-    ) -> Result<ModuleTicket, JsError> {
+    ) -> Result<ModuleLoadId, JsError> {
         self.state.ensure_open()?;
         if compiled.kind() == crate::compiler::bytecode::Kind::Script {
             return Err(JsError::new(
@@ -488,55 +488,55 @@ impl Runtime {
     }
 
     fn ticket_id(&self) -> Result<u64, JsError> {
-        if self.state.tickets.borrow().len() >= self.state.limits.tickets {
+        if self.state.loads.borrow().len() >= self.state.limits.module_loads {
             return Err(JsError::new(
                 ErrorKind::Capacity,
-                "module ticket limit exceeded",
+                "module load limit exceeded",
             ));
         }
         next_id().ok_or_else(|| JsError::new(ErrorKind::Capacity, "module IDs exhausted"))
     }
 
-    fn track_module(&self, id: u64, promise: Saved, name: &str) -> ModuleTicket {
-        self.state.tickets.borrow_mut().insert(
+    fn track_module(&self, id: u64, promise: Saved, name: &str) -> ModuleLoadId {
+        self.state.loads.borrow_mut().insert(
             id,
             TrackedModule::Pending {
                 promise,
                 module: name.into(),
             },
         );
-        let count = self.state.tickets.borrow().len();
+        let count = self.state.loads.borrow().len();
         self.state
-            .ticket_peak
-            .set(self.state.ticket_peak.get().max(count));
+            .load_peak
+            .set(self.state.load_peak.get().max(count));
         self.state.refresh_ticket(id);
-        ModuleTicket {
+        ModuleLoadId {
             runtime: self.key(),
             id,
         }
     }
 
-    fn validate_ticket(&self, ticket: ModuleTicket) -> Result<(), JsError> {
+    fn validate_load(&self, load: ModuleLoadId) -> Result<(), JsError> {
         self.state.ensure_open()?;
-        if ticket.runtime != self.key() {
+        if load.runtime != self.key() {
             return Err(JsError::new(
                 ErrorKind::ForeignTicket,
-                "module ticket belongs to another runtime",
+                "module load belongs to another runtime",
             ));
         }
-        if !self.state.tickets.borrow().contains_key(&ticket.id) {
+        if !self.state.loads.borrow().contains_key(&load.id) {
             return Err(JsError::new(
                 ErrorKind::UnknownTicket,
-                "module ticket was consumed or abandoned",
+                "module load was consumed or abandoned",
             ));
         }
         Ok(())
     }
 
-    pub fn module_status(&self, ticket: ModuleTicket) -> Result<ModuleStatus, JsError> {
-        self.validate_ticket(ticket)?;
-        let tickets = self.state.tickets.borrow();
-        Ok(match tickets.get(&ticket.id) {
+    pub fn module_status(&self, load: ModuleLoadId) -> Result<ModuleStatus, JsError> {
+        self.validate_load(load)?;
+        let loads = self.state.loads.borrow();
+        Ok(match loads.get(&load.id) {
             Some(TrackedModule::Finished(ModuleOutcome::Fulfilled)) => ModuleStatus::Fulfilled,
             Some(TrackedModule::Finished(ModuleOutcome::Rejected(_))) => ModuleStatus::Rejected,
             _ => ModuleStatus::Pending,
@@ -545,21 +545,21 @@ impl Runtime {
 
     pub fn take_module_result(
         &mut self,
-        ticket: ModuleTicket,
+        load: ModuleLoadId,
     ) -> Result<Option<ModuleOutcome>, JsError> {
-        if self.module_status(ticket)? == ModuleStatus::Pending {
+        if self.module_status(load)? == ModuleStatus::Pending {
             return Ok(None);
         }
-        let result = match self.state.tickets.borrow_mut().remove(&ticket.id) {
+        let result = match self.state.loads.borrow_mut().remove(&load.id) {
             Some(TrackedModule::Finished(result)) => Some(result),
             _ => None,
         };
         Ok(result)
     }
 
-    pub fn abandon_module(&mut self, ticket: ModuleTicket) -> Result<(), JsError> {
-        self.validate_ticket(ticket)?;
-        self.state.tickets.borrow_mut().remove(&ticket.id);
+    pub fn abandon_module(&mut self, load: ModuleLoadId) -> Result<(), JsError> {
+        self.validate_load(load)?;
+        self.state.loads.borrow_mut().remove(&load.id);
         Ok(())
     }
 
@@ -840,8 +840,8 @@ impl Runtime {
                 let _ = self.drive_checkpoint(&mut jobs_ran)?;
             }
         }
-        let tickets: Vec<_> = state.tickets.borrow().keys().copied().collect();
-        for id in tickets {
+        let loads: Vec<_> = state.loads.borrow().keys().copied().collect();
+        for id in loads {
             state.refresh_ticket(id);
         }
         state.report_rejections();
@@ -1078,7 +1078,7 @@ impl Runtime {
         &self,
         ctx: &Ctx<'_>,
         bindings: ModuleBindings,
-        policy: impl for<'js> Fn(&Ctx<'js>) -> rquickjs::Result<()> + 'static,
+        init: impl for<'js> Fn(&Ctx<'js>) -> rquickjs::Result<()> + 'static,
         completion: Option<CompletionFactory>,
         post: Option<PostDelivery>,
     ) -> rquickjs::Result<()> {
@@ -1086,7 +1086,7 @@ impl Runtime {
         crate::standard::native_stream::install(ctx)?;
         let provider = Rc::new(BoundRuntime {
             state: Rc::downgrade(&self.state),
-            policy: Rc::new(policy),
+            init: Rc::new(init),
             completion,
             post,
         });
@@ -1130,7 +1130,7 @@ impl Runtime {
         self.state.local.borrow_mut().clear();
         self.state.scheduler.timers.borrow_mut().clear();
         self.state.listeners.borrow_mut().clear();
-        self.state.tickets.borrow_mut().clear();
+        self.state.loads.borrow_mut().clear();
         self.state.closed.store(true, Ordering::Release);
         self.state.vm.close();
         self.state.phase.set(Phase::Closed);
@@ -1145,7 +1145,7 @@ impl Drop for Runtime {
 
 struct BoundRuntime {
     state: Weak<State>,
-    policy: Rc<HostPolicy>,
+    init: Rc<ContextInitHook>,
     completion: Option<CompletionFactory>,
     post: Option<PostDelivery>,
 }
@@ -1164,7 +1164,7 @@ impl BoundRuntime {
         if !(state.is_open() || removing_listener && state.phase.get() == Phase::Closing) {
             return Err(Exception::throw_type(ctx, "runtime is closing"));
         }
-        (self.policy)(ctx)
+        (self.init)(ctx)
     }
 
     fn reserve_plugin<'js>(
@@ -1326,7 +1326,7 @@ impl State {
     }
 
     fn refresh_ticket(&self, id: u64) {
-        let (saved, module) = match self.tickets.borrow().get(&id) {
+        let (saved, module) = match self.loads.borrow().get(&id) {
             Some(TrackedModule::Pending { promise, module }) => (promise.clone(), module.clone()),
             _ => return,
         };
@@ -1347,7 +1347,7 @@ impl State {
             }
         });
         if let Some(outcome) = outcome {
-            self.tickets
+            self.loads
                 .borrow_mut()
                 .insert(id, TrackedModule::Finished(outcome));
         }

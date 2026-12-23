@@ -54,10 +54,10 @@ impl Runtime {
         let promises_truncated = pending_promises.len().saturating_sub(RESOURCE_LIMIT);
         pending_promises.truncate(RESOURCE_LIMIT);
         let mut pending_modules: Vec<_> = state
-            .tickets
+            .loads
             .borrow()
             .values()
-            .filter_map(|ticket| match ticket {
+            .filter_map(|load| match load {
                 TrackedModule::Pending { module, .. } => Some(module.clone()),
                 TrackedModule::Finished(_) => None,
             })

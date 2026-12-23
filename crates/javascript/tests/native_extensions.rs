@@ -66,10 +66,10 @@ fn managed_resource_close_gc_and_shutdown_release_on_the_owner() {
         )
         .build()
         .expect("build resource runtime");
-    let ticket = runtime.start_module("app:test").expect("resource module");
+    let load = runtime.start_module("app:test").expect("resource module");
     runtime.drive(0).expect("run resource module");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("result"),
+        runtime.take_module_result(load).expect("result"),
         Some(ModuleOutcome::Fulfilled)
     );
     runtime.extension().with(|ctx| ctx.run_gc());
@@ -115,9 +115,9 @@ fn extension_stream_carries_structured_values_credit_and_abort() {
         )
         .build()
         .expect("build stream runtime");
-    let ticket = runtime.start_module("app:test").expect("stream module");
+    let load = runtime.start_module("app:test").expect("stream module");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("result"),
+        runtime.take_module_result(load).expect("result"),
         Some(ModuleOutcome::Fulfilled)
     );
     assert!(runtime.counts().queued_bytes > 0);
@@ -152,13 +152,13 @@ fn extension_stream_carries_structured_values_credit_and_abort() {
         )
         .build()
         .expect("build aborted stream");
-    let ticket = runtime
+    let load = runtime
         .start_module("app:test")
         .expect("start aborted stream");
     runtime.drive(0).expect("finish aborted read");
     assert_eq!(
         runtime
-            .take_module_result(ticket)
+            .take_module_result(load)
             .expect("aborted stream result"),
         Some(ModuleOutcome::Fulfilled)
     );
@@ -194,7 +194,7 @@ fn awaiting_a_native_read_keeps_the_stream_alive_through_gc() {
         )
         .build()
         .expect("build runtime");
-    let ticket = runtime.start_module("app:test").expect("start native read");
+    let load = runtime.start_module("app:test").expect("start native read");
     runtime.drive(0).expect("reach pending read");
     let mut sink = receiver.try_recv().expect("native producer was started");
     runtime.run_gc().expect("collect while read is pending");
@@ -206,7 +206,7 @@ fn awaiting_a_native_read_keeps_the_stream_alive_through_gc() {
         .expect("complete pending read");
     runtime.drive(1).expect("deliver native item");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("module result"),
+        runtime.take_module_result(load).expect("module result"),
         Some(ModuleOutcome::Fulfilled)
     );
     runtime.run_gc().expect("collect after read settles");
@@ -361,7 +361,7 @@ fn signal_abort_unblocks_a_native_producer_waiting_for_credit() {
         )
         .build()
         .expect("background runtime");
-    let ticket = runtime.start_module("app:test").expect("run producer");
+    let load = runtime.start_module("app:test").expect("run producer");
     wait.recv_timeout(Duration::from_secs(2))
         .expect("first item enqueued");
     runtime
@@ -385,7 +385,7 @@ fn signal_abort_unblocks_a_native_producer_waiting_for_credit() {
         )
         .expect("abort reason");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("module result"),
+        runtime.take_module_result(load).expect("module result"),
         Some(ModuleOutcome::Fulfilled)
     );
     assert_eq!(runtime.counts().queued_bytes, 0);
@@ -459,7 +459,7 @@ fn stream_with_exec_drives_async_sink_and_cancels_cleanly() {
         )
         .build()
         .expect("async stream runtime");
-    let ticket = runtime.start_module("app:test").expect("start");
+    let load = runtime.start_module("app:test").expect("start");
     ready_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("producer waiting on credit");
@@ -492,7 +492,7 @@ fn stream_with_exec_drives_async_sink_and_cancels_cleanly() {
         )
         .expect("check");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("result"),
+        runtime.take_module_result(load).expect("result"),
         Some(ModuleOutcome::Fulfilled)
     );
 }
@@ -582,10 +582,10 @@ fn panicking_native_stream_producer_rejects_pending_read() {
         )
         .build()
         .expect("runtime");
-    let ticket = runtime.start_module("app:test").expect("start");
+    let load = runtime.start_module("app:test").expect("start");
     runtime.drive(0).expect("deliver producer failure");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("module outcome"),
+        runtime.take_module_result(load).expect("module outcome"),
         Some(ModuleOutcome::Fulfilled)
     );
 }
@@ -637,10 +637,10 @@ fn web_bindings_use_intrinsics_captured_before_application_code() {
         )
         .build()
         .expect("runtime");
-    let ticket = runtime.start_module("app:intrinsics").expect("start");
+    let load = runtime.start_module("app:intrinsics").expect("start");
     runtime.drive(0).expect("finish tee reads");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("module outcome"),
+        runtime.take_module_result(load).expect("module outcome"),
         Some(ModuleOutcome::Fulfilled)
     );
 }

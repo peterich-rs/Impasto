@@ -61,7 +61,7 @@ pub(super) fn produce_node(
     let draft = wrap_draft(cx, node, &revoked)?;
     // SAFETY: invokes `func(draft)` on live `cx` and revokes/frees `draft` immediately after.
     unsafe {
-        let res = r::untracked(JsHost(cx), || {
+        let res = r::untracked(JsBackend(cx), || {
             let mut args = [draft];
             qjs::JS_Call(cx, func, UNDEFINED, 1, args.as_mut_ptr())
         });
@@ -99,7 +99,7 @@ pub(super) unsafe extern "C" fn draft_trap_get(
         if atom == qjs::JS_ATOM_NULL {
             return qjs::JS_EXCEPTION;
         }
-        let child = r::untracked(JsHost(cx), || read_prop(cx, &data.node, atom));
+        let child = r::untracked(JsBackend(cx), || read_prop(cx, &data.node, atom));
         if qjs::JS_IsException(child) {
             crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return child;

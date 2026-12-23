@@ -51,7 +51,7 @@ pub(super) fn record_node(
             .values()
             .any(|rule| rule.prop == ScrollTargetProp::BackgroundColor)
     });
-    if at.descend || !super::retained::uses_paint_slot(tree, id) {
+    if at.descend || !super::retained::uses_retained_rect(tree, id) {
         emit_rect(commands, node, x, y, replace_background);
     }
     pass::emit_outline(commands, node, x, y);

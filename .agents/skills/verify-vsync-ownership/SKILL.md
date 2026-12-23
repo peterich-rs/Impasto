@@ -5,7 +5,7 @@ description: "Formally verify Impasto's cross-thread display-link/vsync ownershi
 
 # Verify vsync ownership
 
-This skill checks the cross-thread protocol that transfers display-link / vsync ownership between the UI thread (`FrameScheduler`, `UiHost`) and the Raster thread (`CompositorMode`, `RasterHost`) across the platform `Vsync` token gate.
+This skill checks the cross-thread protocol that transfers display-link / vsync ownership between the UI thread (`FrameScheduler`, `UiEngine`) and the Raster thread (`CompositorMode`, `RasterEngine`) across the platform `Vsync` token gate.
 
 ## Properties verified
 
@@ -14,7 +14,7 @@ Each invariant states one promise and the user harm prevented when it breaks:
 - **`SingleVsyncOwner`**: `FrameScheduler` on UI and `CompositorMode` on Raster never hold armed/expected vsync tokens at the same time; breaking this lets both threads overwrite the platform clock's pending callback slot or race on frame production, causing double-paced renders or missed frames.
 - **`NoOrphanedUiToken`**: Whenever `FrameScheduler` considers a UI token armed, that exact token is still pending on the platform clock, in-flight in the vsync router, or queued in `Inbox`; breaking this leaves UI waiting indefinitely for a vsync callback that can never arrive, freezing input and UI updates until pause/resume.
 - **`NoOrphanedCompositorToken`**: Whenever `CompositorMode` expects a Raster token, that exact token is still pending on the platform clock, in-flight in the router, queued on Raster, or actively rendering; breaking this halts compositor-driven scrolling or animations mid-flight without handing ownership back to UI.
-- **`CompositorOwnershipConsistent`**: Whenever `CompositorMode` expects a token, `UiHost.compositor.generation` matches `CompositorMode.active.generation`, and once `CompositorMode` clears `expected` on handoff, a `CommitCompositorState` command for that generation sits in `Inbox`; breaking this leaves UI thinking Raster owns vsync after Raster stopped, permanently blocking UI rendering.
+- **`CompositorOwnershipConsistent`**: Whenever `CompositorMode` expects a token, `UiEngine.compositor.generation` matches `CompositorMode.active.generation`, and once `CompositorMode` clears `expected` on handoff, a `CommitCompositorState` command for that generation sits in `Inbox`; breaking this leaves UI thinking Raster owns vsync after Raster stopped, permanently blocking UI rendering.
 - **`NoOrphanedPrefetch`**: A list window stays in `Preparing` only while its UI turn can publish or clear it. An early return clears the window while Raster retains vsync.
 - **`NoDeadlock`**: Except when the finite token budget is exhausted in an idle drained state (`BoundReached`), the protocol never reaches a state where no thread or vsync step can proceed; breaking this catches cross-thread stalls across surface retirement, pause/resume, and compositor handoff.
 
@@ -26,9 +26,9 @@ Covered files and symbols:
 
 - `crates/embedder/common/src/scheduler.rs`: `FrameScheduler` (`request`, `accept`, `finish`, `cancel`, `armed`, `token_armed`, `busy`)
 - `crates/embedder/common/src/host/compositor_animation.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
-- `crates/embedder/common/src/host.rs`: `FramePipeline` (`is_busy`, `admit`, `submit`, `complete`), `Link::begin_destroy`, `on_command`, `dispatch_command`, `end_frame`, `refresh_wake`, `arm`, `UiHost::cancel_vsync`
+- `crates/embedder/common/src/host.rs`: `FramePipeline` (`is_busy`, `admit`, `submit`, `complete`), `Link::begin_destroy`, `on_command`, `dispatch_command`, `end_frame`, `refresh_wake`, `arm`, `UiEngine::cancel_vsync`
 - `crates/embedder/common/src/host/boot.rs`: `bind_vsync_routing`, `Shell::retire_surface_on_raster`, `Inbox::bind` call site
-- `crates/embedder/common/src/host/raster_host.rs`: `RasterHost` (`can_present_compositor`, `retire_surface`, `open_surface_target`, `flush_gpu`, `resume_gpu_after_submit`, `mark_gpu_dead`, `resume_and_rearm_surface`, `clear_installed_scene`), `RasterPort`, `raster_frame`
+- `crates/embedder/common/src/host/raster_engine.rs`: `RasterEngine` (`can_present_compositor`, `retire_surface`, `open_surface_target`, `flush_gpu`, `resume_gpu_after_submit`, `mark_gpu_dead`, `resume_and_rearm_surface`, `clear_installed_scene`), `RasterPort`, `raster_frame`
 - `crates/embedder/common/src/host/frame_cmds.rs`: `handle`, `deadline`, `prefetch_compositor_window`, `commit_compositor_state`, `wake`, `frame`
 - `crates/embedder/common/src/host/ui_frame.rs`: `on_frame`, `submit_frame`, `finish_raster_frame`
 - `crates/embedder/common/src/host/session_cmds.rs`: `handle` (`Command::Development` / `development` / `update_source`), `lifecycle` (pause/resume)
@@ -48,7 +48,7 @@ git diff f80cea6ed901ba502136d8af712ddbc588bab171..HEAD -- \
   crates/embedder/common/src/host/compositor_animation.rs \
   crates/embedder/common/src/host.rs \
   crates/embedder/common/src/host/boot.rs \
-  crates/embedder/common/src/host/raster_host.rs \
+  crates/embedder/common/src/host/raster_engine.rs \
   crates/embedder/common/src/host/frame_cmds.rs \
   crates/embedder/common/src/host/ui_frame.rs \
   crates/embedder/common/src/host/session_cmds.rs \
@@ -59,7 +59,7 @@ git diff f80cea6ed901ba502136d8af712ddbc588bab171..HEAD -- \
   crates/embedder/ios/src/vsync.rs
 ```
 
-Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiHost::compositor.generation`.
+Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiEngine::compositor.generation`.
 
 ## How to run
 

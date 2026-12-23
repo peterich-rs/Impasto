@@ -86,7 +86,7 @@ fn launch(
     plugins: Option<PluginBundle>,
 ) -> Result<(), app::RunError> {
     let _ = embedder::mono_ns();
-    let native = native::Host::new(open_url, callbacks);
+    let native = native::NativeConnection::new(open_url, callbacks);
     let loaded = load().map_err(app::RunError::Window)?;
     objc2::rc::autoreleasepool(|_| {
         app::run(app::RunConfig {

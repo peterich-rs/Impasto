@@ -131,7 +131,7 @@ fn main() -> Result<(), String> {
     runtime
         .eval_compiled(&setup)
         .map_err(|error| error.to_string())?;
-    let ticket = runtime
+    let load = runtime
         .start_compiled_module(&bytes, MAIN)
         .map_err(|error| error.to_string())?;
     runtime
@@ -141,7 +141,7 @@ fn main() -> Result<(), String> {
     runtime.drive(11).map_err(|error| error.to_string())?;
 
     match runtime
-        .take_module_result(ticket)
+        .take_module_result(load)
         .map_err(|error| error.to_string())?
     {
         Some(ModuleOutcome::Fulfilled) => {}
@@ -152,7 +152,7 @@ fn main() -> Result<(), String> {
     if [
         counts.promises,
         counts.requests,
-        counts.tickets,
+        counts.module_loads,
         counts.listeners,
         counts.queued_events,
         counts.queued_bytes,

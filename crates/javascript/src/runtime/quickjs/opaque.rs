@@ -11,7 +11,7 @@ use rquickjs::{Ctx, qjs};
 use rustc_hash::FxHashMap;
 
 use super::kernel::{HandleRegistry, NativeModuleEntry};
-use super::reactive::{self, JsHost};
+use super::reactive::{self, JsBackend};
 
 #[derive(Clone, Copy)]
 struct Registration {
@@ -117,7 +117,7 @@ impl Execution {
 pub(super) type ClassRecord = (qjs::JSClassID, Option<Rc<dyn Any>>);
 
 pub(super) struct VmOpaque {
-    pub graph: ::reactive::Graph<JsHost>,
+    pub graph: ::reactive::Graph<JsBackend>,
     pub host_slot: Option<(TypeId, Weak<dyn Any>)>,
     pub handles: Rc<HandleRegistry>,
     pub classes: RefCell<FxHashMap<TypeId, ClassRecord>>,

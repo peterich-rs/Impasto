@@ -324,9 +324,9 @@ async fn animated_gif_emits_frames_and_stops_on_zero_subscribers() {
 
     let sink = Arc::new(RecordingSink::default());
     let decoder = Arc::new(GifBytesDecoder(Arc::from(gif_bytes)));
-    let runtime = crate::HostRuntime::new().unwrap();
+    let pool = crate::WorkerPool::new().unwrap();
     let (load_image, service) = start(
-        &runtime,
+        &pool,
         Default::default(),
         decoder,
         Arc::clone(&sink) as Arc<dyn ImageSink>,

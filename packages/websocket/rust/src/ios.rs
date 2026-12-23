@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn pre_open_session_close_exits_before_connect_timeout() -> Result<(), String> {
         use crate::NativeWebSocketEvent;
-        use crate::socket::{READY_CLOSED, SocketSession, SocketSlotTracker};
+        use crate::socket::{ConnectionLimiter, READY_CLOSED, SocketSession};
         use impasto::CancelToken;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -706,12 +706,12 @@ mod tests {
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_server = Arc::clone(&stop);
-        let tracker = SocketSlotTracker::default();
+        let limiter = ConnectionLimiter::default();
         let session = SocketSession::open(
             format!("ws://{address}"),
             Vec::new(),
             WebSocketSettings::default(),
-            &tracker,
+            &limiter,
             Some(Arc::new(WebSocket)),
             None,
         )?;
@@ -768,7 +768,7 @@ mod tests {
     #[test]
     fn session_send_followed_by_close_delivers_message_and_emits_close() -> Result<(), String> {
         use crate::NativeWebSocketEvent;
-        use crate::socket::{READY_CLOSED, SocketSession, SocketSlotTracker};
+        use crate::socket::{ConnectionLimiter, READY_CLOSED, SocketSession};
         use impasto::CancelToken;
         use std::sync::Arc;
 
@@ -809,12 +809,12 @@ mod tests {
             Ok(())
         });
 
-        let tracker = SocketSlotTracker::default();
+        let limiter = ConnectionLimiter::default();
         let session = SocketSession::open(
             format!("ws://{address}"),
             Vec::new(),
             WebSocketSettings::default(),
-            &tracker,
+            &limiter,
             Some(Arc::new(WebSocket)),
             None,
         )?;
@@ -844,7 +844,7 @@ mod tests {
         stream_res?;
         server_res?;
         assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(limiter.active_count(), 0);
         assert!(
             matches!(
                 events.as_slice(),

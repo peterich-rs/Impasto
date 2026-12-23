@@ -1,21 +1,21 @@
 #![allow(
     dead_code,
-    reason = "shared test host helpers may be used selectively by integration test crates"
+    reason = "shared test backend helpers may be used selectively by integration test crates"
 )]
 
 use std::{cell::UnsafeCell, rc::Rc};
 
 use impasto_reactive::{
-    AsyncToken, CallOutcome, Equals, Graph, Host, Kind, effect, memo, paint_effect, read, write,
+    AsyncToken, Backend, CallOutcome, Equals, Graph, Kind, effect, memo, paint_effect, read, write,
 };
 
 #[derive(Clone, Copy)]
-pub struct TestHost;
+pub struct TestBackend;
 
 pub type Func = Rc<dyn Fn(i64) -> Option<i64>>;
 
 thread_local! {
-    static GRAPH: UnsafeCell<Graph<TestHost>> =
+    static GRAPH: UnsafeCell<Graph<TestBackend>> =
         UnsafeCell::new(Graph::new(TestData::default()));
 }
 
@@ -30,10 +30,10 @@ pub struct TestData {
 
 #[expect(
     unsafe_code,
-    reason = "TestHost::graph projects the thread-local graph via UnsafeCell"
+    reason = "TestBackend::graph projects the thread-local graph via UnsafeCell"
 )]
-// SAFETY: one graph per thread; all borrows inside this module and impasto_reactive are short and non-overlapping across host calls.
-unsafe impl Host for TestHost {
+// SAFETY: one graph per thread; all borrows inside this module and impasto_reactive are short and non-overlapping across backend calls.
+unsafe impl Backend for TestBackend {
     type Value = i64;
     type Func = Func;
     type Equals = fn(i64, i64) -> bool;
@@ -70,7 +70,7 @@ unsafe impl Host for TestHost {
 
     fn call(self, f: &Func, prev: i64, token: AsyncToken) -> CallOutcome<i64> {
         let out = f(prev);
-        // SAFETY: short borrow with no host call in scope.
+        // SAFETY: short borrow with no backend call in scope.
         let data = &mut unsafe { self.graph() }.data;
         if std::mem::take(&mut data.pending) {
             data.last_token = Some(token);
@@ -101,30 +101,30 @@ unsafe impl Host for TestHost {
     fn free_cleanup(self, _: Box<dyn FnOnce()>) {}
 
     fn should_abort(self) -> bool {
-        // SAFETY: short borrow with no host call in scope.
+        // SAFETY: short borrow with no backend call in scope.
         unsafe { self.graph() }.data.abort
     }
 
     fn runaway(self) {
-        // SAFETY: short borrow with no host call in scope.
+        // SAFETY: short borrow with no backend call in scope.
         unsafe { self.graph() }.data.runaway = true;
     }
 
     fn schedule_flush(self) {
-        // SAFETY: short borrow with no host call in scope.
+        // SAFETY: short borrow with no backend call in scope.
         unsafe { self.graph() }.data.scheduled += 1;
     }
 }
 
 #[expect(unsafe_code, reason = "access the thread-local graph for test setup")]
-pub fn graph() -> &'static mut Graph<TestHost> {
-    // SAFETY: tests perform only short borrows before invoking host-reentrant operations.
-    unsafe { TestHost.graph() }
+pub fn graph() -> &'static mut Graph<TestBackend> {
+    // SAFETY: tests perform only short borrows before invoking backend-reentrant operations.
+    unsafe { TestBackend.graph() }
 }
 
 pub fn reset_graph() {
     let g = graph();
-    g.free_all(TestHost);
+    g.free_all(TestBackend);
     *g = Graph::new(TestData::default());
 }
 
@@ -133,11 +133,11 @@ pub fn signal(v: i64) -> u32 {
 }
 
 pub fn get(id: u32) -> i64 {
-    read(TestHost, id)
+    read(TestBackend, id)
 }
 
 pub fn set(id: u32, v: i64) {
-    write(TestHost, id, v);
+    write(TestBackend, id, v);
 }
 
 pub fn func(f: impl Fn(i64) -> i64 + 'static) -> Func {
@@ -145,12 +145,12 @@ pub fn func(f: impl Fn(i64) -> i64 + 'static) -> Func {
 }
 
 pub fn computed(f: impl Fn() -> i64 + 'static) -> u32 {
-    memo(TestHost, func(move |_| f()), 0, Equals::Default, false)
+    memo(TestBackend, func(move |_| f()), 0, Equals::Default, false)
 }
 
 pub fn render_effect(f: impl Fn() + 'static) -> u32 {
     effect(
-        TestHost,
+        TestBackend,
         Kind::Effect,
         func(move |_| {
             f();
@@ -162,7 +162,7 @@ pub fn render_effect(f: impl Fn() + 'static) -> u32 {
 
 pub fn user_effect(f: impl Fn() + 'static) -> u32 {
     effect(
-        TestHost,
+        TestBackend,
         Kind::UserEffect,
         func(move |_| {
             f();
@@ -174,7 +174,7 @@ pub fn user_effect(f: impl Fn() + 'static) -> u32 {
 
 pub fn paint(f: impl Fn() + 'static) -> u32 {
     paint_effect(
-        TestHost,
+        TestBackend,
         func(move |_| {
             f();
             0

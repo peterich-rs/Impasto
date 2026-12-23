@@ -10,7 +10,7 @@ use objc2_quartz_core::CAMetalDrawable;
 use raster::Status;
 
 use crate::events::{Event, Events};
-use crate::surface::LayerLease;
+use crate::surface::RetainedLayer;
 
 pub(crate) const MAX_OVERLAYS: usize = 12;
 
@@ -26,7 +26,7 @@ struct State {
     surface: u64,
     configured: bool,
     requested: Option<usize>,
-    layers: Vec<Arc<LayerLease>>,
+    layers: Vec<Arc<RetainedLayer>>,
     frame: Option<Frame>,
     serial: u64,
     submitted: bool,
@@ -54,7 +54,7 @@ impl Drop for Frame {
 }
 
 pub(crate) struct Targets {
-    pub(crate) layers: Vec<Arc<LayerLease>>,
+    pub(crate) layers: Vec<Arc<RetainedLayer>>,
     pub(crate) resets: bool,
 }
 
@@ -165,7 +165,7 @@ impl Compositor {
         &self,
         surface: u64,
         count: usize,
-        retain: impl FnOnce() -> Option<Vec<Arc<LayerLease>>>,
+        retain: impl FnOnce() -> Option<Vec<Arc<RetainedLayer>>>,
     ) -> bool {
         let mut state = self.lock();
         if state.surface != surface || state.requested != Some(count) {

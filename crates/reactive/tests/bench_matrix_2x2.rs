@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use common::{
-    TestHost, assert_idle, computed, get, graph, render_effect, reset_graph, set, signal,
+    TestBackend, assert_idle, computed, get, graph, render_effect, reset_graph, set, signal,
 };
 use impasto_reactive::{dispose_owner, flush, flush_with, with_root};
 
@@ -41,7 +41,7 @@ fn print_candidate_header() {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "<unknown>".to_owned());
     let (node, node_edges, edges_store, sched_state) =
-        impasto_reactive::Graph::<TestHost>::layout_sizes();
+        impasto_reactive::Graph::<TestBackend>::layout_sizes();
     println!(
         "CANDIDATE scheduler_kind={} edge_storage_kind={} node_bytes={node} node_edges_bytes={node_edges} edges_store_bytes={edges_store} sched_state_bytes={sched_state} exe={exe}",
         scheduler_kind(),
@@ -152,7 +152,7 @@ fn run_parity_gate(width: usize, toggle_parity: bool) {
     let gate_hits = Rc::new(Cell::new(0_u64));
     let effect_hits = Rc::new(Cell::new(0_u64));
     let checksum = Rc::new(Cell::new(0_i64));
-    let (root, source) = with_root(TestHost, || {
+    let (root, source) = with_root(TestBackend, || {
         let source = signal(0_i64);
         let gate_hits = Rc::clone(&gate_hits);
         let parity = computed(move || {
@@ -171,7 +171,7 @@ fn run_parity_gate(width: usize, toggle_parity: bool) {
         }
         source
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_gate = gate_hits.get();
     let base_effects = effect_hits.get();
@@ -180,7 +180,7 @@ fn run_parity_gate(width: usize, toggle_parity: bool) {
 
     let (stats, _last, total_steps) = run_bench(|v| {
         let next = if toggle_parity { v } else { v * 2 };
-        flush_with(TestHost, || set(source, next));
+        flush_with(TestBackend, || set(source, next));
     });
     assert_eq!(gate_hits.get() - base_gate, total_steps);
     if toggle_parity {
@@ -195,7 +195,7 @@ fn run_parity_gate(width: usize, toggle_parity: bool) {
         format!("parity_gate_unchanged_w{width}")
     };
     print_stats(&name, &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn run_diamond_256() {
@@ -204,7 +204,7 @@ fn run_diamond_256() {
     let conv_hits = Rc::new(Cell::new(0_u64));
     let effect_hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(0_i64));
-    let (root, source) = with_root(TestHost, || {
+    let (root, source) = with_root(TestBackend, || {
         let source = signal(0_i64);
         let mut branches = Vec::with_capacity(WIDTH);
         for i in 0..WIDTH {
@@ -228,7 +228,7 @@ fn run_diamond_256() {
         });
         source
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_conv = conv_hits.get();
     let base_eff = effect_hits.get();
@@ -236,14 +236,14 @@ fn run_diamond_256() {
     assert_eq!(base_eff, 1);
 
     let (stats, last_val, total_steps) = run_bench(|v| {
-        flush_with(TestHost, || set(source, v));
+        flush_with(TestBackend, || set(source, v));
     });
     assert_eq!(conv_hits.get() - base_conv, total_steps);
     assert_eq!(effect_hits.get() - base_eff, total_steps);
     let expected = last_val * 256 + (255 * 256) / 2;
     assert_eq!(black_box(last.get()), expected);
     print_stats("diamond_256", &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn run_deep_active_chain_512() {
@@ -251,7 +251,7 @@ fn run_deep_active_chain_512() {
     reset_graph();
     let effect_hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(0_i64));
-    let (root, source) = with_root(TestHost, || {
+    let (root, source) = with_root(TestBackend, || {
         let source = signal(0_i64);
         let leaf = (0..DEPTH).fold(source, |prev, _| computed(move || get(prev) + 1));
         let effect_hits = Rc::clone(&effect_hits);
@@ -262,18 +262,18 @@ fn run_deep_active_chain_512() {
         });
         source
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_eff = effect_hits.get();
     assert_eq!(base_eff, 1);
 
     let (stats, last_val, total_steps) = run_bench(|v| {
-        flush_with(TestHost, || set(source, v));
+        flush_with(TestBackend, || set(source, v));
     });
     assert_eq!(effect_hits.get() - base_eff, total_steps);
     assert_eq!(black_box(last.get()), last_val + 512);
     print_stats("deep_active_chain_512", &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn run_dynamic_branch_toggle() {
@@ -281,7 +281,7 @@ fn run_dynamic_branch_toggle() {
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let sum = Rc::new(Cell::new(0_i64));
-    let (root, cond) = with_root(TestHost, || {
+    let (root, cond) = with_root(TestBackend, || {
         let cond = signal(0_i64);
         let a = signal(10_i64);
         let b = signal(20_i64);
@@ -301,18 +301,18 @@ fn run_dynamic_branch_toggle() {
         }
         cond
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_hits = hits.get();
     assert_eq!(base_hits, COUNT as u64);
 
     let (stats, _last, total_steps) = run_bench(|v| {
-        flush_with(TestHost, || set(cond, v & 1));
+        flush_with(TestBackend, || set(cond, v & 1));
     });
     assert_eq!(hits.get() - base_hits, total_steps * COUNT as u64);
     let _ = black_box(sum.get());
     print_stats("dynamic_branch_toggle", &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn run_single_write_100_memos() {
@@ -320,7 +320,7 @@ fn run_single_write_100_memos() {
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(0_i64));
-    let (root, source) = with_root(TestHost, || {
+    let (root, source) = with_root(TestBackend, || {
         let source = signal(0_i64);
         for i in 0..COUNT {
             let add = i64::try_from(i).unwrap_or(0);
@@ -334,18 +334,18 @@ fn run_single_write_100_memos() {
         }
         source
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_hits = hits.get();
     assert_eq!(base_hits, COUNT as u64);
 
     let (stats, last_val, total_steps) = run_bench(|v| {
-        flush_with(TestHost, || set(source, v));
+        flush_with(TestBackend, || set(source, v));
     });
     assert_eq!(hits.get() - base_hits, total_steps * COUNT as u64);
     assert_eq!(black_box(last.get()), last_val);
     print_stats("single_write_100_memos", &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
 }
 
 fn run_create_update_dispose_cycle() {
@@ -358,7 +358,7 @@ fn run_create_update_dispose_cycle() {
         CYCLE_RAW_SAMPLES,
         |v| {
             let checksum = Rc::clone(&checksum);
-            let (root, src) = with_root(TestHost, || {
+            let (root, src) = with_root(TestBackend, || {
                 let src = signal(v);
                 for i in 0..COUNT {
                     let add = i64::try_from(i).unwrap_or(0);
@@ -370,13 +370,13 @@ fn run_create_update_dispose_cycle() {
                 }
                 src
             });
-            flush(TestHost);
+            flush(TestBackend);
             for step in 1..=4_i64 {
-                flush_with(TestHost, || set(src, v + step));
+                flush_with(TestBackend, || set(src, v + step));
             }
-            dispose_owner(TestHost, root);
+            dispose_owner(TestBackend, root);
             if let Some(held) = graph().drop_handle(src) {
-                held.free(TestHost);
+                held.free(TestBackend);
             }
             graph().compact();
         },
@@ -394,7 +394,7 @@ fn run_auto_batch_writes(memo_count: usize, writes: usize) {
     reset_graph();
     let hits = Rc::new(Cell::new(0_u64));
     let last = Rc::new(Cell::new(0_i64));
-    let (root, src) = with_root(TestHost, || {
+    let (root, src) = with_root(TestBackend, || {
         let src = signal(0_i64);
         for i in 0..memo_count {
             let add = i64::try_from(i).unwrap_or(0);
@@ -408,7 +408,7 @@ fn run_auto_batch_writes(memo_count: usize, writes: usize) {
         }
         src
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_hits = hits.get();
     assert_eq!(base_hits, memo_count as u64);
@@ -424,15 +424,15 @@ fn run_auto_batch_writes(memo_count: usize, writes: usize) {
         for j in 1..=writes_i64 {
             set(src, base + j);
         }
-        flush(TestHost);
+        flush(TestBackend);
     });
     assert_eq!(hits.get() - base_hits, total_steps * memo_count as u64);
     assert_eq!(black_box(last.get()), last_val * writes_i64 + writes_i64);
     let name = format!("auto_batch_{memo_count}x{writes}");
     print_stats(&name, &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
     if let Some(held) = graph().drop_handle(src) {
-        held.free(TestHost);
+        held.free(TestBackend);
     }
 }
 
@@ -442,7 +442,7 @@ fn run_multi_chain_matrix() {
             reset_graph();
             let sum = Rc::new(Cell::new(0_i64));
             let hits = Rc::new(Cell::new(0_u64));
-            let (root, src) = with_root(TestHost, || {
+            let (root, src) = with_root(TestBackend, || {
                 let s = signal(0);
                 for _ in 0..width {
                     let leaf = (0..depth).fold(s, |prev, _| {
@@ -459,7 +459,7 @@ fn run_multi_chain_matrix() {
                 }
                 s
             });
-            flush(TestHost);
+            flush(TestBackend);
             assert_idle();
             let base_hits = hits.get();
             assert_eq!(base_hits, width as u64);
@@ -472,7 +472,7 @@ fn run_multi_chain_matrix() {
             };
             let (stats, _last, total_steps) =
                 run_bench_cfg(warmup, batch_iters, raw_samples, |v| {
-                    flush_with(TestHost, || set(src, v));
+                    flush_with(TestBackend, || set(src, v));
                 });
             assert_eq!(hits.get() - base_hits, total_steps * width as u64);
             let total_i64 = i64::try_from(total_steps).unwrap_or(0);
@@ -487,9 +487,9 @@ fn run_multi_chain_matrix() {
             );
             let name = format!("multi_chain_w{width}_d{depth}");
             print_stats(&name, &stats);
-            dispose_owner(TestHost, root);
+            dispose_owner(TestBackend, root);
             if let Some(held) = graph().drop_handle(src) {
-                held.free(TestHost);
+                held.free(TestBackend);
             }
         }
     }
@@ -499,7 +499,7 @@ fn run_reverse_batch_chain(depth: usize) {
     reset_graph();
     let out = Rc::new(Cell::new(0_i64));
     let hits = Rc::new(Cell::new(0_u64));
-    let (root, signals) = with_root(TestHost, || {
+    let (root, signals) = with_root(TestBackend, || {
         let mut sigs = Vec::with_capacity(depth);
         let mut prev_memo: Option<u32> = None;
         for _ in 0..depth {
@@ -523,7 +523,7 @@ fn run_reverse_batch_chain(depth: usize) {
         });
         sigs
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_hits = hits.get();
 
@@ -533,7 +533,7 @@ fn run_reverse_batch_chain(depth: usize) {
         (32, 128, 128)
     };
     let (stats, last_val, total_steps) = run_bench_cfg(warmup, batch_iters, raw_samples, |v| {
-        flush_with(TestHost, || {
+        flush_with(TestBackend, || {
             for &s in signals.iter().rev() {
                 set(s, v);
             }
@@ -546,10 +546,10 @@ fn run_reverse_batch_chain(depth: usize) {
     );
     let name = format!("reverse_batch_d{depth}");
     print_stats(&name, &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
     for s in signals {
         if let Some(held) = graph().drop_handle(s) {
-            held.free(TestHost);
+            held.free(TestBackend);
         }
     }
 }
@@ -558,7 +558,7 @@ fn run_stable_upstream_tail_change(depth: usize) {
     reset_graph();
     let out = Rc::new(Cell::new(0_i64));
     let hits = Rc::new(Cell::new(0_u64));
-    let (root, (stable, tail)) = with_root(TestHost, || {
+    let (root, (stable, tail)) = with_root(TestBackend, || {
         let stable = signal(10_i64);
         let tail = signal(0_i64);
         let prefix = (0..depth).fold(stable, |prev, _| {
@@ -575,13 +575,13 @@ fn run_stable_upstream_tail_change(depth: usize) {
         });
         (stable, tail)
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     let base_hits = hits.get();
     assert_eq!(base_hits, 1);
 
     let (stats, last_val, total_steps) = run_bench(|v| {
-        flush_with(TestHost, || set(tail, v));
+        flush_with(TestBackend, || set(tail, v));
     });
     assert_eq!(hits.get() - base_hits, total_steps);
     assert_eq!(
@@ -590,10 +590,10 @@ fn run_stable_upstream_tail_change(depth: usize) {
     );
     let name = format!("stable_upstream_tail_d{depth}");
     print_stats(&name, &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
     for s in [stable, tail] {
         if let Some(held) = graph().drop_handle(s) {
-            held.free(TestHost);
+            held.free(TestBackend);
         }
     }
 }
@@ -603,7 +603,7 @@ fn run_stable_upstream_multi_dirty(depth: usize) {
     let out_a = Rc::new(Cell::new(0_i64));
     let out_b = Rc::new(Cell::new(0_i64));
     let out_u = Rc::new(Cell::new(0_i64));
-    let (root, (stable, tail, unrelated)) = with_root(TestHost, || {
+    let (root, (stable, tail, unrelated)) = with_root(TestBackend, || {
         let stable = signal(10_i64);
         let tail = signal(0_i64);
         let unrelated = signal(0_i64);
@@ -623,11 +623,11 @@ fn run_stable_upstream_multi_dirty(depth: usize) {
         render_effect(move || ou.set(get(u_memo)));
         (stable, tail, unrelated)
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
 
     let (stats, last_val, _total_steps) = run_bench(|v| {
-        flush_with(TestHost, || {
+        flush_with(TestBackend, || {
             set(tail, v);
             set(unrelated, v);
         });
@@ -638,10 +638,10 @@ fn run_stable_upstream_multi_dirty(depth: usize) {
     assert_eq!(black_box(out_u.get()), last_val * 3);
     let name = format!("stable_upstream_multi_dirty_d{depth}");
     print_stats(&name, &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
     for s in [stable, tail, unrelated] {
         if let Some(held) = graph().drop_handle(s) {
-            held.free(TestHost);
+            held.free(TestBackend);
         }
     }
 }
@@ -655,7 +655,7 @@ fn run_market_ticker_tier(change_pct: usize) {
     let badge_hits = Rc::new(Cell::new(0_u64));
     let alert_hits = Rc::new(Cell::new(0_u64));
     let checksum = Rc::new(Cell::new(0_i64));
-    let (root, prices) = with_root(TestHost, || {
+    let (root, prices) = with_root(TestBackend, || {
         let mut prices = Vec::with_capacity(STOCKS);
         for _ in 0..STOCKS {
             // Starts in band 0 (`price = 25`), so `color_bucket = 0`, `alert_flag = 0`, `direction = 0`.
@@ -684,7 +684,7 @@ fn run_market_ticker_tier(change_pct: usize) {
         }
         prices
     });
-    flush(TestHost);
+    flush(TestBackend);
     assert_idle();
     assert_eq!(badge_hits.get(), STOCKS as u64);
     assert_eq!(alert_hits.get(), STOCKS as u64);
@@ -697,7 +697,7 @@ fn run_market_ticker_tier(change_pct: usize) {
 
     let (stats, _last, _total_steps) = run_bench_cfg(16, 64, 64, |step| {
         let start = usize::try_from(step.unsigned_abs()).unwrap_or(0) * 37 % STOCKS;
-        flush_with(TestHost, || {
+        flush_with(TestBackend, || {
             for k in 0..UPDATES_PER_FRAME {
                 let idx = (start + k) % STOCKS;
                 let crossed = k < change_count;
@@ -737,10 +737,10 @@ fn run_market_ticker_tier(change_pct: usize) {
     );
     let name = format!("market_ticker_1000_pct{change_pct}");
     print_stats(&name, &stats);
-    dispose_owner(TestHost, root);
+    dispose_owner(TestBackend, root);
     for price in prices {
         if let Some(held) = graph().drop_handle(price) {
-            held.free(TestHost);
+            held.free(TestBackend);
         }
     }
 }

@@ -276,10 +276,10 @@ send(view);
         )
         .build()
         .expect("runtime");
-    let ticket = runtime.start_module("app:bytes").expect("start");
+    let load = runtime.start_module("app:bytes").expect("start");
     runtime.drive(0).expect("drive");
     assert_eq!(
-        runtime.take_module_result(ticket).expect("result"),
+        runtime.take_module_result(load).expect("result"),
         Some(impasto_javascript::runtime::ModuleOutcome::Fulfilled)
     );
     assert_eq!(*captured.lock().expect("lock"), vec![4, 3, 2, 1]);

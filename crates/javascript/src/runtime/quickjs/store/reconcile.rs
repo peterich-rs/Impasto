@@ -117,7 +117,7 @@ pub(super) fn reconcile_prop(
                 && !qjs::JS_IsArray(next_raw);
             crate::runtime::quickjs::ffi_counters::free_value(cx, prev);
             if both_arrays || both_plain {
-                let child_proxy = r::untracked(JsHost(cx), || read_prop(cx, parent, atom));
+                let child_proxy = r::untracked(JsBackend(cx), || read_prop(cx, parent, atom));
                 if qjs::JS_IsException(child_proxy) {
                     crate::runtime::quickjs::ffi_counters::free_value(cx, next_raw);
                     return Err(child_proxy);
@@ -385,7 +385,7 @@ pub(super) fn reconcile_array_keyed(
                         && is_wrappable(cx, next_item)
                     {
                         let child_proxy =
-                            r::untracked(JsHost(cx), || read_prop(cx, node, idx_atom));
+                            r::untracked(JsBackend(cx), || read_prop(cx, node, idx_atom));
                         if qjs::JS_IsException(child_proxy) {
                             result = Err(child_proxy);
                         } else if let Some(child_node) = node_of_proxy(cx, child_proxy) {

@@ -28,25 +28,25 @@ std::string to_std_string(rust::Str s) {
 
 } // namespace
 
-MmkvHandle::MmkvHandle(MMKV *mmkv) : m_mmkv(mmkv) {}
+MmkvInstance::MmkvInstance(MMKV *mmkv) : m_mmkv(mmkv) {}
 
-MMKV *MmkvHandle::require_open() const {
+MMKV *MmkvInstance::require_open() const {
     if (m_mmkv == nullptr) {
         throw std::runtime_error("MMKV handle is closed");
     }
     return m_mmkv;
 }
 
-bool MmkvHandle::is_valid() const {
+bool MmkvInstance::is_valid() const {
     return m_mmkv != nullptr;
 }
 
-bool MmkvHandle::set_string(rust::Str key, rust::Str value) const {
+bool MmkvInstance::set_string(rust::Str key, rust::Str value) const {
     MMKV *kv = require_open();
     return kv->set(to_std_string(value), to_std_string(key));
 }
 
-StringResult MmkvHandle::get_string(rust::Str key) const {
+StringResult MmkvInstance::get_string(rust::Str key) const {
     MMKV *kv = require_open();
     std::string out;
     if (kv->getString(to_std_string(key), out, true)) {
@@ -55,31 +55,31 @@ StringResult MmkvHandle::get_string(rust::Str key) const {
     return StringResult{false, rust::String()};
 }
 
-bool MmkvHandle::set_double(rust::Str key, double value) const {
+bool MmkvInstance::set_double(rust::Str key, double value) const {
     MMKV *kv = require_open();
     return kv->set(value, to_std_string(key));
 }
 
-DoubleResult MmkvHandle::get_double(rust::Str key) const {
+DoubleResult MmkvInstance::get_double(rust::Str key) const {
     MMKV *kv = require_open();
     bool has_value = false;
     double out = kv->getDouble(to_std_string(key), 0.0, &has_value);
     return DoubleResult{has_value, has_value ? out : 0.0};
 }
 
-bool MmkvHandle::set_bool(rust::Str key, bool value) const {
+bool MmkvInstance::set_bool(rust::Str key, bool value) const {
     MMKV *kv = require_open();
     return kv->set(value, to_std_string(key));
 }
 
-BoolResult MmkvHandle::get_bool(rust::Str key) const {
+BoolResult MmkvInstance::get_bool(rust::Str key) const {
     MMKV *kv = require_open();
     bool has_value = false;
     bool out = kv->getBool(to_std_string(key), false, &has_value);
     return BoolResult{has_value, has_value ? out : false};
 }
 
-bool MmkvHandle::set_bytes(rust::Str key, rust::Slice<const uint8_t> value) const {
+bool MmkvInstance::set_bytes(rust::Str key, rust::Slice<const uint8_t> value) const {
     MMKV *kv = require_open();
     if (value.empty()) {
         mmkv::MMBuffer empty(0);
@@ -93,7 +93,7 @@ bool MmkvHandle::set_bytes(rust::Str key, rust::Slice<const uint8_t> value) cons
     return kv->set(buffer, to_std_string(key));
 }
 
-BytesResult MmkvHandle::get_bytes(rust::Str key) const {
+BytesResult MmkvInstance::get_bytes(rust::Str key) const {
     MMKV *kv = require_open();
     mmkv::MMBuffer buffer;
     if (!kv->getBytes(to_std_string(key), buffer)) {
@@ -111,12 +111,12 @@ BytesResult MmkvHandle::get_bytes(rust::Str key) const {
     return BytesResult{true, std::move(out)};
 }
 
-bool MmkvHandle::contains(rust::Str key) const {
+bool MmkvInstance::contains(rust::Str key) const {
     MMKV *kv = require_open();
     return kv->containsKey(to_std_string(key));
 }
 
-rust::Vec<rust::String> MmkvHandle::all_keys() const {
+rust::Vec<rust::String> MmkvInstance::all_keys() const {
     MMKV *kv = require_open();
     auto keys = kv->allKeys(false);
     rust::Vec<rust::String> out;
@@ -127,27 +127,27 @@ rust::Vec<rust::String> MmkvHandle::all_keys() const {
     return out;
 }
 
-size_t MmkvHandle::count() const {
+size_t MmkvInstance::count() const {
     MMKV *kv = require_open();
     return kv->count(false);
 }
 
-size_t MmkvHandle::total_size() const {
+size_t MmkvInstance::total_size() const {
     MMKV *kv = require_open();
     return kv->totalSize();
 }
 
-size_t MmkvHandle::actual_size() const {
+size_t MmkvInstance::actual_size() const {
     MMKV *kv = require_open();
     return kv->actualSize();
 }
 
-bool MmkvHandle::remove(rust::Str key) const {
+bool MmkvInstance::remove(rust::Str key) const {
     MMKV *kv = require_open();
     return kv->removeValueForKey(to_std_string(key));
 }
 
-bool MmkvHandle::remove_keys(rust::Slice<const rust::String> keys) const {
+bool MmkvInstance::remove_keys(rust::Slice<const rust::String> keys) const {
     MMKV *kv = require_open();
     std::vector<std::string> vec;
     vec.reserve(keys.size());
@@ -157,22 +157,22 @@ bool MmkvHandle::remove_keys(rust::Slice<const rust::String> keys) const {
     return kv->removeValuesForKeys(vec);
 }
 
-void MmkvHandle::clear_all() const {
+void MmkvInstance::clear_all() const {
     MMKV *kv = require_open();
     kv->clearAll(false);
 }
 
-void MmkvHandle::trim() const {
+void MmkvInstance::trim() const {
     MMKV *kv = require_open();
     kv->trim();
 }
 
-void MmkvHandle::sync() const {
+void MmkvInstance::sync() const {
     MMKV *kv = require_open();
     kv->sync(MMKV_SYNC);
 }
 
-bool MmkvHandle::re_key(bool has_key, rust::Slice<const uint8_t> key, bool aes256) {
+bool MmkvInstance::re_key(bool has_key, rust::Slice<const uint8_t> key, bool aes256) {
     MMKV *kv = require_open();
     if (!has_key || key.empty()) {
         std::string empty_key;
@@ -182,7 +182,7 @@ bool MmkvHandle::re_key(bool has_key, rust::Slice<const uint8_t> key, bool aes25
     return kv->reKey(raw_key, aes256);
 }
 
-void MmkvHandle::close_handle() {
+void MmkvInstance::close_handle() {
     if (m_mmkv != nullptr) {
         MMKV *kv = m_mmkv;
         m_mmkv = nullptr;
@@ -194,7 +194,7 @@ void init_mmkv(rust::Str root_dir) {
     ensure_initialized(to_std_string(root_dir));
 }
 
-std::unique_ptr<MmkvHandle> open_handle(
+std::unique_ptr<MmkvInstance> open_handle(
     rust::Str root_dir,
     rust::Str id,
     bool has_crypt_key,
@@ -220,7 +220,7 @@ std::unique_ptr<MmkvHandle> open_handle(
     if (kv == nullptr) {
         throw std::runtime_error("failed to open MMKV store");
     }
-    return std::make_unique<MmkvHandle>(kv);
+    return std::make_unique<MmkvInstance>(kv);
 }
 
 bool remove_storage(rust::Str root_dir, rust::Str id) {

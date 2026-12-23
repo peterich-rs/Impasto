@@ -527,28 +527,28 @@ class RepoInvariantChecksTest(unittest.TestCase):
 
             # Allowed import.
             (images_dir / "ok.rs").write_text(
-                "use crate::diagnostics::{TelemetryHub, TraceSpan};\n"
+                "use crate::diagnostics::{DiagnosticsStore, TraceSpan};\n"
                 "use crate::images::{self, types::AssetId as Id};\n"
             )
             boundaries.check_embedder_images_boundary(root)
 
             # Verify flattener directly on nested group, self, and alias.
             expanded = boundaries._expand_use_paths(
-                "use crate::{a, host::{self, UiHost as H, Poster}};\n"
+                "use crate::{a, host::{self, UiEngine as H, Poster}};\n"
                 "use super::{types, host};\n"
             )
             self.assertEqual(
                 expanded,
-                ["crate::a", "crate::host", "crate::host::UiHost", "crate::host::Poster", "super::types", "super::host"],
+                ["crate::a", "crate::host", "crate::host::UiEngine", "crate::host::Poster", "super::types", "super::host"],
             )
 
             # Grouped import crossing into crate::host must fail.
             (images_dir / "bad_group.rs").write_text(
-                "use crate::{diagnostics::TelemetryHub, host::UiHost};\n"
+                "use crate::{diagnostics::DiagnosticsStore, host::UiEngine};\n"
             )
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_embedder_images_boundary(root)
-            self.assertIn("crate::host::UiHost", str(ctx.exception))
+            self.assertIn("crate::host::UiEngine", str(ctx.exception))
 
             # Direct inline path reference must also fail.
             (images_dir / "bad_group.rs").unlink()

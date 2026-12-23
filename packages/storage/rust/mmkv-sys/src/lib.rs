@@ -45,7 +45,7 @@ mod bridge {
         unsafe extern "C++" {
             include!("mmkv_bridge.hpp");
 
-            type MmkvHandle;
+            type MmkvInstance;
 
             fn open_handle(
                 root_dir: &str,
@@ -53,7 +53,7 @@ mod bridge {
                 has_crypt_key: bool,
                 crypt_key: &[u8],
                 aes256: bool,
-            ) -> Result<UniquePtr<MmkvHandle>>;
+            ) -> Result<UniquePtr<MmkvInstance>>;
 
             fn remove_storage(root_dir: &str, id: &str) -> bool;
 
@@ -77,12 +77,12 @@ mod bridge {
             fn trim(&self) -> Result<()>;
             fn sync(&self) -> Result<()>;
             fn re_key(
-                self: Pin<&mut MmkvHandle>,
+                self: Pin<&mut MmkvInstance>,
                 has_key: bool,
                 key: &[u8],
                 aes256: bool,
             ) -> Result<bool>;
-            fn close_handle(self: Pin<&mut MmkvHandle>);
+            fn close_handle(self: Pin<&mut MmkvInstance>);
         }
     }
 }
@@ -114,7 +114,7 @@ mod ffi {
         pub value: Vec<u8>,
     }
 
-    pub struct MmkvHandle;
+    pub struct MmkvInstance;
 
     pub struct UniquePtr<T>(T);
 
@@ -134,15 +134,15 @@ mod ffi {
         _has_crypt_key: bool,
         _crypt_key: &[u8],
         _aes256: bool,
-    ) -> Result<UniquePtr<MmkvHandle>, &'static str> {
-        Ok(UniquePtr(MmkvHandle))
+    ) -> Result<UniquePtr<MmkvInstance>, &'static str> {
+        Ok(UniquePtr(MmkvInstance))
     }
 
     pub fn remove_storage(_root_dir: &str, _id: &str) -> bool {
         false
     }
 
-    impl MmkvHandle {
+    impl MmkvInstance {
         pub fn is_valid(&self) -> bool {
             false
         }
@@ -261,7 +261,7 @@ impl fmt::Display for MmkvError {
 
 impl std::error::Error for MmkvError {}
 
-struct HandleCell(UniquePtr<ffi::MmkvHandle>);
+struct MmkvHandle(UniquePtr<ffi::MmkvInstance>);
 
 #[cfg(not(impasto_metadata))]
 #[expect(
@@ -271,7 +271,7 @@ struct HandleCell(UniquePtr<ffi::MmkvHandle>);
 // SAFETY: MMKV guards its own operations with an internal recursive mutex, and
 // `StoreInner::handle` uses an `RwLock` so `close_handle` and `re_key` only run
 // under an exclusive write guard when no other call is in flight.
-unsafe impl Send for HandleCell {}
+unsafe impl Send for MmkvHandle {}
 
 #[cfg(not(impasto_metadata))]
 #[expect(
@@ -279,7 +279,7 @@ unsafe impl Send for HandleCell {}
     reason = "MMKV internally synchronizes concurrent accesses and exclusive close/rekey is guarded by RwLock"
 )]
 // SAFETY: Same synchronization guarantee as `Send` above.
-unsafe impl Sync for HandleCell {}
+unsafe impl Sync for MmkvHandle {}
 
 #[derive(Clone, PartialEq, Eq)]
 struct CryptSpec {
@@ -290,7 +290,7 @@ struct CryptSpec {
 struct StoreInner {
     registry_key: (PathBuf, String),
     crypt: Mutex<Option<CryptSpec>>,
-    handle: RwLock<Option<HandleCell>>,
+    handle: RwLock<Option<MmkvHandle>>,
 }
 
 struct StoreEntry {
@@ -424,14 +424,14 @@ impl MmkvStore {
         };
         let handle = ffi::open_handle(root_str, &id, has_key, key_bytes, aes256)
             .map_err(|err| MmkvError::Native(err.to_string()))?;
-        if !handle.as_ref().is_some_and(ffi::MmkvHandle::is_valid) {
+        if !handle.as_ref().is_some_and(ffi::MmkvInstance::is_valid) {
             return Err(MmkvError::Native("MMKV returned an invalid handle".into()));
         }
 
         let inner = Arc::new(StoreInner {
             registry_key: registry_key.clone(),
             crypt: Mutex::new(crypt),
-            handle: RwLock::new(Some(HandleCell(handle))),
+            handle: RwLock::new(Some(MmkvHandle(handle))),
         });
         map.insert(
             registry_key,
@@ -443,7 +443,7 @@ impl MmkvStore {
         Ok(Self { inner })
     }
 
-    fn with_handle<T>(&self, f: impl FnOnce(&ffi::MmkvHandle) -> T) -> Result<T, MmkvError> {
+    fn with_handle<T>(&self, f: impl FnOnce(&ffi::MmkvInstance) -> T) -> Result<T, MmkvError> {
         let guard = self
             .inner
             .handle
@@ -557,7 +557,7 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the store is closed or MMKV fails to enumerate keys.
     pub fn all_keys(&self) -> Result<Vec<String>, MmkvError> {
-        self.with_handle(ffi::MmkvHandle::all_keys)?
+        self.with_handle(ffi::MmkvInstance::all_keys)?
             .map_err(|err| MmkvError::Native(err.to_string()))
     }
 
@@ -566,7 +566,7 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the store is closed.
     pub fn count(&self) -> Result<usize, MmkvError> {
-        self.with_handle(ffi::MmkvHandle::count)?
+        self.with_handle(ffi::MmkvInstance::count)?
             .map_err(|err| MmkvError::Native(err.to_string()))
     }
 
@@ -575,7 +575,7 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the store is closed.
     pub fn total_size(&self) -> Result<usize, MmkvError> {
-        self.with_handle(ffi::MmkvHandle::total_size)?
+        self.with_handle(ffi::MmkvInstance::total_size)?
             .map_err(|err| MmkvError::Native(err.to_string()))
     }
 
@@ -584,7 +584,7 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the store is closed.
     pub fn actual_size(&self) -> Result<usize, MmkvError> {
-        self.with_handle(ffi::MmkvHandle::actual_size)?
+        self.with_handle(ffi::MmkvInstance::actual_size)?
             .map_err(|err| MmkvError::Native(err.to_string()))
     }
 
@@ -615,7 +615,7 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the store is closed.
     pub fn clear_all(&self) -> Result<(), MmkvError> {
-        self.with_handle(ffi::MmkvHandle::clear_all)?
+        self.with_handle(ffi::MmkvInstance::clear_all)?
             .map_err(|err| MmkvError::Native(err.to_string()))
     }
 
@@ -624,7 +624,7 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the store is closed.
     pub fn trim(&self) -> Result<(), MmkvError> {
-        self.with_handle(ffi::MmkvHandle::trim)?
+        self.with_handle(ffi::MmkvInstance::trim)?
             .map_err(|err| MmkvError::Native(err.to_string()))
     }
 
@@ -633,7 +633,7 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the store is closed.
     pub fn sync(&self) -> Result<(), MmkvError> {
-        self.with_handle(ffi::MmkvHandle::sync)?
+        self.with_handle(ffi::MmkvInstance::sync)?
             .map_err(|err| MmkvError::Native(err.to_string()))
     }
 

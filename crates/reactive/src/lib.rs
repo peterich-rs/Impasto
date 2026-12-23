@@ -1,16 +1,16 @@
 //! The reactive graph and scheduler for signals, memos, effects, owners,
 //! and context. A round updates stale owners before their children.
 //!
-//! The graph is generic over a [`Host`]: what a value, a computation, an
+//! The graph is generic over a [`Backend`]: what a value, a computation, an
 //! equality, a cleanup and a context frame are, and how the graph is
 //! reached. Hosts can use script values and functions or Rust values and
 //! closures with the same scheduling and ownership rules.
 //!
 //! Nodes live in an arena with generations; edges are two-way with back
 //! indices, so unlinking is a swap-remove. Nothing here holds a reference
-//! to the graph across a call into the host (a computation, an equality,
+//! to the graph across a call into the backend (a computation, an equality,
 //! a cleanup, or freeing a value), which may re-enter the graph: every
-//! function takes a [`Host`] handle and reaches the graph through it with
+//! function takes a [`Backend`] handle and reaches the graph through it with
 //! short borrows, and values leave their node before they are freed.
 
 use std::rc::Rc;
@@ -48,7 +48,7 @@ pub enum AsyncState {
     PendingRefresh,
 }
 
-/// Generation and epoch token passed to [`Host::call`] for async settlement.
+/// Generation and epoch token passed to [`Backend::call`] for async settlement.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AsyncToken {
     /// Arena slot index of the computation.
@@ -59,7 +59,7 @@ pub struct AsyncToken {
     pub epoch: u64,
 }
 
-/// Outcome of running a computation via [`Host::call`].
+/// Outcome of running a computation via [`Backend::call`].
 pub enum CallOutcome<V> {
     /// Computation produced a synchronous value.
     Value(V),
@@ -67,7 +67,7 @@ pub enum CallOutcome<V> {
     Pending,
     /// Computation aborted early because it read an unsettled (`PendingInitial`) upstream node.
     Suspended,
-    /// Computation threw a real user error (handled by the host).
+    /// Computation threw a real user error (handled by the backend).
     Failed,
 }
 
@@ -90,7 +90,7 @@ pub enum Kind {
     Effect,
     /// A user effect (after the render effects).
     UserEffect,
-    /// An effect deferred until the host paint phase.
+    /// An effect deferred until the backend paint phase.
     Paint,
     /// An owner that runs nothing.
     Root,
@@ -101,13 +101,13 @@ pub enum Kind {
 /// When a signal or memo counts as changed.
 #[derive(Debug)]
 pub enum Equals<C> {
-    /// The host's default ([`Host::same`]).
+    /// The backend's default ([`Backend::same`]).
     Default,
     /// Always (every write notifies).
     Never,
-    /// The same truthiness ([`Host::truthy`]): a condition.
+    /// The same truthiness ([`Backend::truthy`]): a condition.
     Truthiness,
-    /// The host's comparison `C` ([`Host::custom_changed`]).
+    /// The backend's comparison `C` ([`Backend::custom_changed`]).
     Custom(C),
 }
 
@@ -115,18 +115,18 @@ pub enum Equals<C> {
 ///
 /// # Safety
 ///
-/// [`Host::graph`] returns the graph this handle names, and the
+/// [`Backend::graph`] returns the graph this handle names, and the
 /// implementation guarantees that the graph's functions are its only users
 /// while they hold the reference. Duplication, equality and truthiness must
 /// never access the graph, directly or indirectly. Borrows end before any
-/// host operation that can access the graph.
+/// backend operation that can access the graph.
 #[allow(
     unsafe_code,
-    reason = "Host::graph projects the single-threaded context opaque pointer"
+    reason = "Backend::graph projects the single-threaded context opaque pointer"
 )]
-pub unsafe trait Host: Copy + 'static {
-    /// A signal's or memo's value. Owned: [`Host::dup`] makes another
-    /// reference, [`Host::free`] releases one.
+pub unsafe trait Backend: Copy + 'static {
+    /// A signal's or memo's value. Owned: [`Backend::dup`] makes another
+    /// reference, [`Backend::free`] releases one.
     type Value;
     /// A computation's function.
     type Func;
@@ -137,7 +137,7 @@ pub unsafe trait Host: Copy + 'static {
     /// A context frame's content (its key and value); dropping it releases
     /// them.
     type Context;
-    /// The host's own state, kept in the graph ([`Graph::data`]).
+    /// The backend's own state, kept in the graph ([`Graph::data`]).
     type Data;
 
     /// The graph.
@@ -164,7 +164,7 @@ pub unsafe trait Host: Copy + 'static {
     /// for async settlement.
     fn call(self, f: &Self::Func, prev: Self::Value, token: AsyncToken)
     -> CallOutcome<Self::Value>;
-    /// Notifies the host whenever a computation enters or leaves the suspended state.
+    /// Notifies the backend whenever a computation enters or leaves the suspended state.
     #[inline]
     fn on_suspend_change(self, _id: u32, _generation: u32, _suspended: bool) {}
     /// Whether `a` and `b` are the same under [`Equals::Default`] (runs no
@@ -186,14 +186,14 @@ pub unsafe trait Host: Copy + 'static {
     fn should_abort(self) -> bool {
         false
     }
-    /// Notifies the host that pending updates or effects need a [`flush`].
+    /// Notifies the backend that pending updates or effects need a [`flush`].
     /// Called outside any borrow of the graph, at most once until [`flush`] starts.
     #[inline]
     fn schedule_flush(self) {}
 }
 
 /// A context frame set by a provider, and the frame it shadows.
-pub struct Frame<H: Host> {
+pub struct Frame<H: Backend> {
     /// The frame it shadows.
     pub parent: Option<Rc<Frame<H>>>,
     /// Its key and value.
@@ -250,7 +250,7 @@ impl NodeFlags {
     }
 }
 
-struct Node<H: Host> {
+struct Node<H: Backend> {
     kind: Kind,
     /// Bumped when the slot is reused: handles of the old node go stale.
     generation: u32,
@@ -286,7 +286,7 @@ struct Node<H: Host> {
     visited_epoch: u32,
 }
 
-impl<H: Host> Node<H> {
+impl<H: Backend> Node<H> {
     fn new(kind: Kind, generation: u32, sched: <ActiveScheduler as Scheduler>::NodeState) -> Self {
         Node {
             kind,
@@ -423,7 +423,7 @@ impl<H: Host> Node<H> {
 /// What a freed node held, released by [`Held::free`] once the graph is no
 /// longer borrowed.
 #[must_use]
-pub struct Held<H: Host> {
+pub struct Held<H: Backend> {
     /// The node's owned value.
     pub value: H::Value,
     /// The node's owned computation, if present.
@@ -434,7 +434,7 @@ pub struct Held<H: Host> {
     pub context: Option<Rc<Frame<H>>>,
 }
 
-impl<H: Host> Held<H> {
+impl<H: Backend> Held<H> {
     /// Releases what the node held.
     pub fn free(self, h: H) {
         h.free(self.value);
@@ -466,7 +466,7 @@ enum LogicalCache {
 }
 
 /// The nodes and the scheduler's state.
-pub struct Graph<H: Host> {
+pub struct Graph<H: Backend> {
     nodes: Vec<Node<H>>,
     free: Vec<u32>,
     listener: u32,
@@ -492,7 +492,7 @@ pub struct Graph<H: Host> {
     paints_spare: Vec<(u32, u32)>,
     ancestors_spare: Vec<(u32, u32)>,
     paint_to_verify_spare: Vec<(u32, u32)>,
-    /// Whether [`Host::schedule_flush`] was already notified for the current pending work.
+    /// Whether [`Backend::schedule_flush`] was already notified for the current pending work.
     flush_scheduled: bool,
     /// Non-empty outer flushes completed since the last [`Graph::take_flush_count`].
     flushes: u32,
@@ -529,7 +529,7 @@ pub struct Graph<H: Host> {
     logical_cache: LogicalCache,
     /// Scratch stack of `(node_id, observer_cursor)` for iterative post-order `has_logical_active_sink`.
     logical_stack: Vec<(u32, <ActiveEdges as DependencyStorage>::ObserverCursor)>,
-    /// The host's own state.
+    /// The backend's own state.
     pub data: H::Data,
 }
 

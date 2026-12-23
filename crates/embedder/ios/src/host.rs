@@ -18,16 +18,16 @@ use crate::compositor::Compositor;
 use crate::dev::{DevelopmentConfig, IosDevelopment};
 use crate::events::{Event, Events};
 use crate::services::HostServices;
-use crate::surface::{LayerLease, MetalSurface, SurfaceGate};
+use crate::surface::{MetalSurface, RetainedLayer, SurfaceStatus};
 use crate::vsync::DisplayLink;
 
 pub struct ImpastoIOSHost {
     pub(crate) link: Link,
     pub(crate) clock: Arc<DisplayLink>,
-    pub(crate) gate: Arc<SurfaceGate>,
+    pub(crate) status: Arc<SurfaceStatus>,
     // Only UIKit adds/removes entries. The exit callback keeps the registry
     // alive across an asynchronous close, including startup cancellation.
-    pub(crate) layers: Arc<Mutex<HashMap<SurfaceId, LayerLease>>>,
+    pub(crate) layers: Arc<Mutex<HashMap<SurfaceId, RetainedLayer>>>,
     pub(crate) viewport: Mutex<Option<Metrics>>,
     pub(crate) restoration: Restoration,
     pub(crate) platform: impasto::os::NativeChannel,
@@ -39,14 +39,14 @@ pub struct ImpastoIOSHost {
 
 pub struct ImpastoIOSWindowGroup {
     session: WindowSession,
-    runtime: Mutex<embedder::WeakHostRuntime>,
+    worker_pool: Mutex<embedder::WeakWorkerPool>,
 }
 
 impl ImpastoIOSWindowGroup {
     pub(crate) fn new() -> Self {
         Self {
             session: WindowSession::default(),
-            runtime: Mutex::new(embedder::WeakHostRuntime::new()),
+            worker_pool: Mutex::new(embedder::WeakWorkerPool::new()),
         }
     }
 
@@ -54,15 +54,15 @@ impl ImpastoIOSWindowGroup {
         self.session.clone()
     }
 
-    pub(crate) fn runtime(&self) -> Result<embedder::HostRuntime, BootError> {
+    pub(crate) fn worker_pool(&self) -> Result<embedder::WorkerPool, BootError> {
         let mut slot = self
-            .runtime
+            .worker_pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = slot.upgrade() {
             return Ok(existing);
         }
-        let created = embedder::HostRuntime::new()?;
+        let created = embedder::WorkerPool::new()?;
         *slot = created.downgrade();
         Ok(created)
     }
@@ -74,18 +74,18 @@ impl ImpastoIOSHost {
         initial_url: Option<String>,
         saved: Option<String>,
         window_group: WindowSession,
-        host_runtime: embedder::HostRuntime,
+        worker_pool: embedder::WorkerPool,
         events: Arc<Events>,
     ) -> Result<Self, BootError> {
         let _ = embedder::mono_ns();
         #[cfg(debug_assertions)]
         let development =
             DevelopmentConfig::read().map_err(|error| BootError::Platform(error.to_string()))?;
-        let gate = Arc::new(SurfaceGate::default());
+        let status = Arc::new(SurfaceStatus::default());
         let layers = Arc::new(Mutex::new(HashMap::new()));
         let clock = Arc::new(DisplayLink::new(Arc::clone(&events)));
         let launch_url = engine::session::shared(initial_url);
-        let boot_gate = Arc::clone(&gate);
+        let boot_status = Arc::clone(&status);
         let boot_events = Arc::clone(&events);
         let boot_clock = Arc::clone(&clock);
         let compositor = Arc::new(Compositor::default());
@@ -112,7 +112,7 @@ impl ImpastoIOSHost {
         let boot_native_events = native_events.clone();
         let exit_native_events = native_events.clone();
         let link = embedder::start_async_with_exit(
-            host_runtime,
+            worker_pool,
             move || {
                 let app = bundle::prepare(root, boot_platform, boot_native_events)?;
                 let pipeline_cache_dir = app
@@ -166,7 +166,7 @@ impl ImpastoIOSHost {
                         Ok(Box::new(MetalSurface::open(
                             raster,
                             target,
-                            Arc::clone(&boot_gate),
+                            Arc::clone(&boot_status),
                             Arc::clone(&boot_events),
                             Arc::clone(&boot_compositor),
                         )?))
@@ -176,7 +176,7 @@ impl ImpastoIOSHost {
                     log_dir: None,
                     devtools: app
                         .devtools
-                        .then(|| Arc::new(embedder::DiagnosticsHub::new())),
+                        .then(|| Arc::new(embedder::DiagnosticsStore::new())),
                     devtools_source_map: None,
                     inspect_dir: None,
                     config: embedder::HostConfig::from_lookup(|key| std::env::var_os(key)),
@@ -213,7 +213,7 @@ impl ImpastoIOSHost {
         Ok(Self {
             link,
             clock,
-            gate,
+            status,
             layers,
             viewport: Mutex::new(None),
             restoration,
@@ -226,7 +226,7 @@ impl ImpastoIOSHost {
     }
 
     pub(crate) fn current_surface(&self, id: u64) -> bool {
-        id != 0 && self.gate.active.load(Ordering::Acquire) == id
+        id != 0 && self.status.active.load(Ordering::Acquire) == id
     }
 
     pub(crate) fn update_viewport(&self, id: u64, metrics: Metrics) {
@@ -245,8 +245,8 @@ impl ImpastoIOSHost {
         self.native_events.close();
         self.platform.close();
         self.compositor.reset(0);
-        self.gate.visible.store(false, Ordering::Release);
-        self.gate.active.store(0, Ordering::Release);
+        self.status.visible.store(false, Ordering::Release);
+        self.status.active.store(0, Ordering::Release);
         self.link.request_shutdown();
     }
 }

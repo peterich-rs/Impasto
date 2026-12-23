@@ -4,7 +4,7 @@ use super::*;
 
 /// Settles an in-flight async computation (`token`) with its resolved `value`.
 /// Stale settlements whose `epoch` no longer matches are discarded.
-pub fn resolve_async<H: Host>(h: H, token: AsyncToken, value: H::Value) {
+pub fn resolve_async<H: Backend>(h: H, token: AsyncToken, value: H::Value) {
     let graph = g(h);
     if !graph.live(token.id, token.generation, u32::MAX) {
         h.free(value);
@@ -39,7 +39,7 @@ pub fn resolve_async<H: Host>(h: H, token: AsyncToken, value: H::Value) {
 
 /// Wakes observers of memo `(id, generation)` so a forwarded async error reaches
 /// downstream error boundaries.
-pub fn propagate_async_error<H: Host>(h: H, id: u32, generation: u32) {
+pub fn propagate_async_error<H: Backend>(h: H, id: u32, generation: u32) {
     if g(h).live(id, generation, u32::MAX) {
         notify_all_observers(h, id);
     }
@@ -47,7 +47,7 @@ pub fn propagate_async_error<H: Host>(h: H, id: u32, generation: u32) {
 
 /// Marks an in-flight async computation (`token`) as failed.
 /// Stale rejections whose `epoch` no longer matches are ignored.
-pub fn reject_async<H: Host>(h: H, token: AsyncToken) -> bool {
+pub fn reject_async<H: Backend>(h: H, token: AsyncToken) -> bool {
     let graph = g(h);
     if !graph.live(token.id, token.generation, u32::MAX) {
         return false;
@@ -69,18 +69,21 @@ pub fn reject_async<H: Host>(h: H, token: AsyncToken) -> bool {
 
 /// Runs `f` while recording whether any read touches a pending async node or subgraph,
 /// without suspending. Returns `(result, is_pending)`.
-pub fn probe_pending<H: Host, R>(h: H, f: impl FnOnce() -> R) -> (R, bool) {
-    struct ProbeGuard<H: Host> {
-        host: H,
+pub fn probe_pending<H: Backend, R>(h: H, f: impl FnOnce() -> R) -> (R, bool) {
+    struct ProbeGuard<H: Backend> {
+        backend: H,
         previous: Option<bool>,
     }
-    impl<H: Host> Drop for ProbeGuard<H> {
+    impl<H: Backend> Drop for ProbeGuard<H> {
         fn drop(&mut self) {
-            g(self.host).pending_probe = self.previous;
+            g(self.backend).pending_probe = self.previous;
         }
     }
     let previous = g(h).pending_probe.replace(false);
-    let mut guard = ProbeGuard { host: h, previous };
+    let mut guard = ProbeGuard {
+        backend: h,
+        previous,
+    };
     let result = f();
     let saw_pending = g(h).pending_probe.unwrap_or(false);
     if saw_pending && guard.previous.is_some() {
@@ -91,7 +94,7 @@ pub fn probe_pending<H: Host, R>(h: H, f: impl FnOnce() -> R) -> (R, bool) {
 }
 
 /// Whether `next` counts as a change from node `id`'s value.
-pub(super) fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
+pub(super) fn changed<H: Backend>(h: H, id: u32, next: &H::Value) -> bool {
     let (equals, prev) = {
         let n = &g(h).nodes[id as usize];
         match &n.equals {
@@ -107,14 +110,14 @@ pub(super) fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
 }
 
 /// Writes the owned value `next`.
-pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
+pub fn write<H: Backend>(h: H, id: u32, next: H::Value) {
     write_value(h, id, next, true);
 }
 
 /// Writes `next` into `id`; `bump_epoch` is `true` for root mutations (signals, async
 /// settlements, external writes, and failed-memo retries) and `false` for normal
 /// memo-to-observer output propagation within the same root epoch.
-pub(super) fn write_value<H: Host>(h: H, id: u32, next: H::Value, bump_epoch: bool) {
+pub(super) fn write_value<H: Backend>(h: H, id: u32, next: H::Value, bump_epoch: bool) {
     let graph = g(h);
     if graph.painting && graph.nodes[id as usize].kind != Kind::Memo {
         graph.paint_blocked = true;
@@ -184,7 +187,7 @@ pub(super) fn write_value<H: Host>(h: H, id: u32, next: H::Value, bump_epoch: bo
 
 /// Reports whether memo `id`'s actual upstream dependencies have been invalidated.
 /// Verifies only `id`'s own upstream subgraph and never runs `id` itself.
-pub fn is_dependency_invalidated<H: Host>(h: H, id: u32) -> bool {
+pub fn is_dependency_invalidated<H: Backend>(h: H, id: u32) -> bool {
     let (generation, need_verify) = {
         let graph = g(h);
         let n = &graph.nodes[id as usize];
@@ -215,7 +218,7 @@ pub fn is_dependency_invalidated<H: Host>(h: H, id: u32) -> bool {
 }
 
 /// Brings a memo up to date without tracking a dependency edge.
-pub fn ensure_current<H: Host>(h: H, id: u32) {
+pub fn ensure_current<H: Backend>(h: H, id: u32) {
     let (generation, state, failed, need_verify) = {
         let graph = g(h);
         if !graph.needs_refresh(id) {
@@ -283,7 +286,7 @@ pub fn ensure_current<H: Host>(h: H, id: u32) {
 
 /// Brings a memo up to date, tracks, and returns either its value or [`ReadOutcome::Suspended`]
 /// when reading an unsettled (`PendingInitial`) async node outside [`probe_pending`].
-pub fn read_outcome<H: Host>(h: H, id: u32) -> ReadOutcome<H::Value> {
+pub fn read_outcome<H: Backend>(h: H, id: u32) -> ReadOutcome<H::Value> {
     let graph = g(h);
     if graph.needs_refresh(id) {
         let n = &graph.nodes[id as usize];
@@ -305,15 +308,15 @@ pub fn read_outcome<H: Host>(h: H, id: u32) -> ReadOutcome<H::Value> {
 }
 
 /// Brings a memo up to date, tracks, and returns another reference to the value
-/// (returning [`Host::empty`] if the node is suspended).
-pub fn read<H: Host>(h: H, id: u32) -> H::Value {
+/// (returning [`Backend::empty`] if the node is suspended).
+pub fn read<H: Backend>(h: H, id: u32) -> H::Value {
     match read_outcome(h, id) {
         ReadOutcome::Value(v) => v,
         ReadOutcome::Suspended => H::empty(),
     }
 }
 
-pub(super) fn track_value_outcome<H: Host>(h: H, id: u32) -> ReadOutcome<H::Value> {
+pub(super) fn track_value_outcome<H: Backend>(h: H, id: u32) -> ReadOutcome<H::Value> {
     let graph = g(h);
     if !graph.nodes[id as usize].is_disposed() {
         graph.track(id);

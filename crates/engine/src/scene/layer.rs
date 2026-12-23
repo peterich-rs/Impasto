@@ -180,7 +180,7 @@ pub struct PictureUpdate {
 
 /// A rectangle whose presentation can change independently of its picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PaintSlot {
+pub struct RetainedRect {
     pub bounds: [f32; 4],
     pub radius: f32,
     pub corners: Option<super::CornerShape>,
@@ -451,7 +451,7 @@ pub struct Layer {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayerKind {
-    Paint(PaintSlot),
+    Paint(RetainedRect),
     /// A solid background with a premultiplied linear color.
     Fill {
         bounds: [f32; 4],

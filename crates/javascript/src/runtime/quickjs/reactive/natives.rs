@@ -76,13 +76,13 @@ pub(super) fn make_memo(
         let obj = match attach(cx, obj, id) {
             Ok(obj) => obj,
             Err(exception) => {
-                r::rollback_computation(JsHost(cx), id);
+                r::rollback_computation(JsBackend(cx), id);
                 return exception;
             }
         };
         graph(cx).set_handle(id);
         if gone {
-            r::dispose(JsHost(cx), id);
+            r::dispose(JsBackend(cx), id);
         }
         obj
     }
@@ -107,7 +107,7 @@ pub(super) fn owner_of(cx: *mut JsContext, handle: JsValue) -> Option<u32> {
             return Some(UNOWNED);
         }
         let (id, generation) = (bits as u32, (bits >> 32) as u32);
-        Some(if r::is_owner_live(JsHost(cx), id, generation) {
+        Some(if r::is_owner_live(JsBackend(cx), id, generation) {
             id
         } else {
             UNOWNED
@@ -138,7 +138,7 @@ pub(super) unsafe extern "C" fn dispose_root(
     }
     let id = u32::from_ne_bytes(id.to_ne_bytes());
     let generation = u32::from_ne_bytes(generation.to_ne_bytes());
-    if r::is_owner_live(JsHost(cx), id, generation) {
+    if r::is_owner_live(JsBackend(cx), id, generation) {
         dispose_owner(cx, id)
     } else {
         finish(cx, UNDEFINED)
@@ -162,7 +162,7 @@ pub(super) unsafe extern "C" fn root(
 ) -> JsValue {
     let parent = owner_of(cx, arg(argc, argv, 1));
     let func = arg(argc, argv, 0);
-    let host = JsHost(cx);
+    let host = JsBackend(cx);
     let run = || {
         let (id, generation) = owner_handle(cx);
         let dispose = root_disposer(cx, id, generation);
@@ -221,7 +221,7 @@ pub(crate) unsafe extern "C" fn untrack(
     argv: *mut JsValue,
 ) -> JsValue {
     // SAFETY: QuickJS supplies a live function argument for the duration of the call.
-    r::untracked(JsHost(cx), || unsafe {
+    r::untracked(JsBackend(cx), || unsafe {
         qjs::JS_Call(cx, arg(argc, argv, 0), UNDEFINED, 0, ptr::null_mut())
     })
 }
@@ -244,7 +244,7 @@ pub(crate) unsafe extern "C" fn flush(
     let first = arg(argc, argv, 0);
     // SAFETY: inline tag check on a borrowed QuickJS argument.
     if argc == 0 || unsafe { qjs::JS_IsUndefined(first) } {
-        r::flush(JsHost(cx));
+        r::flush(JsBackend(cx));
         return finish(cx, UNDEFINED);
     }
     // SAFETY: `first` is a live borrowed argument in this callback frame.
@@ -254,7 +254,7 @@ pub(crate) unsafe extern "C" fn flush(
     }
     // SAFETY: The callback argument is live. Keep a reference through the flush.
     let func = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, first) };
-    let r = r::flush_with(JsHost(cx), || call(cx, func, &mut []));
+    let r = r::flush_with(JsBackend(cx), || call(cx, func, &mut []));
     // SAFETY: This releases the duplicate kept through the flush.
     unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, func) };
     finish(cx, r.unwrap_or(UNDEFINED))
@@ -331,7 +331,7 @@ pub(super) unsafe extern "C" fn with_owner_token(
     let owner = owner_of(cx, arg(argc, argv, 0)).unwrap_or(UNOWNED);
     // SAFETY: Keep the borrowed function alive through the nested owner call.
     let func = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, arg(argc, argv, 1)) };
-    let r = r::with_owner(JsHost(cx), owner, || call(cx, func, &mut []));
+    let r = r::with_owner(JsBackend(cx), owner, || call(cx, func, &mut []));
     // SAFETY: This releases the duplicate kept for the nested owner call.
     unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, func) };
     finish(cx, r.unwrap_or(UNDEFINED))
@@ -354,7 +354,7 @@ pub(crate) fn lookup(cx: *mut JsContext, key: JsValue) -> Option<JsValue> {
 )]
 pub(super) fn find(
     cx: *mut JsContext,
-    mut frame: Option<std::rc::Rc<r::Frame<JsHost>>>,
+    mut frame: Option<std::rc::Rc<r::Frame<JsBackend>>>,
     key: JsValue,
 ) -> Option<JsValue> {
     while let Some(f) = frame {
@@ -485,7 +485,7 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
 /// finalizers that run meanwhile leave the graph alone).
 #[expect(unsafe_code, reason = "the graph's own value; no JS runs from here on")]
 pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
-    graph.free_all(JsHost(raw));
+    graph.free_all(JsBackend(raw));
     if let Some(e) = graph.data.error.take() {
         // SAFETY: the graph's own value; no JS runs from here on.
         unsafe { crate::runtime::quickjs::ffi_counters::free_value(raw, e) };
@@ -824,7 +824,7 @@ pub(super) unsafe extern "C" fn signal_update(
 pub(super) fn write_value(cx: *mut JsContext, id: u32, value: JsValue) -> JsValue {
     // SAFETY: The callback borrows value so the graph needs a separate reference.
     let value = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, value) };
-    r::write(JsHost(cx), id, value);
+    r::write(JsBackend(cx), id, value);
     finish(cx, UNDEFINED)
 }
 
@@ -944,7 +944,7 @@ pub(crate) unsafe extern "C" fn is_pending(
         }
         crate::runtime::quickjs::ffi_counters::dup_value(cx, read_fn)
     };
-    let (res, saw_pending) = r::probe_pending(JsHost(cx), || call(cx, dup, &mut []));
+    let (res, saw_pending) = r::probe_pending(JsBackend(cx), || call(cx, dup, &mut []));
     // SAFETY: releases the duplicate kept across `probe_pending`.
     unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, dup) };
     match res {
@@ -1071,7 +1071,7 @@ pub(super) unsafe extern "C" fn async_memo_settled(
     if magic == 0 {
         // SAFETY: duplicates the borrowed fulfillment value for the graph.
         let owned = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, val) };
-        r::resolve_async(JsHost(cx), token, owned);
+        r::resolve_async(JsBackend(cx), token, owned);
     } else {
         // SAFETY: short borrow to check token liveness and record the rejection value.
         let live = unsafe { graph(cx).is_async_token_live(token) };
@@ -1087,7 +1087,7 @@ pub(super) unsafe extern "C" fn async_memo_settled(
                     crate::runtime::quickjs::ffi_counters::free_value(cx, old);
                 }
             }
-            let _ = r::reject_async(JsHost(cx), token);
+            let _ = r::reject_async(JsBackend(cx), token);
         }
     }
     finish(cx, UNDEFINED)
@@ -1116,7 +1116,7 @@ pub(crate) unsafe extern "C" fn effect(
         if qjs::JS_IsException(run) {
             return run;
         }
-        r::effect(JsHost(cx), Kind::UserEffect, run.into(), UNDEFINED);
+        r::effect(JsBackend(cx), Kind::UserEffect, run.into(), UNDEFINED);
         finish(cx, UNDEFINED)
     }
 }

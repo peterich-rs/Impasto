@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::diagnostics::TelemetryHub;
+use crate::diagnostics::DiagnosticsStore;
 use http::Request;
 use http_body_util::BodyExt as _;
 use impasto::network::{OpenWireHop, OpenWireObserver, RequestInfo, RequestTrace};
@@ -20,7 +20,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn fetch(
     source: &str,
-    hub: Option<&Arc<TelemetryHub>>,
+    hub: Option<&Arc<DiagnosticsStore>>,
     cache: Option<&DiskImageCache>,
 ) -> Result<Arc<[u8]>, ImageError> {
     fetch_with_policy(source, hub, cache, false).await
@@ -28,7 +28,7 @@ pub(crate) async fn fetch(
 
 async fn fetch_with_policy(
     source: &str,
-    hub: Option<&Arc<TelemetryHub>>,
+    hub: Option<&Arc<DiagnosticsStore>>,
     cache: Option<&DiskImageCache>,
     allow_http_for_test: bool,
 ) -> Result<Arc<[u8]>, ImageError> {

@@ -4,7 +4,7 @@ use super::*;
 use arena::{recycle_buf, take_buf};
 
 #[inline]
-fn take_effects_buf<H: Host>(graph: &mut Graph<H>) -> Vec<NodeKey> {
+fn take_effects_buf<H: Backend>(graph: &mut Graph<H>) -> Vec<NodeKey> {
     if graph.effects_spare.capacity() == 0 && graph.effects_batch_spare.capacity() > 0 {
         std::mem::swap(&mut graph.effects_spare, &mut graph.effects_batch_spare);
     }
@@ -12,7 +12,7 @@ fn take_effects_buf<H: Host>(graph: &mut Graph<H>) -> Vec<NodeKey> {
 }
 
 #[inline]
-fn is_live_undisposed<H: Host>(nodes: &[Node<H>], key: NodeKey) -> bool {
+fn is_live_undisposed<H: Backend>(nodes: &[Node<H>], key: NodeKey) -> bool {
     nodes
         .get(key.id as usize)
         .is_some_and(|n| n.generation == key.generation && n.kind != Kind::Free && !n.is_disposed())
@@ -22,13 +22,13 @@ fn is_live_undisposed<H: Host>(nodes: &[Node<H>], key: NodeKey) -> bool {
 /// effects (unless a round is running already: they join it). `init` (a
 /// root, `runWithOwner`): what `f` makes runs at once rather than queued;
 /// only effects wait for the end.
-pub fn run_updates<H: Host, R>(h: H, init: bool, f: impl FnOnce() -> R) -> R {
+pub fn run_updates<H: Backend, R>(h: H, init: bool, f: impl FnOnce() -> R) -> R {
     let effects_before = g(h).effects.as_ref().map_or(0, Vec::len);
     let Some(wait) = begin_updates(h, init) else {
         return f();
     };
     let mut round = UpdateRound {
-        host: h,
+        backend: h,
         effects_before,
         wait,
         complete: false,
@@ -39,20 +39,20 @@ pub fn run_updates<H: Host, R>(h: H, init: bool, f: impl FnOnce() -> R) -> R {
     result
 }
 
-pub(super) struct UpdateRound<H: Host> {
-    host: H,
+pub(super) struct UpdateRound<H: Backend> {
+    backend: H,
     effects_before: usize,
     wait: bool,
     complete: bool,
 }
 
-impl<H: Host> Drop for UpdateRound<H> {
+impl<H: Backend> Drop for UpdateRound<H> {
     fn drop(&mut self) {
         if self.complete {
             return;
         }
         let notify = {
-            let graph = g(self.host);
+            let graph = g(self.backend);
             graph.scheduler.defer_remaining(graph.nodes.as_mut_slice());
             let mut effects = graph
                 .effects
@@ -81,7 +81,7 @@ impl<H: Host> Drop for UpdateRound<H> {
             }
         };
         if notify {
-            self.host.schedule_flush();
+            self.backend.schedule_flush();
         }
     }
 }
@@ -91,7 +91,7 @@ impl<H: Host> Drop for UpdateRound<H> {
 /// all): `None` inside a running round, else whether the effects wait for
 /// an outer round.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-pub(super) fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
+pub(super) fn begin_updates<H: Backend>(h: H, init: bool) -> Option<bool> {
     let graph = g(h);
     if graph.scheduler.in_round() {
         return None;
@@ -132,16 +132,16 @@ pub(super) fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
 
 /// The end of a [`run_updates`] round.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-pub(super) fn end_updates<H: Host>(h: H, init: bool, wait: bool) {
+pub(super) fn end_updates<H: Backend>(h: H, init: bool, wait: bool) {
     complete_updates(h, init, wait);
     if !wait {
-        // The round ended: the runaway count starts over. The JS host also
+        // The round ended: the runaway count starts over. The JS backend also
         // resets it when a call returns; Rust components make no such call.
         g(h).reset_runs();
     }
 }
 
-pub(super) fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
+pub(super) fn complete_updates<H: Backend>(h: H, init: bool, wait: bool) {
     if !wait && !init {
         let graph = g(h);
         let has_work = graph.scheduler.has_active_work()
@@ -154,15 +154,15 @@ pub(super) fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
     if wait {
         return;
     }
-    struct BatchGuard<H: Host> {
-        host: H,
+    struct BatchGuard<H: Backend> {
+        backend: H,
         batch: Vec<NodeKey>,
     }
 
-    impl<H: Host> Drop for BatchGuard<H> {
+    impl<H: Backend> Drop for BatchGuard<H> {
         fn drop(&mut self) {
             let batch = std::mem::take(&mut self.batch);
-            recycle_buf(&mut g(self.host).effects_batch_spare, batch);
+            recycle_buf(&mut g(self.backend).effects_batch_spare, batch);
         }
     }
 
@@ -194,7 +194,7 @@ pub(super) fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
         graph.effects = Some(take_effects_buf(graph));
         graph.exec += 1;
         let batch_guard = BatchGuard {
-            host: h,
+            backend: h,
             batch: effects,
         };
         run_effects(h, &batch_guard.batch);
@@ -223,7 +223,7 @@ pub(super) fn complete_updates<H: Host>(h: H, init: bool, wait: bool) {
 }
 
 /// Runs the computations queued in the round, and ends it.
-pub(super) fn run_queued_updates<H: Host>(h: H) {
+pub(super) fn run_queued_updates<H: Backend>(h: H) {
     let mut aborted = false;
     while g(h).scheduler.has_active_work() {
         if h.should_abort() {
@@ -277,7 +277,7 @@ pub(super) fn run_queued_updates<H: Host>(h: H) {
 }
 
 /// Counts a run; false (with an error) once a flush runs away.
-pub(super) fn count_run<H: Host>(h: H) -> bool {
+pub(super) fn count_run<H: Backend>(h: H) -> bool {
     let graph = g(h);
     graph.runs += 1;
     if graph.runs <= MAX_RUNS {
@@ -291,7 +291,7 @@ pub(super) fn count_run<H: Host>(h: H) -> bool {
     false
 }
 
-pub(super) fn defer_remaining_effects<H: Host>(
+pub(super) fn defer_remaining_effects<H: Backend>(
     graph: &mut Graph<H>,
     effects: &[NodeKey],
     user: bool,
@@ -324,25 +324,25 @@ pub(super) fn defer_remaining_effects<H: Host>(
     }
 }
 
-pub(super) struct EffectsGuard<'a, H: Host> {
-    host: H,
+pub(super) struct EffectsGuard<'a, H: Backend> {
+    backend: H,
     effects: &'a [NodeKey],
     user: bool,
     next_idx: usize,
     complete: bool,
 }
 
-impl<H: Host> Drop for EffectsGuard<'_, H> {
+impl<H: Backend> Drop for EffectsGuard<'_, H> {
     fn drop(&mut self) {
         if !self.complete {
-            defer_remaining_effects(g(self.host), self.effects, self.user, self.next_idx);
+            defer_remaining_effects(g(self.backend), self.effects, self.user, self.next_idx);
         }
     }
 }
 
-pub(super) fn run_effects<H: Host>(h: H, effects: &[NodeKey]) {
+pub(super) fn run_effects<H: Backend>(h: H, effects: &[NodeKey]) {
     let mut guard = EffectsGuard {
-        host: h,
+        backend: h,
         effects,
         user: false,
         next_idx: 0,
@@ -384,21 +384,21 @@ pub(super) fn run_effects<H: Host>(h: H, effects: &[NodeKey]) {
     guard.complete = true;
 }
 
-pub(super) fn run_top<H: Host>(h: H, id: u32) {
+pub(super) fn run_top<H: Backend>(h: H, id: u32) {
     run_top_inner(h, id, true);
 }
 
-fn run_top_inner<H: Host>(h: H, id: u32, prepare_self_upstream: bool) {
-    struct ScratchGuard<H: Host> {
-        host: H,
+fn run_top_inner<H: Backend>(h: H, id: u32, prepare_self_upstream: bool) {
+    struct ScratchGuard<H: Backend> {
+        backend: H,
         ancestors: Vec<(u32, u32)>,
         paint_to_verify: Vec<(u32, u32)>,
     }
 
-    impl<H: Host> Drop for ScratchGuard<H> {
+    impl<H: Backend> Drop for ScratchGuard<H> {
         fn drop(&mut self) {
             if self.ancestors.capacity() > 0 || self.paint_to_verify.capacity() > 0 {
-                let graph = g(self.host);
+                let graph = g(self.backend);
                 recycle_buf(
                     &mut graph.ancestors_spare,
                     std::mem::take(&mut self.ancestors),
@@ -420,7 +420,7 @@ fn run_top_inner<H: Host>(h: H, id: u32, prepare_self_upstream: bool) {
     let generation = node.generation;
     let exec = graph.exec;
     let mut scratch = ScratchGuard {
-        host: h,
+        backend: h,
         ancestors: take_buf(&mut graph.ancestors_spare),
         paint_to_verify: if graph.paint_nodes > 0 {
             take_buf(&mut graph.paint_to_verify_spare)
@@ -449,7 +449,7 @@ fn run_top_inner<H: Host>(h: H, id: u32, prepare_self_upstream: bool) {
         }
     } else {
         // Owners needing an update run outermost first, then the node itself.
-        // A dirty paint owner may dispose the node when the host runs paints.
+        // A dirty paint owner may dispose the node when the backend runs paints.
         let mut collect = true;
         let mut at = graph.owner_of(id);
         while is_node(at) {
@@ -584,15 +584,15 @@ pub(crate) struct UpstreamFrame {
     pub(crate) saw_skip: bool,
 }
 
-struct UpstreamGuard<H: Host> {
-    host: H,
+struct UpstreamGuard<H: Backend> {
+    backend: H,
     stack: Vec<UpstreamFrame>,
     current: Option<(u32, u32)>,
 }
 
-impl<H: Host> Drop for UpstreamGuard<H> {
+impl<H: Backend> Drop for UpstreamGuard<H> {
     fn drop(&mut self) {
-        let graph = g(self.host);
+        let graph = g(self.backend);
         if let Some((node, generation)) = self.current.take()
             && !graph.left(node, generation)
         {
@@ -611,7 +611,7 @@ impl<H: Host> Drop for UpstreamGuard<H> {
 }
 
 #[inline]
-fn is_owned_by<H: Host>(graph: &Graph<H>, node: u32, potential_owner: u32) -> bool {
+fn is_owned_by<H: Backend>(graph: &Graph<H>, node: u32, potential_owner: u32) -> bool {
     let mut at = graph.owner_of(node);
     while is_node(at) {
         if at == potential_owner {
@@ -623,7 +623,7 @@ fn is_owned_by<H: Host>(graph: &Graph<H>, node: u32, potential_owner: u32) -> bo
 }
 
 #[inline]
-fn has_dirty_computation_owner<H: Host>(graph: &Graph<H>, node: u32) -> bool {
+fn has_dirty_computation_owner<H: Backend>(graph: &Graph<H>, node: u32) -> bool {
     let mut at = graph.owner_of(node);
     while is_node(at) {
         let n = &graph.nodes[at as usize];
@@ -642,7 +642,7 @@ fn has_dirty_computation_owner<H: Host>(graph: &Graph<H>, node: u32) -> bool {
 }
 
 #[inline]
-fn active_source_prepare_action<H: Host>(
+fn active_source_prepare_action<H: Backend>(
     graph: &Graph<H>,
     root: u32,
     parent: u32,
@@ -678,9 +678,9 @@ fn active_source_prepare_action<H: Host>(
 }
 
 /// Iteratively evaluates out-of-order dirty/pending confirmed active upstream memos on the heap
-/// stack before entering `update_computation_with_cause(h, id, ..)`, keeping Host callback nesting
+/// stack before entering `update_computation_with_cause(h, id, ..)`, keeping Backend callback nesting
 /// O(1) under reverse-order batch writes without executing inactive lazy branches.
-pub(super) fn prepare_dirty_upstream<H: Host>(h: H, id: u32) {
+pub(super) fn prepare_dirty_upstream<H: Backend>(h: H, id: u32) {
     let (start_gen, start_epoch, first_src, first_cursor, first_state, first_gen, first_descend) = {
         let graph = g(h);
         let n = &graph.nodes[id as usize];
@@ -737,7 +737,7 @@ pub(super) fn prepare_dirty_upstream<H: Host>(h: H, id: u32) {
     };
 
     let mut guard = UpstreamGuard {
-        host: h,
+        backend: h,
         stack,
         current: Some((id, start_gen)),
     };
@@ -768,7 +768,7 @@ pub(super) fn prepare_dirty_upstream<H: Host>(h: H, id: u32) {
     traverse_upstream(h, &mut guard, initial_frame, id, true, id);
 }
 
-pub(crate) fn verify_upstream<H: Host>(h: H, id: u32, ignore: u32) {
+pub(crate) fn verify_upstream<H: Backend>(h: H, id: u32, ignore: u32) {
     let (start_gen, start_epoch, stack) = {
         let graph = g(h);
         if graph.nodes[id as usize].is_verifying() {
@@ -783,7 +783,7 @@ pub(crate) fn verify_upstream<H: Host>(h: H, id: u32, ignore: u32) {
         )
     };
     let mut guard = UpstreamGuard {
-        host: h,
+        backend: h,
         stack,
         current: Some((id, start_gen)),
     };
@@ -798,7 +798,7 @@ pub(crate) fn verify_upstream<H: Host>(h: H, id: u32, ignore: u32) {
     traverse_upstream(h, &mut guard, initial_frame, ignore, false, NONE);
 }
 
-fn traverse_upstream<H: Host>(
+fn traverse_upstream<H: Backend>(
     h: H,
     guard: &mut UpstreamGuard<H>,
     mut frame: UpstreamFrame,
@@ -998,7 +998,7 @@ fn traverse_upstream<H: Host>(
     }
 }
 
-pub(super) fn should_run_upstream<H: Host>(graph: &Graph<H>, node: u32, ignore: u32) -> bool {
+pub(super) fn should_run_upstream<H: Backend>(graph: &Graph<H>, node: u32, ignore: u32) -> bool {
     let entry = &graph.nodes[node as usize];
     node != ignore
         && !entry.is_disposed()
@@ -1007,7 +1007,7 @@ pub(super) fn should_run_upstream<H: Host>(graph: &Graph<H>, node: u32, ignore: 
 }
 
 /// Drains pending memo updates and effects synchronously.
-pub fn flush<H: Host>(h: H) {
+pub fn flush<H: Backend>(h: H) {
     let graph = g(h);
     if graph.scheduler.in_round() {
         return;
@@ -1020,6 +1020,6 @@ pub fn flush<H: Host>(h: H) {
 }
 
 /// Runs `f` with writes auto-batched, then drains pending updates and effects synchronously.
-pub fn flush_with<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+pub fn flush_with<H: Backend, R>(h: H, f: impl FnOnce() -> R) -> R {
     run_updates(h, false, f)
 }

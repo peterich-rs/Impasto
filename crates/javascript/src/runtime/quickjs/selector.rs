@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     opaque,
-    reactive::{self, JsCleanup, JsFunc, JsHost, finish, graph, release_held},
+    reactive::{self, JsBackend, JsCleanup, JsFunc, finish, graph, release_held},
 };
 
 type JsValue = qjs::JSValue;
@@ -282,7 +282,7 @@ pub(super) unsafe extern "C" fn create_selector(
             state.driver_gen = driver_gen;
         }
         if gone {
-            r::dispose(JsHost(cx), driver_id);
+            r::dispose(JsBackend(cx), driver_id);
             run_dispose(cx, Rc::downgrade(&data));
         }
         finish(cx, obj)
@@ -421,7 +421,7 @@ pub(super) fn run_driver(
     }
     free_atom(cx, old_atom_to_free);
 
-    let host = JsHost(cx);
+    let host = JsBackend(cx);
     match plan {
         Plan::Noop => {}
         Plan::DefaultFlip { old_sig, new_sig } => {
@@ -500,7 +500,7 @@ unsafe extern "C" fn selector_call(
         return qjs::JS_FALSE;
     };
     let key_arg = reactive::arg(argc, argv, 0);
-    let host = JsHost(cx);
+    let host = JsBackend(cx);
 
     let (driver_id, driver_gen, disposed) = {
         let state = data.borrow();
@@ -689,7 +689,7 @@ pub(super) fn run_unsub(cx: *mut JsContext, weak: Weak<RefCell<SelectorData>>, k
             }
         };
         if let Some(held) = held {
-            held.free(JsHost(cx));
+            held.free(JsBackend(cx));
         }
         // SAFETY: releases the retired entry's owned key value on `cx`.
         unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, entry.key_val) };
@@ -733,7 +733,7 @@ pub(super) fn run_dispose(cx: *mut JsContext, weak: Weak<RefCell<SelectorData>>)
             }
         }
     }
-    let host = JsHost(cx);
+    let host = JsBackend(cx);
     for held in held_list {
         held.free(host);
     }

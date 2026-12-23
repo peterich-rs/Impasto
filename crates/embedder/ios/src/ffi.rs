@@ -27,7 +27,7 @@ use crate::host::{
     ImpastoIOSHost, ImpastoIOSWindowGroup, metrics, register_host, remove_host, with_host,
 };
 use crate::input::{named_key, pointer_point, utf16_boundary};
-use crate::surface::LayerLease;
+use crate::surface::RetainedLayer;
 use crate::textures::{TextureOwner, external_source, metal_texture_import};
 
 #[repr(C)]
@@ -118,15 +118,15 @@ pub unsafe extern "C" fn impasto_ios_start_restored(
             return ptr::null_mut();
         };
         // SAFETY: native host owns the optional group through this synchronous call.
-        let (group, host_runtime) = match unsafe { group.as_ref() } {
-            Some(group) => match group.runtime() {
+        let (group, worker_pool) = match unsafe { group.as_ref() } {
+            Some(group) => match group.worker_pool() {
                 Ok(runtime) => (group.session(), runtime),
                 Err(error) => {
                     events.failed(&error);
                     return ptr::null_mut();
                 }
             },
-            None => match embedder::HostRuntime::new() {
+            None => match embedder::WorkerPool::new() {
                 Ok(runtime) => (WindowSession::default(), runtime),
                 Err(error) => {
                     events.failed(&error);
@@ -139,7 +139,7 @@ pub unsafe extern "C" fn impasto_ios_start_restored(
             url,
             saved,
             group,
-            host_runtime,
+            worker_pool,
             Arc::clone(&events),
         ) {
             Ok(host) => register_host(host),
@@ -209,7 +209,7 @@ pub unsafe extern "C" fn impasto_ios_texture_publish(
                 host.link.post(Command::ExternalTextureRejected);
                 return false;
             };
-            if host.gate.active.load(Ordering::Acquire) == 0 {
+            if host.status.active.load(Ordering::Acquire) == 0 {
                 return false;
             }
             host.link.post(Command::ExternalGpuTexture {
@@ -345,7 +345,7 @@ pub unsafe extern "C" fn impasto_ios_compositor_layers(
                 .iter()
                 .map(|layer| {
                     // SAFETY: the platform passes live layer references.
-                    unsafe { LayerLease::retain(layer.cast_mut()) }.map(Arc::new)
+                    unsafe { RetainedLayer::retain(layer.cast_mut()) }.map(Arc::new)
                 })
                 .collect::<Option<Vec<_>>>()
         });
@@ -397,7 +397,7 @@ pub unsafe extern "C" fn impasto_ios_texture_frame(
                 || width == 0
                 || height == 0
                 || width.max(height) > 16384
-                || host.gate.active.load(Ordering::Acquire) == 0
+                || host.status.active.load(Ordering::Acquire) == 0
             {
                 return false;
             }
@@ -456,7 +456,7 @@ pub unsafe extern "C" fn impasto_ios_attach(
     bottom: f32,
 ) -> u64 {
     let work = |host: &ImpastoIOSHost| {
-        if host.gate.active.load(Ordering::Acquire) != 0 {
+        if host.status.active.load(Ordering::Acquire) != 0 {
             return 0;
         }
         let Some(metrics) = metrics(
@@ -473,16 +473,16 @@ pub unsafe extern "C" fn impasto_ios_attach(
             return 0;
         };
         // SAFETY: the caller owns a live CAMetalLayer for the entire call.
-        let Some(lease) = (unsafe { LayerLease::retain(metal_layer) }) else {
+        let Some(retained) = (unsafe { RetainedLayer::retain(metal_layer) }) else {
             return 0;
         };
         let id = SurfaceId::fresh();
-        let target = SurfaceTarget::new(id, lease.ptr(), metrics);
+        let target = SurfaceTarget::new(id, retained.ptr(), metrics);
         host.layers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, lease);
-        host.gate.active.store(id.0, Ordering::Release);
+            .insert(id, retained);
+        host.status.active.store(id.0, Ordering::Release);
         host.compositor.reset(id.0);
         *host
             .viewport
@@ -542,7 +542,7 @@ pub unsafe extern "C" fn impasto_ios_resize(
 pub unsafe extern "C" fn impasto_ios_detach(host: *mut ImpastoIOSHost, surface: u64) {
     let work = |host: &ImpastoIOSHost| {
         if host.current_surface(surface) {
-            host.gate.active.store(0, Ordering::Release);
+            host.status.active.store(0, Ordering::Release);
             *host
                 .viewport
                 .lock()
@@ -607,7 +607,7 @@ pub unsafe extern "C" fn impasto_ios_lifecycle(host: *mut ImpastoIOSHost, state:
             4 => Lifecycle::Paused,
             _ => return,
         };
-        host.gate.visible.store(
+        host.status.visible.store(
             matches!(lifecycle, Lifecycle::Resumed | Lifecycle::Inactive),
             Ordering::Release,
         );

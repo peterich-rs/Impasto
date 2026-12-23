@@ -32,7 +32,7 @@ mod input;
 mod services;
 #[expect(
     unsafe_code,
-    reason = "Metal drawables and the CAMetalLayer ownership lease"
+    reason = "Metal drawables and the CAMetalLayer ownership retain"
 )]
 mod surface;
 #[expect(

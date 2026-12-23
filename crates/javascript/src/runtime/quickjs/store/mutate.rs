@@ -227,12 +227,12 @@ pub(super) fn apply_path(
             crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             for idx in 0..clamp_array_len(len) {
                 let idx_atom = qjs::JS_NewAtomUInt32(cx, idx);
-                let elem = r::untracked(JsHost(cx), || read_prop(cx, &node, idx_atom));
+                let elem = r::untracked(JsBackend(cx), || read_prop(cx, &node, idx_atom));
                 if qjs::JS_IsException(elem) {
                     crate::runtime::quickjs::ffi_counters::free_atom(cx, idx_atom);
                     return Err(elem);
                 }
-                let matched = r::untracked(JsHost(cx), || {
+                let matched = r::untracked(JsBackend(cx), || {
                     let mut args = [elem, js_u32(idx)];
                     let r = qjs::JS_Call(cx, seg, UNDEFINED, 2, args.as_mut_ptr());
                     if qjs::JS_IsException(r) {
@@ -279,7 +279,7 @@ pub(super) fn apply_path(
                 if atom == qjs::JS_ATOM_NULL {
                     return Err(qjs::JS_EXCEPTION);
                 }
-                let child = r::untracked(JsHost(cx), || read_prop(cx, &node, atom));
+                let child = r::untracked(JsBackend(cx), || read_prop(cx, &node, atom));
                 if qjs::JS_IsException(child) {
                     crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                     return Err(child);
@@ -301,7 +301,7 @@ pub(super) fn apply_path(
             crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return res;
         }
-        let child = r::untracked(JsHost(cx), || read_prop(cx, &node, atom));
+        let child = r::untracked(JsBackend(cx), || read_prop(cx, &node, atom));
         crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         if qjs::JS_IsException(child) {
             return Err(child);
@@ -363,7 +363,7 @@ pub(super) fn apply_leaf(
             };
         }
         if qjs::JS_IsFunction(cx, value) {
-            let next = r::untracked(JsHost(cx), || {
+            let next = r::untracked(JsBackend(cx), || {
                 let mut args = [current_proxy];
                 qjs::JS_Call(cx, value, UNDEFINED, 1, args.as_mut_ptr())
             });
@@ -396,7 +396,7 @@ pub(super) fn apply_field_update(
     unsafe {
         let mod_ptr = qjs::JS_GetOpaque(value, sc.modifier).cast::<Modifier>();
         if !mod_ptr.is_null() {
-            let child = r::untracked(JsHost(cx), || read_prop(cx, parent, atom));
+            let child = r::untracked(JsBackend(cx), || read_prop(cx, parent, atom));
             if qjs::JS_IsException(child) {
                 return Err(child);
             }
@@ -412,11 +412,11 @@ pub(super) fn apply_field_update(
             return res;
         }
         if qjs::JS_IsFunction(cx, value) {
-            let prev = r::untracked(JsHost(cx), || read_prop(cx, parent, atom));
+            let prev = r::untracked(JsBackend(cx), || read_prop(cx, parent, atom));
             if qjs::JS_IsException(prev) {
                 return Err(prev);
             }
-            let next = r::untracked(JsHost(cx), || {
+            let next = r::untracked(JsBackend(cx), || {
                 let mut args = [prev];
                 qjs::JS_Call(cx, value, UNDEFINED, 1, args.as_mut_ptr())
             });
@@ -429,7 +429,7 @@ pub(super) fn apply_field_update(
             return res;
         }
         if is_wrappable(cx, value) && !qjs::JS_IsArray(value) {
-            let child = r::untracked(JsHost(cx), || read_prop(cx, parent, atom));
+            let child = r::untracked(JsBackend(cx), || read_prop(cx, parent, atom));
             if qjs::JS_IsException(child) {
                 return Err(child);
             }

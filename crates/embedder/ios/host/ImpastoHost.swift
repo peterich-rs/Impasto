@@ -344,7 +344,7 @@ public final class ImpastoHost {
 
         prepare()
         // If `prepare()` just opened `connection.handle`, synchronize Lifecycle and Focus
-        // before enqueueing `SurfaceReady` so `SurfaceGate.visible` is accurate on first frame.
+        // before enqueueing `SurfaceReady` so `SurfaceStatus.visible` is accurate on first frame.
         setLifecycle(presentation, focused: candidate.hasWindowFocus)
         guard controller === candidate, state == .preparing || state == .ready,
               let handle = connection.handle

@@ -760,7 +760,7 @@ fn widened_layer_button_shifts_and_repaints_adjacent_sibling() -> Result<(), cra
 }
 
 #[test]
-fn paint_slot_child_run_updates_origin_when_ancestor_moves() -> Result<(), crate::Error> {
+fn retained_rect_child_run_updates_origin_when_ancestor_moves() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::default());
     tree.set_viewport(0.0, 0.0, 700.0, 200.0)?;
     let root = tree.row(0.0)?;
@@ -779,7 +779,7 @@ fn paint_slot_child_run_updates_origin_when_ancestor_moves() -> Result<(), crate
     let _ = tree.take_scene_delta();
     tree.clear_paint();
 
-    // Promote button into retained paint_nodes (uses_paint_slot(button) == true).
+    // Promote button into retained paint_nodes (uses_retained_rect(button) == true).
     let patch = style::StylePatch::parse([("backgroundColor", style::StyleValue::Str("#283c6e"))])?;
     tree.set_inline_style(button, Some(patch))?;
     tree.record_layers()?;
@@ -795,7 +795,7 @@ fn paint_slot_child_run_updates_origin_when_ancestor_moves() -> Result<(), crate
             crate::scene::LayerKind::Paint(slot) => Some(slot.bounds[0]),
             _ => None,
         })
-        .expect("initial PaintSlot");
+        .expect("initial RetainedRect");
     assert_eq!(initial_slot_x, 400.0);
     assert_eq!(
         initial
@@ -820,7 +820,7 @@ fn paint_slot_child_run_updates_origin_when_ancestor_moves() -> Result<(), crate
             crate::scene::LayerKind::Paint(slot) => Some(slot.bounds[0]),
             _ => None,
         })
-        .expect("updated PaintSlot");
+        .expect("updated RetainedRect");
     assert_eq!(updated_slot_x, 300.0);
     assert_eq!(
         updated

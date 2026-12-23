@@ -1231,7 +1231,7 @@ mod platform_conflicts {
     }
 
     #[test]
-    fn color_animation_offloads_to_paint_slot_and_interpolates_transparent_endpoints()
+    fn color_animation_offloads_to_retained_rect_and_interpolates_transparent_endpoints()
     -> Result<(), Error> {
         use crate::scene::{CompositorProp, LayerKind};
         let mut tree = Tree::new(MonoShaper::default());
@@ -1272,7 +1272,7 @@ mod platform_conflicts {
                 LayerKind::Paint(slot) => Some(slot.color),
                 _ => None,
             })
-            .expect("sampled PaintSlot color");
+            .expect("sampled RetainedRect color");
         assert!(mid[3] > 100 && mid[3] < 160, "mid alpha {mid:?}");
         Ok(())
     }

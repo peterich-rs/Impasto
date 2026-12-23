@@ -1,4 +1,4 @@
-//! Arena-backed doubly linked dependency edge storage with versioned cross-Host source cursors.
+//! Arena-backed doubly linked dependency edge storage with versioned cross-Backend source cursors.
 
 use super::{DependencyStorage, HasNodeEdges, SingleSource, TrackResult, TrackingDelta};
 use crate::NONE;
@@ -68,7 +68,7 @@ pub(crate) struct EdgeArenaNodeHeader {
 
 const _: () = assert!(size_of::<EdgeArenaNodeHeader>() == 24);
 
-/// Versioned cursor safe across re-entrant [`Host::call`](crate::Host::call) edge mutations.
+/// Versioned cursor safe across re-entrant [`Backend::call`](crate::Backend::call) edge mutations.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EdgeSourceCursor {
     next_edge: u32,

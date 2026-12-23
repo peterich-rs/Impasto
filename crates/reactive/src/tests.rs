@@ -1,4 +1,4 @@
-//! The graph's scheduling on a plain Rust host: numbers as values,
+//! The graph's scheduling on a plain Rust backend: numbers as values,
 //! closures as computations.
 
 #![allow(
@@ -38,7 +38,7 @@ struct TestData {
 }
 
 // SAFETY: one graph per thread; the module's borrows are short.
-unsafe impl Host for Test {
+unsafe impl Backend for Test {
     type Value = i64;
     type Func = Func;
     type Equals = fn(i64, i64) -> bool;
@@ -69,7 +69,7 @@ unsafe impl Host for Test {
         struct DepthGuard;
         impl Drop for DepthGuard {
             fn drop(&mut self) {
-                // SAFETY: short borrow on single-threaded test host.
+                // SAFETY: short borrow on single-threaded test backend.
                 let data = &mut unsafe { Test.graph() }.data;
                 data.call_depth = data.call_depth.saturating_sub(1);
             }
@@ -4104,7 +4104,7 @@ fn abort_and_panic_unwind_clear_in_queue_flags_and_preserve_pending() {
     let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         flush_with(Test, || {
             set(source, 3);
-            panic!("simulated host panic");
+            panic!("simulated backend panic");
         });
     }));
     assert!(panic_res.is_err());
@@ -4359,7 +4359,7 @@ fn edge_cursor_reuse_during_host_callback() {
     assert_eq!(get(obs), 21);
     check_links();
 
-    // Mark `s1` dirty so `verify_upstream(obs, NONE)` enters `m1`'s Host::call while
+    // Mark `s1` dirty so `verify_upstream(obs, NONE)` enters `m1`'s Backend::call while
     // `obs`'s source cursor is positioned right after `m1` (pointing at `m2`'s edge slot).
     phase.set(1);
     set(s1, 2);
@@ -4993,7 +4993,7 @@ fn reverse_order_batch_write_bounded_call_depth() {
         assert_eq!(out.get(), (depth as i64) * 2);
         assert_eq!(
             max_depth, 1,
-            "reverse-order batch write of depth={depth} must keep Host call nesting at 1, got {max_depth}"
+            "reverse-order batch write of depth={depth} must keep Backend call nesting at 1, got {max_depth}"
         );
 
         check_links();
@@ -5043,7 +5043,7 @@ fn reverse_order_mixed_gap_batch_write_bounded_call_depth() {
     assert_eq!(out.get(), (DEPTH as i64) + ((DEPTH / 2) as i64) * 2);
     assert_eq!(
         max_depth, 1,
-        "mixed-gap reverse batch must keep Host call depth at 1, got {max_depth}"
+        "mixed-gap reverse batch must keep Backend call depth at 1, got {max_depth}"
     );
 
     check_links();
@@ -5086,7 +5086,7 @@ fn lazy_dynamic_branch_semantics_invariant_across_depths() {
         dispose_owner(Test, root_a);
 
         // Case B: memo branch condition with clean/check lazy wrappers (verifies early-stop-on-dirty
-        // AND O(1) Host call depth on indirect lazy chains).
+        // AND O(1) Backend call depth on indirect lazy chains).
         let branch_b = signal(1);
         let x_b = signal(10);
         let heavy_runs_b = Rc::new(Cell::new(0_u32));

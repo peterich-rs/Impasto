@@ -6,7 +6,7 @@ use rquickjs::{Ctx, Exception, Function, Object, Result, Value, module::Exports,
 use super::kernel::{GcAtom, SafeApplyBinding};
 use super::opaque::{self, VmOpaque};
 pub use super::reactive::FlushMode;
-use super::reactive::{self, JsHost};
+use super::reactive::{self, JsBackend};
 
 /// A generational reference to an owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,9 +21,9 @@ fn state(ctx: &Ctx<'_>) -> Result<*mut VmOpaque> {
         .ok_or_else(|| Exception::throw_internal(ctx, "reactive state is unavailable"))
 }
 
-fn host(ctx: &Ctx<'_>) -> Result<JsHost> {
+fn host(ctx: &Ctx<'_>) -> Result<JsBackend> {
     state(ctx)?;
-    Ok(JsHost(ctx.as_raw().as_ptr()))
+    Ok(JsBackend(ctx.as_raw().as_ptr()))
 }
 
 /// Builds an object containing the JavaScript reactive functions.

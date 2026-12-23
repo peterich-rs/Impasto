@@ -29,7 +29,7 @@ mod session;
 mod vm;
 use bridge::*;
 use frame::*;
-use ime::ImeSlot;
+use ime::ImeSync;
 use keys::*;
 use nodes::*;
 use session::display_fault;
@@ -67,7 +67,7 @@ fn drain_fonts(inner: &Inner, tree: &mut Tree) {
 struct Inner {
     pub(super) tree: RefCell<Tree>,
     pub(super) log: SharedConsoleLog,
-    pub(super) ime: RefCell<ImeSlot>,
+    pub(super) ime: RefCell<ImeSync>,
     pub(super) text_scale: Cell<f32>,
     pub(super) reduce_motion: Cell<bool>,
     pub(super) platform: RefCell<PlatformSettings>,
@@ -134,7 +134,7 @@ impl Inner {
         Self {
             tree: RefCell::new(tree),
             log: Rc::from(log),
-            ime: RefCell::new(ImeSlot::new()),
+            ime: RefCell::new(ImeSync::new()),
             text_scale: Cell::new(1.0),
             reduce_motion: Cell::new(false),
             platform: RefCell::new(settings),

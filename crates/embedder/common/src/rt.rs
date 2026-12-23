@@ -55,14 +55,14 @@ impl RuntimeLimits {
     }
 }
 
-struct HostRuntimeInner {
+struct WorkerPoolInner {
     decode_slots: Arc<tokio::sync::Semaphore>,
     handle: tokio::runtime::Handle,
     runtime: Option<tokio::runtime::Runtime>,
     background: Arc<ThreadTaskRunner>,
 }
 
-impl Drop for HostRuntimeInner {
+impl Drop for WorkerPoolInner {
     fn drop(&mut self) {
         self.background.close();
         if let Some(runtime) = self.runtime.take() {
@@ -81,29 +81,29 @@ impl Drop for HostRuntimeInner {
 /// Cloning is cheap and keeps the pool alive until the last window and host
 /// handle drop.
 #[derive(Clone)]
-pub struct HostRuntime {
-    inner: Arc<HostRuntimeInner>,
+pub struct WorkerPool {
+    inner: Arc<WorkerPoolInner>,
 }
 
-/// Non-owning reference to a [`HostRuntime`], allowing platform registries to
+/// Non-owning reference to a [`WorkerPool`], allowing platform registries to
 /// share one runtime across active windows and shut it down when the last
 /// window exits.
 #[derive(Clone, Default)]
-pub struct WeakHostRuntime {
-    inner: Weak<HostRuntimeInner>,
+pub struct WeakWorkerPool {
+    inner: Weak<WorkerPoolInner>,
 }
 
-impl WeakHostRuntime {
+impl WeakWorkerPool {
     pub const fn new() -> Self {
         Self { inner: Weak::new() }
     }
 
-    pub fn upgrade(&self) -> Option<HostRuntime> {
-        self.inner.upgrade().map(|inner| HostRuntime { inner })
+    pub fn upgrade(&self) -> Option<WorkerPool> {
+        self.inner.upgrade().map(|inner| WorkerPool { inner })
     }
 }
 
-impl HostRuntime {
+impl WorkerPool {
     pub fn new() -> Result<Self, BootError> {
         Self::with_limits(RuntimeLimits::for_host())
     }
@@ -118,7 +118,7 @@ impl HostRuntime {
             async_workers = limits.async_workers,
             max_blocking_threads = limits.max_blocking_threads,
             cpu_decode_permits = limits.cpu_decode_permits,
-            "initialized host runtime"
+            "initialized worker pool"
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(limits.async_workers)
@@ -133,7 +133,7 @@ impl HostRuntime {
             .map_err(|error| BootError::Platform(error.to_string()))?;
         let handle = runtime.handle().clone();
         Ok(Self {
-            inner: Arc::new(HostRuntimeInner {
+            inner: Arc::new(WorkerPoolInner {
                 handle,
                 runtime: Some(runtime),
                 decode_slots: Arc::new(tokio::sync::Semaphore::new(limits.cpu_decode_permits)),
@@ -146,8 +146,8 @@ impl HostRuntime {
         self.inner.handle.clone()
     }
 
-    pub fn downgrade(&self) -> WeakHostRuntime {
-        WeakHostRuntime {
+    pub fn downgrade(&self) -> WeakWorkerPool {
+        WeakWorkerPool {
             inner: Arc::downgrade(&self.inner),
         }
     }

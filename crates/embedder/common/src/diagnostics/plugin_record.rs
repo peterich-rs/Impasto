@@ -4,11 +4,11 @@ use impasto::abi::PluginValue;
 use impasto::network::NetworkEvent;
 use impasto::{Bytes, FromPluginValue, ImpastoType};
 
-use super::hub::{NetState, WsFrame};
 use super::net_bodies::BodySide;
-use super::{NetEntry, NetKind, TelemetryHub};
+use super::store::{NetState, WsFrame};
+use super::{DiagnosticsStore, NetEntry, NetKind};
 
-pub(super) fn network(hub: &TelemetryHub, source: &str, event: &str, value: PluginValue) {
+pub(super) fn network(hub: &DiagnosticsStore, source: &str, event: &str, value: PluginValue) {
     let kind = match source {
         "http" => NetKind::Stream,
         "websocket" => NetKind::Socket,
@@ -107,7 +107,7 @@ struct SocketRecord {
     error: Option<String>,
 }
 
-pub(super) fn websocket(hub: &TelemetryHub, value: PluginValue) {
+pub(super) fn websocket(hub: &DiagnosticsStore, value: PluginValue) {
     let Ok(record) = SocketRecord::from_value(value) else {
         return;
     };

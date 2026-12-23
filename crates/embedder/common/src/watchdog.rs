@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::diagnostics::DiagnosticsHub;
+use crate::diagnostics::DiagnosticsStore;
 
 /// How long one command may run after the first successful present.
 pub(crate) const STALL_MS: u64 = 5_000;
@@ -57,7 +57,7 @@ pub(crate) fn spawn(
     runtime: &tokio::runtime::Handle,
     role: &'static str,
     busy: Weak<Busy>,
-    hub: Option<Arc<DiagnosticsHub>>,
+    hub: Option<Arc<DiagnosticsStore>>,
 ) {
     runtime.spawn(async move {
         let mut tick = tokio::time::interval(TICK);

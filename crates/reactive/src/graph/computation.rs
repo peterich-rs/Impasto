@@ -2,19 +2,19 @@
 
 use super::*;
 
-struct TrackingGuard<H: Host> {
-    host: H,
+struct TrackingGuard<H: Backend> {
+    backend: H,
     id: u32,
     generation: u32,
     expected_run: Option<u64>,
     armed: bool,
 }
 
-impl<H: Host> TrackingGuard<H> {
-    fn enter(host: H, id: u32, generation: u32) -> Self {
-        g(host).tracking_depth += 1;
+impl<H: Backend> TrackingGuard<H> {
+    fn enter(backend: H, id: u32, generation: u32) -> Self {
+        g(backend).tracking_depth += 1;
         Self {
-            host,
+            backend,
             id,
             generation,
             expected_run: None,
@@ -27,7 +27,7 @@ impl<H: Host> TrackingGuard<H> {
             return;
         }
         self.armed = false;
-        let graph = g(self.host);
+        let graph = g(self.backend);
         graph.tracking_depth -= 1;
         if graph.left(self.id, self.generation) {
             return;
@@ -73,7 +73,7 @@ impl<H: Host> TrackingGuard<H> {
     }
 }
 
-impl<H: Host> Drop for TrackingGuard<H> {
+impl<H: Backend> Drop for TrackingGuard<H> {
     fn drop(&mut self) {
         self.settle();
     }
@@ -93,12 +93,12 @@ pub(super) enum RunCause {
 }
 
 /// Cleans the node and runs it again.
-pub fn update_computation<H: Host>(h: H, id: u32) {
+pub fn update_computation<H: Backend>(h: H, id: u32) {
     update_computation_with_cause(h, id, RunCause::ExplicitRefresh);
 }
 
 /// Internal computation execution entry point carrying an explicit [`RunCause`].
-pub(super) fn update_computation_with_cause<H: Host>(h: H, id: u32, cause: RunCause) {
+pub(super) fn update_computation_with_cause<H: Backend>(h: H, id: u32, cause: RunCause) {
     let (generation, was_failed) = {
         let graph = g(h);
         let n = &mut graph.nodes[id as usize];
@@ -124,9 +124,9 @@ pub(super) fn update_computation_with_cause<H: Host>(h: H, id: u32, cause: RunCa
     run_computation(h, id, exec, cause, was_failed, &mut tracking);
 }
 
-struct FunctionGuard<H: Host>(H, Option<H::Func>);
+struct FunctionGuard<H: Backend>(H, Option<H::Func>);
 
-impl<H: Host> Drop for FunctionGuard<H> {
+impl<H: Backend> Drop for FunctionGuard<H> {
     fn drop(&mut self) {
         if let Some(func) = self.1.take() {
             self.0.free_func(func);
@@ -134,7 +134,7 @@ impl<H: Host> Drop for FunctionGuard<H> {
     }
 }
 
-struct PreparedRun<H: Host> {
+struct PreparedRun<H: Backend> {
     function: FunctionGuard<H>,
     scope: Scope<H>,
     prev: H::Value,
@@ -144,7 +144,7 @@ struct PreparedRun<H: Host> {
     token: AsyncToken,
 }
 
-fn prepare_computation_run<H: Host>(
+fn prepare_computation_run<H: Backend>(
     h: H,
     id: u32,
     tracking: &mut TrackingGuard<H>,
@@ -179,7 +179,7 @@ fn prepare_computation_run<H: Host>(
         epoch: n.async_epoch,
     };
     let scope = Scope {
-        host: h,
+        backend: h,
         owner: Some(owner),
         listener: Some(listener),
     };
@@ -195,7 +195,7 @@ fn prepare_computation_run<H: Host>(
     })
 }
 
-fn clear_suspended_if_live<H: Host>(h: H, id: u32, generation: u32) -> bool {
+fn clear_suspended_if_live<H: Backend>(h: H, id: u32, generation: u32) -> bool {
     let was_suspended = g(h).nodes[id as usize].swap_suspended(false);
     if was_suspended {
         h.on_suspend_change(id, generation, false);
@@ -203,7 +203,7 @@ fn clear_suspended_if_live<H: Host>(h: H, id: u32, generation: u32) -> bool {
     !g(h).left(id, generation)
 }
 
-fn run_computation<H: Host>(
+fn run_computation<H: Backend>(
     h: H,
     id: u32,
     time: u64,

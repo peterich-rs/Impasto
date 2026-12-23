@@ -22,7 +22,7 @@ use objc2_core_video::{
     kCVReturnSuccess,
 };
 
-type FrameSink = Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>;
+type VsyncCallback = Arc<dyn Fn(FrameToken, FrameTime) + Send + Sync>;
 
 pub enum DisplayLink {
     Window(WindowClock),
@@ -53,8 +53,8 @@ impl DisplayLink {
 }
 
 impl Vsync for DisplayLink {
-    fn bind(&self, sink: FrameSink) {
-        self.backend().bind(sink);
+    fn bind(&self, callback: VsyncCallback) {
+        self.backend().bind(callback);
     }
 
     fn request_frame(&self, token: FrameToken) {
@@ -81,7 +81,7 @@ struct PendingLink {
 struct WindowState {
     id: u64,
     maximum_rate: AtomicU32,
-    post: Mutex<Option<FrameSink>>,
+    post: Mutex<Option<VsyncCallback>>,
     pending: Mutex<PendingLink>,
 }
 
@@ -125,8 +125,8 @@ define_class!(
                 return;
             };
             target.idle_ticks.set(IDLE_TICKS);
-            let sink = state.post.lock().unwrap_or_else(|error| error.into_inner()).clone();
-            if let Some(sink) = sink {
+            let callback = state.post.lock().unwrap_or_else(|error| error.into_inner()).clone();
+            if let Some(callback) = callback {
                 let fallback_hz = f64::from(state.maximum_rate.load(Ordering::Relaxed));
                 let time = sanitize_vsync_frame_time(
                     link.timestamp(),
@@ -134,7 +134,7 @@ define_class!(
                     CACurrentMediaTime(),
                     fallback_hz,
                 );
-                sink(token, time);
+                callback(token, time);
             }
         }
     }
@@ -214,12 +214,12 @@ impl WindowState {
 }
 
 impl Vsync for WindowClock {
-    fn bind(&self, sink: FrameSink) {
+    fn bind(&self, callback: VsyncCallback) {
         *self
             .0
             .post
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(sink);
+            .unwrap_or_else(|error| error.into_inner()) = Some(callback);
     }
 
     fn request_frame(&self, token: FrameToken) {
@@ -271,7 +271,7 @@ impl Drop for WindowClock {
 }
 
 struct Callback {
-    post: Mutex<Option<FrameSink>>,
+    post: Mutex<Option<VsyncCallback>>,
     token: Mutex<Option<FrameToken>>,
 }
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{UiHost, session_call};
+use super::{UiEngine, session_call};
 use crate::TaskHandle;
 
 const QUIET_DELAY: Duration = Duration::from_millis(300);
@@ -76,7 +76,7 @@ impl IdleGc {
     }
 }
 
-pub(super) fn note_frame_activity(runtime: &mut UiHost, now: Instant, animating: bool) {
+pub(super) fn note_frame_activity(runtime: &mut UiEngine, now: Instant, animating: bool) {
     let needed = runtime
         .session
         .as_ref()
@@ -93,11 +93,11 @@ pub(super) fn note_frame_activity(runtime: &mut UiHost, now: Instant, animating:
     resume(runtime, now);
 }
 
-pub(super) fn note_input_activity(runtime: &mut UiHost, now: Instant) {
+pub(super) fn note_input_activity(runtime: &mut UiEngine, now: Instant) {
     runtime.idle_gc.last_activity = Some(now);
 }
 
-pub(super) fn resume(runtime: &mut UiHost, now: Instant) {
+pub(super) fn resume(runtime: &mut UiEngine, now: Instant) {
     if !runtime.input.is_paused()
         && let Some(when) = runtime.idle_gc.deadline(now)
     {
@@ -105,7 +105,7 @@ pub(super) fn resume(runtime: &mut UiHost, now: Instant) {
     }
 }
 
-fn schedule(runtime: &mut UiHost, now: Instant, when: Instant) {
+fn schedule(runtime: &mut UiEngine, now: Instant, when: Instant) {
     let gc = &mut runtime.idle_gc;
     if gc
         .pending
@@ -136,7 +136,7 @@ fn schedule(runtime: &mut UiHost, now: Instant, when: Instant) {
     });
 }
 
-fn on_timer(runtime: &mut UiHost, ticket: u64, now: Instant) {
+fn on_timer(runtime: &mut UiEngine, ticket: u64, now: Instant) {
     let gc = &mut runtime.idle_gc;
     if gc
         .pending
@@ -183,12 +183,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ANIMATING_CAP, POST_ANIMATION_DELAY, QUIET_DELAY, UiHost, note_frame_activity,
+        ANIMATING_CAP, POST_ANIMATION_DELAY, QUIET_DELAY, UiEngine, note_frame_activity,
         note_input_activity, on_timer, resume,
     };
     use crate::ManualTaskRunner;
 
-    fn runtime() -> (UiHost, Arc<ManualTaskRunner>) {
+    fn runtime() -> (UiEngine, Arc<ManualTaskRunner>) {
         let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
         let runner = Arc::new(ManualTaskRunner::default());
         runtime.wake.runner = Arc::<ManualTaskRunner>::clone(&runner);

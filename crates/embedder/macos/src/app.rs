@@ -62,7 +62,7 @@ fn skip_launch_duplicate(launched: bool, initial: Option<&str>, url: &str) -> bo
     !launched && initial == Some(url)
 }
 
-struct HostState {
+struct AppDelegateState {
     exit: Arc<AppExit>,
     window: Retained<NSWindow>,
     content_view: Retained<ContentView>,
@@ -73,7 +73,7 @@ struct HostState {
     link: Arc<Link>,
     /// `--url` at process start. `set_launch_url` does not overwrite this copy.
     initial_url: Option<String>,
-    native: RefCell<Option<crate::native::Host>>,
+    native: RefCell<Option<crate::native::NativeConnection>>,
     compositor: Option<Arc<crate::compositor::Compositor>>,
     accessibility: AccessibilitySubscription,
     power_source: Cell<Option<embedder::PowerSource>>,
@@ -84,14 +84,14 @@ struct HostState {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = HostState]
-    struct Host;
+    #[ivars = AppDelegateState]
+    struct AppDelegate;
 
-    // SAFETY: Host is an NSObject created only on the main thread.
-    unsafe impl NSObjectProtocol for Host {}
+    // SAFETY: AppDelegate is an NSObject created only on the main thread.
+    unsafe impl NSObjectProtocol for AppDelegate {}
 
     // SAFETY: These selectors are the NSApplicationDelegate methods AppKit calls on the main thread.
-    unsafe impl NSApplicationDelegate for Host {
+    unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
             if self.ivars().exit.requested.load(Ordering::Acquire) {
@@ -118,7 +118,7 @@ define_class!(
                 ) {
                     continue;
                 }
-                let handler = self.ivars().native.borrow().as_ref().map(crate::native::Host::url_handler);
+                let handler = self.ivars().native.borrow().as_ref().map(crate::native::NativeConnection::url_handler);
                 if handler.is_some_and(|open| open(&url)) {
                     continue;
                 }
@@ -163,7 +163,7 @@ define_class!(
 
     }
 
-    impl Host {
+    impl AppDelegate {
         #[unsafe(method(themeChanged:))]
         fn theme_changed(&self, _notification: &NSNotification) {
             self.post_settings();
@@ -177,7 +177,7 @@ define_class!(
     }
 
     // SAFETY: These selectors are the NSWindowDelegate methods AppKit calls on the main thread.
-    unsafe impl NSWindowDelegate for Host {
+    unsafe impl NSWindowDelegate for AppDelegate {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             self.begin_detach();
@@ -264,7 +264,7 @@ define_class!(
     }
 );
 
-impl Host {
+impl AppDelegate {
     fn begin_detach(&self) {
         if let Some(compositor) = &self.ivars().compositor {
             compositor.close();
@@ -294,7 +294,7 @@ impl Host {
         drop(native);
     }
 
-    fn new(mtm: MainThreadMarker, state: HostState) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, state: AppDelegateState) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(state);
         // SAFETY: `init` is NSObject's designated initializer, and the ivars are already installed.
         unsafe { msg_send![super(this), init] }
@@ -590,7 +590,7 @@ pub struct RunConfig<'a> {
     pub font: &'a [u8],
     pub dump_list: bool,
     pub initial_url: Option<String>,
-    pub native: crate::native::Host,
+    pub native: crate::native::NativeConnection,
     pub options: WindowOptions,
     pub plugins: Option<embedder::PluginBundle>,
 }
@@ -673,7 +673,7 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
     let ime_view = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
     let decoder = Arc::new(PngDecoder { directory: assets });
     let launch_url = engine::session::shared(initial_url.clone());
-    let devtools = diagnostics.then(|| Arc::new(embedder::DiagnosticsHub::new()));
+    let devtools = diagnostics.then(|| Arc::new(embedder::DiagnosticsStore::new()));
     let compositor = native.compositor();
     let render_compositor = compositor.clone();
     let shutdown_slot = Arc::new(OnceLock::new());
@@ -758,9 +758,9 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
         log_dir: log_directory(),
         config: embedder::HostConfig::from_lookup(|key| std::env::var_os(key)),
     };
-    let host_runtime = embedder::HostRuntime::new().map_err(startup_failure)?;
+    let worker_pool = embedder::WorkerPool::new().map_err(startup_failure)?;
     let link = Arc::new(
-        embedder::start_async_with_exit(host_runtime, move || Ok(boot), |_| {}, {
+        embedder::start_async_with_exit(worker_pool, move || Ok(boot), |_| {}, {
             let exit = Arc::clone(&exit);
             move |result| {
                 if let Err(error) = result {
@@ -829,7 +829,7 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
         }
     }
     window.setAcceptsMouseMovedEvents(true);
-    // SAFETY: `HostState` keeps this window retained until the process leaves `run`.
+    // SAFETY: `AppDelegateState` keeps this window retained until the process leaves `run`.
     unsafe { window.setReleasedWhenClosed(false) };
 
     let scale = point_scale(&window, mtm);
@@ -848,9 +848,9 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
     native.window_ready(Retained::as_ptr(&view).cast_mut().cast());
 
     let accessibility = view.accessibility();
-    let host = Host::new(
+    let delegate = AppDelegate::new(
         mtm,
-        HostState {
+        AppDelegateState {
             exit: Arc::clone(&exit),
             window,
             content_view: view,
@@ -868,22 +868,23 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
             launched: Cell::new(false),
         },
     );
-    host.ivars()
+    delegate
+        .ivars()
         .window
-        .setDelegate(Some(ProtocolObject::from_ref(&*host)));
-    app.setDelegate(Some(ProtocolObject::from_ref(&*host)));
-    host.refresh_display();
-    host.refresh_power_source();
-    watch_appearance(&host);
+        .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    delegate.refresh_display();
+    delegate.refresh_power_source();
+    watch_appearance(&delegate);
     let power_observer = {
-        let host = Retained::clone(&host);
+        let delegate = Retained::clone(&delegate);
         power::PowerObserver::watch(move || {
-            host.refresh_power_source();
-            host.refresh_display();
+            delegate.refresh_power_source();
+            delegate.refresh_display();
         })
     };
-    let accessibility = AccessibilityObserver::watch(host.ivars().accessibility.clone());
-    host.ivars().accessibility.refresh();
+    let accessibility = AccessibilityObserver::watch(delegate.ivars().accessibility.clone());
+    delegate.ivars().accessibility.refresh();
     if !exit.requested.load(Ordering::Acquire) {
         exit.loop_state
             .store(LoopState::Running as u8, Ordering::Release);
@@ -893,10 +894,10 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
         .store(LoopState::Finished as u8, Ordering::Release);
     accessibility.unwatch();
     drop(power_observer);
-    unwatch_appearance(&host);
-    host.ivars().window.setDelegate(None);
+    unwatch_appearance(&delegate);
+    delegate.ivars().window.setDelegate(None);
     app.setDelegate(None);
-    host.finish_detach();
+    delegate.finish_detach();
     if let Some(error) = exit
         .error
         .lock()
@@ -949,13 +950,13 @@ fn development_config()
     Ok(Some((dev, id, PathBuf::from(socket))))
 }
 
-fn watch_appearance(host: &Host) {
+fn watch_appearance(delegate: &AppDelegate) {
     let name = NSString::from_str("AppleInterfaceThemeChangedNotification");
-    // SAFETY: the selector is `themeChanged:` on Host, and the notification name is a constant.
+    // SAFETY: the selector is `themeChanged:` on AppDelegate, and the notification name is a constant.
     unsafe {
         NSDistributedNotificationCenter::defaultCenter()
             .addObserver_selector_name_object_suspensionBehavior(
-                host,
+                delegate,
                 objc2::sel!(themeChanged:),
                 Some(&name),
                 None,
@@ -964,7 +965,7 @@ fn watch_appearance(host: &Host) {
         NSWorkspace::sharedWorkspace()
             .notificationCenter()
             .addObserver_selector_name_object(
-                host,
+                delegate,
                 objc2::sel!(themeChanged:),
                 Some(objc2_app_kit::NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
                 None,
@@ -972,13 +973,13 @@ fn watch_appearance(host: &Host) {
     }
 }
 
-fn unwatch_appearance(host: &Host) {
-    // SAFETY: host is the observer registered by watch_appearance and is still live.
+fn unwatch_appearance(delegate: &AppDelegate) {
+    // SAFETY: delegate is the observer registered by watch_appearance and is still live.
     unsafe {
-        NSDistributedNotificationCenter::defaultCenter().removeObserver(host);
+        NSDistributedNotificationCenter::defaultCenter().removeObserver(delegate);
         NSWorkspace::sharedWorkspace()
             .notificationCenter()
-            .removeObserver(host);
+            .removeObserver(delegate);
     }
 }
 

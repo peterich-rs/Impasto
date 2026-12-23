@@ -8,14 +8,14 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{PENDING_RPC_LIMIT, RpcContext, binary, error, response, text};
-use crate::diagnostics::hub::{CaptureOptions, TraceCapture};
+use crate::diagnostics::store::{CaptureOptions, TraceCapture};
 use crate::diagnostics::timeline::{FieldValue, TraceDetail};
-use crate::diagnostics::{TelemetryHub, remote_frame, trace_export};
+use crate::diagnostics::{DiagnosticsStore, remote_frame, trace_export};
 
 const FRAME_SPAN_LIMIT: usize = 512;
 
 pub(super) struct Capture {
-    hub: Arc<TelemetryHub>,
+    hub: Arc<DiagnosticsStore>,
     id: u64,
 }
 

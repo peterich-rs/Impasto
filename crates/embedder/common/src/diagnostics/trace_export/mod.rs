@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use builder::Builder;
 
-use super::hub::TraceCapture;
+use super::store::TraceCapture;
 use super::timeline::FieldValue;
 
 pub(super) const SEQUENCE_ID: u32 = 1;

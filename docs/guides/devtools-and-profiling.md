@@ -29,7 +29,7 @@ Add `@impasto/devtools` as a built-in dependency in `app.toml`. Call `installDev
 ```mermaid
 flowchart LR
     JS["JavaScript · Resources & Queues"] --> UI["Engine · UI Phases & Workload"]
-    UI --> H["TelemetryHub · Frame & Span Rings"]
+    UI --> H["DiagnosticsStore · Frame & Span Rings"]
     R["Raster · Resources & Async GPU Timestamps"] --> H
     P["Embedder · Vsync, Present & IO"] --> H
     UI --> S["OS Profiler"]

@@ -48,7 +48,7 @@ pub(crate) trait ScheduleStates<S> {
     fn last_run(&self, key: NodeKey) -> Option<u64>;
 }
 
-impl<H: crate::Host> ScheduleStates<<ActiveScheduler as Scheduler>::NodeState> for [Node<H>] {
+impl<H: crate::Backend> ScheduleStates<<ActiveScheduler as Scheduler>::NodeState> for [Node<H>] {
     #[inline]
     fn get_live_mut(
         &mut self,

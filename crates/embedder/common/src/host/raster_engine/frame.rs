@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    FrameSubmission, RasterHost, RasterOutput, images_ready, install_scene, note_step,
+    FrameSubmission, RasterEngine, RasterOutput, images_ready, install_scene, note_step,
     recover_device,
 };
 use crate::Presented;
@@ -19,7 +19,7 @@ const RESOURCE_RETRY_MS: i64 = 16;
 const MAX_RESOURCE_RETRY_MS: i64 = 128;
 
 pub(super) fn render_layers(
-    graphics: &mut RasterHost,
+    graphics: &mut RasterEngine,
     submission: &mut FrameSubmission,
     before_present: impl FnOnce(),
 ) -> Result<RasterOutput, BootError> {
@@ -168,9 +168,9 @@ pub(super) fn render_layers(
             .surfaces
             .present(&mut raster, &submission.platform_views);
         for failure in raster.take_effect_failures() {
-            if let Some(hub) = &submission.hub {
+            if let Some(devtools) = &submission.telemetry {
                 let message = format!("Shader {}: {}", failure.shader.0, failure.reason);
-                hub.error("runtimeEffect", &message, None, Some(number));
+                devtools.error("runtimeEffect", &message, None, Some(number));
             }
         }
         result
@@ -306,7 +306,7 @@ pub(super) fn render_layers(
     finish_present(graphics, submission, output, presented, present_error)
 }
 
-fn apply_reloads(graphics: &mut RasterHost, reloads: Vec<String>) -> bool {
+fn apply_reloads(graphics: &mut RasterEngine, reloads: Vec<String>) -> bool {
     let reloaded = !reloads.is_empty();
     for source in reloads {
         graphics.reload_image(&source);
@@ -315,7 +315,7 @@ fn apply_reloads(graphics: &mut RasterHost, reloads: Vec<String>) -> bool {
 }
 
 fn finish_present(
-    graphics: &mut RasterHost,
+    graphics: &mut RasterEngine,
     submission: &FrameSubmission,
     mut output: RasterOutput,
     presented: Result<Presented, raster::Status>,
@@ -386,8 +386,8 @@ fn finish_present(
                     retry_in_ms = delay,
                     "present failed; backing off"
                 );
-                if let Some(hub) = submission.hub.as_ref() {
-                    hub.error("engine", "present failed; backing off", None, Some(number));
+                if let Some(devtools) = submission.telemetry.as_ref() {
+                    devtools.error("engine", "present failed; backing off", None, Some(number));
                 }
             }
             graphics.frame_retry_at =

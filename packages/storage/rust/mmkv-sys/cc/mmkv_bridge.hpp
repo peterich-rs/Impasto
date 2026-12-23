@@ -15,13 +15,13 @@ struct DoubleResult;
 struct BoolResult;
 struct BytesResult;
 
-class MmkvHandle final {
+class MmkvInstance final {
 public:
-    explicit MmkvHandle(MMKV *mmkv);
-    ~MmkvHandle() = default;
+    explicit MmkvInstance(MMKV *mmkv);
+    ~MmkvInstance() = default;
 
-    MmkvHandle(const MmkvHandle &) = delete;
-    MmkvHandle &operator=(const MmkvHandle &) = delete;
+    MmkvInstance(const MmkvInstance &) = delete;
+    MmkvInstance &operator=(const MmkvInstance &) = delete;
 
     bool is_valid() const;
     bool set_string(rust::Str key, rust::Str value) const;
@@ -55,7 +55,7 @@ private:
 
 void init_mmkv(rust::Str root_dir);
 
-std::unique_ptr<MmkvHandle> open_handle(
+std::unique_ptr<MmkvInstance> open_handle(
     rust::Str root_dir,
     rust::Str id,
     bool has_crypt_key,

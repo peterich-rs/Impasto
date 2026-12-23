@@ -705,13 +705,13 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::*;
-    use crate::diagnostics::TelemetryHub;
-    use crate::diagnostics::hub::{CAPTURE_TEST_LOCK, CaptureOptions};
+    use crate::diagnostics::DiagnosticsStore;
+    use crate::diagnostics::store::{CAPTURE_TEST_LOCK, CaptureOptions};
 
     #[test]
     fn cutoff_collects_completed_children_on_other_threads() {
         let _serial = CAPTURE_TEST_LOCK.lock().unwrap();
-        let hub = Arc::new(TelemetryHub::new());
+        let hub = Arc::new(DiagnosticsStore::new());
         let id = hub
             .begin_capture(
                 None,
@@ -722,7 +722,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let other = TelemetryHub::new();
+        let other = DiagnosticsStore::new();
         assert!(!hub.collects_gpu());
         assert!(
             other

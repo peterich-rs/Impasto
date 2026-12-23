@@ -60,13 +60,13 @@ struct Open {
     pixels: raster::PixelSize,
 }
 
-pub struct SurfaceHost {
+pub struct SurfaceLifecycle {
     current: Option<Open>,
     pending: Option<PendingOpen>,
     retired: Arc<AtomicU64>,
 }
 
-impl SurfaceHost {
+impl SurfaceLifecycle {
     #[cfg(test)]
     pub fn new() -> Self {
         Self::with_gate(Arc::new(AtomicU64::new(0)))
@@ -306,7 +306,7 @@ fn points_to_pixels(points: f32, scale: f32) -> u32 {
 mod tests {
     use engine::session::Metrics;
 
-    use super::{OpenRetry, PendingMetrics, SURFACE_OPEN_ATTEMPTS, SurfaceHost};
+    use super::{OpenRetry, PendingMetrics, SURFACE_OPEN_ATTEMPTS, SurfaceLifecycle};
     use crate::command::{SurfaceId, SurfaceTarget};
     use crate::ptr::NativePtr;
 
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_failed_open_retries_until_the_cap_and_resume_starts_again() {
-        let mut host = SurfaceHost::new();
+        let mut host = SurfaceLifecycle::new();
         let id = SurfaceId(7);
         let mut attempts = 0;
         for _ in 0..SURFACE_OPEN_ATTEMPTS - 1 {
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn destroy_drops_a_pending_open_and_a_size_change_rearms_after_the_cap() {
-        let mut host = SurfaceHost::new();
+        let mut host = SurfaceLifecycle::new();
         let id = SurfaceId(3);
         assert!(matches!(
             host.fail_attempt(target(id.0), SURFACE_OPEN_ATTEMPTS - 1),

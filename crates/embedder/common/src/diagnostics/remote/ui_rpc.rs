@@ -14,9 +14,9 @@ use crate::host::Poster;
 use super::{IO_TIMEOUT, PENDING_RPC_LIMIT, RpcContext, binary, error, response, text};
 
 #[derive(Default)]
-pub(super) struct UiLease(Option<(u64, Poster)>);
+pub(super) struct UiOwner(Option<(u64, Poster)>);
 
-impl UiLease {
+impl UiOwner {
     fn claim(&mut self, poster: &Poster) -> u64 {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         self.0
@@ -25,7 +25,7 @@ impl UiLease {
     }
 }
 
-impl Drop for UiLease {
+impl Drop for UiOwner {
     fn drop(&mut self) {
         if let Some((owner, poster)) = &self.0 {
             for query in [
@@ -42,7 +42,7 @@ impl Drop for UiLease {
 
 pub(super) fn handle(
     ctx: &RpcContext<'_>,
-    lease: &mut UiLease,
+    ui_owner: &mut UiOwner,
     pending: &mut JoinSet<Message>,
 ) -> Option<Message> {
     let params = ctx.params;
@@ -105,7 +105,7 @@ pub(super) fn handle(
                 return Some(ctx.fail(-32602, "invalid sampler configuration"));
             };
             DevtoolsQuery::SetSampler {
-                owner: lease.claim(poster),
+                owner: ui_owner.claim(poster),
                 config,
             }
         }
@@ -114,7 +114,7 @@ pub(super) fn handle(
                 return Some(ctx.fail(-32602, "invalid overlay configuration"));
             };
             DevtoolsQuery::ViewSetOverlay {
-                owner: lease.claim(poster),
+                owner: ui_owner.claim(poster),
                 config,
             }
         }

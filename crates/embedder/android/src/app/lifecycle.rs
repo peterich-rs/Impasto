@@ -159,9 +159,9 @@ pub(super) fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
     let callback = Arc::clone(&bridge);
     let boot_bridge = Arc::clone(&bridge);
     let boot_clock = Arc::clone(&clock);
-    let host_runtime = shared_host_runtime().map_err(|error| error.to_string())?;
+    let worker_pool = shared_worker_pool().map_err(|error| error.to_string())?;
     let link = embedder::start_async(
-        host_runtime,
+        worker_pool,
         move || {
             android_boot(
                 boot_bridge,
@@ -195,16 +195,16 @@ pub(super) fn attach(env: &mut Env, request: Attach) -> Result<jlong, String> {
     Ok(handle)
 }
 
-fn shared_host_runtime() -> Result<embedder::HostRuntime, BootError> {
-    static SHARED_RUNTIME: Mutex<embedder::WeakHostRuntime> =
-        Mutex::new(embedder::WeakHostRuntime::new());
+fn shared_worker_pool() -> Result<embedder::WorkerPool, BootError> {
+    static SHARED_RUNTIME: Mutex<embedder::WeakWorkerPool> =
+        Mutex::new(embedder::WeakWorkerPool::new());
     let mut slot = SHARED_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(existing) = slot.upgrade() {
         return Ok(existing);
     }
-    let created = embedder::HostRuntime::new()?;
+    let created = embedder::WorkerPool::new()?;
     *slot = created.downgrade();
     Ok(created)
 }
@@ -331,7 +331,7 @@ fn android_boot(
         }),
         dump_list: false,
         inspect: std::env::var_os("IMPASTO_INSPECT").map(std::path::PathBuf::from),
-        devtools: devtools.then(|| Arc::new(embedder::DiagnosticsHub::new())),
+        devtools: devtools.then(|| Arc::new(embedder::DiagnosticsStore::new())),
         devtools_source_map: None,
         inspect_dir: None,
         log_dir,

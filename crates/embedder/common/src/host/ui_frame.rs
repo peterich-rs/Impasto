@@ -6,20 +6,23 @@ use std::time::Instant;
 use engine::scene::SceneDelta;
 use engine::session::{FrameOutput, FramePhases, FrameTime, RuntimeSample};
 
-use super::raster_host::{FrameSubmission, RasterCompletion, RasterHost, RasterPort, raster_frame};
+use super::raster_engine::{
+    FrameSubmission, RasterCompletion, RasterEngine, RasterPort, raster_frame,
+};
 use super::{
-    Acks, FramePipeline, UiHost, arm, compositor_animation, elapsed_ms, end_frame, layer_tree_line,
-    ms_to_ns, next_frame_number, refresh_wake, session_call, surface_cmds, target_present_ns,
+    Acks, FramePipeline, UiEngine, arm, compositor_animation, elapsed_ms, end_frame,
+    layer_tree_line, ms_to_ns, next_frame_number, refresh_wake, session_call, surface_cmds,
+    target_present_ns,
 };
 use crate::diagnostics::telemetry::{FrameTrigger, ScheduleTiming, mono_ns, mono_ns_at};
 use crate::error::BootError;
 use crate::input::FrameInput;
 use crate::queue::Inbox;
-use crate::task_runner::RunnerSlot;
+use crate::task_runner::ThreadBound;
 use crate::timing::{FrameListener, FrameTiming};
 
 pub(super) fn on_frame(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     time: FrameTime,
     from_vsync: bool,
     prefetch_generation: Option<u64>,
@@ -158,7 +161,6 @@ pub(super) fn on_frame(
         layers_changed,
         reloads,
         census,
-        hub: runtime.diagnostics.hub.clone(),
         compositor_epoch,
         compositor_frame: false,
         animated_effects: runtime.compositor.animated_effects,
@@ -204,7 +206,7 @@ pub(super) fn on_frame(
     submit_frame(runtime, submission)
 }
 
-fn abort_prepared_frame(runtime: &mut UiHost, generation: Option<u64>) -> bool {
+fn abort_prepared_frame(runtime: &mut UiEngine, generation: Option<u64>) -> bool {
     if let Some(generation) = generation {
         compositor_animation::defer_window(runtime, generation);
         refresh_wake(runtime);
@@ -244,7 +246,7 @@ fn note_prefetch(submission: &FrameSubmission) {
     );
 }
 
-fn raster_needed(runtime: &UiHost, submission: &FrameSubmission) -> bool {
+fn raster_needed(runtime: &UiEngine, submission: &FrameSubmission) -> bool {
     submission.layers_changed
         || submission.placements_changed
         || submission.drag_regions_changed
@@ -257,7 +259,7 @@ fn raster_needed(runtime: &UiHost, submission: &FrameSubmission) -> bool {
         || runtime.surface.present_retry_at.is_some()
 }
 
-fn submit_frame(runtime: &mut UiHost, submission: FrameSubmission) -> Result<bool, BootError> {
+fn submit_frame(runtime: &mut UiEngine, submission: FrameSubmission) -> Result<bool, BootError> {
     let observations: std::collections::HashSet<_> = submission
         .image_observations
         .iter()
@@ -272,7 +274,7 @@ fn submit_frame(runtime: &mut UiHost, submission: FrameSubmission) -> Result<boo
             let observations = submission.image_observations;
             let scale = submission.scale;
             runtime.update_raster(
-                move |graphics| super::raster_host::image_statuses(graphics, observations, scale),
+                move |graphics| super::raster_engine::image_statuses(graphics, observations, scale),
                 |runtime, results| {
                     if let Some(session) = runtime.session.as_mut()
                         && !results.is_empty()
@@ -314,7 +316,7 @@ fn submit_frame(runtime: &mut UiHost, submission: FrameSubmission) -> Result<boo
 }
 
 fn post_raster_frame(
-    slot: &Arc<RunnerSlot<RasterHost>>,
+    slot: &Arc<ThreadBound<RasterEngine>>,
     inbox: &Arc<Inbox>,
     frames: &mut FramePipeline,
     submission: FrameSubmission,
@@ -341,7 +343,7 @@ fn post_raster_frame(
 }
 
 fn note_admission_failure(
-    runtime: &UiHost,
+    runtime: &UiEngine,
     schedule: Option<ScheduleTiming>,
     budget_ms: f64,
     reason: &'static str,
@@ -368,7 +370,7 @@ pub(super) fn skipped_frame(status: &'static str) {
 }
 
 fn finish_raster_frame(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     completion: Result<RasterCompletion, BootError>,
     split: bool,
 ) -> Result<bool, BootError> {
@@ -544,7 +546,7 @@ fn finish_raster_frame(
 }
 
 fn frame_schedule(
-    runtime: &UiHost,
+    runtime: &UiEngine,
     time: FrameTime,
     frame_started: Instant,
     counters: bool,
@@ -579,7 +581,7 @@ fn frame_schedule(
     })
 }
 
-fn deliver_frame_input(runtime: &mut UiHost, time: FrameTime) -> (bool, f64) {
+fn deliver_frame_input(runtime: &mut UiEngine, time: FrameTime) -> (bool, f64) {
     let frame = runtime.input.begin_frame();
     if let Some(session) = runtime.session.as_mut() {
         session_call(|| session.prepare_frame_input(time));
@@ -669,7 +671,7 @@ fn aborted_session_frame() -> SessionFrame {
 }
 
 fn run_session(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     time: FrameTime,
     counters: bool,
     paused: bool,
@@ -735,7 +737,7 @@ fn apply_fault_overlay(
     }
 }
 
-fn sample_runtime_metrics(runtime: &mut UiHost, counters: bool) -> Option<RuntimeSample> {
+fn sample_runtime_metrics(runtime: &mut UiEngine, counters: bool) -> Option<RuntimeSample> {
     if !runtime.diagnostics.should_sample_runtime(counters) {
         return None;
     }
@@ -746,7 +748,7 @@ fn sample_runtime_metrics(runtime: &mut UiHost, counters: bool) -> Option<Runtim
         .diagnostics
         .telemetry
         .as_deref()
-        .is_some_and(crate::diagnostics::TelemetryHub::recording);
+        .is_some_and(crate::diagnostics::DiagnosticsStore::recording);
     let session = runtime.session.as_deref()?;
     let needs_heap = reads_runtime || recording;
     let memory = needs_heap.then(|| session.js_memory_detail()).flatten();
@@ -767,7 +769,7 @@ fn sample_runtime_metrics(runtime: &mut UiHost, counters: bool) -> Option<Runtim
 }
 
 fn sync_layer_tree_output(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     output: &mut FrameOutput,
 ) -> (bool, Option<SceneDelta>) {
     let Some(tree) = output.layers.take() else {
@@ -803,7 +805,7 @@ fn sync_layer_tree_output(
 }
 
 fn evaluate_compositor_handoff(
-    runtime: &UiHost,
+    runtime: &UiEngine,
     paused: bool,
     leave: bool,
     faults: &[engine::session::ScriptFault],
@@ -861,7 +863,7 @@ fn evaluate_compositor_handoff(
 }
 
 fn process_session_output(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     mut output: FrameOutput,
     counters: bool,
     paused: bool,
@@ -899,9 +901,9 @@ fn process_session_output(
         again = false;
     }
     again |= error_overlay;
-    if let Some(hub) = runtime.diagnostics.hub.as_ref() {
+    if let Some(devtools) = runtime.diagnostics.telemetry.as_ref() {
         for fault in &faults {
-            hub.error(
+            devtools.error(
                 fault.source,
                 &fault.message,
                 (!fault.stack.is_empty()).then_some(fault.stack.as_str()),
@@ -937,10 +939,10 @@ fn process_session_output(
     let census = output.images.take();
     let phases = output.phases.take();
     let layout_report = output.layout_report.take();
-    if let Some(hub) = runtime.diagnostics.hub.as_ref()
+    if let Some(devtools) = runtime.diagnostics.telemetry.as_ref()
         && let Some(report) = layout_report.as_deref()
     {
-        hub.set_layout_report(report);
+        devtools.set_layout_report(report);
     }
     SessionFrame {
         again,
@@ -991,7 +993,7 @@ fn input_kind(event: &engine::session::InputEvent) -> &'static str {
     }
 }
 
-fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> (bool, bool) {
+fn apply_session_updates(runtime: &mut UiEngine, output: &mut FrameOutput) -> (bool, bool) {
     if let Some(text) = output.clipboard.take()
         && let Err(message) = runtime.registry.call(
             "Clipboard",
@@ -1033,7 +1035,7 @@ fn apply_session_updates(runtime: &mut UiHost, output: &mut FrameOutput) -> (boo
     (placements_changed, drag_regions_changed)
 }
 
-fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheScope) {
+fn handle_cache_clear(runtime: &mut UiEngine, scope: engine::session::ImageCacheScope) {
     use engine::session::ImageCacheScope;
     let clear_mem = matches!(scope, ImageCacheScope::Memory | ImageCacheScope::All);
     let clear_disk = matches!(scope, ImageCacheScope::Disk | ImageCacheScope::All);
@@ -1052,7 +1054,7 @@ fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheSc
             service.clear_inactive_animations(&runtime.images.requirements);
         }
         runtime.update_raster(
-            RasterHost::clear_inactive_memory_images,
+            RasterEngine::clear_inactive_memory_images,
             move |runtime, ()| complete_cache_clear(runtime, id, true, false),
         );
     }
@@ -1065,7 +1067,7 @@ fn handle_cache_clear(runtime: &mut UiHost, scope: engine::session::ImageCacheSc
     }
 }
 
-pub(super) fn complete_cache_clear(runtime: &mut UiHost, id: u64, memory: bool, disk: bool) {
+pub(super) fn complete_cache_clear(runtime: &mut UiEngine, id: u64, memory: bool, disk: bool) {
     let Some(pending) = runtime.images.pending_cache_clears.get_mut(&id) else {
         return;
     };
@@ -1100,7 +1102,7 @@ fn issue_list(report: &str) -> &str {
 /// Writes `frame.json` once, then asks the host to leave. A missing directory
 /// or a failed write is logged and not retried.
 fn write_inspect(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     tree: &engine::scene::LayerTree,
     timing: &FrameTiming,
     phases: &FramePhases,

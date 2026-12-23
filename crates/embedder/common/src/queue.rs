@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::BootError;
 use crate::command::Command;
-use crate::host::UiHost;
+use crate::host::UiEngine;
 use crate::input::push_coalesced;
 
 pub(crate) enum Work {
@@ -12,7 +12,7 @@ pub(crate) enum Work {
     Command(Command),
 }
 
-pub(crate) type Completion = Box<dyn FnOnce(&mut UiHost) -> Result<bool, BootError> + Send>;
+pub(crate) type Completion = Box<dyn FnOnce(&mut UiEngine) -> Result<bool, BootError> + Send>;
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -189,8 +189,8 @@ impl Inbox {
     ///
     /// Returns `true` only when `Inbox::bind` has not yet attached a UI consumer
     /// and either an undelivered `Command::SurfaceReady(id)` was removed from the
-    /// queue or `id` was already retired before bind, proving that neither `UiHost`
-    /// nor `RasterHost` has ever observed `id`.
+    /// queue or `id` was already retired before bind, proving that neither `UiEngine`
+    /// nor `RasterEngine` has ever observed `id`.
     pub fn discard_surface(&self, id: crate::SurfaceId) -> bool {
         let already_retired = self.retired_surface.fetch_max(id.0, Ordering::AcqRel) >= id.0;
         let mut state = lock(&self.state);

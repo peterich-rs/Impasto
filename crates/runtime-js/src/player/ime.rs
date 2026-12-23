@@ -2,17 +2,17 @@
 
 use super::*;
 
-pub(super) struct ImeSlot {
+pub(super) struct ImeSync {
     pub(super) shown: bool,
     announced: bool,
     pub(super) dirty: bool,
     pub(super) state: engine::session::ImeState,
-    /// Last editor revision copied into [`ImeSlot::state`].
+    /// Last editor revision copied into [`ImeSync::state`].
     revision: u64,
     pub(super) target: Option<NodeId>,
 }
 
-impl ImeSlot {
+impl ImeSync {
     pub(super) fn new() -> Self {
         Self {
             shown: false,

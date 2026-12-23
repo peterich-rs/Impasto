@@ -28,17 +28,17 @@ pub(in crate::tree) fn invalidate_layer_delta(tree: &mut Tree) {
     tree.scene.retained.invalidate();
 }
 
-pub(in crate::tree) fn uses_paint_slot(tree: &Tree, id: NodeId) -> bool {
+pub(in crate::tree) fn uses_retained_rect(tree: &Tree, id: NodeId) -> bool {
     tree.scene.retained.paint_nodes.contains(&id)
         && tree.get(id).is_some_and(slot_compatible)
         && !tree.motion.scroll_bindings.contains_key(&id)
 }
 
-pub(in crate::tree) fn forget_paint_slot(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn forget_retained_rect(tree: &mut Tree, id: NodeId) {
     tree.scene.retained.paint_nodes.remove(&id);
 }
 
-pub(in crate::tree) fn update_rect_slot(tree: &mut Tree, id: NodeId) -> bool {
+pub(in crate::tree) fn update_retained_rect(tree: &mut Tree, id: NodeId) -> bool {
     crate::tree::repaint::stage_repaint(tree, id, super::super::RepaintReason::STYLE_PAINT);
     if tree.store.platform_views.contains(&id) {
         return false;
@@ -49,13 +49,13 @@ pub(in crate::tree) fn update_rect_slot(tree: &mut Tree, id: NodeId) -> bool {
     if !slot_compatible(node) || tree.motion.scroll_bindings.contains_key(&id) {
         return false;
     }
-    if let Some(patched) = try_patch_existing_rect_slot(tree, id) {
+    if let Some(patched) = try_patch_existing_retained_rect(tree, id) {
         return patched;
     }
-    try_register_rect_slot(tree, id)
+    try_register_retained_rect(tree, id)
 }
 
-pub(super) fn try_patch_existing_rect_slot(tree: &mut Tree, id: NodeId) -> Option<bool> {
+pub(super) fn try_patch_existing_retained_rect(tree: &mut Tree, id: NodeId) -> Option<bool> {
     let &layer = tree.scene.retained.paint.get(&id)?;
     let crate::scene::LayerKind::Paint(previous) = tree
         .scene
@@ -77,7 +77,7 @@ pub(super) fn try_patch_existing_rect_slot(tree: &mut Tree, id: NodeId) -> Optio
         return Some(false);
     }
     let node = tree.get(id)?;
-    let slot = rect_slot(node, bounds);
+    let slot = retained_rect(node, bounds);
     let radius_changed = prev_radius != slot.radius || prev_corners != slot.corners;
     let mut clip_patch = None;
     if radius_changed {
@@ -111,7 +111,7 @@ pub(super) fn try_patch_existing_rect_slot(tree: &mut Tree, id: NodeId) -> Optio
     Some(true)
 }
 
-pub(super) fn try_register_rect_slot(tree: &mut Tree, id: NodeId) -> bool {
+pub(super) fn try_register_retained_rect(tree: &mut Tree, id: NodeId) -> bool {
     let Some(node) = tree.get(id) else {
         return false;
     };
@@ -142,7 +142,7 @@ pub(in crate::tree) fn update_clip_radius(tree: &mut Tree, id: NodeId) -> bool {
     }) && clip_slot(tree, id).is_some_and(|(layer, kind)| queue_layer_patch(tree, layer, kind))
 }
 
-pub(in crate::tree) fn arm_paint_slot_for_motion(tree: &mut Tree, id: NodeId) {
+pub(in crate::tree) fn arm_retained_rect_for_motion(tree: &mut Tree, id: NodeId) {
     if tree.layout.laid_out
         && tree.get(id).is_some_and(slot_compatible)
         && tree.scene.retained.paint_nodes.insert(id)
@@ -633,7 +633,7 @@ pub(super) enum RunOwnerKind {
     /// Unpainted flat root whose single picture holds its descendants in viewport space.
     Root,
     /// Paint-slot layer node whose single child run holds its descendants in node-local space.
-    PaintSlot,
+    RetainedRect,
 }
 
 #[derive(Clone, Copy)]
@@ -674,8 +674,8 @@ pub(super) fn is_flat_root_run_candidate(tree: &Tree, root: NodeId) -> bool {
 fn can_patch_run_owner(tree: &Tree, node: NodeId, kind: RunOwnerKind) -> bool {
     match kind {
         RunOwnerKind::Root => is_flat_root_run_candidate(tree, node),
-        RunOwnerKind::PaintSlot => {
-            uses_paint_slot(tree, node)
+        RunOwnerKind::RetainedRect => {
+            uses_retained_rect(tree, node)
                 && !subtree_has_platform_view(tree, node)
                 && super::pictures::subtree_flat(tree, node)
         }
@@ -828,10 +828,10 @@ fn slot_compatible(node: NodeRef<'_>) -> bool {
         && (borders.is_empty() || borders.uniform().is_some())
 }
 
-pub(super) fn rect_slot(node: NodeRef<'_>, bounds: [f32; 4]) -> crate::scene::PaintSlot {
+pub(super) fn retained_rect(node: NodeRef<'_>, bounds: [f32; 4]) -> crate::scene::RetainedRect {
     let paint = rect_paint(node);
     let (stroke_width, stroke_color) = paint.borders.uniform().unwrap_or((0.0, [0; 4]));
-    crate::scene::PaintSlot {
+    crate::scene::RetainedRect {
         bounds,
         radius: node.corner_radius(),
         corners: node.corners(),

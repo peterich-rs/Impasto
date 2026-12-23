@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use engine::session::Metrics;
 
-use super::raster_host::{RasterHost, SurfaceOpenResult};
-use super::{Acks, UiHost, arm, note_scale};
+use super::raster_engine::{RasterEngine, SurfaceOpenResult};
+use super::{Acks, UiEngine, arm, note_scale};
 use crate::command::{Command, SurfaceId, SurfaceTarget};
 use crate::diagnostics::telemetry::mono_ns;
 use crate::error::BootError;
 use crate::surface::{Changed, OpenRetry, PendingMetrics};
 
 pub(super) fn handle(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     command: Command,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
@@ -26,7 +26,7 @@ pub(super) fn handle(
     }
 }
 
-fn destroyed(runtime: &mut UiHost, id: SurfaceId, acks: &Arc<Acks>) -> Result<bool, BootError> {
+fn destroyed(runtime: &mut UiEngine, id: SurfaceId, acks: &Arc<Acks>) -> Result<bool, BootError> {
     let dropped = runtime
         .graphics
         .with(move |graphics| retire(graphics, id))?;
@@ -35,7 +35,7 @@ fn destroyed(runtime: &mut UiHost, id: SurfaceId, acks: &Arc<Acks>) -> Result<bo
     Ok(false)
 }
 
-pub(super) fn retire(graphics: &mut RasterHost, id: SurfaceId) -> bool {
+pub(super) fn retire(graphics: &mut RasterEngine, id: SurfaceId) -> bool {
     let _retire = tracing::info_span!(
         target: "impasto::render::surface",
         "surface_retire",
@@ -46,7 +46,7 @@ pub(super) fn retire(graphics: &mut RasterHost, id: SurfaceId) -> bool {
     graphics.retire_surface(id)
 }
 
-pub(super) fn did_retire(runtime: &mut UiHost, id: SurfaceId, _dropped: bool) {
+pub(super) fn did_retire(runtime: &mut UiEngine, id: SurfaceId, _dropped: bool) {
     if runtime.surface.active == Some(id) {
         tracing::info!(target: "impasto::render::surface", surface = id.0, "surface destroyed");
         runtime.surface.active = None;
@@ -75,7 +75,11 @@ enum OpenOutcome {
     },
 }
 
-fn ready(runtime: &mut UiHost, target: SurfaceTarget, acks: &Arc<Acks>) -> Result<bool, BootError> {
+fn ready(
+    runtime: &mut UiEngine,
+    target: SurfaceTarget,
+    acks: &Arc<Acks>,
+) -> Result<bool, BootError> {
     if !runtime.inbox.admits_surface(target.id) {
         return Ok(false);
     }
@@ -90,7 +94,7 @@ fn ready(runtime: &mut UiHost, target: SurfaceTarget, acks: &Arc<Acks>) -> Resul
     Ok(false)
 }
 
-pub(super) fn retry(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<(), BootError> {
+pub(super) fn retry(runtime: &mut UiEngine, acks: &Arc<Acks>) -> Result<(), BootError> {
     runtime.surface.try_open = false;
     let acks = Arc::clone(acks);
     runtime.update_raster_checked(
@@ -105,7 +109,7 @@ pub(super) fn retry(runtime: &mut UiHost, acks: &Arc<Acks>) -> Result<(), BootEr
     )
 }
 
-fn open(graphics: &mut RasterHost, target: SurfaceTarget, attempts: u32) -> OpenOutcome {
+fn open(graphics: &mut RasterEngine, target: SurfaceTarget, attempts: u32) -> OpenOutcome {
     let id = target.id;
     let metrics = target.metrics;
     match graphics.open_surface_target(target, attempts) {
@@ -125,7 +129,7 @@ fn open(graphics: &mut RasterHost, target: SurfaceTarget, attempts: u32) -> Open
     }
 }
 
-fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<(), BootError> {
+fn apply(runtime: &mut UiEngine, result: OpenOutcome, acks: &Arc<Acks>) -> Result<(), BootError> {
     let id = match result {
         OpenOutcome::Opened { id, .. }
         | OpenOutcome::Retry { id, .. }
@@ -159,8 +163,8 @@ fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<
             runtime.surface.raster_dirty = true;
             runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
             note_scale(runtime, metrics.device_pixel_ratio);
-            if let Some(hub) = &runtime.diagnostics.hub {
-                hub.note_metrics(metrics);
+            if let Some(devtools) = &runtime.diagnostics.telemetry {
+                devtools.note_metrics(metrics);
             }
             runtime.input.set_metrics(metrics);
             arm(runtime);
@@ -184,7 +188,7 @@ fn apply(runtime: &mut UiHost, result: OpenOutcome, acks: &Arc<Acks>) -> Result<
 }
 
 fn changed(
-    runtime: &mut UiHost,
+    runtime: &mut UiEngine,
     id: SurfaceId,
     metrics: Metrics,
     pixels: raster::PixelSize,
@@ -194,8 +198,8 @@ fn changed(
         move |runtime, (changed, pending)| match (changed, pending) {
             (Changed::Staged { resized }, _) if runtime.surface.active == Some(id) => {
                 note_scale(runtime, metrics.device_pixel_ratio);
-                if let Some(hub) = &runtime.diagnostics.hub {
-                    hub.note_metrics(metrics);
+                if let Some(devtools) = &runtime.diagnostics.telemetry {
+                    devtools.note_metrics(metrics);
                 }
                 let metrics_changed = runtime.input.set_metrics(metrics);
                 if resized || metrics_changed {

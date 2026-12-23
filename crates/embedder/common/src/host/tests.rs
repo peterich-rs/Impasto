@@ -6,19 +6,18 @@ use std::sync::{Arc, Mutex};
 
 use engine::session::{FrameOutput, FrameTime, IoEvent, Metrics};
 
-use super::raster_host::{RasterHost, RasterPort};
+use super::raster_engine::{RasterEngine, RasterPort};
 use super::ui_frame::{fault_followup, on_frame};
 use super::{
-    AccessibilityState, Acks, CompositorCoordinator, DiagnosticsBridge, DropWait, ExitGuard,
-    FramePipeline, ImageCoordinator, SurfaceCoordinator, UiHost, WakeTimer, lock, on_command,
-    start_async,
+    AccessibilityState, Acks, CompositorState, DiagnosticsState, DropWait, ExitGuard,
+    FramePipeline, ImageState, SurfaceState, UiEngine, WakeTimer, lock, on_command, start_async,
 };
 use crate::command::{Command, FrameToken, SurfaceId, SurfaceTarget};
 use crate::images::{ImageHandle, ImageReady};
 use crate::queue::Inbox;
 use crate::scheduler::FrameScheduler;
 use crate::scheduler::Gpu;
-use crate::surface::{SURFACE_OPEN_ATTEMPTS, SurfaceHost};
+use crate::surface::{SURFACE_OPEN_ATTEMPTS, SurfaceLifecycle};
 use crate::{NativePtr, Presented, Surface, Vsync};
 
 #[test]
@@ -194,7 +193,7 @@ impl engine::session::Session for MockSession {
 }
 
 struct TestHarness {
-    runtime: UiHost,
+    runtime: UiEngine,
     acks: Arc<Acks>,
     vsync: Arc<RecVsync>,
     session: Rc<RefCell<SessionLog>>,
@@ -222,16 +221,16 @@ impl TestHarness {
         }));
         let shaper = Rc::new(RefCell::new(raster::SkiaShaper::new(library)));
         let aliases = Arc::default();
-        let runtime = UiHost {
+        let runtime = UiEngine {
             shaper,
-            graphics: RasterPort::Local(Box::new(RasterHost::new(
-                super::raster_host::RasterHostConfig {
+            graphics: RasterPort::Local(Box::new(RasterEngine::new(
+                super::raster_engine::RasterEngineConfig {
                     raster,
                     load_image: Arc::new(|_| true),
                     busy: Arc::new(crate::watchdog::Busy::new()),
                     clock: Arc::new(crate::ManualTaskRunner::default()),
                     aliases: Arc::clone(&aliases),
-                    surfaces: SurfaceHost::new(),
+                    surfaces: SurfaceLifecycle::new(),
                     open_surface: Box::new(|_, _| Ok(Box::new(NullSurface))),
                     upload: Arc::new(Mutex::new(None)),
                     performance_hint: None,
@@ -263,11 +262,11 @@ impl TestHarness {
             ),
             idle_gc: Default::default(),
             busy: Arc::new(crate::watchdog::Busy::new()),
-            images: ImageCoordinator::new(aliases, None),
-            compositor: CompositorCoordinator::new(Arc::default(), false),
-            surface: SurfaceCoordinator::new(),
+            images: ImageState::new(aliases, None),
+            compositor: CompositorState::new(Arc::default(), false),
+            surface: SurfaceState::new(),
             accessibility: AccessibilityState::new(true),
-            diagnostics: DiagnosticsBridge::new(None, None, None, None, false, Vec::new(), None),
+            diagnostics: DiagnosticsState::new(None, None, None, false, Vec::new(), None),
             performance_hint: None,
             startup: None,
         };
@@ -299,7 +298,7 @@ impl TestHarness {
     }
 }
 
-pub(super) fn runtime_with_pending_idle_gc() -> UiHost {
+pub(super) fn runtime_with_pending_idle_gc() -> UiEngine {
     let harness = TestHarness::new();
     harness.session.borrow_mut().idle_gc_needed = true;
     harness.runtime
@@ -964,9 +963,9 @@ fn closing_during_preparation_reports_cancelled_once() {
     let (proceed, released) = mpsc::channel();
     let (report, ready) = mpsc::channel();
     let timeout = Duration::from_secs(5);
-    let host_runtime = crate::HostRuntime::new().expect("host runtime");
+    let worker_pool = crate::WorkerPool::new().expect("host runtime");
     let link = start_async(
-        host_runtime,
+        worker_pool,
         move || {
             entered.send(()).unwrap();
             released.recv_timeout(timeout).unwrap();
@@ -999,8 +998,8 @@ fn closing_during_preparation_reports_cancelled_once() {
 
 #[test]
 fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() {
-    use crate::host::boot::{PlatformHandoff, Shell, new_link};
-    use crate::task_runner::{RunnerSlot, SwitchableTaskRunner, TaskRunner, ThreadTaskRunner};
+    use crate::host::boot::{PlatformHandoff, WindowRuntime, new_link};
+    use crate::task_runner::{SwitchableTaskRunner, TaskRunner, ThreadBound, ThreadTaskRunner};
     use std::time::Duration;
 
     for pending in [false, true] {
@@ -1011,11 +1010,11 @@ fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() 
         let ui = Arc::new(SwitchableTaskRunner::new(
             Arc::clone(&boot) as Arc<dyn TaskRunner>
         ));
-        let slot = Arc::new(RunnerSlot::new(Arc::clone(&raster) as Arc<dyn TaskRunner>));
-        let shell = Arc::new(Shell {
+        let slot = Arc::new(ThreadBound::new(Arc::clone(&raster) as Arc<dyn TaskRunner>));
+        let shell = Arc::new(WindowRuntime {
             inbox: Arc::clone(&link.inbox),
             acks: Arc::clone(&link.acks),
-            ui: RunnerSlot::new(Arc::clone(&ui) as Arc<dyn TaskRunner>),
+            ui: ThreadBound::new(Arc::clone(&ui) as Arc<dyn TaskRunner>),
             remote_raster: Mutex::new(Some(Arc::clone(&slot))),
             handoff: Some(PlatformHandoff {
                 ui,
@@ -1023,7 +1022,7 @@ fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() 
                 pending: Mutex::default(),
             }),
             owned_threads: Some((Arc::clone(&boot), Arc::clone(&raster))),
-            host_runtime: Mutex::new(None),
+            worker_pool: Mutex::new(None),
             cancelled: startup.cancelled,
             queued: Default::default(),
             draining: Default::default(),
@@ -1296,7 +1295,7 @@ fn noop_pointer_move_does_not_record_telemetry_frame_or_present() {
     let presents = Arc::new(AtomicU32::new(0));
     let counted = Arc::clone(&presents);
     let mut harness = TestHarness::new();
-    let telemetry = Arc::new(crate::diagnostics::TelemetryHub::new());
+    let telemetry = Arc::new(crate::diagnostics::DiagnosticsStore::new());
     harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
     harness
         .runtime
@@ -1366,7 +1365,7 @@ fn resource_wait_retries_without_counting_drawable_failures() {
     }
 
     let mut harness = TestHarness::new();
-    let telemetry = Arc::new(crate::diagnostics::TelemetryHub::new());
+    let telemetry = Arc::new(crate::diagnostics::DiagnosticsStore::new());
     harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
     let clock = Arc::new(crate::ManualTaskRunner::default());
     let graphics = harness.runtime.graphics.local();
@@ -1573,8 +1572,8 @@ fn dummy_surface_target(id: SurfaceId) -> SurfaceTarget {
 
 #[test]
 fn early_surface_destroy_before_inbox_bind_fast_acks_without_blocking_on_boot() {
-    let Ok(runtime) = crate::HostRuntime::new() else {
-        panic!("HostRuntime::new failed");
+    let Ok(runtime) = crate::WorkerPool::new() else {
+        panic!("WorkerPool::new failed");
     };
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let Ok(link) = start_async(
@@ -1660,8 +1659,8 @@ fn destroy_after_surface_dequeued_waits_for_raster_retirement_ack() {
 
 #[test]
 fn startup_failure_unblocks_pending_drop_wait() {
-    let Ok(runtime) = crate::HostRuntime::new() else {
-        panic!("HostRuntime::new failed");
+    let Ok(runtime) = crate::WorkerPool::new() else {
+        panic!("WorkerPool::new failed");
     };
     let (fail_tx, fail_rx) = mpsc::channel::<()>();
     let (started_tx, started_rx) = mpsc::channel();

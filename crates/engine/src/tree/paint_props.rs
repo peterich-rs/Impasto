@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::record::{positive_sigma, update_rect_slot, update_transform_slot};
+use super::record::{positive_sigma, update_retained_rect, update_transform_slot};
 use super::{NodeId, Tree};
 use crate::Error;
 
@@ -62,7 +62,7 @@ pub(in crate::tree) fn set_stroke(
             };
         });
     }
-    if !update_rect_slot(tree, id) {
+    if !update_retained_rect(tree, id) {
         tree.mark_repaint(id);
     }
     Ok(())

@@ -370,7 +370,7 @@ fn ticket_result_is_consumed_and_observation_can_be_abandoned() {
             .kind,
         impasto_javascript::runtime::ErrorKind::UnknownTicket
     );
-    assert_eq!(runtime.counts().tickets, 0);
+    assert_eq!(runtime.counts().module_loads, 0);
     runtime
         .eval_script(
             "if (!done) throw new Error('abandoned module stopped');",
