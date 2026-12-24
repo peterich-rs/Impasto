@@ -1,0 +1,91 @@
+uniform float2 iResolution;
+uniform float phase;
+uniform float2 spin;
+uniform float3 weights;
+
+float2 rotatePair(float2 p, float a) {
+  return cos(a)*p + sin(a)*float2(-p.y, p.x);
+}
+
+// Bend a tube around a closed, undulating centreline. Evaluate the
+// cross section in a rotating local frame to wind the flutes around it.
+float surface(float3 p) {
+  float a = atan(p.y, p.x + 0.000001);
+  float flutes = cos(14.0*a + 9.0*p.z + 2.0*phase);
+  float shell = length(p) - 1.015 - 0.115*length(p.xy)*flutes;
+  if (weights.y >= 1.0) return shell;
+  float wave = 3.0*a + phase*2.0;
+  float r = 0.765 + dot(weights, float3(0.12*sin(wave), 0.10*cos(5.0*a), 0.06*cos(2.0*a)));
+  float h = dot(weights, float3(0.31*cos(wave), 0.15*sin(5.0*a), 0.33*sin(2.0*a)));
+  float2 q = float2(length(p.xy) - r, p.z - h);
+  q = rotatePair(q, a*2.0 + 0.55*sin(3.0*a + phase) - phase*2.0);
+  float b = atan(q.y, q.x + 0.000001);
+  float radius = dot(weights, float3(
+    0.345 + 0.057*cos(3.0*b) + 0.025*sin(wave),
+    0.315 + 0.035*cos(6.0*b) + 0.024*cos(24.0*a + phase*3.0),
+    0.365 + 0.085*cos(2.0*b) + 0.025*sin(8.0*b)));
+  return mix(length(q) - radius, shell, weights.y);
+}
+
+float3 orientation(float3 v) {
+  v.xy = rotatePair(v.xy, spin.x + phase*2.0 + 0.38);
+  v.yz = rotatePair(v.yz, spin.y + 0.60 + 0.38*sin(phase*3.0));
+  v.xz = rotatePair(v.xz, 0.42*cos(phase*2.0));
+  return v;
+}
+
+float3 normalAt(float3 p) {
+  float2 e = float2(0.002, -0.002);
+  return normalize(e.xyy*surface(p+e.xyy) + e.yyx*surface(p+e.yyx)
+                 + e.yxy*surface(p+e.yxy) + e.xxx*surface(p+e.xxx));
+}
+
+float3 enamel(float3 p, float3 n, float3 view, float3 light) {
+  float3 r = reflect(-view, n);
+  float rim = 1.0 - clamp(dot(n, view), 0.0, 1.0);
+  float shade = clamp(0.5 + 0.5*dot(n, light), 0.0, 1.0);
+  float3 dark = weights.x*float3(0.32,0.008,0.038) + weights.y*float3(0.006,0.028,0.22) + weights.z*float3(0.072,0.015,0.28);
+  float3 body = weights.x*float3(1.0,0.105,0.035) + weights.y*float3(0.036,0.29,1.0) + weights.z*float3(0.64,0.30,1.0);
+  float3 edge = weights.x*float3(1.0,0.83,0.24) + weights.y*float3(0.19,1.0,0.94) + weights.z*float3(1.0,0.63,0.52);
+  float env = dot(r, light);
+  float3 col = mix(dark,body,smoothstep(0.06,0.79,shade));
+  col = mix(col,edge,0.83*smoothstep(0.28,1.0,env));
+  col += edge*0.45*pow(rim,2.0);
+  col += weights.z * 0.27*(0.5 + 0.5*cos(float3(0.0,2.1,4.2) + 9.0*rim + 4.0*env));
+  float strip = abs(env-0.58);
+  float glint = 0.74*(1.0-smoothstep(0.034,0.068,strip)) + 0.94*smoothstep(0.93,0.997,env);
+  glint += 0.56*(1.0-smoothstep(0.01,0.028,abs(env+0.60)));
+  col = mix(col,float3(1.0,0.988,0.96),clamp(glint,0.0,1.0));
+  float ao = clamp(0.55 + 0.45*surface(p+n*0.21)/0.21,0.3,1.0);
+  return col*ao;
+}
+
+half4 main(float2 pos) {
+  float2 uv = pos/iResolution;
+  float2 xy = (pos-iResolution*float2(0.685,0.49))/min(iResolution.y,iResolution.x*0.5625)*3.1;
+  float3 bg = weights.x*float3(1.0,0.929,0.834) + weights.y*float3(0.79,0.931,1.0) + weights.z*float3(0.945,0.855,1.0);
+  float3 base = mix(bg,float3(1.0),0.53*(1.0-uv.y));
+  float2 shadow = (xy-float2(0.03,1.20))*float2(1.8,11.0);
+  base *= 1.0-0.16*exp(-dot(shadow,shadow));
+  if (dot(xy,xy)>2.16) return half4(base,1.0);
+  float3 origin = orientation(float3(xy,2.0));
+  float3 view = orientation(float3(0.0,0.0,1.0));
+  // Stop at the nearest approach for grazing rays, then soften the silhouette.
+  float travel = 0.49;
+  float nearest = 1.0;
+  float best = 0.0;
+  for (int i=0;i<72;i++) {
+    float d = surface(origin - view*travel);
+    if (d < nearest) {
+      nearest = d;
+      best = travel;
+    }
+    if (d < 0.0015 || travel > 3.5) break;
+    travel += d*0.43;
+  }
+  if (nearest > 0.005) return half4(base,1.0);
+  float3 p = origin - view*best;
+  float3 light = orientation(normalize(float3(-0.5,-0.85,0.41)));
+  float3 paint = enamel(p, normalAt(p), view, light);
+  return half4(mix(paint,base,smoothstep(0.0015,0.005,nearest)),1.0);
+}

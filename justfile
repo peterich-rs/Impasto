@@ -72,6 +72,11 @@ gallery-dist:
 host: gallery-dist
     cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery/dist/quotes.js" "{{logo}}"
 
+# Interactive SkSL material studies in the macOS Metal host.
+studio:
+    "{{cli}}" --project "{{root}}/examples/showcase" pack src/studio/main.tsx dist/studio.js
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Studio" --width 1120 --height 630 --min-width 760 --min-height 430 --js "{{root}}/examples/showcase/dist/studio.js"
+
 # Build and run the unified Impasto Showcase app and tests.
 showcase-dist:
     "{{cli}}" --project "{{root}}/examples/showcase" pack src/main.tsx dist/showcase.js
