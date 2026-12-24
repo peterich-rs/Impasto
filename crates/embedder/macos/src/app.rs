@@ -666,8 +666,14 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
             }
         })
     });
-    // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.
-    let embedder_launch = unsafe { EmbedderLaunch::migrating(factory) };
+    let embedder_launch =
+        if cfg!(debug_assertions) && std::env::var("IMPASTO_DEDICATED_UI").as_deref() == Ok("1") {
+            // Keep script callbacks off AppKit's display-link run loop for scheduling experiments.
+            EmbedderLaunch::Session(factory)
+        } else {
+            // SAFETY: The factory keeps the shaper, VM and log callback in the JS session.
+            unsafe { EmbedderLaunch::migrating(factory) }
+        };
     let dump_for_surface = dump;
     let exit_for_surface = Arc::clone(&exit_code);
     let ime_view = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
