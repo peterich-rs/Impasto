@@ -114,6 +114,11 @@ bench-test:
     "{{cli}}" --project "{{root}}/examples/bench" analyze --platform macos --deny-warnings
     "{{cli}}" --project "{{root}}/examples/bench" test
 
+# Compare JS timer and compositor motion during a busy JS callback on macOS.
+motion-lab:
+    "{{cli}}" --project "{{root}}/examples/bench" pack src/stall.tsx dist/stall.js
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Motion Lab" --width 760 --height 560 --js "{{root}}/examples/bench/dist/stall.js"
+
 bench-rust:
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --test bench -- --ignored --nocapture --test-threads=1
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --lib bench_list_rebuild_offsets -- --ignored --nocapture

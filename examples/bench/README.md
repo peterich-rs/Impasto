@@ -16,6 +16,25 @@ Run headless tests:
 just bench-test
 ```
 
+## Motion Lab
+
+[![Two native recordings with a JS timer and a compositor animation in each window](../../docs/assets/motion-lab.webp)](../../docs/assets/motion-lab.mp4)
+
+Run the same TSX scene twice from the repository root on macOS. Close the first window before starting the second.
+
+```sh
+just motion-lab
+IMPASTO_DEDICATED_UI=1 just motion-lab
+```
+
+The [orange hand](src/motion-lab.tsx) samples elapsed time from a JS timer. A looping motion timeline drives the green hand. Both turn once every two seconds. Four seconds after mount, the demo arms a [100 ms busy loop](src/stall.tsx) and gives the status text 250 ms to render. Click **Block JS** to repeat. **Burst** runs five separate 100 ms callbacks with 100 ms breaks. Either button cancels the scheduled first run. A single 500 ms callback exceeds the native host’s 128 ms callback budget.
+
+On macOS 14 and later, the window display link runs on the AppKit main thread. By default, the host moves JS to that same thread after startup. The debug-only switch keeps JS on the initial UI thread. The display link can then keep feeding the raster thread while JS is busy, provided the scene is eligible for compositor playback. A global frame hook prevents that handoff.
+
+The [recording](../../docs/assets/motion-lab.mp4) shows two macOS Metal debug runs aligned at the stall, first at normal speed and then at 0.05×. In the [DevTools sample](motion-lab.csv), the largest gap between consecutive presented frame timestamps was 100.8 ms by default and 11.1 ms with a dedicated UI thread. These numbers describe the recorded runs only.
+
+To check the calculation, filter the DevTools frame stream to `presented` entries with `at_ms` between 4200 and 4400, sort by `at_ms`, then subtract consecutive timestamps within each run. The CSV retains the runtime's queue labels, `platform-ui` and `ui-boot`. The video is sampled separately from the display and has a lower frame rate.
+
 ## Rust engine, reactive, and style microbenchmarks
 
 Run all release microbenchmarks.
