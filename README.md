@@ -1,10 +1,6 @@
+# [![Impasto · Write in TSX, render with Rust](docs/assets/impasto-home.png)](examples/gallery/src/pages/stocks.tsx)
+
 <div align="center">
-
-<img src="docs/assets/impasto.svg" alt="Impasto logo" width="72" />
-
-# Impasto
-
-**Cross-platform UI framework powered by Rust, QuickJS, and Skia**
 
 [![CI](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml/badge.svg)](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -14,14 +10,19 @@ English | [简体中文](README.zh-CN.md)
 
 </div>
 
-Impasto executes TSX application code in an embedded QuickJS runtime. A Rust UI engine (`engine`) uses Taffy for layout and Skia (`skia-safe`) for text shaping and GPU rendering (`raster`). It targets native surfaces on **macOS 13+** (Metal), **iOS 15+** (UIKit / Metal), and **Android API 24+** (GLES / Vulkan).
+Build interfaces for macOS, iOS, and Android in TSX. Impasto runs your code in QuickJS. The Rust engine uses Taffy for layout and Skia for text shaping and GPU rendering.
+
+## Impasto Studio
+
+[![A vermilion loop, a fluted blue sphere and an iridescent orchid ribbon rendered in Impasto](docs/assets/studio.webp)](docs/assets/studio.mp4)
+
+[Watch the 16-second Metal recording](docs/assets/studio.mp4) · [TSX controls](examples/showcase/src/studio/app.tsx) · [SkSL shader](examples/showcase/src/studio/material.sksl)
+
+Run `just studio` from the repository root on macOS. Pick a swatch, drag the sculpture to see the reflections change, then press **Play** to resume the transitions.
 
 > **Status:** Impasto is pre-1.0 and under active development. APIs and crate internals are evolving alongside the examples and test suites.
 
-<p align="center">
-  <img src="docs/assets/gallery.png" alt="Impasto Gallery market watchlist and interactive chart example" /><br />
-  <sub><b>Gallery</b> — Virtualized lists, Canvas charts, and routing (<code>just host</code>)</sub>
-</p>
+## A first TSX component
 
 ```tsx
 import { mount, signal, Text, View, windowMetrics } from "impasto";
@@ -45,7 +46,7 @@ mount(Counter);
 ## Key Capabilities
 
 - **Native layout and styling.** Taffy resolves flexbox and grid layout. The Rust style engine applies Tailwind v4 utilities, theme tokens, and interaction states. [Styling and theming](docs/guides/styling-and-theming.md)
-- **Dedicated raster & scroll compositor**: Skia Ganesh rendering (`Metal` / `Vulkan` / `GLES`), `SkParagraph` typography, SkSL `RuntimeEffect` shaders, and display-rate scroll sampling ([Scrolling & Gestures](docs/guides/scrolling-and-gestures.md), [Rendering Pipeline](docs/architecture/rendering-pipeline.md)).
+- **Dedicated raster & scroll compositor**: Skia Ganesh rendering (`Metal` / `Vulkan` / `GLES`), `SkParagraph` typography, SkSL `RuntimeEffect` shaders, and display-rate scroll sampling ([Scrolling & Gestures](docs/guides/scrolling-and-gestures.md), [Rendering Pipeline](docs/architecture/rendering-pipeline.md)). [JS stall experiment](examples/bench/README.md#motion-lab)
 - **Native Rust modules & plugins**: `#[impasto::module]` / `#[impasto::export]` SDK with `PluginContext` host primitives, Android Gradle & permission pruning, and Apple SwiftPM integration ([Plugins & Rust](docs/guides/plugins-and-rust.md)).
 - **Native Rust toolchain (no Node.js required)**: Oxc TSX lowering, Rolldown linking, IQJS bytecode with route chunk splitting, pinned TypeScript 7 checking, in-memory live reload, and headless `impasto test` ([Toolchain](docs/architecture/toolchain.md)).
 - **Out-of-process DevTools & Perfetto profiling**: Standalone macOS desktop workbench and browser client with bounded telemetry rings and GPU timestamp capture ([DevTools & Profiling](docs/guides/devtools-and-profiling.md)).
@@ -63,7 +64,13 @@ mount(Counter);
 
 ### Run the Examples
 
+<p align="center">
+  <img src="docs/assets/gallery.png" alt="Impasto Gallery market watchlist and interactive chart example" /><br />
+  <sub><b>Gallery</b> — Virtualized lists, Canvas charts, and routing (<code>just host</code>)</sub>
+</p>
+
 ```sh
+just studio                                  # Interactive material studies (macOS)
 just host                                    # macOS desktop window (Gallery example)
 just android                                 # Build Android debug APK
 just ios-sim-test --debug --udid <UDID>      # Build, boot, and verify first frame on iOS Simulator
@@ -73,7 +80,8 @@ just test-ts                                 # Run framework TSX tests in headle
 ### Create a New App
 
 ```sh
-cargo run -p cli -- create my-app
+cargo install --path crates/cli --locked
+impasto create my-app
 cd my-app
 
 impasto doctor                               # Check local SDKs and toolchains

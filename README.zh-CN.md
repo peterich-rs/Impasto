@@ -1,10 +1,6 @@
+# [![Impasto 首页 · 用 TSX 写界面，让 Rust 来画](docs/assets/impasto-home.png)](examples/gallery/src/pages/stocks.tsx)
+
 <div align="center">
-
-<img src="docs/assets/impasto.svg" alt="Impasto logo" width="72" />
-
-# Impasto
-
-**基于 Rust、QuickJS 与 Skia 的跨平台 UI 框架**
 
 [![CI](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml/badge.svg)](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -14,14 +10,19 @@
 
 </div>
 
-Impasto 在内置 QuickJS 运行时中执行 TSX 应用代码，由 Rust 引擎（`engine`）负责 UI 树、Taffy 布局与层树录制，并通过 `skia-safe`（`raster`）负责文字排版与 GPU 渲染到 **macOS 13+**（Metal）、**iOS 15+**（UIKit / Metal）和 **Android API 24+**（GLES / Vulkan）原生表面。
+用 TSX 为 macOS、iOS 和 Android 写界面。Impasto 在 QuickJS 中运行业务代码，Rust 引擎用 Taffy 计算布局，Skia 负责文字排版和 GPU 绘制。
+
+## Impasto Studio
+
+[![朱红扭环、群青螺旋球和兰紫绸带的实时着色效果](docs/assets/studio.webp)](docs/assets/studio.mp4)
+
+[看 16 秒 Metal 录屏](docs/assets/studio.mp4) · [TSX 交互](examples/showcase/src/studio/app.tsx) · [SkSL 着色器](examples/showcase/src/studio/material.sksl)
+
+在 macOS 上从仓库根目录运行 `just studio`。点色块切换材质，拖动雕塑查看不同角度的反光，点 **Play** 继续自动变形。
 
 > **当前状态：** Impasto 处于 1.0 之前的活跃开发阶段，接口与内部 crate 仍在随示例与测试套件持续演进。
 
-<p align="center">
-  <img src="docs/assets/gallery.png" alt="Impasto Gallery 行情自选与交互图表示例" /><br />
-  <sub><b>Gallery</b> — 虚拟列表、Canvas 图表与路由（<code>just host</code>）</sub>
-</p>
+## 第一个 TSX 组件
 
 ```tsx
 import { mount, signal, Text, View, windowMetrics } from "impasto";
@@ -45,7 +46,7 @@ mount(Counter);
 ## 核心特性
 
 - **原生布局与样式**：Taffy Flex/Grid 布局、Tailwind v4 工具类、主题令牌及交互状态。参见[样式与主题](docs/guides/styling-and-theming.md)。
-- **独立光栅与滚动合成线程**：Skia Ganesh 渲染（`Metal` / `Vulkan` / `GLES`）、`SkParagraph` 文字排版、SkSL `RuntimeEffect` 着色器与按显示刷新率采样的合成滚动（[Scrolling & Gestures](docs/guides/scrolling-and-gestures.md)、[Rendering Pipeline](docs/architecture/rendering-pipeline.md)）。
+- **独立光栅与滚动合成线程**：Skia Ganesh 渲染（`Metal` / `Vulkan` / `GLES`）、`SkParagraph` 文字排版、SkSL `RuntimeEffect` 着色器与按显示刷新率采样的合成滚动（[Scrolling & Gestures](docs/guides/scrolling-and-gestures.md)、[Rendering Pipeline](docs/architecture/rendering-pipeline.md)）。 [JS 阻塞对照实验](examples/bench/README.md#motion-lab)
 - **Rust 原生模块与插件**：`#[impasto::module]` / `#[impasto::export]` SDK 与 `PluginContext` 宿主原语，支持 Android Gradle 权限收敛与 Apple SwiftPM 集成（[Plugins & Rust](docs/guides/plugins-and-rust.md)）。
 - **原生 Rust 编译工具链（无需 Node.js）**：Oxc JSX 降级、Rolldown 链接、支持路由分包的 IQJS 字节码、固定版本 TypeScript 7 检查、内存增量热重载与无头 `impasto test`（[Toolchain](docs/architecture/toolchain.md)）。
 - **进程外 DevTools 与 Perfetto 剖析**：独立 macOS 桌面工作台与浏览器客户端，配合有界遥测环与 GPU 时间戳采样（[DevTools & Profiling](docs/guides/devtools-and-profiling.md)）。
@@ -63,7 +64,13 @@ mount(Counter);
 
 ### 运行内置示例
 
+<p align="center">
+  <img src="docs/assets/gallery.png" alt="Impasto Gallery 行情自选与交互图表示例" /><br />
+  <sub><b>Gallery</b> — 虚拟列表、Canvas 图表与路由（<code>just host</code>）</sub>
+</p>
+
 ```sh
+just studio                                  # 实时材质与拖动交互（macOS）
 just host                                    # macOS 桌面窗口（Gallery 示例）
 just android                                 # 构建 Android 调试 APK
 just ios-sim-test --debug --udid <UDID>      # 构建并在 iOS 模拟器校验首帧
@@ -73,7 +80,8 @@ just test-ts                                 # 在无头 QuickJS 中运行框架
 ### 创建并运行应用
 
 ```sh
-cargo run -p cli -- create my-app
+cargo install --path crates/cli --locked
+impasto create my-app
 cd my-app
 
 impasto doctor                               # 检查本机 SDK 与工具链
