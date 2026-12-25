@@ -323,7 +323,8 @@ impl CompositorMode {
             #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
             let _ = hub;
         }
-        let submission = plan.submission(time, posted_at, raster_started);
+        let motion_digest = crate::timing::snapshot_motion_digest(&snapshot);
+        let submission = plan.submission(time, posted_at, raster_started, motion_digest);
         let span = tracing::info_span!(target: "impasto::compositor", "compositor_frame",
             frame_id = submission.number, queue = "raster", active_tracks = plan.tree.tracks.len(),
             ui_woken = false, target_ms = time.target_ms, missed_vsync = tracing::field::Empty,
@@ -442,6 +443,7 @@ impl CompositorMode {
             || submission.tree.as_ref().is_none_or(|tree| {
                 tree.tracks.len() != run.plan.tree.tracks.len()
                     || tree.programs.len() != run.plan.tree.programs.len()
+                    || tree.scroll_programs.len() != run.plan.tree.scroll_programs.len()
                     || tree
                         .tracks
                         .iter()
@@ -450,6 +452,11 @@ impl CompositorMode {
                         .programs
                         .iter()
                         .any(|prog| !run.plan.tree.programs.iter().any(|old| old.id == prog.id))
+                    || tree.scroll_programs.iter().any(|sp| {
+                        !run.plan.tree.scroll_programs.iter().any(|old| {
+                            old.id == sp.id && old.topology_version == sp.topology_version
+                        })
+                    })
             })
         {
             return false;
@@ -575,6 +582,7 @@ impl Plan {
         time: FrameTime,
         frame_started: Instant,
         raster_started: Instant,
+        motion_digest: u64,
     ) -> FrameSubmission {
         let telemetry = self.telemetry.clone().filter(|hub| hub.collects_frames());
         let posted_ns = mono_ns_at(frame_started);
@@ -588,6 +596,7 @@ impl Plan {
             topology: Some(self.topology),
             budget_ns: ms_to_ns(time.interval_ms),
             compositor_only: true,
+            motion_digest,
             ..ScheduleTiming::default()
         });
         FrameSubmission {
@@ -799,9 +808,11 @@ mod tests {
             ..plan()
         };
         let now = std::time::Instant::now();
-        let submission = plan.submission(engine::session::FrameTime::at(16.0), now, now);
+        let submission = plan.submission(engine::session::FrameTime::at(16.0), now, now, 0xABCD);
         assert!(submission.telemetry.is_none());
-        assert!(submission.schedule.unwrap().compositor_only);
+        let schedule = submission.schedule.unwrap();
+        assert!(schedule.compositor_only);
+        assert_eq!(schedule.motion_digest, 0xABCD);
     }
 
     #[test]
@@ -823,7 +834,7 @@ mod tests {
         let posted = Instant::now();
         let raster_started = posted + std::time::Duration::from_millis(3);
         let schedule = plan
-            .submission(time, posted, raster_started)
+            .submission(time, posted, raster_started, 0)
             .schedule
             .unwrap();
         assert_eq!(schedule.trigger, FrameTrigger::Compositor);
@@ -891,7 +902,7 @@ mod tests {
         let now = Instant::now();
         assert_eq!(native_layers, [b.to_raw(), a.to_raw()]);
         for target in [120.0, 136.0] {
-            let frame = plan.submission(FrameTime::at(target), now, now);
+            let frame = plan.submission(FrameTime::at(target), now, now, 0);
             assert!(frame.compositor_frame);
             assert!(!frame.placements_changed);
             assert_eq!(
@@ -921,7 +932,7 @@ mod tests {
         );
         let make_window = || {
             let now = Instant::now();
-            let mut next = plan().submission(FrameTime::at(100.0), now, now);
+            let mut next = plan().submission(FrameTime::at(100.0), now, now, 0);
             next.layers_changed = true;
             next.compositor_epoch = Some(1);
             next
@@ -1057,7 +1068,7 @@ mod tests {
             ..plan()
         };
         let now = Instant::now();
-        let mut submission = next.submission(time, now, now);
+        let mut submission = next.submission(time, now, now, 0);
         submission.compositor_epoch = Some(1);
         submission.layers_changed = true;
         assert!(mode.publish_window(token.0, 1, submission));

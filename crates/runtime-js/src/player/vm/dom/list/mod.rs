@@ -8,7 +8,7 @@ mod state;
 mod store;
 mod update;
 
-use bind::{bind_existing, release_slot_cell, rollback_cell, write_slot_index};
+use bind::{release_slot_cell, rollback_cell};
 use parse::{parse_span_value, read_layout};
 use range::{RangeSource, range_source};
 use state::{KeyId, intern_type_value};
@@ -148,6 +148,7 @@ pub(super) fn create<'js>(
                         | "itemCount"
                         | "queryRange"
                         | "store"
+                        | "filter"
                         | "followEnd"
                         | "renderItem"
                         | "onEndReached"
@@ -333,7 +334,11 @@ pub(super) fn create<'js>(
                 empty_signal: empty_slot,
                 pool: pool_slot,
                 store: store_slot,
+                store_filter: None,
+                store_projection: None,
+                store_raw_len: 0,
                 store_len: 0,
+                store_epoch: 0,
                 store_initialized: false,
                 keys: Vec::new(),
                 type_interner: FxHashMap::default(),
@@ -369,6 +374,10 @@ pub(super) fn create<'js>(
                     {
                         let _ = store::unsubscribe(&ctx, &handle, viewport_id);
                     }
+                    if let Some(filter_slot) = list.store_filter.take() {
+                        let _ = edges.remove(&ctx, filter_slot);
+                    }
+                    list.store_projection = None;
                     let axis = list.last_layout.unwrap_or_default().axis;
                     let pool_val = list.pool.map(|s| edges.get(&ctx, s)).transpose()?;
                     for cell in std::mem::take(&mut list.cells).into_iter().flatten() {

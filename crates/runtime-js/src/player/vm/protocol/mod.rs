@@ -90,10 +90,12 @@ pub(in crate::player::vm) enum PropId {
     OnPressOutside = 63,
     OnCancel = 64,
     Physics = 65,
+    OnScrollPhaseChange = 66,
+    OnSizeChange = 67,
 }
 
 impl PropId {
-    pub(in crate::player::vm) const ALL_CSTR: [&'static CStr; 66] = [
+    pub(in crate::player::vm) const ALL_CSTR: [&'static CStr; 68] = [
         c"class",
         c"classList",
         c"style",
@@ -160,6 +162,8 @@ impl PropId {
         c"onPressOutside",
         c"onCancel",
         c"physics",
+        c"onScrollPhaseChange",
+        c"onSizeChange",
     ];
 
     pub(in crate::player::vm) fn parse(name: &str) -> Option<Self> {
@@ -230,6 +234,8 @@ impl PropId {
             "onPressOutside" => Self::OnPressOutside,
             "onCancel" => Self::OnCancel,
             "physics" => Self::Physics,
+            "onScrollPhaseChange" => Self::OnScrollPhaseChange,
+            "onSizeChange" => Self::OnSizeChange,
             _ => return None,
         })
     }
@@ -302,6 +308,8 @@ impl PropId {
             63 => Self::OnPressOutside,
             64 => Self::OnCancel,
             65 => Self::Physics,
+            66 => Self::OnScrollPhaseChange,
+            67 => Self::OnSizeChange,
             _ => return None,
         })
     }
@@ -374,6 +382,8 @@ impl PropId {
             Self::OnPressOutside => "onPressOutside",
             Self::OnCancel => "onCancel",
             Self::Physics => "physics",
+            Self::OnScrollPhaseChange => "onScrollPhaseChange",
+            Self::OnSizeChange => "onSizeChange",
         }
     }
 }

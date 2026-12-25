@@ -1,10 +1,57 @@
 //! Geometry relationships resolved after flow layout and scrolling.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 
 use crate::motion::{Simulation, Spring};
 
 use super::{NodeId, SubtreeSpace, Tree};
 use crate::{Error, Rect};
+
+bitflags::bitflags! {
+    /// Fine-grained geometry fields subscribed for a node via [`Tree::set_rect_observation`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct ObservationMask: u8 {
+        /// Border-box size `(w, h)`.
+        const LAYOUT_SIZE  = 1 << 0;
+        /// Parent-local layout rect `(x, y, w, h)`.
+        const LOCAL_RECT   = 1 << 1;
+        /// Scene-space rect `(scene_x, scene_y, w, h)`.
+        const SCENE_RECT   = 1 << 2;
+        /// Content box size `(content_w, content_h)`.
+        const CONTENT_SIZE = 1 << 3;
+        /// All geometry fields (matches legacy `onLayout`).
+        const FULL_LAYOUT  = Self::LAYOUT_SIZE.bits()
+                           | Self::LOCAL_RECT.bits()
+                           | Self::SCENE_RECT.bits()
+                           | Self::CONTENT_SIZE.bits();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tree) enum GeometryImpact {
+    /// Opacity, ShaderUniform, BackgroundColor, BorderColor, Color, BorderRadius, BlurSigma, BackdropBlurSigma.
+    None,
+    /// TranslateX/Y, Scale/ScaleX/ScaleY, Rotate.
+    SceneTransform,
+    /// ScrollX/Y, OverscrollX/Y.
+    ScrollOffset,
+}
+
+impl GeometryImpact {
+    pub(in crate::tree) const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::SceneTransform, _) | (_, Self::SceneTransform) => Self::SceneTransform,
+            (Self::ScrollOffset, _) | (_, Self::ScrollOffset) => Self::ScrollOffset,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ObservedEntry {
+    mask: ObservationMask,
+    delivered: ObservationMask,
+    previous: Option<NodeRectChange>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -160,8 +207,10 @@ pub(super) struct Constraints {
     pagers: HashMap<NodeId, (NodeId, Vec<NodeId>)>,
     measured: HashMap<NodeId, (u64, f32)>,
     epoch: Option<u64>,
-    observed: HashMap<NodeId, Option<NodeRectChange>>,
-    observed_epoch: Option<(u64, u64)>,
+    observed: HashMap<NodeId, ObservedEntry>,
+    observed_scene_count: usize,
+    last_layout_epoch: Option<u64>,
+    last_scene_epoch: Option<(u64, u64)>,
     constraints_structure_epoch: Option<u64>,
     bounds_motion: HashMap<NodeId, BoundsMotion>,
 }
@@ -189,37 +238,89 @@ impl Constraints {
         });
         self.resized_pages.remove(&node);
         self.measured.remove(&node);
-        self.observed.remove(&node);
+        if let Some(removed) = self.observed.remove(&node)
+            && removed.mask.intersects(ObservationMask::SCENE_RECT)
+        {
+            self.observed_scene_count = self.observed_scene_count.saturating_sub(1);
+        }
     }
 
-    pub(in crate::tree) fn geometry_observer_below(
+    pub(in crate::tree) fn geometry_blocker_for(
         &self,
         store: &super::store::NodeStore,
         root: NodeId,
+        impact: GeometryImpact,
     ) -> Option<NodeId> {
-        self.pagers
-            .values()
-            .filter(|(pager, targets)| {
-                store.nodes.contains(root, *pager)
-                    || targets.iter().any(|id| store.nodes.contains(root, *id))
-            })
-            .map(|(pager, _)| *pager)
-            .chain(
-                self.observed
-                    .keys()
-                    .copied()
-                    .filter(|id| store.nodes.contains(root, *id)),
-            )
-            .chain(self.entries.iter().filter_map(|(id, spec)| {
-                (store.nodes.contains(root, *id)
-                    || spec
-                        .dependencies()
-                        .into_iter()
-                        .flatten()
-                        .any(|dep| store.nodes.contains(root, dep)))
-                .then_some(*id)
-            }))
-            .min_by_key(|id| id.to_raw())
+        match impact {
+            GeometryImpact::None => None,
+            GeometryImpact::SceneTransform => self
+                .pagers
+                .iter()
+                .filter_map(|(&marker, (pager, targets))| {
+                    let rigid_subtree = marker != root
+                        && store.nodes.contains(root, marker)
+                        && store.nodes.contains(root, *pager)
+                        && targets.iter().all(|&id| store.nodes.contains(root, id));
+                    if rigid_subtree {
+                        return None;
+                    }
+                    (store.nodes.contains(root, *pager)
+                        || store.nodes.contains(root, marker)
+                        || targets.iter().any(|&id| store.nodes.contains(root, id)))
+                    .then_some(*pager)
+                })
+                .chain(self.observed.iter().filter_map(|(&id, entry)| {
+                    (entry.mask.intersects(ObservationMask::SCENE_RECT)
+                        && store.nodes.contains(root, id))
+                    .then_some(id)
+                }))
+                .chain(self.entries.iter().filter_map(|&(id, spec)| {
+                    if let Constraint::Bounds(link) = spec
+                        && store.nodes.contains(root, link.space)
+                    {
+                        return None;
+                    }
+                    (store.nodes.contains(root, id)
+                        || spec
+                            .dependencies()
+                            .into_iter()
+                            .flatten()
+                            .any(|dep| store.nodes.contains(root, dep)))
+                    .then_some(id)
+                }))
+                .min_by_key(|id| id.to_raw()),
+            GeometryImpact::ScrollOffset => {
+                let strict_descendant = |id: NodeId| id != root && store.nodes.contains(root, id);
+                self.pagers
+                    .values()
+                    .filter_map(|(pager, targets)| {
+                        (*pager == root
+                            || strict_descendant(*pager)
+                            || targets.iter().any(|&id| strict_descendant(id)))
+                        .then_some(*pager)
+                    })
+                    .chain(self.observed.iter().filter_map(|(&id, entry)| {
+                        (entry.mask.intersects(ObservationMask::SCENE_RECT)
+                            && strict_descendant(id))
+                        .then_some(id)
+                    }))
+                    .chain(self.entries.iter().filter_map(|&(id, spec)| {
+                        if let Constraint::Bounds(link) = spec
+                            && strict_descendant(link.space)
+                        {
+                            return None;
+                        }
+                        (strict_descendant(id)
+                            || spec
+                                .dependencies()
+                                .into_iter()
+                                .flatten()
+                                .any(strict_descendant))
+                        .then_some(id)
+                    }))
+                    .min_by_key(|id| id.to_raw())
+            }
+        }
     }
 }
 
@@ -644,54 +745,157 @@ impl Tree {
         Ok(self.viewport.anchor_boundary_rect(boundary))
     }
 
-    pub fn observe_rect(&mut self, id: NodeId) -> Result<(), Error> {
+    pub fn set_rect_observation(&mut self, id: NodeId, mask: ObservationMask) -> Result<(), Error> {
+        if mask.is_empty() {
+            if let Some(removed) = self.constraints.observed.remove(&id)
+                && removed.mask.intersects(ObservationMask::SCENE_RECT)
+            {
+                self.constraints.observed_scene_count =
+                    self.constraints.observed_scene_count.saturating_sub(1);
+            }
+            return Ok(());
+        }
         self.node(id)?;
-        self.constraints.observed.entry(id).or_insert(None);
-        self.constraints.observed_epoch = None;
-        self.mark_paint();
+        match self.constraints.observed.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(ObservedEntry {
+                    mask,
+                    delivered: ObservationMask::empty(),
+                    previous: None,
+                });
+                if mask.intersects(ObservationMask::SCENE_RECT) {
+                    self.constraints.observed_scene_count += 1;
+                }
+                self.constraints.last_layout_epoch = None;
+                self.constraints.last_scene_epoch = None;
+                self.mark_paint();
+            }
+            Entry::Occupied(mut slot) => {
+                let old = slot.get().mask;
+                if old == mask {
+                    return Ok(());
+                }
+                let added_bits = mask.difference(old);
+                let had_scene = old.intersects(ObservationMask::SCENE_RECT);
+                let has_scene = mask.intersects(ObservationMask::SCENE_RECT);
+                if !had_scene && has_scene {
+                    self.constraints.observed_scene_count += 1;
+                } else if had_scene && !has_scene {
+                    self.constraints.observed_scene_count =
+                        self.constraints.observed_scene_count.saturating_sub(1);
+                }
+                let entry = slot.get_mut();
+                entry.mask = mask;
+                entry.delivered &= mask;
+                if !added_bits.is_empty() {
+                    self.constraints.last_layout_epoch = None;
+                    self.constraints.last_scene_epoch = None;
+                    self.mark_paint();
+                }
+            }
+        }
         Ok(())
     }
 
-    pub fn unobserve_rect(&mut self, id: NodeId) {
-        self.constraints.observed.remove(&id);
+    pub fn observe_rect(&mut self, id: NodeId) -> Result<(), Error> {
+        self.set_rect_observation(id, ObservationMask::FULL_LAYOUT)
     }
 
-    pub fn take_rect_changes(&mut self) -> Vec<(NodeId, NodeRectChange)> {
-        let epoch = (self.scene.canvas_geometry_epoch, self.layout.geometry_epoch);
-        if !self.layout.laid_out
-            || self.constraints.observed.is_empty()
-            || self.constraints.observed_epoch == Some(epoch)
-        {
+    pub fn unobserve_rect(&mut self, id: NodeId) {
+        let _ = self.set_rect_observation(id, ObservationMask::empty());
+    }
+
+    pub fn take_rect_changes(&mut self) -> Vec<(NodeId, ObservationMask, NodeRectChange)> {
+        if !self.layout.laid_out || self.constraints.observed.is_empty() {
+            return Vec::new();
+        }
+        let layout_ep = self.layout.geometry_epoch;
+        let scene_ep = (self.scene.canvas_geometry_epoch, layout_ep);
+        let layout_dirty = self.constraints.last_layout_epoch != Some(layout_ep);
+        let scene_dirty = self.constraints.observed_scene_count > 0
+            && self.constraints.last_scene_epoch != Some(scene_ep);
+        if !layout_dirty && !scene_dirty {
             return Vec::new();
         }
         let mut changes = Vec::new();
-        for (&id, previous) in &self.constraints.observed {
+        for (&id, entry) in &self.constraints.observed {
+            let needs_scene = entry.mask.intersects(ObservationMask::SCENE_RECT);
+            if !layout_dirty && !needs_scene {
+                continue;
+            }
             let Some(node) = self.get(id) else {
                 continue;
             };
-            let Ok(rect) = self.scene_rect(id) else {
-                continue;
+            let (scene_x, scene_y) = if needs_scene {
+                let Ok(rect) = self.scene_rect(id) else {
+                    continue;
+                };
+                (rect.x, rect.y)
+            } else {
+                (0.0, 0.0)
             };
             let next = NodeRectChange {
                 x: node.x(),
                 y: node.y(),
                 w: node.w(),
                 h: node.h(),
-                scene_x: rect.x,
-                scene_y: rect.y,
+                scene_x,
+                scene_y,
                 content_w: node.content_w(),
                 content_h: node.content_h(),
             };
-            if Some(next) != *previous {
-                changes.push((id, next));
+            let changed =
+                changed_observation_bits(entry.mask, entry.delivered, entry.previous, next);
+            if !changed.is_empty() {
+                changes.push((id, changed, next));
             }
         }
-        for &(id, next) in &changes {
-            self.constraints.observed.insert(id, Some(next));
+        for &(id, _, next) in &changes {
+            if let Some(entry) = self.constraints.observed.get_mut(&id) {
+                entry.previous = Some(next);
+                entry.delivered = entry.mask;
+            }
         }
-        self.constraints.observed_epoch = Some(epoch);
+        self.constraints.last_layout_epoch = Some(layout_ep);
+        if self.constraints.observed_scene_count > 0 {
+            self.constraints.last_scene_epoch = Some(scene_ep);
+        }
         changes
     }
+}
+
+fn changed_observation_bits(
+    mask: ObservationMask,
+    delivered: ObservationMask,
+    prev: Option<NodeRectChange>,
+    next: NodeRectChange,
+) -> ObservationMask {
+    let Some(prev) = prev else {
+        return mask;
+    };
+    let mut changed = mask.difference(delivered);
+    if mask.contains(ObservationMask::LAYOUT_SIZE) && (prev.w != next.w || prev.h != next.h) {
+        changed |= ObservationMask::LAYOUT_SIZE;
+    }
+    if mask.contains(ObservationMask::LOCAL_RECT)
+        && (prev.x != next.x || prev.y != next.y || prev.w != next.w || prev.h != next.h)
+    {
+        changed |= ObservationMask::LOCAL_RECT;
+    }
+    if mask.contains(ObservationMask::SCENE_RECT)
+        && (prev.scene_x != next.scene_x
+            || prev.scene_y != next.scene_y
+            || prev.w != next.w
+            || prev.h != next.h)
+    {
+        changed |= ObservationMask::SCENE_RECT;
+    }
+    if mask.contains(ObservationMask::CONTENT_SIZE)
+        && (prev.content_w != next.content_w || prev.content_h != next.content_h)
+    {
+        changed |= ObservationMask::CONTENT_SIZE;
+    }
+    changed
 }
 
 fn place_anchor(spec: AnchorConstraint, a: Rect, b: Rect, w: f32, h: f32) -> Rect {

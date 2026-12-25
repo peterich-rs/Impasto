@@ -912,6 +912,9 @@ fn process_session_output(
         }
     }
     let (layers_changed, scene_delta) = sync_layer_tree_output(runtime, &mut output);
+    if let (Some(schedule), Some(tree)) = (schedule.as_mut(), runtime.latest.as_deref()) {
+        schedule.motion_digest = crate::timing::tree_motion_digest(tree);
+    }
     let (compositor_epoch, prefetch_wait) = evaluate_compositor_handoff(
         runtime,
         paused,

@@ -4,15 +4,53 @@ use std::sync::Arc;
 
 use crate::Error;
 use crate::motion::{
-    ActiveTimeline, AnimProp, DerivedOp, MotionEndReason, MotionGraph, ScrollAxis, StartPolicy,
-    TimelineId, TimelineSpec, TimelineTick, ValueId,
+    ActiveTimeline, AnimProp, DerivedOp, MotionEndReason, MotionGraph, StartPolicy, TimelineId,
+    TimelineSpec, TimelineTick, ValueId,
 };
 use crate::scene::{
-    CompositorProgram, CompositorProgramSample, CompositorProp, LayerKind, ProgramBinding,
+    CompositorProgram, CompositorProgramSample, CompositorProp, CompositorScrollProgram,
+    CompositorScrollProgramSample, CompositorTrack, LayerId, LayerKind, ProgramBinding,
+    ScrollProgramInput, ScrollValueSource,
 };
 
+use super::compositor_motion::anim_prop_geometry_impact;
+use super::constraints::GeometryImpact;
+use super::node::Kind;
 use super::picture_id::child_picture_id;
 use super::{NodeId, Tree};
+
+/// Structured reason why a scroll-driven `MotionGraph` could not compile to Raster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollProgramBlock {
+    UnsupportedBindingProp {
+        scroll_node: NodeId,
+        target_node: NodeId,
+    },
+    LayerWriteConflict {
+        scroll_node: NodeId,
+        layer: LayerId,
+        prop: CompositorProp,
+    },
+    SharedTimelineSource {
+        scroll_node: NodeId,
+        value: ValueId,
+    },
+    IndirectScrollRuleDependency {
+        scroll_node: NodeId,
+        intermediate: NodeId,
+    },
+}
+
+impl ScrollProgramBlock {
+    pub const fn scroll_node(self) -> NodeId {
+        match self {
+            Self::UnsupportedBindingProp { scroll_node, .. }
+            | Self::LayerWriteConflict { scroll_node, .. }
+            | Self::SharedTimelineSource { scroll_node, .. }
+            | Self::IndirectScrollRuleDependency { scroll_node, .. } => scroll_node,
+        }
+    }
+}
 
 /// Handle to a native [`MotionGraph`] -> View/Shader/Scroll/Canvas binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,7 +80,7 @@ pub(super) struct MotionBindingEntry {
 pub(super) struct ScrollValueBinding {
     pub(super) id: MotionBindingId,
     pub(super) scroll_node: NodeId,
-    pub(super) axis: ScrollAxis,
+    pub(super) source: ScrollValueSource,
     pub(super) target: ValueId,
 }
 
@@ -63,7 +101,10 @@ pub(super) struct MotionGraphEngine {
     pub(super) timeline_ends: Vec<TimelineEndEvent>,
     pub(super) next_timeline_id: u64,
     pub(super) next_binding_id: u64,
-    pub(super) programs_stale: bool,
+    pub(super) scroll_topology_version: u64,
+    pub(super) scroll_program_block: Option<ScrollProgramBlock>,
+    pub(super) programs_topology_dirty: bool,
+    pub(super) programs_constants_dirty: bool,
 }
 
 impl MotionGraphEngine {
@@ -101,7 +142,7 @@ impl MotionGraphEngine {
     }
 
     pub(super) fn affects_active_programs(&self, id: ValueId) -> bool {
-        if self.timelines.is_empty() {
+        if self.timelines.is_empty() && self.scroll_values.is_empty() {
             return false;
         }
         let touched = self.graph.dependent_values(&[id]);
@@ -111,6 +152,23 @@ impl MotionGraphEngine {
         }) {
             return true;
         }
+        if !self.scroll_values.is_empty() {
+            let scroll_targets: Vec<ValueId> =
+                self.scroll_values.iter().map(|b| b.target).collect();
+            let scroll_driven = self.graph.dependent_values(&scroll_targets);
+            if touched.iter().any(|val| scroll_driven.contains(val)) {
+                return true;
+            }
+            let scroll_nodes = self.scroll_binding_nodes();
+            if !scroll_nodes.is_empty()
+                && self.bindings.iter().any(|binding| {
+                    let MotionBindingTarget::View { node, .. } = binding.target;
+                    touched.contains(&binding.value) && scroll_nodes.contains(&node)
+                })
+            {
+                return true;
+            }
+        }
         let active_nodes = self.active_binding_nodes();
         !active_nodes.is_empty()
             && self.bindings.iter().any(|binding| {
@@ -119,7 +177,34 @@ impl MotionGraphEngine {
             })
     }
 
-    pub(super) fn active_binding_nodes(&self) -> Vec<NodeId> {
+    pub(super) fn scroll_binding_targets(&self) -> Vec<(NodeId, GeometryImpact)> {
+        if self.scroll_values.is_empty() || self.bindings.is_empty() {
+            return Vec::new();
+        }
+        let targets: Vec<ValueId> = self.scroll_values.iter().map(|b| b.target).collect();
+        let driven = self.graph.dependent_values(&targets);
+        let mut nodes = Vec::new();
+        for binding in &self.bindings {
+            if driven.contains(&binding.value) {
+                let MotionBindingTarget::View { node, prop } = binding.target;
+                push_binding_target(&mut nodes, node, anim_prop_geometry_impact(prop));
+            }
+        }
+        nodes
+    }
+
+    pub(super) fn scroll_binding_nodes(&self) -> Vec<NodeId> {
+        self.scroll_binding_targets()
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect()
+    }
+
+    pub(super) fn bump_scroll_topology(&mut self) {
+        self.scroll_topology_version = self.scroll_topology_version.wrapping_add(1).max(1);
+    }
+
+    pub(super) fn active_binding_targets(&self) -> Vec<(NodeId, GeometryImpact)> {
         if self.timelines.is_empty() || self.bindings.is_empty() {
             return Vec::new();
         }
@@ -128,14 +213,19 @@ impl MotionGraphEngine {
             let driven = self.graph.dependent_values(&entry.timeline.targets);
             for binding in &self.bindings {
                 if driven.contains(&binding.value) {
-                    let MotionBindingTarget::View { node, .. } = binding.target;
-                    if !nodes.contains(&node) {
-                        nodes.push(node);
-                    }
+                    let MotionBindingTarget::View { node, prop } = binding.target;
+                    push_binding_target(&mut nodes, node, anim_prop_geometry_impact(prop));
                 }
             }
         }
         nodes
+    }
+
+    pub(super) fn active_binding_nodes(&self) -> Vec<NodeId> {
+        self.active_binding_targets()
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect()
     }
 
     pub(super) fn retire_node(&mut self, node: NodeId) {
@@ -157,7 +247,8 @@ impl MotionGraphEngine {
         let before_scrolls = self.scroll_values.len();
         self.scroll_values.retain(|b| b.scroll_node != node);
         if self.bindings.len() != before_bindings || self.scroll_values.len() != before_scrolls {
-            self.programs_stale = true;
+            self.programs_topology_dirty = true;
+            self.bump_scroll_topology();
         }
 
         // Terminate timelines whose direct or transitively derived bindings targeted the retired
@@ -186,7 +277,7 @@ impl MotionGraphEngine {
                         finished: false,
                         reason: MotionEndReason::TargetRemoved,
                     });
-                    self.programs_stale = true;
+                    self.programs_topology_dirty = true;
                 } else {
                     idx += 1;
                 }
@@ -201,7 +292,22 @@ impl MotionGraphEngine {
 
     /// Creates a pure native `DerivedValue` node in the tree's `MotionGraph`.
     pub(in crate::tree) fn create_derived_value(&mut self, op: DerivedOp) -> Option<ValueId> {
-        self.graph.create_derived(op)
+        let diff_clamp_input = match &op {
+            DerivedOp::DiffClamp { input, .. } => Some(*input),
+            _ => None,
+        };
+        let id = self.graph.create_derived(op)?;
+        if let Some(input) = diff_clamp_input
+            && !self.scroll_values.is_empty()
+        {
+            let scroll_targets: Vec<ValueId> =
+                self.scroll_values.iter().map(|b| b.target).collect();
+            let scroll_driven = self.graph.dependent_values(&scroll_targets);
+            if scroll_driven.contains(&input) {
+                self.bump_scroll_topology();
+            }
+        }
+        Some(id)
     }
 
     /// Releases a `MotionValue` or `DerivedValue`, removing its bindings and interrupting
@@ -219,13 +325,14 @@ impl MotionGraphEngine {
                     finished: false,
                     reason: MotionEndReason::TargetRemoved,
                 });
-                self.programs_stale = true;
+                self.programs_topology_dirty = true;
             } else {
                 idx += 1;
             }
         }
         self.graph.release(id);
-        self.programs_stale = true;
+        self.programs_topology_dirty = true;
+        self.bump_scroll_topology();
     }
 
     /// Reads the current evaluated scalar value of a `MotionValue` or `DerivedValue`.
@@ -247,7 +354,8 @@ impl MotionGraphEngine {
         let before_scroll = self.scroll_values.len();
         self.scroll_values.retain(|b| b.id != id);
         if self.bindings.len() != before || self.scroll_values.len() != before_scroll {
-            self.programs_stale = true;
+            self.programs_topology_dirty = true;
+            self.bump_scroll_topology();
         }
     }
 
@@ -267,7 +375,7 @@ impl MotionGraphEngine {
             finished: false,
             reason: MotionEndReason::Cancelled,
         });
-        self.programs_stale = true;
+        self.programs_topology_dirty = true;
     }
 
     /// Whether any timeline termination events are waiting to be drained.
@@ -311,6 +419,18 @@ impl MotionGraphEngine {
     }
 }
 
+fn push_binding_target(
+    targets: &mut Vec<(NodeId, GeometryImpact)>,
+    node: NodeId,
+    impact: GeometryImpact,
+) {
+    if let Some((_, existing)) = targets.iter_mut().find(|(id, _)| *id == node) {
+        *existing = existing.merge(impact);
+    } else {
+        targets.push((node, impact));
+    }
+}
+
 /// Reads the current live scalar value of a view/shader property in normalized public units
 /// (`opacity` in `0.0..=1.0`, `rotate` in radians).
 pub(in crate::tree) fn read_motion_prop(tree: &Tree, node: NodeId, prop: AnimProp) -> f32 {
@@ -345,7 +465,10 @@ pub(in crate::tree) fn read_motion_prop(tree: &Tree, node: NodeId, prop: AnimPro
 pub(in crate::tree) fn motion_value_set(tree: &mut Tree, id: ValueId, value: f32) {
     if tree.motion.graph_engine.graph.set(id, value) {
         if tree.motion.graph_engine.affects_active_programs(id) {
-            tree.motion.graph_engine.programs_stale = true;
+            tree.motion.graph_engine.programs_constants_dirty = true;
+            if !tree.motion.motions.is_empty() || !tree.motion.graph_engine.timelines.is_empty() {
+                tree.mark_paint();
+            }
         }
         flush_motion_graph_bindings(tree);
     }
@@ -354,7 +477,10 @@ pub(in crate::tree) fn motion_value_set(tree: &mut Tree, id: ValueId, value: f32
 pub(in crate::tree) fn motion_value_set_offset(tree: &mut Tree, id: ValueId, offset: f32) {
     if tree.motion.graph_engine.graph.set_offset(id, offset) {
         if tree.motion.graph_engine.affects_active_programs(id) {
-            tree.motion.graph_engine.programs_stale = true;
+            tree.motion.graph_engine.programs_constants_dirty = true;
+            if !tree.motion.motions.is_empty() || !tree.motion.graph_engine.timelines.is_empty() {
+                tree.mark_paint();
+            }
         }
         flush_motion_graph_bindings(tree);
     }
@@ -388,7 +514,7 @@ pub(in crate::tree) fn bind_motion(
         value,
         target: MotionBindingTarget::View { node, prop },
     });
-    tree.motion.graph_engine.programs_stale = true;
+    tree.motion.graph_engine.programs_topology_dirty = true;
     tree.scene.bump_layer_epoch();
     tree.mark_paint();
     if let Some(current) = tree.motion.graph_engine.graph.get(value) {
@@ -397,17 +523,24 @@ pub(in crate::tree) fn bind_motion(
     Ok(id)
 }
 
-/// Binds a Scroll node's live offset (`Horizontal` -> x, `Vertical` -> y) into a `MotionValue`.
+/// Binds a Scroll node's live offset, overscroll, or continuous paint coordinate into a mutable `MotionValue`.
 pub(in crate::tree) fn bind_scroll_value(
     tree: &mut Tree,
     scroll_node: NodeId,
-    axis: ScrollAxis,
+    source: ScrollValueSource,
     target: ValueId,
 ) -> Result<MotionBindingId, Error> {
-    tree.node(scroll_node)?;
-    if !tree.motion.graph_engine.graph.is_live(target) {
+    if tree.node(scroll_node)?.kind() != Kind::Scroll {
+        return Err(Error::WrongKind);
+    }
+    if !tree.motion.graph_engine.graph.is_source(target) {
         return Err(Error::BadNumber);
     }
+    // Single driver per source ValueId prevents UI traversal order diverging from active Raster tracks.
+    tree.motion
+        .graph_engine
+        .scroll_values
+        .retain(|b| b.target != target);
     let id = tree.motion.graph_engine.alloc_binding_id();
     tree.motion
         .graph_engine
@@ -415,9 +548,12 @@ pub(in crate::tree) fn bind_scroll_value(
         .push(ScrollValueBinding {
             id,
             scroll_node,
-            axis,
+            source,
             target,
         });
+    tree.motion.graph_engine.programs_topology_dirty = true;
+    tree.motion.graph_engine.bump_scroll_topology();
+    tree.mark_paint();
     sync_scroll_value_bindings(tree);
     Ok(id)
 }
@@ -469,7 +605,7 @@ pub(in crate::tree) fn play_timeline(
             owned_values,
             owned_bindings,
         });
-    tree.motion.graph_engine.programs_stale = true;
+    tree.motion.graph_engine.programs_topology_dirty = true;
     tree.scene.bump_layer_epoch();
     tree.mark_paint();
     id
@@ -502,7 +638,7 @@ pub(in crate::tree) fn finish_timeline(tree: &mut Tree, id: TimelineId) {
             finished,
             reason: MotionEndReason::Completed,
         });
-    tree.motion.graph_engine.programs_stale = true;
+    tree.motion.graph_engine.programs_topology_dirty = true;
 }
 
 /// Earliest finite completion deadline (in motion clock ms). Returns `None` if no finite
@@ -533,12 +669,19 @@ pub(in crate::tree) fn sync_scroll_value_bindings(tree: &mut Tree) {
     let mut changed = false;
     for i in 0..len {
         let binding = tree.motion.graph_engine.scroll_values[i];
-        let Ok((x, y)) = tree.scroll_offset(binding.scroll_node) else {
+        let Ok(node) = tree.node(binding.scroll_node) else {
             continue;
         };
-        let value = match binding.axis {
-            ScrollAxis::Horizontal => x,
-            ScrollAxis::Vertical | ScrollAxis::Both => y,
+        if node.kind() != Kind::Scroll {
+            continue;
+        }
+        let value = match binding.source {
+            ScrollValueSource::OffsetX => node.scroll_offset().0,
+            ScrollValueSource::OffsetY => node.scroll_offset().1,
+            ScrollValueSource::OverscrollX => node.overscroll().0,
+            ScrollValueSource::OverscrollY => node.overscroll().1,
+            ScrollValueSource::PaintX => node.scroll_paint().0,
+            ScrollValueSource::PaintY => node.scroll_paint().1,
         };
         if tree.motion.graph_engine.graph.set(binding.target, value) {
             changed = true;
@@ -568,7 +711,7 @@ pub(in crate::tree) fn tick_motion_graph(tree: &mut Tree, target_ms: f64) {
     }
     flush_motion_graph_bindings(tree);
     if !finished_entries.is_empty() {
-        tree.motion.graph_engine.programs_stale = true;
+        tree.motion.graph_engine.programs_topology_dirty = true;
         for entry in finished_entries {
             tree.motion.graph_engine.release_entry_resources(&entry);
             tree.motion
@@ -588,7 +731,7 @@ pub(in crate::tree) fn finish_motion_graph(tree: &mut Tree, reason: MotionEndRea
     if entries.is_empty() {
         return;
     }
-    tree.motion.graph_engine.programs_stale = true;
+    tree.motion.graph_engine.programs_topology_dirty = true;
     let mut results = Vec::with_capacity(entries.len());
     for mut entry in entries {
         let finished = entry
@@ -640,8 +783,9 @@ fn apply_graph_binding(tree: &mut Tree, node: NodeId, prop: AnimProp, value: f32
 }
 
 /// Marks `MotionLayers` flags so nodes bound via `bind_motion` always emit compositable
-/// transform/opacity layers (even when initial opacity is 0 or transform is identity!).
+/// transform/opacity/radius layers (even when initial opacity is 0 or transform is identity!).
 pub(in crate::tree) fn mark_motion_graph_layers(tree: &mut Tree) {
+    let mut radius_nodes = Vec::new();
     for binding in &tree.motion.graph_engine.bindings {
         let MotionBindingTarget::View { node, prop } = binding.target;
         let layers = tree.scene.motion_layers.entry(node).or_default();
@@ -653,7 +797,19 @@ pub(in crate::tree) fn mark_motion_graph_layers(tree: &mut Tree) {
             | AnimProp::Scale
             | AnimProp::ScaleX
             | AnimProp::ScaleY => layers.linked_transform = true,
+            AnimProp::BorderRadius => {
+                layers.linked_radius = true;
+                radius_nodes.push(node);
+            }
             _ => {}
+        }
+    }
+    for node in radius_nodes {
+        if tree
+            .get(node)
+            .is_some_and(|n| n.fill().is_some() || n.has_border())
+        {
+            super::record::arm_retained_rect_for_motion(tree, node);
         }
     }
 }
@@ -663,7 +819,8 @@ pub(in crate::tree) fn mark_motion_graph_layers(tree: &mut Tree) {
 /// Pure-script timelines with zero live node bindings are skipped so they never poison
 /// unrelated off-thread tracks or scrolls.
 pub(in crate::tree) fn build_compositor_programs(tree: &mut Tree) -> Vec<CompositorProgram> {
-    tree.motion.graph_engine.programs_stale = false;
+    tree.motion.graph_engine.programs_topology_dirty = false;
+    tree.motion.graph_engine.programs_constants_dirty = false;
     if tree.motion.graph_engine.timelines.is_empty()
         || super::compositor_motion::CompositorCtx::from_tree(tree)
             .platform_view_conflict()
@@ -731,16 +888,17 @@ fn compile_compositor_program(tree: &Tree, entry: &ActiveTimelineEntry) -> Progr
             continue;
         }
         let MotionBindingTarget::View { node, prop } = binding.target;
-        let Some((layer, comp_prop, transform)) = resolve_program_binding_target(tree, node, prop)
-        else {
+        let Some(targets) = resolve_program_binding_targets(tree, node, prop) else {
             return ProgramCompile::Blocked;
         };
-        resolved.push(ProgramBinding {
-            value: binding.value,
-            layer,
-            prop: comp_prop,
-            transform,
-        });
+        for (layer, comp_prop, transform) in targets.into_iter().flatten() {
+            resolved.push(ProgramBinding {
+                value: binding.value,
+                layer,
+                prop: comp_prop,
+                transform,
+            });
+        }
     }
     if resolved.is_empty() {
         return ProgramCompile::Unbound;
@@ -759,15 +917,33 @@ fn compile_compositor_program(tree: &Tree, entry: &ActiveTimelineEntry) -> Progr
     }))
 }
 
+type ResolvedProgramTarget = (
+    LayerId,
+    CompositorProp,
+    Option<crate::scene::CompositorTransform>,
+);
+
+fn resolve_program_binding_targets(
+    tree: &Tree,
+    node: NodeId,
+    prop: AnimProp,
+) -> Option<[Option<ResolvedProgramTarget>; 2]> {
+    if prop == AnimProp::BorderRadius {
+        let [paint, clip] = super::compositor_motion::resolve_radius_layers(tree, node)?;
+        return Some([
+            paint.map(|layer| (layer, CompositorProp::BorderRadius, None)),
+            clip.map(|layer| (layer, CompositorProp::BorderRadius, None)),
+        ]);
+    }
+    let single = resolve_program_binding_target(tree, node, prop)?;
+    Some([Some(single), None])
+}
+
 fn resolve_program_binding_target(
     tree: &Tree,
     node: NodeId,
     prop: AnimProp,
-) -> Option<(
-    crate::scene::LayerId,
-    CompositorProp,
-    Option<crate::scene::CompositorTransform>,
-)> {
+) -> Option<ResolvedProgramTarget> {
     let layers = tree.scene.motion_layers.get(&node)?;
     match prop {
         AnimProp::Opacity => Some((layers.opacity?, CompositorProp::Opacity, None)),
@@ -812,7 +988,7 @@ fn resolve_program_binding_target(
                 matches!(layer.kind, LayerKind::Picture { picture } if picture == picture_id)
             })?;
             Some((
-                crate::scene::LayerId(crate::cast::u32_from_usize(layer)),
+                LayerId(crate::cast::u32_from_usize(layer)),
                 CompositorProp::ShaderUniform(index),
                 None,
             ))
@@ -848,6 +1024,246 @@ pub(in crate::tree) fn commit_compositor_programs(
                 .graph_engine
                 .graph
                 .set_with_velocity(value_id, value, vel_per_sec);
+        }
+        tree.motion
+            .graph_engine
+            .graph
+            .restore_diff_clamp_states(&sample.diff_clamp_states);
+    }
+    flush_motion_graph_bindings(tree);
+}
+
+fn stable_scroll_program_id(inputs: &[ScrollProgramInput], bindings: &[ScrollValueBinding]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    let mut keys: Vec<(u64, u32, u8)> = inputs
+        .iter()
+        .filter_map(|inp| {
+            let b = bindings.iter().find(|b| b.target == inp.target_value)?;
+            let src_tag = match b.source {
+                ScrollValueSource::OffsetX => 1,
+                ScrollValueSource::OffsetY => 2,
+                ScrollValueSource::OverscrollX => 3,
+                ScrollValueSource::OverscrollY => 4,
+                ScrollValueSource::PaintX => 5,
+                ScrollValueSource::PaintY => 6,
+            };
+            Some((b.scroll_node.to_raw(), b.target.0, src_tag))
+        })
+        .collect();
+    keys.sort_unstable();
+    for (node, val, tag) in keys {
+        mix(node);
+        mix(u64::from(val));
+        mix(u64::from(tag));
+    }
+    hash.max(1)
+}
+
+/// Compiles active scroll-track-linked `MotionGraph` subgraphs into off-thread
+/// [`CompositorScrollProgram`]s with full cross-graph conflict and indirect-dependency checks.
+pub(in crate::tree) fn build_compositor_scroll_programs(
+    tree: &Tree,
+    tracks: &[CompositorTrack],
+    programs: &[CompositorProgram],
+) -> Result<Vec<CompositorScrollProgram>, ScrollProgramBlock> {
+    if tree.motion.graph_engine.scroll_values.is_empty() || tracks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if super::compositor_motion::CompositorCtx::from_tree(tree)
+        .platform_view_conflict()
+        .is_some()
+    {
+        return Err(ScrollProgramBlock::UnsupportedBindingProp {
+            scroll_node: tree.motion.graph_engine.scroll_values[0].scroll_node,
+            target_node: tree.motion.graph_engine.scroll_values[0].scroll_node,
+        });
+    }
+
+    // Reject indirect legacy scroll_bindings -> ScrollValueBinding chains so Raster never drops downstream updates.
+    for binding in &tree.motion.graph_engine.scroll_values {
+        if !tree.motion.graph_engine.has_live_binding(&[binding.target]) {
+            continue;
+        }
+        if let Some(rules) = tree.motion.scroll_bindings.get(&binding.scroll_node)
+            && rules
+                .values()
+                .any(|rule| rule.prop.scroll_channel().is_some())
+        {
+            return Err(ScrollProgramBlock::IndirectScrollRuleDependency {
+                scroll_node: binding.scroll_node,
+                intermediate: binding.scroll_node,
+            });
+        }
+    }
+
+    // Match each ScrollValueBinding to the active CompositorTrack driving its channel.
+    let mut active_inputs: Vec<(ScrollValueBinding, ScrollProgramInput)> = Vec::new();
+    for &binding in &tree.motion.graph_engine.scroll_values {
+        if !tree.motion.graph_engine.has_live_binding(&[binding.target]) {
+            continue;
+        }
+        let matching_motion = tree.motion.motions.iter().find(|motion| {
+            motion.node == binding.scroll_node
+                && tracks.iter().any(|track| {
+                    track.id == motion.id && binding.source.observes_compositor_prop(track.prop)
+                })
+        });
+        let Some(motion) = matching_motion else {
+            continue;
+        };
+        let Some(track) = tracks.iter().find(|t| t.id == motion.id) else {
+            continue;
+        };
+        let paint_base = if binding.source.is_paint() {
+            match track.prop {
+                CompositorProp::OverscrollX | CompositorProp::OverscrollY => track.overscroll_base,
+                CompositorProp::ScrollX | CompositorProp::ScrollY => 0.0,
+                _ => continue,
+            }
+        } else {
+            0.0
+        };
+        active_inputs.push((
+            binding,
+            ScrollProgramInput {
+                track_id: track.id,
+                target_value: binding.target,
+                source: binding.source,
+                paint_base,
+            },
+        ));
+    }
+    if active_inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Merge all active scroll inputs into one unified scroll program so multi-scroll derived fan-in
+    // evaluates atomically in a single topological pass without stale cross-program snapshots.
+    let source_ids: Vec<ValueId> = active_inputs.iter().map(|(_, i)| i.target_value).collect();
+    let driven = tree.motion.graph_engine.graph.dependent_values(&source_ids);
+
+    // Check shared timeline overlap: if any driven derived value also depends on an active timeline,
+    // fall back to the single authoritative UI MotionGraph.
+    for entry in &tree.motion.graph_engine.timelines {
+        let tl_driven = tree
+            .motion
+            .graph_engine
+            .graph
+            .dependent_values(&entry.timeline.targets);
+        if let Some(&overlap) = driven.iter().find(|v| tl_driven.contains(v)) {
+            return Err(ScrollProgramBlock::SharedTimelineSource {
+                scroll_node: active_inputs[0].0.scroll_node,
+                value: overlap,
+            });
+        }
+    }
+
+    let mut resolved = Vec::new();
+    for binding in &tree.motion.graph_engine.bindings {
+        if !driven.contains(&binding.value) {
+            continue;
+        }
+        let MotionBindingTarget::View { node, prop } = binding.target;
+        let Some(targets) = resolve_program_binding_targets(tree, node, prop) else {
+            return Err(ScrollProgramBlock::UnsupportedBindingProp {
+                scroll_node: active_inputs[0].0.scroll_node,
+                target_node: node,
+            });
+        };
+        for (layer, comp_prop, transform) in targets.into_iter().flatten() {
+            // Check write conflict against existing tracks, legacy scroll_bindings, and timeline programs.
+            for track in tracks {
+                if track.layer == layer && compositor_props_conflict(track.prop, comp_prop) {
+                    return Err(ScrollProgramBlock::LayerWriteConflict {
+                        scroll_node: active_inputs[0].0.scroll_node,
+                        layer,
+                        prop: comp_prop,
+                    });
+                }
+                for sb in track.scroll_bindings.iter() {
+                    let sb_prop = match sb.prop {
+                        crate::scene::ScrollTargetProp::TranslateX => {
+                            Some(CompositorProp::TranslateX)
+                        }
+                        crate::scene::ScrollTargetProp::TranslateY => {
+                            Some(CompositorProp::TranslateY)
+                        }
+                        crate::scene::ScrollTargetProp::Scale => Some(CompositorProp::Scale),
+                        crate::scene::ScrollTargetProp::ScaleX => Some(CompositorProp::ScaleX),
+                        crate::scene::ScrollTargetProp::ScaleY => Some(CompositorProp::ScaleY),
+                        crate::scene::ScrollTargetProp::Rotate => Some(CompositorProp::Rotate),
+                        crate::scene::ScrollTargetProp::Opacity => Some(CompositorProp::Opacity),
+                        crate::scene::ScrollTargetProp::ShaderUniform(s) => {
+                            Some(CompositorProp::ShaderUniform(s))
+                        }
+                        _ => None,
+                    };
+                    if sb.layer == layer
+                        && sb_prop.is_some_and(|p| compositor_props_conflict(p, comp_prop))
+                    {
+                        return Err(ScrollProgramBlock::LayerWriteConflict {
+                            scroll_node: active_inputs[0].0.scroll_node,
+                            layer,
+                            prop: comp_prop,
+                        });
+                    }
+                }
+            }
+            for prog in programs {
+                if prog
+                    .bindings
+                    .iter()
+                    .any(|pb| pb.layer == layer && compositor_props_conflict(pb.prop, comp_prop))
+                {
+                    return Err(ScrollProgramBlock::LayerWriteConflict {
+                        scroll_node: active_inputs[0].0.scroll_node,
+                        layer,
+                        prop: comp_prop,
+                    });
+                }
+            }
+            resolved.push(ProgramBinding {
+                value: binding.value,
+                layer,
+                prop: comp_prop,
+                transform,
+            });
+        }
+    }
+
+    if resolved.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let inputs: Vec<ScrollProgramInput> = active_inputs.iter().map(|(_, i)| *i).collect();
+    let id = stable_scroll_program_id(&inputs, &tree.motion.graph_engine.scroll_values);
+    let topology_version = tree.motion.graph_engine.scroll_topology_version;
+    let graph = tree.motion.graph_engine.graph.extract_subgraph(&source_ids);
+    Ok(vec![CompositorScrollProgram {
+        id,
+        topology_version,
+        inputs: Arc::from(inputs),
+        graph,
+        bindings: Arc::from(resolved),
+    }])
+}
+
+/// Commits Raster's latest [`CompositorScrollProgramSample`]s (source base values + `DiffClamp`
+/// states) back into the UI `MotionGraph` on handoff.
+pub(in crate::tree) fn commit_compositor_scroll_programs(
+    tree: &mut Tree,
+    samples: &[CompositorScrollProgramSample],
+) {
+    if samples.is_empty() {
+        return;
+    }
+    for sample in samples {
+        for &(value_id, base_scalar) in &sample.source_values {
+            let _ = tree.motion.graph_engine.graph.set(value_id, base_scalar);
         }
         tree.motion
             .graph_engine

@@ -902,7 +902,11 @@ pub(in crate::player) fn compositor_observer(
         .borrow()
         .bindings
         .iter()
-        .filter(|binding| binding.alive && binding.defer_when_offscreen)
+        .filter(|binding| {
+            binding.alive
+                && binding.defer_when_offscreen
+                && (binding.snap.offscreen || binding.pending)
+        })
         .map(|binding| NodeId::from_raw(binding.node))
         .find(|&node| tree.observes_compositor_motion(node))
 }

@@ -429,14 +429,14 @@ impl Tree {
         self.motion.graph_engine.unbind_motion(id)
     }
 
-    /// Binds a Scroll node's live offset into a `MotionValue`.
+    /// Binds a Scroll node's live offset/overscroll/paint channel into a mutable `MotionValue`.
     pub fn bind_scroll_value(
         &mut self,
         scroll_node: NodeId,
-        axis: crate::motion::ScrollAxis,
+        source: crate::scene::ScrollValueSource,
         target: crate::motion::ValueId,
     ) -> Result<super::MotionBindingId, Error> {
-        super::motion_graph::bind_scroll_value(self, scroll_node, axis, target)
+        super::motion_graph::bind_scroll_value(self, scroll_node, source, target)
     }
 
     /// Starts an immutable [`crate::motion::TimelineSpec`] on the tree's motion clock.

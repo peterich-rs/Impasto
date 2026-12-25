@@ -3,6 +3,7 @@ import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { MinusIcon, PlusIcon } from "./internal/icons";
 import { createPressController } from "./internal/press";
+import { updateSizeSignal } from "./internal/size";
 import {
   CONTROL_SIZES,
   DARK_BORDER_TOKENS,
@@ -40,6 +41,7 @@ const STEPPER_KEYS = [
   "size",
   "style",
   "ref",
+  "onSizeChange",
 ] as const;
 
 /**
@@ -240,7 +242,10 @@ export function Stepper(props: StepperProps) {
         rootNode.set(node);
         forwardNodeRef(own.ref, node);
       }}
-      onLayout={(rect) => layoutSize.set({ width: rect.width, height: rect.height })}
+      onSizeChange={(size) => {
+        updateSizeSignal(layoutSize, size);
+        own.onSizeChange?.(size);
+      }}
       style={[
         {
           alignSelf: "flex-start",

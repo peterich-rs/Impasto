@@ -19,6 +19,7 @@ import {
   type ViewStyle,
 } from "impasto";
 import { createPressController } from "./internal/press";
+import { updateSizeSignal } from "./internal/size";
 import {
   buildFeatherCssGradient,
   getLiquidGlassShader,
@@ -145,6 +146,7 @@ const GLASS_KEYS = [
   "children",
   "ref",
   "onLayout",
+  "onSizeChange",
   "onHover",
   "onLeave",
   "onPointerDown",
@@ -441,9 +443,10 @@ export function Glass(props: GlassProps) {
           rootNode.set(node);
           forwardNodeRef(own.ref, node);
         }}
-        onLayout={(rect) => {
-          layoutSize.set({ width: rect.width, height: rect.height });
-          own.onLayout?.(rect);
+        onLayout={own.onLayout}
+        onSizeChange={(size) => {
+          updateSizeSignal(layoutSize, size);
+          own.onSizeChange?.(size);
         }}
         onHover={(e) => {
           press.onHover();

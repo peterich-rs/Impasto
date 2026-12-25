@@ -164,6 +164,10 @@ pub(super) const GESTURES: &[(&str, EventRoute)] = &[
     ("onSwipe", EventRoute::bubble(EventKind::Swipe)),
     ("onRotate", EventRoute::bubble(EventKind::Rotate)),
     ("onImeAction", EventRoute::bubble(EventKind::ImeAction)),
+    (
+        "onScrollPhaseChange",
+        EventRoute::bubble(EventKind::ScrollPhase),
+    ),
 ];
 pub(super) fn value<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], index: usize) -> Value<'js> {
     args.get(index)

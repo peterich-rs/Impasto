@@ -332,6 +332,7 @@ pub(super) fn sync_scroll_offsets(tree: &mut Tree) {
     for (target, prop, value) in offsets {
         crate::tree::layout::apply_motion(tree, target, prop, value, None);
     }
+    crate::tree::motion_graph::sync_scroll_value_bindings(tree);
 }
 
 #[cfg(test)]

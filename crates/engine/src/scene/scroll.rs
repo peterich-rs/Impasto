@@ -11,6 +11,50 @@ pub enum ScrollSource {
     OverscrollY,
 }
 
+/// Scroll geometry channel bound into a `MotionGraph` mutable `ValueId`.
+///
+/// Explicitly separates clamped offsets, rubber-band overscroll deltas, and
+/// continuous painted scroll coordinates (`offset + overscroll`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollValueSource {
+    /// Clamped scroll offset `offset_x` (`[0, limit_x]`).
+    OffsetX,
+    /// Clamped scroll offset `offset_y` (`[0, limit_y]`).
+    OffsetY,
+    /// Rubber-band overscroll delta `overscroll_x`.
+    OverscrollX,
+    /// Rubber-band overscroll delta `overscroll_y`.
+    OverscrollY,
+    /// Continuous painted scroll coordinate `offset_x + overscroll_x`.
+    PaintX,
+    /// Continuous painted scroll coordinate `offset_y + overscroll_y`.
+    PaintY,
+}
+
+impl ScrollValueSource {
+    #[must_use]
+    pub const fn observes_compositor_prop(self, prop: CompositorProp) -> bool {
+        matches!(
+            (self, prop),
+            (Self::OffsetX | Self::PaintX, CompositorProp::ScrollX)
+                | (Self::OffsetY | Self::PaintY, CompositorProp::ScrollY)
+                | (
+                    Self::OverscrollX | Self::PaintX,
+                    CompositorProp::OverscrollX
+                )
+                | (
+                    Self::OverscrollY | Self::PaintY,
+                    CompositorProp::OverscrollY
+                )
+        )
+    }
+
+    #[must_use]
+    pub const fn is_paint(self) -> bool {
+        matches!(self, Self::PaintX | Self::PaintY)
+    }
+}
+
 impl ScrollSource {
     pub fn parse(name: &str) -> Option<Self> {
         match name {

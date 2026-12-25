@@ -22,8 +22,8 @@ use super::list::{
 };
 use super::platform_view::PlatformViewSpec;
 use super::{
-    Constraint, DragClaim, FocusOrientation, Gesture, InsetMode, NodeId, NodeState, StateStyle,
-    Tree,
+    Constraint, DragClaim, FocusOrientation, Gesture, InsetMode, NodeId, NodeState,
+    ObservationMask, StateStyle, Tree,
 };
 
 pub enum CreateKind {
@@ -107,7 +107,7 @@ pub enum Op {
     },
     ObserveRect {
         id: NodeId,
-        enabled: bool,
+        mask: ObservationMask,
     },
     SetImage {
         id: NodeId,
@@ -339,6 +339,7 @@ pub enum SyncOp {
         align: ListAlign,
         animated: bool,
     },
+    ScrollPhase(NodeId),
 }
 
 pub enum Reply {
@@ -349,6 +350,7 @@ pub enum Reply {
     Clipboard(Option<String>),
     Shader(ShaderProgramId),
     Threshold(u32),
+    ScrollPhase(crate::motion::ScrollPhase),
 }
 
 #[derive(Default)]
@@ -470,12 +472,8 @@ impl Tree {
             Op::SetSemanticsLabel { id, label } => {
                 self.update_semantics_label(id, label)?;
             }
-            Op::ObserveRect { id, enabled } => {
-                if enabled {
-                    self.observe_rect(id)?;
-                } else {
-                    self.unobserve_rect(id);
-                }
+            Op::ObserveRect { id, mask } => {
+                self.set_rect_observation(id, mask)?;
             }
             Op::SetImage { id, image } => {
                 self.set_shared_image(id, image.source, image.intrinsic)?;
@@ -699,6 +697,7 @@ impl Tree {
                 }
                 Reply::Done
             }
+            SyncOp::ScrollPhase(id) => Reply::ScrollPhase(self.scroll_phase(id)?),
         })
     }
 }

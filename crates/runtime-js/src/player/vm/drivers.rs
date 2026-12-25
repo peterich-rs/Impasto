@@ -2,7 +2,7 @@
 
 use super::dom::node;
 use super::js::{self, FromJs};
-use super::kernel::{ClassBuilder, ClassToken, InstanceHandle};
+use super::kernel::{ClassBuilder, ClassToken, EdgeSlot, InstanceHandle};
 use super::*;
 use engine::tree::NodeId;
 use engine::tree::ops::{Op, Reply, SyncOp};
@@ -10,6 +10,8 @@ use engine::tree::ops::{Op, Reply, SyncOp};
 pub(super) struct ScrollControllerData {
     node: Cell<Option<NodeId>>,
     binding: Cell<Option<NodeId>>,
+    next_phase_listener_id: Cell<u64>,
+    phase_listeners: RefCell<Vec<(u64, EdgeSlot)>>,
 }
 
 fn bound_node(
@@ -36,6 +38,36 @@ pub(super) fn install(_host: &Host, ctx: &Ctx<'_>) -> js::Result<()> {
         })
         .method("overscroll", |ctx, instance, _| {
             scroll_metric(ctx, &instance, true)
+        })
+        .method("phase", |ctx, instance, _| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                let Some(node) = bound_node(ctx, &instance)? else {
+                    return "idle".into_js(ctx);
+                };
+                host.commit_pending()
+                    .map_err(|error| type_error(ctx, &error.to_string()))?;
+                let Reply::ScrollPhase(phase) = host
+                    .execute_sync(SyncOp::ScrollPhase(node))
+                    .map_err(|error| type_error(ctx, &error.to_string()))?
+                else {
+                    return Err(type_error(ctx, "scroll phase query failed"));
+                };
+                phase.name().into_js(ctx)
+            })
+        })
+        .method("onPhaseChange", |ctx, instance, args| {
+            let host = host_from_ctx(ctx)?;
+            host.with_current(ctx, || {
+                canvas::side_effect(ctx)?;
+                let callback = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let callback = Function::from_value(callback)?;
+                let dispose = on_phase_change(ctx, &instance, callback)?;
+                Ok(dispose.into_value())
+            })
         })
         .method("scrollTo", |ctx, instance, args| {
             let host = host_from_ctx(ctx)?;
@@ -219,8 +251,95 @@ pub(super) fn scroll<'js>(_host: &Host, ctx: &Ctx<'js>) -> js::Result<Value<'js>
         ScrollControllerData {
             node: Cell::new(None),
             binding: Cell::new(None),
+            next_phase_listener_id: Cell::new(0),
+            phase_listeners: RefCell::new(Vec::new()),
         },
     )
+}
+
+fn on_phase_change<'js>(
+    ctx: &Ctx<'js>,
+    instance: &InstanceHandle<ScrollControllerData>,
+    callback: Function<'js>,
+) -> js::Result<Function<'js>> {
+    let id = instance.borrow_mut(ctx, |state, edges| {
+        let id = state.next_phase_listener_id.get().wrapping_add(1);
+        state.next_phase_listener_id.set(id);
+        let slot = edges.push(ctx, callback.as_value())?;
+        state.phase_listeners.borrow_mut().push((id, slot));
+        Ok(id)
+    })?;
+    let weak = instance.downgrade();
+    let dispose = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+        if let Some(controller) = weak.upgrade() {
+            let _ = controller.borrow_mut(&ctx, |state, edges| {
+                let mut listeners = state.phase_listeners.borrow_mut();
+                if let Some(pos) = listeners.iter().position(|(entry, _)| *entry == id) {
+                    let (_, slot) = listeners.remove(pos);
+                    edges.remove(&ctx, slot)?;
+                }
+                Ok(())
+            });
+        }
+        Ok::<_, js::Error>(())
+    })?;
+    if reactive::owner_handle(ctx)?.is_some() {
+        reactive::on_cleanup(ctx, &dispose)?;
+    }
+    Ok(dispose)
+}
+
+pub(super) fn snapshot_phase_listeners<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    node: NodeId,
+) -> (
+    Option<InstanceHandle<ScrollControllerData>>,
+    Vec<(u64, Function<'js>)>,
+) {
+    let Ok(token) = ClassToken::<ScrollControllerData>::of(ctx) else {
+        return (None, Vec::new());
+    };
+    let Some(value) = node::scroll_controller(host, ctx, node) else {
+        return (None, Vec::new());
+    };
+    let Some(controller) = token.instance(ctx, &value) else {
+        return (None, Vec::new());
+    };
+    let callbacks = controller
+        .borrow(ctx, |state, edges| {
+            if state.node.get() != Some(node) {
+                return Ok(Vec::new());
+            }
+            let listeners = state.phase_listeners.borrow();
+            let mut out = Vec::with_capacity(listeners.len());
+            for &(id, slot) in listeners.iter() {
+                if let Ok(val) = edges.get(ctx, slot)
+                    && let Ok(func) = Function::from_value(val)
+                {
+                    out.push((id, func));
+                }
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+    (Some(controller), callbacks)
+}
+
+pub(super) fn has_phase_listener(
+    ctx: &Ctx<'_>,
+    controller: &InstanceHandle<ScrollControllerData>,
+    listener_id: u64,
+) -> bool {
+    controller
+        .borrow(ctx, |state, _| {
+            Ok(state
+                .phase_listeners
+                .borrow()
+                .iter()
+                .any(|(id, _)| *id == listener_id))
+        })
+        .unwrap_or(false)
 }
 
 fn on_threshold<'js>(

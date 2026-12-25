@@ -516,17 +516,24 @@ impl<'a> Playback<'a> {
                     });
                 } else {
                     let bounds = rect_from_array([*x, *y, *w, *h]);
-                    let saved = self
-                        .surface
-                        .canvas()
-                        .save_layer_alpha(bounds, u32::from(*alpha));
-                    self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
-                    self.stats.passes = self.stats.passes.saturating_add(1);
-                    self.layer_depth += 1;
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: true,
-                    });
+                    if let Some(rect) = bounds
+                        && self.rejects_local_rect(rect, 0.0)
+                    {
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    } else {
+                        let saved = self
+                            .surface
+                            .canvas()
+                            .save_layer_alpha(bounds, u32::from(*alpha));
+                        self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+                        self.stats.passes = self.stats.passes.saturating_add(1);
+                        self.layer_depth += 1;
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: true,
+                        });
+                    }
                 }
             }
             Command::PushTransform {
@@ -598,11 +605,17 @@ impl<'a> Playback<'a> {
             }
             Command::PushBackdropBlur { x, y, w, h, sigma } => {
                 if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
+                    let pad = if sigma.is_finite() && *sigma > 0.0 {
+                        *sigma * 3.0
+                    } else {
+                        0.0
+                    };
+                    let rejected = self.rejects_local_rect(rect, pad);
                     let saved = self.surface.canvas().save();
                     self.surface
                         .canvas()
                         .clip_rect(rect, ClipOp::Intersect, true);
-                    if sigma.is_finite() && *sigma > 0.0 {
+                    if !rejected && sigma.is_finite() && *sigma > 0.0 {
                         apply_backdrop_blur(self.surface.canvas(), rect, None, *sigma);
                         self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                         self.stats.passes = self.stats.passes.saturating_add(1);
@@ -622,10 +635,11 @@ impl<'a> Playback<'a> {
                 material,
             } => {
                 if let Some(rect) = rect_from_array(*bounds) {
+                    let rejected = self.rejects_local_rect(rect, 0.0);
                     let saved = self.surface.canvas().save();
                     let shape = RectShape::from_corner_shape(rect, 0.0, *corners);
                     shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
-                    if material.is_valid() {
+                    if !rejected && material.is_valid() {
                         apply_backdrop_material(self.surface.canvas(), rect, material);
                         self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                         self.stats.passes = self.stats.passes.saturating_add(1);

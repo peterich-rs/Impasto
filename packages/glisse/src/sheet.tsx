@@ -366,9 +366,10 @@ export function Sheet(props: SheetProps) {
 
         <ScrollArea style={{ flexShrink: 1 }}>
           <View
-            onLayout={(rect) => {
+            onSizeChange={(size) => {
               const overhead = (showHandle() ? 22 : 0) + (hasHeader() ? 56 : 0);
-              contentHeight.set(rect.height + overhead);
+              const next = size.height + overhead;
+              if (contentHeight() !== next) contentHeight.set(next);
             }}
             style={{
               paddingHorizontal: SPACE[5],

@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use engine::scene::{
-    Command, CompositorProgramRunner, CompositorSnapshot, LayerId, LayerTree, PictureId,
-    SceneChanges, SceneDelta, apply_compositor_programs, compositor_layer_samples,
+    Command, CompositorProgramRunner, CompositorScrollProgramRunner, CompositorSnapshot, LayerId,
+    LayerTree, PictureId, SceneChanges, SceneDelta, apply_compositor_programs,
+    apply_compositor_scroll_programs, compositor_layer_samples,
     image::{GPU_VIEW_TEXTURE_PREFIX, OFFSCREEN_TEXTURE_PREFIX, is_inline_source},
 };
 use rustc_hash::FxHashMap;
@@ -475,6 +476,26 @@ impl Rasterizer {
             .iter()
             .map(CompositorProgramRunner::new)
             .collect();
+        let prev_scroll_runners = self
+            .frame
+            .as_ref()
+            .map(|prev| prev.scroll_program_runners.as_slice())
+            .unwrap_or(&[]);
+        let scroll_program_runners = tree
+            .scroll_programs
+            .iter()
+            .map(|program| {
+                prev_scroll_runners
+                    .iter()
+                    .find(|old| {
+                        old.id() == program.id && old.topology_version() == program.topology_version
+                    })
+                    .map_or_else(
+                        || CompositorScrollProgramRunner::new(program),
+                        |old| old.transfer_history_to(program),
+                    )
+            })
+            .collect();
         self.frame = Some(Frame {
             tree,
             picture_index,
@@ -494,6 +515,7 @@ impl Rasterizer {
             compositor_overrides: empty_overrides,
             shader_uniform_overrides: HashMap::default(),
             program_runners,
+            scroll_program_runners,
         });
         self.stats = stats;
         Ok(SubmitInfo {
@@ -574,6 +596,22 @@ impl Rasterizer {
             .iter()
             .map(CompositorProgramRunner::new)
             .collect();
+        let prev_scroll = std::mem::take(&mut frame.scroll_program_runners);
+        frame.scroll_program_runners = tree
+            .scroll_programs
+            .iter()
+            .map(|program| {
+                prev_scroll
+                    .iter()
+                    .find(|old| {
+                        old.id() == program.id && old.topology_version() == program.topology_version
+                    })
+                    .map_or_else(
+                        || CompositorScrollProgramRunner::new(program),
+                        |old| old.transfer_history_to(program),
+                    )
+            })
+            .collect();
         frame.logical_damage = logical_damage;
         frame.damage = damage_rect;
         frame.full_redraw_reason = full_redraw_reason;
@@ -632,7 +670,12 @@ impl Rasterizer {
         for runner in &mut frame.program_runners {
             program_samples.push(runner.sample(target_ms)?);
         }
-        if !samples.is_empty() || !program_samples.is_empty() {
+        let mut scroll_program_samples = Vec::with_capacity(frame.scroll_program_runners.len());
+        for runner in &mut frame.scroll_program_runners {
+            scroll_program_samples.push(runner.sample(&samples)?);
+        }
+        if !samples.is_empty() || !program_samples.is_empty() || !scroll_program_samples.is_empty()
+        {
             let next_rev = self.next_revision();
             let frame = self
                 .frame
@@ -658,6 +701,17 @@ impl Rasterizer {
                     &frame.tree.layers,
                     &frame.tree.programs,
                     &program_samples,
+                    &mut new_overrides,
+                    &mut new_uniforms,
+                )
+            {
+                return None;
+            }
+            if !scroll_program_samples.is_empty()
+                && !apply_compositor_scroll_programs(
+                    &frame.tree.layers,
+                    &frame.tree.scroll_programs,
+                    &scroll_program_samples,
                     &mut new_overrides,
                     &mut new_uniforms,
                 )
@@ -693,6 +747,7 @@ impl Rasterizer {
             target_ms,
             samples,
             program_samples,
+            scroll_program_samples,
         })
     }
 

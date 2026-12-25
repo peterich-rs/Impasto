@@ -83,6 +83,7 @@ pub enum CompositorProp {
     ScaleY,
     BackgroundColor,
     BorderColor,
+    BorderRadius,
 }
 
 impl CompositorProp {
@@ -314,6 +315,7 @@ pub struct CompositorSnapshot {
     pub target_ms: f64,
     pub samples: Vec<CompositorSample>,
     pub program_samples: Vec<super::CompositorProgramSample>,
+    pub scroll_program_samples: Vec<super::CompositorScrollProgramSample>,
 }
 
 /// Writes sorted tracks grouped by target layer. The original transform state avoids
@@ -406,6 +408,31 @@ fn write_transform(kind: &mut LayerKind, transform: CompositorTransform) -> bool
     true
 }
 
+pub(crate) fn apply_radius_to_layer(kind: &mut LayerKind, radius: f32) -> bool {
+    if !radius.is_finite() {
+        return false;
+    }
+    let r = radius.max(0.0);
+    match kind {
+        LayerKind::Paint(slot) => {
+            slot.radius = r;
+            if let Some(c) = &mut slot.corners {
+                c.radii = [r; 4];
+            }
+            true
+        }
+        LayerKind::Clip { corner_radius, .. } => {
+            *corner_radius = r;
+            true
+        }
+        LayerKind::CornerClip { corners, .. } => {
+            corners.radii = [r; 4];
+            true
+        }
+        _ => false,
+    }
+}
+
 fn apply_layer(
     kind: &mut LayerKind,
     tracks: &[CompositorTrack],
@@ -464,23 +491,43 @@ fn apply_layer(
         }
         LayerKind::Paint(slot) => {
             for (track, sample) in tracks.iter().zip(samples) {
-                let Some((from, to)) = track.color_endpoints else {
-                    return false;
-                };
-                let t = sample.value.clamp(0.0, 1.0);
-                let interpolated = [
-                    from[0] + (to[0] - from[0]) * t,
-                    from[1] + (to[1] - from[1]) * t,
-                    from[2] + (to[2] - from[2]) * t,
-                    from[3] + (to[3] - from[3]) * t,
-                ];
-                let rgba = super::linear_color_bytes(interpolated);
                 match track.prop {
-                    CompositorProp::BackgroundColor => slot.color = rgba,
-                    CompositorProp::BorderColor => slot.stroke_color = rgba,
+                    CompositorProp::BorderRadius => {
+                        if !sample.value.is_finite() {
+                            return false;
+                        }
+                        let r = sample.value.max(0.0);
+                        slot.radius = r;
+                        if let Some(c) = &mut slot.corners {
+                            c.radii = [r; 4];
+                        }
+                    }
+                    CompositorProp::BackgroundColor | CompositorProp::BorderColor => {
+                        let Some((from, to)) = track.color_endpoints else {
+                            return false;
+                        };
+                        let t = sample.value.clamp(0.0, 1.0);
+                        let interpolated = [
+                            from[0] + (to[0] - from[0]) * t,
+                            from[1] + (to[1] - from[1]) * t,
+                            from[2] + (to[2] - from[2]) * t,
+                            from[3] + (to[3] - from[3]) * t,
+                        ];
+                        let rgba = super::linear_color_bytes(interpolated);
+                        if track.prop == CompositorProp::BackgroundColor {
+                            slot.color = rgba;
+                        } else {
+                            slot.stroke_color = rgba;
+                        }
+                    }
                     _ => return false,
                 }
             }
+        }
+        LayerKind::Clip { .. } | LayerKind::CornerClip { .. }
+            if tracks.len() == 1 && tracks[0].prop == CompositorProp::BorderRadius =>
+        {
+            return apply_radius_to_layer(kind, samples[0].value);
         }
         _ => return false,
     }

@@ -187,12 +187,15 @@ fn dispatch_gesture_list(host: &Host, gestures: Vec<engine::tree::Gesture>) -> R
                 dispatch_kind(host, id, EventKind::DragEnd, f64::from(vx), f64::from(vy))?;
                 continue;
             }
-            engine::tree::Gesture::ScrollPhaseChanged { phase, .. } => {
+            engine::tree::Gesture::ScrollPhaseChanged {
+                id, phase, vx, vy, ..
+            } => {
                 tracing::debug!(
                     target: "impasto::gesture",
                     phase = phase.name(),
                     "scroll phase"
                 );
+                host.dispatch_scroll_phase(id.to_raw(), phase, vx, vy)?;
                 continue;
             }
             engine::tree::Gesture::Zoom { id, scale, x, y } => {

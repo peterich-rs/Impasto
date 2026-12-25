@@ -244,22 +244,47 @@ pub(in crate::tree) fn after_scroll_motion(
 }
 
 pub(in crate::tree) fn sync_scroll_phase(tree: &mut Tree, id: NodeId) {
-    let coasting = tree.motion.motions.iter().any(|motion| {
-        motion.node == id
-            && matches!(
-                motion.prop,
-                crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY
-            )
-            && !motion.snap
-    });
-    let settling = tree.motion.motions.iter().any(|motion| {
-        motion.node == id
-            && (motion.snap
-                || matches!(
-                    motion.prop,
-                    crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY
-                ))
-    });
+    let mut coasting = false;
+    let mut settling = false;
+    let mut vx = 0.0f32;
+    let mut vy = 0.0f32;
+    for motion in tree.motion.motions.iter() {
+        if motion.node != id {
+            continue;
+        }
+        let elapsed = (tree.motion.clock_ms - motion.started_ms).max(0.0);
+        match motion.prop {
+            crate::motion::AnimProp::ScrollX => {
+                if motion.snap {
+                    settling = true;
+                } else {
+                    coasting = true;
+                }
+                vx = motion.simulation.dx(elapsed);
+            }
+            crate::motion::AnimProp::ScrollY => {
+                if motion.snap {
+                    settling = true;
+                } else {
+                    coasting = true;
+                }
+                vy = motion.simulation.dx(elapsed);
+            }
+            crate::motion::AnimProp::OverscrollX => {
+                settling = true;
+                if vx == 0.0 {
+                    vx = motion.simulation.dx(elapsed);
+                }
+            }
+            crate::motion::AnimProp::OverscrollY => {
+                settling = true;
+                if vy == 0.0 {
+                    vy = motion.simulation.dx(elapsed);
+                }
+            }
+            _ => {}
+        }
+    }
     let phase = if coasting {
         crate::motion::ScrollPhase::Coasting
     } else if settling {
@@ -267,7 +292,7 @@ pub(in crate::tree) fn sync_scroll_phase(tree: &mut Tree, id: NodeId) {
     } else {
         crate::motion::ScrollPhase::Idle
     };
-    note_scroll_phase(tree, id, phase, 0.0, 0.0);
+    note_scroll_phase(tree, id, phase, vx, vy);
 }
 
 pub(in crate::tree) fn note_scroll_phase(

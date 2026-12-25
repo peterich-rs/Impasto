@@ -425,7 +425,9 @@ pub(super) fn can_patch_retained_geometry(tree: &Tree) -> bool {
 pub(super) fn can_patch_retained_values(tree: &Tree) -> bool {
     !tree.scene.retained.invalid
         && !tree.motion.motions.tracks_stale()
-        && !tree.motion.graph_engine.programs_stale
+        && !tree.motion.graph_engine.programs_topology_dirty
+        && (!tree.motion.graph_engine.programs_constants_dirty
+            || (tree.motion.motions.is_empty() && tree.motion.graph_engine.timelines.is_empty()))
 }
 
 pub(super) fn queue_layer_patch(
@@ -590,13 +592,16 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
         },
     });
     tree.scene.layers.epoch = tree.scene.layer_epoch;
+    if tree.motion.motions.is_empty() && tree.motion.graph_engine.timelines.is_empty() {
+        tree.motion.graph_engine.programs_constants_dirty = false;
+    }
     true
 }
 
 #[derive(Default)]
 pub(in crate::tree) struct RetainedLayers {
     pub(super) invalid: bool,
-    pub(super) paint_nodes: FxHashSet<NodeId>,
+    pub(in crate::tree) paint_nodes: FxHashSet<NodeId>,
     pub(super) paint: FxHashMap<NodeId, crate::scene::LayerId>,
     pub(super) transforms: FxHashMap<NodeId, (crate::scene::LayerId, [f32; 4])>,
     pub(super) opacity: FxHashMap<NodeId, crate::scene::LayerId>,

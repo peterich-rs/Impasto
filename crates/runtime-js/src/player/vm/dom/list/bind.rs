@@ -425,19 +425,28 @@ fn read_item<'js>(
     if viewport.is_null() {
         return Ok(previous);
     }
-    if let Some(store_val) = node::with_list(ctx, &viewport, |list, edges| {
-        list.store.map(|s| edges.get(ctx, s)).transpose()
+    if let Some((store_val, raw_index)) = node::with_list(ctx, &viewport, |list, edges| {
+        let Some(store_slot) = list.store else {
+            return Ok(None);
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "index comes from the bounded integer list slot signal"
+        )]
+        let idx = index as u32;
+        let raw_index = match &list.store_projection {
+            Some(proj) => proj.get(idx as usize).copied(),
+            None => Some(idx),
+        };
+        Ok(Some((edges.get(ctx, store_slot)?, raw_index)))
     })?
     .flatten()
     {
-        if let Some(handle) = store::from_value(ctx, &store_val)? {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "index comes from the bounded integer list slot signal"
-            )]
-            let idx = index as u32;
-            return Ok(store::len_and_item(ctx, &handle, idx)?.unwrap_or(previous));
+        if let Some(raw_index) = raw_index
+            && let Some(handle) = store::from_value(ctx, &store_val)?
+        {
+            return Ok(store::len_and_item(ctx, &handle, raw_index)?.unwrap_or(previous));
         }
         return Ok(previous);
     }

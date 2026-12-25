@@ -18,6 +18,7 @@ import {
 import { forwardNodeRef, Glass } from "./glass";
 import { createMotionSpring } from "./internal/motion";
 import { createPressController } from "./internal/press";
+import { updateSizeSignal } from "./internal/size";
 import {
   ACCENT_TOKENS,
   CONTROL_SIZES,
@@ -83,6 +84,7 @@ const BUTTON_KEYS = [
   "onPointerCancel",
   "onKeyDown",
   "onLayout",
+  "onSizeChange",
   "accessibilityLabel",
   "accessibilityValue",
   "style",
@@ -346,9 +348,10 @@ export function Button(props: ButtonProps) {
         rootNode.set(node);
         forwardNodeRef(own.ref, node);
       }}
-      onLayout={(rect) => {
-        layoutSize.set({ width: rect.width, height: rect.height });
-        own.onLayout?.(rect);
+      onLayout={own.onLayout}
+      onSizeChange={(size) => {
+        updateSizeSignal(layoutSize, size);
+        own.onSizeChange?.(size);
       }}
       onHover={() => {
         hovered.set(true);

@@ -38,6 +38,7 @@ const SLIDER_KEYS = [
   "ref",
   "onClick",
   "onKeyDown",
+  "onSizeChange",
 ] as const;
 
 /**
@@ -152,7 +153,10 @@ export function Slider(props: SliderProps) {
       recognizers={{ drag: "horizontal", tap: true }}
       {...rest}
       ref={(node) => forwardNodeRef(own.ref, node)}
-      onLayout={(rect) => width.set(rect.width)}
+      onSizeChange={(size) => {
+        if (width() !== size.width) width.set(size.width);
+        own.onSizeChange?.(size);
+      }}
       onPress={() => {
         if (own.disabled) return;
         pointerMoved = false;

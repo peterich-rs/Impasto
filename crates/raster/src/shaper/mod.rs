@@ -267,6 +267,22 @@ impl SkiaShaper {
     }
 
     fn stash_pending(&mut self, pending: PendingParagraph) {
+        if let Some(slot) = self.pending_slot.as_mut()
+            && slot.revision == pending.revision
+            && slot.content == pending.content
+        {
+            *slot = pending;
+            return;
+        }
+        if let Some(existing) = self
+            .pending_ring
+            .iter_mut()
+            .rev()
+            .find(|p| p.revision == pending.revision && p.content == pending.content)
+        {
+            *existing = pending;
+            return;
+        }
         if let Some(old) = self.pending_slot.replace(pending) {
             if self.pending_ring.len() >= MAX_PENDING_PARAGRAPHS {
                 self.pending_ring.pop_front();
@@ -2315,5 +2331,46 @@ mod tests {
             0,
             "rejected over-budget metrics must not remain retained in unwrapped_frozen"
         );
+    }
+
+    #[test]
+    fn pending_ring_retains_120_distinct_probes_and_deduplicates_in_place() {
+        let mut shaper = test_shaper();
+        let style = Arc::new(TextStyle::default());
+        let keys: Vec<MetricsKey> = (0..120u32)
+            .map(|i| {
+                metrics_key(
+                    Arc::from(format!("Item label #{i:03}")),
+                    Arc::clone(&style),
+                    &[],
+                    15.0,
+                    240.0,
+                )
+            })
+            .collect();
+
+        // Probe all 120 distinct single-line texts before freezing any of them.
+        for key in &keys {
+            let _ = shaper.measure_size_probe(key);
+        }
+        // Re-probing existing items at a different width must replace in-place rather than
+        // pushing duplicates that evict sibling entries.
+        for key in keys.iter().take(10) {
+            let narrower = metrics_key(Arc::clone(&key.text), Arc::clone(&style), &[], 15.0, 180.0);
+            let _ = shaper.measure_size_probe(&narrower);
+        }
+        assert!(
+            shaper.pending_ring.len() < 120,
+            "deduplicated pending_ring must not grow past 119 entries: {}",
+            shaper.pending_ring.len()
+        );
+
+        // Freeze all 120 items; every single one must hit PendingParagraph with zero rebuilds.
+        for key in &keys {
+            let _ = shaper.metrics(key);
+        }
+        let stats = shaper.take_shape_stats();
+        assert_eq!(stats.pending_paragraph_hits, 120);
+        assert_eq!(stats.built, 120);
     }
 }

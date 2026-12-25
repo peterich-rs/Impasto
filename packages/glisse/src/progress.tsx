@@ -33,7 +33,13 @@ export interface ProgressProps extends ViewProps {
  * zero per-frame JS callbacks.
  */
 export function Progress(props: ProgressProps) {
-  const [own, rest] = split(props, ["value", "max", "style", "accessibilityLabel"]);
+  const [own, rest] = split(props, [
+    "value",
+    "max",
+    "style",
+    "accessibilityLabel",
+    "onSizeChange",
+  ]);
   const { scheme, tokens, reduceMotion, reduceTransparency, highContrast } = useGlisseTheme();
   const trackWidth = signal(0);
   const fillNode = signal<Node | null>(null);
@@ -124,8 +130,9 @@ export function Progress(props: ProgressProps) {
         own.value !== undefined ? `${Math.round(fraction() * 100)}%` : "indeterminate"
       }
       {...rest}
-      onLayout={(rect) => {
-        trackWidth.set(rect.width);
+      onSizeChange={(size) => {
+        if (trackWidth() !== size.width) trackWidth.set(size.width);
+        own.onSizeChange?.(size);
       }}
       style={[
         {

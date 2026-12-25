@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use engine::tree::NodeId;
 use engine::tree::ops::{InputPresentation, Op};
 use engine::tree::platform_view::PlatformViewSpec;
+use engine::tree::{NodeId, ObservationMask};
 
 use super::super::bindings::dispatch;
 use super::super::dom::node::{self, NodeFlags, Tag};
@@ -228,12 +228,9 @@ pub(super) fn set_prop_value<'js>(
         PropId::Ref => {
             dom::set_ref(host, ctx, value, node.clone())?;
         }
-        PropId::OnLayout => {
-            node::set_handler(host, ctx, node, "onLayout", &value)?;
-            host.enqueue(Op::ObserveRect {
-                id,
-                enabled: value.is_function(),
-            });
+        PropId::OnLayout | PropId::OnSizeChange => {
+            node::set_handler(host, ctx, node, prop_id.as_str(), &value)?;
+            sync_rect_observation(host, ctx, node, id);
         }
         PropId::OnChange | PropId::OnSelectionChange if tag == Tag::Input => {
             let previously_active = node::has_handler(host, ctx, node, "onChange")
@@ -255,6 +252,14 @@ pub(super) fn set_prop_value<'js>(
             node,
             id,
             bindings::EventRoute::bubble(engine::input::EventKind::ImeAction),
+            &value,
+        )?,
+        PropId::OnScrollPhaseChange => bindings::set_route(
+            host,
+            ctx,
+            node,
+            id,
+            bindings::EventRoute::bubble(engine::input::EventKind::ScrollPhase),
             &value,
         )?,
         PropId::OnPressOutside | PropId::OnCancel => {
@@ -359,4 +364,15 @@ pub(super) fn set_prop_value<'js>(
     }
     refresh_prop_paragraph(host, id, prop_id);
     Ok(())
+}
+
+fn sync_rect_observation(host: &Host, ctx: &Ctx<'_>, node: &Value<'_>, id: NodeId) {
+    let mut mask = ObservationMask::empty();
+    if node::has_handler(host, ctx, node, "onLayout") {
+        mask |= ObservationMask::FULL_LAYOUT;
+    }
+    if node::has_handler(host, ctx, node, "onSizeChange") {
+        mask |= ObservationMask::LAYOUT_SIZE;
+    }
+    host.enqueue(Op::ObserveRect { id, mask });
 }

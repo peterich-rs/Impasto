@@ -94,6 +94,7 @@ pub struct ScheduleTiming {
     /// Raster received the display-link callback directly from the platform.
     pub compositor_only: bool,
     pub compositor_block: Option<engine::scene::CompositorBlockReason>,
+    pub motion_digest: u64,
     pub topology: Option<&'static str>,
 }
 

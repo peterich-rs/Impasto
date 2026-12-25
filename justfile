@@ -113,6 +113,13 @@ sakuga-test:
     "{{cli}}" --project "{{root}}/examples/sakuga" analyze --platform macos --deny-warnings
     "{{cli}}" --project "{{root}}/examples/sakuga" test
 
+# Build and launch the unified 12 iOS Layouts & Motion benchmark app on macOS.
+bench-dist:
+    "{{cli}}" --project "{{root}}/examples/bench" pack src/main.tsx dist/bench.js
+
+bench: bench-dist
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Benchmark — 12 iOS Layouts & Motion" --width 1220 --height 920 --js "{{root}}/examples/bench/dist/bench.js" "{{logo}}"
+
 # Unified benchmark suite and release microbenchmarks.
 bench-test:
     "{{cli}}" --project "{{root}}/examples/bench" sync --platform macos
