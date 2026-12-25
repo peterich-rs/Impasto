@@ -398,4 +398,82 @@ fn list_ffi_counter_matrix() {
         round_deltas[0], round_deltas[1],
         "cumulative FFI refcount drift across VM teardown/recreation: {round_deltas:?}"
     );
+
+    // 7. Filtered ListStore: toggle filter, incremental mutations, unmount + GC + VM teardown.
+    let mut filter_round_deltas = Vec::new();
+    for round in 0..2 {
+        ffi_counters::reset();
+        let a_round_base = AllocSnap::now();
+        let mut s7 = open(
+            r#"
+            import { List, Text, View, createListStore, mount, signal } from "impasto";
+            const store = createListStore(
+                Array.from({ length: 60 }, (_, i) => ({ id: i, active: i % 2 === 0 }))
+            );
+            const show = signal(true);
+            const filterMode = signal("active");
+            const activeFilter = () => {
+                const m = filterMode();
+                if (m === "active") return (item) => item.active;
+                if (m === "inactive") return (item) => !item.active;
+                return null;
+            };
+            mount(() => <View>{() => show() ? <List style={{ width: 390, height: 320 }}
+                store={store}
+                filter={activeFilter()}
+                estimatedItemHeight={24}
+                renderItem={x => <Text style={{ height: 24 }}>{x().id}</Text>}
+            /> : <Text>done</Text>}</View>);
+            globalThis.stepFilter = () => {
+                store.push({ id: 100, active: true }, { id: 101, active: false });
+                store.update(1, { id: 1, active: true });
+                store.update(0, { id: 0, active: false });
+                filterMode.set("inactive");
+            };
+            globalThis.clearFilter = () => filterMode.set("all");
+            globalThis.unmount = () => show.set(false);
+            "#,
+            &format!("s7-store-filter-{round}.js"),
+        );
+        pump(&mut s7, 0.0, 3);
+        s7.ffi_eval("stepFilter()").expect("stepFilter");
+        pump(&mut s7, 48.0, 2);
+        s7.ffi_eval("clearFilter()").expect("clearFilter");
+        pump(&mut s7, 80.0, 2);
+        s7.ffi_eval("unmount()").expect("unmount");
+        pump(&mut s7, 112.0, 2);
+        s7.ffi_collect_garbage().expect("gc");
+        let slots7 = s7.ffi_reactive_slots();
+        let live_objs = s7.js_memory_detail().expect("mem").obj_count;
+        let faults = s7.take_faults();
+        assert!(faults.is_empty(), "round {round} faults: {faults:?}");
+        drop(s7);
+        let f7 = ffi_counters::snapshot();
+        let a7 = AllocSnap::now();
+        println!(
+            "[7.{round}] filtered_store_teardown: dup_val={} free_val={} free_val_rt={} dup_atom={} val_to_atom={} free_atom={} free_atom_rt={} net_val_delta={} net_atom_delta={} rust_alloc={} rust_live_delta={} pre_drop_js_objs={} pre_drop_reactive_slots={slots7:?} baseline_slots={baseline_slots:?}",
+            f7.dup_value,
+            f7.free_value,
+            f7.free_value_rt,
+            f7.dup_atom,
+            f7.value_to_atom,
+            f7.free_atom,
+            f7.free_atom_rt,
+            f7.net_live_values(),
+            f7.net_live_atoms(),
+            a7.alloc_delta(a_round_base),
+            a7.live_delta(a_round_base),
+            live_objs,
+        );
+        assert_eq!(
+            slots7.0,
+            baseline_slots.0 + 3,
+            "unexpected leaked reactive slots after filtered store unmount+GC"
+        );
+        filter_round_deltas.push((f7.net_live_values(), f7.net_live_atoms()));
+    }
+    assert_eq!(
+        filter_round_deltas[0], filter_round_deltas[1],
+        "cumulative FFI refcount drift across filtered store VM teardown/recreation: {filter_round_deltas:?}"
+    );
 }

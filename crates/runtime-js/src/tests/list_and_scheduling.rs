@@ -1458,3 +1458,595 @@ fn partial_failure_recovery_resubmits_identical_types_spans_and_layout() {
     assert!(log.contains(&"types"), "missing types republish: {log:?}");
     assert!(log.contains(&"spans"), "missing spans republish: {log:?}");
 }
+
+#[test]
+fn list_store_filter_preserves_viewport_and_recycles_rows() {
+    let source = tsx(r#"
+        import { List, Text, View, createListStore, mount, signal } from "impasto";
+        const store = createListStore(
+            Array.from({ length: 10 }, (_, i) => ({ id: i, label: "R" + i }))
+        );
+        const mode = signal("all");
+        const filterPred = () => {
+            const m = mode();
+            if (m === "all") return null;
+            if (m === "even") return (item) => item.id % 2 === 0;
+            if (m === "odd") return (item) => item.id % 2 === 1;
+            if (m === "none") return () => false;
+            return null;
+        };
+        let refCalls = 0;
+        let firstViewport = null;
+        let renderMounts = 0;
+        mount(() => <View style={{ height: 100, width: 160 }}>
+            <List
+                ref={(n) => {
+                    refCalls += 1;
+                    if (!firstViewport) firstViewport = n;
+                    if (n !== firstViewport) throw new Error("viewport node replaced");
+                }}
+                style={{ flex: 1 }}
+                store={store}
+                filter={filterPred()}
+                estimatedItemHeight={20}
+                overscan={0}
+                empty={<Text style={{ height: 20 }}>EMPTY</Text>}
+                renderItem={(item, idx) => {
+                    renderMounts += 1;
+                    return <Text style={{ height: 20 }}>{() => `${idx()}:${item().label}`}</Text>;
+                }}
+            />
+        </View>);
+        globalThis.setMode = (m) => mode.set(m);
+        globalThis.stats = () => ({ refCalls, renderMounts });
+        globalThis.assertStats = (expectedRefCalls, maxMounts) => {
+            if (refCalls !== expectedRefCalls) {
+                throw new Error(`refCalls=${refCalls}, expected ${expectedRefCalls}`);
+            }
+            if (renderMounts > maxMounts) {
+                throw new Error(`renderMounts=${renderMounts}, expected <= ${maxMounts}`);
+            }
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-store-filter-recycle.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let frame = pump_first(&mut app);
+    let out = texts(&frame);
+    assert!(
+        out.contains(&"0:R0".to_string()) && out.contains(&"4:R4".to_string()),
+        "initial unfiltered rows: {out:?}"
+    );
+    app.test_eval("assertStats(1, 5)").expect("initial mounts");
+
+    // Toggle to evens: 0, 2, 4 survive in place; 6, 8 reuse pooled slots -> zero new mounts!
+    app.test_eval("setMode('even')").expect("filter even");
+    let frame = app.frame(session::FrameTime::at(32.0));
+    let out = texts(&frame);
+    assert_eq!(
+        out,
+        vec!["0:R0", "1:R2", "2:R4", "3:R6", "4:R8"],
+        "even rows: {out:?}"
+    );
+    app.test_eval("assertStats(1, 5)")
+        .expect("even filter must reuse cells with zero new mounts");
+
+    // Toggle to disjoint odds: recycles all 5 pooled slots -> still zero new mounts!
+    app.test_eval("setMode('odd')").expect("filter odd");
+    let frame = app.frame(session::FrameTime::at(48.0));
+    let out = texts(&frame);
+    assert_eq!(
+        out,
+        vec!["0:R1", "1:R3", "2:R5", "3:R7", "4:R9"],
+        "odd rows: {out:?}"
+    );
+    app.test_eval("assertStats(1, 5)")
+        .expect("odd filter must recycle pooled cells with zero new mounts");
+
+    // Toggle to empty match: shows empty placeholder, does not tear down viewport.
+    app.test_eval("setMode('none')").expect("filter none");
+    let frame = app.frame(session::FrameTime::at(64.0));
+    let out = texts(&frame);
+    assert_eq!(out, vec!["EMPTY"], "empty placeholder: {out:?}");
+    app.test_eval("assertStats(1, 5)").expect("empty filter");
+
+    // Clear filter back to null: restores unfiltered rows using existing pooled cells!
+    app.test_eval("setMode('all')").expect("clear filter");
+    let frame = app.frame(session::FrameTime::at(80.0));
+    let out = texts(&frame);
+    assert_eq!(
+        out,
+        vec!["0:R0", "1:R1", "2:R2", "3:R3", "4:R4"],
+        "restored unfiltered rows: {out:?}"
+    );
+    app.test_eval("assertStats(1, 5)")
+        .expect("clearing filter must recycle cells with zero new mounts");
+    let faults = app.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
+#[test]
+fn list_store_dual_views_filtered_and_unfiltered_across_all_ops() {
+    let source = tsx(r#"
+        import { List, Text, View, createListStore, mount } from "impasto";
+        const store = createListStore([
+            { id: "a", active: true, kind: "a", span: 1 },
+            { id: "b", active: false, kind: "b", span: 1 },
+            { id: "c", active: true, kind: "a", span: 2 },
+            { id: "d", active: false, kind: "b", span: 1 },
+        ]);
+        const filteredEvalCounts = new Map();
+        mount(() => <View style={{ flexDirection: "row", height: 180, width: 320 }}>
+            <List
+                style={{ width: 160, height: 180 }}
+                store={store}
+                estimatedItemHeight={20}
+                overscan={2}
+                renderItem={(item, idx) => <Text style={{ height: 20 }}>{() => `U:${idx()}:${item().id}`}</Text>}
+            />
+            <List
+                style={{ width: 160, height: 180 }}
+                store={store}
+                filter={(item) => item.active}
+                columns={2}
+                itemType={(item) => item.kind}
+                span={(item) => item.span}
+                estimatedItemHeight={20}
+                overscan={2}
+                empty={<Text style={{ height: 20 }}>F:EMPTY</Text>}
+                renderItem={(item, idx) => <Text style={{ height: 20 }}>{() => {
+                    const v = item();
+                    filteredEvalCounts.set(v.id, (filteredEvalCounts.get(v.id) || 0) + 1);
+                    return `F:${idx()}:${v.id}`;
+                }}</Text>}
+            />
+        </View>);
+        globalThis.doInsert = () => {
+            store.insert(0, { id: "x", active: true, kind: "a", span: 1 });
+            store.insert(2, { id: "y", active: false, kind: "b", span: 1 });
+        };
+        globalThis.doPush = () => {
+            store.push(
+                { id: "z1", active: false, kind: "b", span: 1 },
+                { id: "z2", active: true, kind: "a", span: 1 },
+            );
+        };
+        globalThis.doRemove = () => {
+            // Current store: [x(T), a(T), y(F), b(F), c(T), d(F), z1(F), z2(T)]
+            store.remove(2, 1); // remove y(F) -> filtered view unaffected
+            store.remove(3, 1); // remove c(T) -> removed from filtered view
+        };
+        globalThis.doUpdateStay = () => {
+            // Current store: [x(T), a(T), b(F), d(F), z1(F), z2(T)]
+            // Filtered: [x, a, z2]
+            filteredEvalCounts.clear();
+            store.update(1, { id: "a*", active: true, kind: "a", span: 2 });
+            store.update(2, { id: "b*", active: false, kind: "b", span: 1 });
+        };
+        globalThis.assertUpdateO1 = () => {
+            if (filteredEvalCounts.get("x") || filteredEvalCounts.get("z2")) {
+                throw new Error("untouched filtered rows re-evaluated: " + JSON.stringify([...filteredEvalCounts]));
+            }
+            if (filteredEvalCounts.get("a*") !== 1) {
+                throw new Error("updated active row eval count != 1: " + JSON.stringify([...filteredEvalCounts]));
+            }
+        };
+        globalThis.doUpdateEnterLeave = () => {
+            // Make x leave filter, b* enter filter with type change
+            store.update(0, { id: "x", active: false, kind: "a", span: 1 });
+            store.update(2, { id: "b*", active: true, kind: "b", span: 2 });
+        };
+        globalThis.doUpdateMany = () => {
+            // Current store: [x(F), a*(T), b*(T), d(F), z1(F), z2(T)]
+            store.updateMany([
+                [0, { id: "x+", active: true, kind: "a", span: 1 }],
+                [5, { id: "z2-", active: false, kind: "b", span: 1 }],
+            ]);
+        };
+        globalThis.doMove = () => {
+            // Current store: [x+(T), a*(T), b*(T), d(F), z1(F), z2-(F)]
+            store.move(0, 4); // [a*(T), b*(T), d(F), z1(F), x+(T), z2-(F)]
+        };
+        globalThis.doBatch = () => {
+            store.batch(() => {
+                store.push({ id: "p1", active: true, kind: "a", span: 1 });
+                store.remove(1, 2); // removes b*(T), d(F)
+                store.update(0, { id: "a!", active: true, kind: "a", span: 1 });
+            });
+            // Expected store: [a!(T), z1(F), x+(T), z2-(F), p1(T)]
+        };
+        globalThis.doResetEmptyMatch = () => {
+            store.reset([
+                { id: "n1", active: false, kind: "b", span: 1 },
+                { id: "n2", active: false, kind: "b", span: 1 },
+            ]);
+        };
+        globalThis.doResetNonEmpty = () => {
+            store.reset([
+                { id: "m1", active: true, kind: "a", span: 1 },
+            ]);
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-store-dual-views.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let frame = pump_first(&mut app);
+
+    let split_views = |frame: &session::FrameOutput| -> (Vec<String>, Vec<String>) {
+        let all = texts(frame);
+        let u = all
+            .iter()
+            .filter(|t| t.starts_with("U:"))
+            .cloned()
+            .collect();
+        let f = all
+            .iter()
+            .filter(|t| t.starts_with("F:"))
+            .cloned()
+            .collect();
+        (u, f)
+    };
+
+    let (u, f) = split_views(&frame);
+    assert_eq!(u, vec!["U:0:a", "U:1:b", "U:2:c", "U:3:d"]);
+    assert_eq!(f, vec!["F:0:a", "F:1:c"]);
+
+    app.test_eval("doInsert()").expect("insert");
+    let frame = app.frame(session::FrameTime::at(32.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(
+        u,
+        vec!["U:0:x", "U:1:a", "U:2:y", "U:3:b", "U:4:c", "U:5:d"]
+    );
+    assert_eq!(f, vec!["F:0:x", "F:1:a", "F:2:c"]);
+
+    app.test_eval("doPush()").expect("push");
+    let frame = app.frame(session::FrameTime::at(48.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(
+        u,
+        vec![
+            "U:0:x", "U:1:a", "U:2:y", "U:3:b", "U:4:c", "U:5:d", "U:6:z1", "U:7:z2"
+        ]
+    );
+    assert_eq!(f, vec!["F:0:x", "F:1:a", "F:2:c", "F:3:z2"]);
+
+    app.test_eval("doRemove()").expect("remove");
+    let frame = app.frame(session::FrameTime::at(64.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(
+        u,
+        vec!["U:0:x", "U:1:a", "U:2:b", "U:3:d", "U:4:z1", "U:5:z2"]
+    );
+    assert_eq!(f, vec!["F:0:x", "F:1:a", "F:2:z2"]);
+
+    app.test_eval("doUpdateStay()").expect("update stay");
+    let frame = app.frame(session::FrameTime::at(80.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(
+        u,
+        vec!["U:0:x", "U:1:a*", "U:2:b*", "U:3:d", "U:4:z1", "U:5:z2"]
+    );
+    assert_eq!(f, vec!["F:0:x", "F:1:a*", "F:2:z2"]);
+    app.test_eval("assertUpdateO1()")
+        .expect("O(1) filtered update");
+
+    app.test_eval("doUpdateEnterLeave()").expect("enter/leave");
+    let frame = app.frame(session::FrameTime::at(96.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(
+        u,
+        vec!["U:0:x", "U:1:a*", "U:2:b*", "U:3:d", "U:4:z1", "U:5:z2"]
+    );
+    assert_eq!(f, vec!["F:0:a*", "F:1:b*", "F:2:z2"]);
+
+    app.test_eval("doUpdateMany()").expect("updateMany");
+    let frame = app.frame(session::FrameTime::at(112.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(
+        u,
+        vec!["U:0:x+", "U:1:a*", "U:2:b*", "U:3:d", "U:4:z1", "U:5:z2-"]
+    );
+    assert_eq!(f, vec!["F:0:x+", "F:1:a*", "F:2:b*"]);
+
+    app.test_eval("doMove()").expect("move");
+    let frame = app.frame(session::FrameTime::at(128.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(
+        u,
+        vec!["U:0:a*", "U:1:b*", "U:2:d", "U:3:z1", "U:4:x+", "U:5:z2-"]
+    );
+    assert_eq!(f, vec!["F:0:a*", "F:1:b*", "F:2:x+"]);
+
+    app.test_eval("doBatch()").expect("batch");
+    let frame = app.frame(session::FrameTime::at(144.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(u, vec!["U:0:a!", "U:1:z1", "U:2:x+", "U:3:z2-", "U:4:p1"]);
+    assert_eq!(f, vec!["F:0:a!", "F:1:x+", "F:2:p1"]);
+
+    app.test_eval("doResetEmptyMatch()")
+        .expect("reset empty match");
+    let frame = app.frame(session::FrameTime::at(160.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(u, vec!["U:0:n1", "U:1:n2"]);
+    assert_eq!(f, vec!["F:EMPTY"]);
+
+    app.test_eval("doResetNonEmpty()").expect("reset non-empty");
+    let frame = app.frame(session::FrameTime::at(176.0));
+    let (u, f) = split_views(&frame);
+    assert_eq!(u, vec!["U:0:m1"]);
+    assert_eq!(f, vec!["F:0:m1"]);
+
+    let faults = app.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
+#[test]
+fn list_store_filter_exception_leaves_previous_projection_consistent() {
+    let source = tsx(r#"
+        import { List, Text, View, createListStore, mount, signal } from "impasto";
+        const store = createListStore([
+            { id: 0, ok: true },
+            { id: 1, ok: false },
+            { id: 2, ok: true },
+            { id: 3, ok: true },
+        ]);
+        const mode = signal("ok");
+        const pred = () => {
+            const m = mode();
+            if (m === "ok") return (item) => item.ok;
+            if (m === "boom") {
+                return (item, idx) => {
+                    if (idx === 2) throw new Error("filter-boom");
+                    return true;
+                };
+            }
+            if (m === "even") return (item) => item.id % 2 === 0;
+            return null;
+        };
+        mount(() => <View style={{ height: 120, width: 160 }}>
+            <List
+                style={{ flex: 1 }}
+                store={store}
+                filter={pred()}
+                estimatedItemHeight={20}
+                overscan={1}
+                renderItem={(item, idx) => <Text style={{ height: 20 }}>{() => `${idx()}:${item().id}`}</Text>}
+            />
+        </View>);
+        globalThis.setMode = (m) => mode.set(m);
+        globalThis.pushRow = () => store.push({ id: 4, ok: true });
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-store-filter-exc.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let frame = pump_first(&mut app);
+    assert_eq!(texts(&frame), vec!["0:0", "1:2", "2:3"]);
+
+    // Switching to a throwing predicate must report error without corrupting the previous projection.
+    app.test_eval("setMode('boom')")
+        .expect("trigger throwing filter");
+    let _ = app.frame(session::FrameTime::at(32.0));
+    let faults = app.take_faults();
+    assert!(
+        faults.iter().any(|f| f.message.contains("filter-boom")),
+        "expected filter-boom fault, got {faults:?}"
+    );
+
+    // Existing store mutations still use the intact previous predicate cleanly!
+    app.test_eval("pushRow()")
+        .expect("push after failed filter");
+    let frame = app.frame(session::FrameTime::at(48.0));
+    assert_eq!(texts(&frame), vec!["0:0", "1:2", "2:3", "3:4"]);
+
+    // Subsequent valid filter transition works cleanly.
+    app.test_eval("setMode('even')").expect("recover to even");
+    let frame = app.frame(session::FrameTime::at(64.0));
+    assert_eq!(texts(&frame), vec!["0:0", "1:2", "2:4"]);
+    let faults = app.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
+#[test]
+fn list_store_filter_reentrant_read_and_mutation_is_borrow_safe() {
+    let source = tsx(r#"
+        import { List, Text, View, createListStore, mount, signal } from "impasto";
+        const store = createListStore([
+            { id: 0, keep: true },
+            { id: 1, keep: false },
+            { id: 2, keep: true },
+        ]);
+        let injectedOnScan = false;
+        let injectedOnPush = false;
+        let readsObserved = 0;
+        const mode = signal("initial");
+        const pred = () => {
+            if (mode() === "initial") {
+                return (item, rawIdx) => {
+                    if (store.length > 0 && store.at(rawIdx) === item) {
+                        readsObserved += 1;
+                    }
+                    if (!injectedOnPush && item.id === 10) {
+                        injectedOnPush = true;
+                        store.push({ id: 11, keep: true });
+                    }
+                    return item.keep;
+                };
+            }
+            return (item, rawIdx) => {
+                if (store.length > 0 && store.at(rawIdx) === item) {
+                    readsObserved += 1;
+                }
+                if (!injectedOnScan && rawIdx === 1) {
+                    injectedOnScan = true;
+                    store.push({ id: 99, keep: true });
+                }
+                return item.keep && item.id > 0;
+            };
+        };
+        mount(() => <View style={{ height: 160, width: 160 }}>
+            <List
+                style={{ flex: 1 }}
+                store={store}
+                filter={pred()}
+                estimatedItemHeight={20}
+                overscan={2}
+                renderItem={(item, idx) => <Text style={{ height: 20 }}>{() => `${idx()}:${item().id}`}</Text>}
+            />
+        </View>);
+        globalThis.triggerReentrantPush = () => store.push({ id: 10, keep: true });
+        globalThis.triggerReentrantScan = () => mode.set("rescan");
+        globalThis.assertReads = () => {
+            if (readsObserved === 0) throw new Error("expected reentrant reads");
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "list-store-filter-reentrant.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    let frame = pump_first(&mut app);
+    assert_eq!(texts(&frame), vec!["0:0", "1:2"]);
+
+    app.test_eval("triggerReentrantPush()")
+        .expect("reentrant push inside filter");
+    let frame = app.frame(session::FrameTime::at(32.0));
+    let out = texts(&frame);
+    assert!(
+        out.contains(&"0:0".to_string())
+            && out.contains(&"1:2".to_string())
+            && out.contains(&"2:10".to_string())
+            && out.contains(&"3:11".to_string()),
+        "reentrant push result: {out:?}"
+    );
+
+    app.test_eval("triggerReentrantScan()")
+        .expect("reentrant push during filter rescan");
+    let frame = app.frame(session::FrameTime::at(48.0));
+    app.test_eval("assertReads()").expect("verify reads");
+    let out = texts(&frame);
+    assert_eq!(out, vec!["0:2", "1:10", "2:11"], "after rescan: {out:?}");
+    let faults = app.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
+#[test]
+fn list_store_filter_validation_and_unmount_cleanup() {
+    // 1. Non-function filter must throw TypeError.
+    let bad_type_src = tsx(r#"
+        import { List, Text, createListStore, mount } from "impasto";
+        const store = createListStore([1, 2, 3]);
+        mount(() => <List
+            style={{ width: 160, height: 100 }}
+            store={store}
+            filter={123}
+            renderItem={x => <Text>{x()}</Text>}
+        />);
+    "#);
+    let bad_err = crate::JsSession::open(
+        &bad_type_src,
+        "list-filter-bad-type.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .err()
+    .expect("non-function filter should fail");
+    assert!(
+        bad_err.to_string().contains("filter must be a function"),
+        "expected filter TypeError, got {bad_err}"
+    );
+
+    // 1b. filter without store must throw TypeError.
+    let no_store_src = tsx(r#"
+        import { List, Text, mount } from "impasto";
+        mount(() => <List
+            style={{ width: 160, height: 100 }}
+            items={[1, 2, 3]}
+            filter={x => x > 1}
+            renderItem={x => <Text>{x()}</Text>}
+        />);
+    "#);
+    let no_store_err = crate::JsSession::open(
+        &no_store_src,
+        "list-filter-no-store.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .err()
+    .expect("filter without store should fail");
+    assert!(
+        no_store_err.to_string().contains("filter requires store"),
+        "expected filter requires store TypeError, got {no_store_err}"
+    );
+
+    // 2. Unmount releases store_filter and unsubscribes from store cleanly.
+    let unmount_src = tsx(r#"
+        import { List, Text, View, createListStore, mount, signal } from "impasto";
+        const store = createListStore([1, 2, 3, 4]);
+        const show = signal(true);
+        const mod = signal(2);
+        let predCallsAfterUnmount = 0;
+        let unmounted = false;
+        mount(() => <View style={{ width: 160, height: 100 }}>
+            {() => show() ? <List
+                style={{ flex: 1 }}
+                store={store}
+                filter={(item) => {
+                    if (unmounted) predCallsAfterUnmount += 1;
+                    return item % mod() === 0;
+                }}
+                estimatedItemHeight={20}
+                renderItem={x => <Text style={{ height: 20 }}>{x()}</Text>}
+            /> : <Text>gone</Text>}
+        </View>);
+        globalThis.switchPred = () => mod.set(3);
+        globalThis.doUnmount = () => {
+            unmounted = true;
+            show.set(false);
+        };
+        globalThis.mutateAfterUnmount = () => {
+            store.push(5, 6);
+            store.update(0, 9);
+            if (predCallsAfterUnmount !== 0) {
+                throw new Error("filter called after unmount: " + predCallsAfterUnmount);
+            }
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &unmount_src,
+        "list-filter-unmount.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    app.test_eval("switchPred()").expect("switch predicate");
+    app.frame(session::FrameTime::at(32.0));
+    app.test_eval("doUnmount()").expect("unmount");
+    let frame = app.frame(session::FrameTime::at(48.0));
+    assert_eq!(texts(&frame), vec!["gone"]);
+    app.test_eval("mutateAfterUnmount()")
+        .expect("mutate store after unmount");
+    let _ = app.run_js_gc();
+    let faults = app.take_faults();
+    assert!(faults.is_empty(), "{faults:?}");
+}

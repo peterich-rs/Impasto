@@ -4,9 +4,9 @@ use super::js::{self, Array, FromJs, Function, Object, Value};
 use super::*;
 use engine::motion::{
     AnimProp, DerivedOp, Easing, Extrapolate, KeyframeStop, MotionEndReason, RestThreshold,
-    ScrollAxis, StartPolicy, TimelineId, TimelineSpec, ValueId,
+    StartPolicy, TimelineId, TimelineSpec, ValueId,
 };
-use engine::tree::MotionBindingId;
+use engine::tree::{MotionBindingId, ScrollValueSource};
 
 fn parse_prop(ctx: &Ctx<'_>, name: &str) -> js::Result<AnimProp> {
     if let Some(rest) = name.strip_prefix("uniform:") {
@@ -543,12 +543,31 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
         "bindScroll",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx<'js>, scroll_val: Value<'js>, axis_str: String, target_raw: u32| {
+            |ctx: Ctx<'js>,
+             scroll_val: Value<'js>,
+             axis_str: String,
+             include_overscroll: bool,
+             target_raw: u32| {
                 let host = host_from_ctx(&ctx)?;
-                let axis = match axis_str.as_str() {
-                    "x" | "horizontal" => ScrollAxis::Horizontal,
-                    "y" | "vertical" => ScrollAxis::Vertical,
-                    _ => return Err(type_error(&ctx, "bindScroll axis must be \"x\" or \"y\"")),
+                let source = match (axis_str.as_str(), include_overscroll) {
+                    ("x" | "horizontal", false) => ScrollValueSource::OffsetX,
+                    ("y" | "vertical", false) => ScrollValueSource::OffsetY,
+                    ("x" | "horizontal", true) | ("paintX", _) => ScrollValueSource::PaintX,
+                    ("y" | "vertical", true) | ("paintY", _) => ScrollValueSource::PaintY,
+                    ("overscrollX", false) => ScrollValueSource::OverscrollX,
+                    ("overscrollY", false) => ScrollValueSource::OverscrollY,
+                    ("overscrollX" | "overscrollY", true) => {
+                        return Err(type_error(
+                            &ctx,
+                            "bindScroll cannot combine includeOverscroll: true with overscrollX/overscrollY; use axis: \"x\"|\"y\" with includeOverscroll: true or \"paintX\"|\"paintY\"",
+                        ));
+                    }
+                    _ => {
+                        return Err(type_error(
+                            &ctx,
+                            "bindScroll axis must be \"x\", \"y\", \"overscrollX\", \"overscrollY\", \"paintX\", or \"paintY\"",
+                        ));
+                    }
                 };
                 let node = id(&host, &ctx, &scroll_val)?;
                 host.commit_pending()
@@ -557,7 +576,7 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
                     .inner()
                     .tree
                     .borrow_mut()
-                    .bind_scroll_value(node, axis, ValueId(target_raw))
+                    .bind_scroll_value(node, source, ValueId(target_raw))
                     .map_err(|e| type_error(&ctx, &e.to_string()))?;
                 Ok::<_, js::Error>(id.0 as f64)
             },

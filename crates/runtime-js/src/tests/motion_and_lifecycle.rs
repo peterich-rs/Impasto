@@ -1051,3 +1051,113 @@ fn motion_derived_chain_disposal_and_bind_motion_auto_cleanup() {
     assert_eq!(active_timelines, 0, "active timelines leaked");
     assert_eq!(pending_resolvers, 0, "Promise GC roots leaked");
 }
+
+#[test]
+fn motion_bind_scroll_six_channels_validation_and_painted_canvas_compositor_eligibility() {
+    let source = tsx(r##"
+        import { bindMotion, bindScroll, Canvas, interpolate, motionValue, mount, Scroll, View } from "impasto";
+        const paintY = motionValue(0);
+        const heroScale = interpolate(paintY, { inputRange: [-120, 0], outputRange: [1.6, 1], extrapolate: "clamp" });
+        let scrollNode;
+        let heroNode;
+        let unbindScroll = null;
+
+        mount(() => (
+            <View style={{ width: 200, height: 200 }}>
+                <View ref={(n) => { heroNode = n; if (n) bindMotion(n, { scale: heroScale }); }} style={{ width: 200, height: 80 }}>
+                    <Canvas style={{ width: 200, height: 80 }} draw={(ctx) => { ctx.fillStyle = "#0a84ff"; ctx.fillRect(0, 0, 200, 80); }} />
+                </View>
+                <Scroll
+                    ref={(n) => {
+                        scrollNode = n;
+                        if (n) unbindScroll = bindScroll(n, paintY, { axis: "y", includeOverscroll: true });
+                    }}
+                    style={{ width: 200, height: 120 }}
+                >
+                    <View style={{ width: 200, height: 600 }} />
+                </Scroll>
+            </View>
+        ));
+
+        globalThis.verifyBindScrollValidation = () => {
+            const mv = motionValue(0);
+            let threwBadAxis = false;
+            try { bindScroll(scrollNode, mv, { axis: "bogus" }); } catch { threwBadAxis = true; }
+            let threwCombo = false;
+            try { bindScroll(scrollNode, mv, { axis: "overscrollY", includeOverscroll: true }); } catch { threwCombo = true; }
+            let threwNonScroll = false;
+            try { bindScroll(heroNode, mv, { axis: "y" }); } catch { threwNonScroll = true; }
+            const u1 = bindScroll(scrollNode, mv, { axis: "overscrollY" });
+            u1();
+            u1(); // idempotent
+            mv.dispose();
+            if (!threwBadAxis || !threwCombo || !threwNonScroll) {
+                throw Error("missing validation error");
+            }
+            return paintY.get();
+        };
+
+        globalThis.cleanupAll = () => {
+            if (unbindScroll) unbindScroll();
+            heroScale.dispose();
+            paintY.dispose();
+        };
+    "##);
+    let mut session = crate::JsSession::open(
+        &source,
+        "bind-scroll-6ch.js",
+        engine::text::MonoShaper::default(),
+        Box::new(|_, _| {}),
+    )
+    .expect("open");
+    session.metrics(&metrics());
+    session.frame(session::FrameTime::at(0.0));
+    session.frame(session::FrameTime::at(16.0));
+
+    session
+        .test_eval("verifyBindScrollValidation();")
+        .expect("bindScroll validation");
+
+    // Trigger a phased scroll fling inside the Scroll container; the already-painted onscreen Canvas
+    // inside heroNode MUST NOT block off-thread compositor eligibility.
+    session.pointer(engine::input::PointerEvent::wheel_with_phase(
+        100.0,
+        140.0,
+        24.0,
+        0.0,
+        60.0,
+        engine::input::ScrollPhase::Began,
+    ));
+    session.frame(session::FrameTime::at(24.0));
+    session.pointer(engine::input::PointerEvent::wheel_with_phase(
+        100.0,
+        140.0,
+        40.0,
+        0.0,
+        80.0,
+        engine::input::ScrollPhase::Changed,
+    ));
+    session.frame(session::FrameTime::at(40.0));
+    session.pointer(engine::input::PointerEvent::wheel_with_phase(
+        100.0,
+        140.0,
+        56.0,
+        0.0,
+        0.0,
+        engine::input::ScrollPhase::Ended,
+    ));
+    let out = session.frame(session::FrameTime::at(56.0));
+    if let Some(layers) = out.layers.as_deref() {
+        assert_eq!(
+            session.compositor_eligibility(&layers.tracks),
+            Ok(()),
+            "already-painted onscreen Canvas should not block scroll compositor eligibility"
+        );
+    }
+
+    session.test_eval("cleanupAll();").expect("cleanup");
+    let (live_values, active_timelines, pending_resolvers) = session.test_motion_counts();
+    assert_eq!(live_values, 0);
+    assert_eq!(active_timelines, 0);
+    assert_eq!(pending_resolvers, 0);
+}

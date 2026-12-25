@@ -56,8 +56,8 @@ Always pick the lowest-overhead tier that covers the visual requirement:
   - Supported `MotionPropKey`s: `"translateX"`, `"translateY"`, `"scale"`, `"scaleX"`, `"scaleY"`, `"rotate"`, `"opacity"`, `"borderRadius"`, `` `uniform:${number}` `` (`0..31`).
   - Auto-registers cleanup on the active reactive owner.
   - Marks `MotionLayers` immediately so bound nodes emit compositable transform/opacity layers even when initial `opacity === 0` or `transform === identity`.
-- **`bindScroll(scrollNode, targetMotionValue, { axis?: "x" | "y" }): Dispose`**:
-  - Pipes live native scroll offsets directly into a mutable `MotionValue` with zero JS `onScroll` listeners. Auto-registers cleanup on the active reactive owner.
+- **`bindScroll(scrollNode, targetMotionValue, { axis?: "x" | "y" | "overscrollX" | "overscrollY" | "paintX" | "paintY", includeOverscroll?: boolean }): Dispose`**:
+  - Pipes live native scroll offset, pure rubber-band overscroll, or continuous painted scroll position (`offset + overscroll` via `includeOverscroll: true` or `"paintX"`/`"paintY"`) directly into a mutable `MotionValue` with zero JS `onScroll` listeners and off-thread `CompositorScrollProgram` support. Auto-registers cleanup on the active reactive owner.
 
 ### Derived Physics Example (Volume-Preserving Squash & Stretch)
 ```tsx

@@ -227,7 +227,8 @@
       throw new TypeError("bindScroll requires a mutable MotionValue target");
     }
     const axis = options && options.axis ? String(options.axis) : "y";
-    const id = native.bindScroll(scrollNode, axis, target.__id);
+    const includeOverscroll = Boolean(options && options.includeOverscroll);
+    const id = native.bindScroll(scrollNode, axis, includeOverscroll, target.__id);
     let active = true;
     const unbind = () => {
       if (!active) return;

@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::js;
 use super::super::*;
-use super::diff::{apply_driver_diff, diff_keys};
+use super::diff::{apply_driver_diff, diff_keys, diff_sorted_projection};
 use super::parse::{
     ParsedKey, parse_item_animation, parse_key, parse_max_pool_per_type, parse_pool_type_key,
     parse_span_value, parse_sticky_indices, parse_viewability, read_layout,
@@ -59,6 +59,7 @@ struct ScannedDescriptors<'js> {
     keys: Vec<StagedKey<'js>>,
     types: Vec<StagedType<'js>>,
     spans: Vec<u16>,
+    store_projection: Option<Vec<u32>>,
 }
 
 struct DecodedConfig<'js> {
@@ -74,6 +75,7 @@ struct DecodedConfig<'js> {
     item_animation: ListAnimationConfig,
     count: Option<u32>,
     store_arr: Option<Array<'js>>,
+    filter_fn: Option<Function<'js>>,
     items: Option<Array<'js>>,
     key: Option<Function<'js>>,
     item_type_fn: Option<Function<'js>>,
@@ -88,6 +90,7 @@ struct PreparedUpdate {
     next_spans: Option<Vec<u16>>,
     diff: Option<ListDiff>,
     is_store_mode: bool,
+    empty: bool,
 }
 
 fn ensure_pin(host: &Host, ctx: &Ctx<'_>, viewport: &Value<'_>) -> js::Result<()> {
@@ -167,6 +170,20 @@ fn decode_update_config<'js>(
     .and_then(|val| store::from_value(ctx, &val).ok().flatten())
     .map(|handle| store::items_array(ctx, &handle))
     .transpose()?;
+    let filter_val: Value = props.get("filter")?;
+    let filter_fn = if filter_val.is_undefined() || filter_val.is_null() {
+        None
+    } else if let Some(func) = filter_val.as_function() {
+        Some(func.clone())
+    } else {
+        return Err(type_error(
+            ctx,
+            "<List> filter must be a function, null, or undefined",
+        ));
+    };
+    if store_arr.is_none() && filter_fn.is_some() {
+        return Err(type_error(ctx, "<List> filter requires store"));
+    }
     let items: Option<Array> = props.get("items")?;
     let key: Option<Function> = props.get("key")?;
     let item_type_fn: Option<Function> = props.get("itemType")?;
@@ -184,6 +201,7 @@ fn decode_update_config<'js>(
         item_animation,
         count,
         store_arr,
+        filter_fn,
         items,
         key,
         item_type_fn,
@@ -267,27 +285,121 @@ fn scan_single_item_key<'js>(
     Ok(staged)
 }
 
+fn scan_store_descriptors<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    store_arr: &Array<'js>,
+    config: &DecodedConfig<'js>,
+) -> js::Result<ScannedDescriptors<'js>> {
+    let mut types: Vec<StagedType<'js>> = Vec::new();
+    let mut spans: Vec<u16> = Vec::new();
+    let len = array_len(ctx, store_arr, MAX_VALUES, "<List> exceeds the item limit")?;
+    let store_projection = if let Some(filter_fn) = &config.filter_fn {
+        let mut proj = Vec::new();
+        reactive::untracked(ctx, || -> js::Result<()> {
+            for raw_idx in 0..len {
+                if raw_idx.is_multiple_of(64) && host.past_deadline() {
+                    return Err(host.runtime.extension().throw_interrupted(ctx));
+                }
+                if raw_idx >= store_arr.len() {
+                    break;
+                }
+                let item: Value = store_arr.get(raw_idx)?;
+                if store::eval_filter(ctx, filter_fn, item.clone(), raw_idx)? {
+                    let proj_idx = proj.len();
+                    proj.push(engine::cast::u32_from_usize(raw_idx));
+                    if let Some(item_type) = &config.item_type_fn {
+                        let tval: Value = item_type.call((item.clone(), proj_idx))?;
+                        let (kid, pkey) = parse_pool_type_key(ctx, &tval)?;
+                        types.push(StagedType {
+                            kid,
+                            pkey,
+                            value: tval,
+                        });
+                    }
+                    if let Some(span_cb) = &config.span_fn {
+                        let sval: Value = span_cb.call((item, proj_idx))?;
+                        spans.push(parse_span_value(ctx, &sval)?);
+                    }
+                }
+            }
+            Ok(())
+        })??;
+        Some(proj)
+    } else {
+        if config.item_type_fn.is_some() || config.span_fn.is_some() {
+            if config.item_type_fn.is_some() {
+                types.reserve(len);
+            }
+            if config.span_fn.is_some() {
+                spans.reserve(len);
+            }
+            reactive::untracked(ctx, || -> js::Result<()> {
+                for index in 0..len {
+                    if index.is_multiple_of(64) && host.past_deadline() {
+                        return Err(host.runtime.extension().throw_interrupted(ctx));
+                    }
+                    if index >= store_arr.len() {
+                        break;
+                    }
+                    let item: Value = store_arr.get(index)?;
+                    if let Some(item_type) = &config.item_type_fn {
+                        let tval: Value = item_type.call((item.clone(), index))?;
+                        let (kid, pkey) = parse_pool_type_key(ctx, &tval)?;
+                        types.push(StagedType {
+                            kid,
+                            pkey,
+                            value: tval,
+                        });
+                    }
+                    if let Some(span_cb) = &config.span_fn {
+                        let sval: Value = span_cb.call((item, index))?;
+                        spans.push(parse_span_value(ctx, &sval)?);
+                    }
+                }
+                Ok(())
+            })??;
+        }
+        None
+    };
+    Ok(ScannedDescriptors {
+        keys: Vec::new(),
+        types,
+        spans,
+        store_projection,
+    })
+}
+
 fn scan_item_descriptors<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     config: &DecodedConfig<'js>,
-    initial_store_items: bool,
+    store_needs_scan: bool,
 ) -> js::Result<ScannedDescriptors<'js>> {
+    if let Some(store_arr) = &config.store_arr {
+        if !store_needs_scan {
+            return Ok(ScannedDescriptors {
+                keys: Vec::new(),
+                types: Vec::new(),
+                spans: Vec::new(),
+                store_projection: None,
+            });
+        }
+        return scan_store_descriptors(host, ctx, store_arr, config);
+    }
     let mut keys = Vec::new();
     let mut types: Vec<StagedType<'js>> = Vec::new();
     let mut spans: Vec<u16> = Vec::new();
-    let scan_source = config.items.as_ref().or_else(|| {
-        initial_store_items
-            .then_some(config.store_arr.as_ref())
-            .flatten()
-    });
-    let Some(source_arr) = scan_source else {
-        return Ok(ScannedDescriptors { keys, types, spans });
+    let Some(source_arr) = config.items.as_ref() else {
+        return Ok(ScannedDescriptors {
+            keys,
+            types,
+            spans,
+            store_projection: None,
+        });
     };
     let len = array_len(ctx, source_arr, MAX_VALUES, "<List> exceeds the item limit")?;
-    if config.items.is_some() {
-        keys.reserve(len);
-    }
+    keys.reserve(len);
     if config.item_type_fn.is_some() {
         types.reserve(len);
     }
@@ -315,15 +427,17 @@ fn scan_item_descriptors<'js>(
                 let sval: Value = span_cb.call((item.clone(), index))?;
                 spans.push(parse_span_value(ctx, &sval)?);
             }
-            if config.items.is_some() {
-                let staged =
-                    scan_single_item_key(ctx, item, index, config.key.as_ref(), &mut seen)?;
-                keys.push(staged);
-            }
+            let staged = scan_single_item_key(ctx, item, index, config.key.as_ref(), &mut seen)?;
+            keys.push(staged);
         }
         Ok(())
     })??;
-    Ok(ScannedDescriptors { keys, types, spans })
+    Ok(ScannedDescriptors {
+        keys,
+        types,
+        spans,
+        store_projection: None,
+    })
 }
 
 // Stage 2: fallible resource staging and atomic state commit (zero user JS inside `with_list_mut`).
@@ -331,13 +445,24 @@ fn stage_and_commit_data<'js>(
     ctx: &Ctx<'js>,
     viewport: &Value<'js>,
     config: &DecodedConfig<'js>,
-    scanned: ScannedDescriptors<'js>,
+    mut scanned: ScannedDescriptors<'js>,
     range_window_keys: Option<(u32, Vec<KeyId>)>,
-    initial_store_items: bool,
+    store_needs_scan: bool,
 ) -> js::Result<PreparedUpdate> {
+    if let Some(arr) = &config.store_arr
+        && let Some(proj) = scanned.store_projection.as_mut()
+    {
+        let raw_len = engine::cast::u32_from_usize(arr.len());
+        let before = proj.len();
+        proj.retain(|&r| r < raw_len);
+        if proj.len() < before {
+            scanned.types.truncate(proj.len());
+            scanned.spans.truncate(proj.len());
+        }
+    }
     node::with_list_mut(ctx, viewport, |list, edges| {
         let has_types_update = config.item_type_fn.is_some()
-            && (!scanned.types.is_empty() || config.items.is_some() || initial_store_items);
+            && (!scanned.types.is_empty() || config.items.is_some() || store_needs_scan);
         let mut new_type_indices = FxHashMap::<KeyId, usize>::default();
         let mut new_types = Vec::<StagedType<'js>>::new();
         let next_types = if has_types_update {
@@ -373,7 +498,7 @@ fn stage_and_commit_data<'js>(
         };
 
         let next_spans = if config.span_fn.is_some()
-            && (!scanned.spans.is_empty() || config.items.is_some() || initial_store_items)
+            && (!scanned.spans.is_empty() || config.items.is_some() || store_needs_scan)
         {
             Some(scanned.spans)
         } else if config.span_fn.is_none() && !list.last_spans.is_empty() {
@@ -433,6 +558,22 @@ fn stage_and_commit_data<'js>(
             }
         }
 
+        let mut pushed_filter_slot: Option<EdgeSlot> = None;
+        if store_needs_scan && let Some(filter_fn) = &config.filter_fn {
+            match edges.push(ctx, filter_fn.as_value()) {
+                Ok(slot) => pushed_filter_slot = Some(slot),
+                Err(err) => {
+                    for slot in pushed_type_slots {
+                        let _ = edges.remove(ctx, slot);
+                    }
+                    for slot in pushed_key_slots {
+                        let _ = edges.remove(ctx, slot);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
         // All fallible steps succeeded: commit mutations atomically.
         let base_tid = list.type_values.len();
         for (offset, (entry, slot)) in new_types.into_iter().zip(pushed_type_slots).enumerate() {
@@ -465,16 +606,47 @@ fn stage_and_commit_data<'js>(
         };
 
         if let Some(arr) = &config.store_arr {
+            let raw_len = engine::cast::u32_from_usize(arr.len());
             let diff = if !list.store_initialized {
                 list.store_initialized = true;
-                let new_len = engine::cast::u32_from_usize(arr.len());
+                if let Some(prev_slot) = list.store_filter.take() {
+                    let _ = edges.remove(ctx, prev_slot);
+                }
+                list.store_filter = pushed_filter_slot;
+                let next_proj = scanned.store_projection;
+                let new_len = next_proj
+                    .as_ref()
+                    .map_or(raw_len, |p| engine::cast::u32_from_usize(p.len()));
+                list.store_projection = next_proj;
+                list.store_raw_len = raw_len;
                 let old_len = std::mem::replace(&mut list.store_len, new_len);
+                list.store_epoch = list.store_epoch.wrapping_add(1);
                 (new_len != old_len).then_some(ListDiff::Splice {
                     at: 0,
                     removed: old_len,
                     added: new_len,
                     new_len,
                 })
+            } else if store_needs_scan {
+                if let Some(prev_slot) = list.store_filter.take() {
+                    let _ = edges.remove(ctx, prev_slot);
+                }
+                list.store_filter = pushed_filter_slot;
+                let next_proj = scanned.store_projection;
+                let new_len = next_proj
+                    .as_ref()
+                    .map_or(raw_len, |p| engine::cast::u32_from_usize(p.len()));
+                let diff = diff_sorted_projection(
+                    list.store_projection.as_deref(),
+                    list.store_len,
+                    next_proj.as_deref(),
+                    raw_len,
+                );
+                list.store_projection = next_proj;
+                list.store_raw_len = raw_len;
+                list.store_len = new_len;
+                list.store_epoch = list.store_epoch.wrapping_add(1);
+                diff
             } else {
                 None
             };
@@ -486,6 +658,7 @@ fn stage_and_commit_data<'js>(
                 next_spans: spans_changed,
                 diff,
                 is_store_mode: true,
+                empty: list.store_len == 0,
             });
         }
         if let (Some(source), Some(length)) = (&mut list.source, config.count) {
@@ -513,9 +686,11 @@ fn stage_and_commit_data<'js>(
                 next_spans: spans_changed,
                 diff,
                 is_store_mode: false,
+                empty: length == 0,
             });
         }
         let diff = diff_keys(&list.keys, &new_keys);
+        let empty = new_keys.is_empty();
         let previous_keys = std::mem::replace(&mut list.keys, new_keys);
         for old in previous_keys {
             old.release(edges, ctx)?;
@@ -528,6 +703,7 @@ fn stage_and_commit_data<'js>(
             next_spans: spans_changed,
             diff,
             is_store_mode: false,
+            empty,
         })
     })?
     .ok_or_else(|| type_error(ctx, "expected a List viewport"))
@@ -547,10 +723,10 @@ fn publish_list_update<'js>(
     viewport: &Value<'js>,
     config: DecodedConfig<'js>,
     sticky: Vec<u32>,
-    empty: bool,
     prepared: PreparedUpdate,
 ) -> js::Result<()> {
     let driver = prepared.driver;
+    let empty = prepared.empty;
     host.enqueue(Op::ListSetPull(prepared.viewport_node, config.pull));
     if prepared.layout_changed {
         #[cfg(test)]
@@ -638,18 +814,26 @@ pub(super) fn update<'js>(
     let range_window_keys =
         scan_range_window_keys(ctx, viewport, config.count, config.key.as_ref())?;
     let sticky = parse_sticky_indices(ctx, &config.props)?;
-    let initial_store_items = node::with_list(ctx, viewport, |list, _| {
-        Ok(list.store.is_some() && !list.store_initialized)
-    })?
-    .unwrap_or(false);
-    let scanned = scan_item_descriptors(host, ctx, &config, initial_store_items)?;
-    let empty = if let Some(n) = config.count {
-        n == 0
-    } else if let Some(arr) = &config.store_arr {
-        arr.is_empty()
+    let store_needs_scan = if config.store_arr.is_some() {
+        node::with_list(ctx, viewport, |list, edges| {
+            if !list.store_initialized {
+                return Ok(true);
+            }
+            let changed = match (list.store_filter, &config.filter_fn) {
+                (None, None) => list.store_projection.is_some(),
+                (Some(_), None) | (None, Some(_)) => true,
+                (Some(slot), Some(next_fn)) => {
+                    let prev_val = edges.get(ctx, slot)?;
+                    !kernel::strict_eq(ctx, &prev_val, next_fn.as_value())
+                }
+            };
+            Ok(changed)
+        })?
+        .unwrap_or(false)
     } else {
-        scanned.keys.is_empty()
+        false
     };
+    let scanned = scan_item_descriptors(host, ctx, &config, store_needs_scan)?;
 
     // Stage 2: guard halted session, prepare pin, and atomically commit state.
     if host.is_halted() {
@@ -664,10 +848,10 @@ pub(super) fn update<'js>(
         &config,
         scanned,
         range_window_keys,
-        initial_store_items,
+        store_needs_scan,
     )?;
 
     // Stage 3: publish to engine driver with invalidation fallback on error.
-    publish_list_update(host, ctx, viewport, config, sticky, empty, prepared)?;
+    publish_list_update(host, ctx, viewport, config, sticky, prepared)?;
     ().into_js(ctx)
 }

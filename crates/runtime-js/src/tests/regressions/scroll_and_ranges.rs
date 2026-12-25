@@ -474,6 +474,271 @@ fn scroll_controller_overscroll_threshold_and_stop_scroll() {
 }
 
 #[test]
+fn scroll_phase_lifecycle_controller_prop_and_compositor_eligibility() {
+    let mut app = launch(
+        r#"
+        import { Scroll, View, createScrollController, mount } from "impasto";
+        const unbound = createScrollController();
+        const ctrl = createScrollController();
+        const propPhases = [];
+        const ctrlPhases = [];
+        const ctrlInfos = [];
+
+        if (unbound.phase() !== "idle") {
+            throw Error("unbound controller phase must be idle, got " + unbound.phase());
+        }
+
+        ctrl.onPhaseChange((phase, info) => {
+            ctrlPhases.push(phase);
+            ctrlInfos.push({ phase, vx: info.vx, vy: info.vy });
+        });
+
+        mount(() => (
+            <View style={{ width: 200, height: 150 }}>
+                <Scroll
+                    scrollController={ctrl}
+                    physics={{ overscroll: "rubber", accept: "always" }}
+                    onScrollPhaseChange={(phase, info) => {
+                        propPhases.push({ phase, vx: info.vx, vy: info.vy });
+                    }}
+                    style={{ width: 200, height: 120 }}
+                >
+                    <View style={{ width: 200, height: 900 }} />
+                </Scroll>
+            </View>
+        ));
+
+        globalThis.phaseState = () => ({
+            phase: ctrl.phase(),
+            propPhases: propPhases.slice(),
+            ctrlPhases: ctrlPhases.slice(),
+            ctrlInfos: ctrlInfos.slice(),
+        });
+        "#,
+    );
+    pump_first(&mut app);
+
+    // 1. Pull down past y=0 into rubber-band overscroll -> release into settling -> settle to idle.
+    app.pointer(PointerEvent::new(Phase::Down, 50.0, 20.0, 20.0));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 40.0, 36.0));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 95.0, 52.0));
+    app.frame(FrameTime::at(68.0));
+    app.test_eval(
+        r#"(() => {
+        const s = phaseState();
+        if (s.phase !== "dragging") throw Error("expected dragging, got " + JSON.stringify(s));
+        })()"#,
+    )
+    .expect("phase is dragging during pull");
+
+    app.pointer(PointerEvent::new(Phase::Up, 50.0, 95.0, 84.0));
+    let out = app.frame(FrameTime::at(100.0));
+    let layers = out.layers.expect("rebound frame layers");
+    assert!(
+        !layers.tracks.is_empty(),
+        "rubber-band rebound must publish an active compositor track"
+    );
+    assert_eq!(
+        app.compositor_eligibility(&layers.tracks),
+        Ok(()),
+        "onPhaseChange and onScrollPhaseChange must NEVER trigger CompositorBlockReason::ScrollCallback"
+    );
+    app.test_eval(
+        r#"(() => {
+        const s = phaseState();
+        if (s.phase !== "settling") throw Error("expected settling on rebound, got " + JSON.stringify(s));
+        if (!s.ctrlPhases.includes("dragging") || !s.ctrlPhases.includes("settling")) {
+            throw Error("missing dragging/settling controller phases: " + JSON.stringify(s));
+        }
+        if (s.propPhases.length !== s.ctrlPhases.length) {
+            throw Error("prop and controller phases diverged: " + JSON.stringify(s));
+        }
+        })()"#,
+    )
+    .expect("settling phase delivered to both prop and controller");
+
+    let mut t = 100.0;
+    for _ in 0..60 {
+        t += 16.0;
+        app.frame(FrameTime::at(t));
+    }
+    app.test_eval(
+        r#"(() => {
+        const s = phaseState();
+        if (s.phase !== "idle") throw Error("expected idle after settle, got " + JSON.stringify(s));
+        if (s.ctrlPhases[s.ctrlPhases.length - 1] !== "idle") {
+            throw Error("expected final phase idle: " + JSON.stringify(s));
+        }
+        })()"#,
+    )
+    .expect("rebound settles back to idle");
+
+    // 2. Fast upward fling -> coasting with velocity in pt/s, still compositor-eligible.
+    t += 32.0;
+    app.pointer(PointerEvent::new(Phase::Down, 50.0, 100.0, t));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 80.0, t + 16.0));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 40.0, t + 32.0));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 10.0, t + 48.0));
+    app.pointer(PointerEvent::new(Phase::Up, 50.0, 10.0, t + 52.0));
+    let out = app.frame(FrameTime::at(t + 68.0));
+    let layers = out.layers.expect("coast frame layers");
+    assert!(
+        !layers.tracks.is_empty(),
+        "fling coast must publish an active compositor track"
+    );
+    assert_eq!(
+        app.compositor_eligibility(&layers.tracks),
+        Ok(()),
+        "coasting scroll with phase listeners must remain compositor-eligible"
+    );
+    app.test_eval(
+        r#"(() => {
+        const s = phaseState();
+        const coast = s.ctrlInfos.find(x => x.phase === "coasting");
+        if (!coast) throw Error("expected coasting transition: " + JSON.stringify(s));
+        if (!(Math.abs(coast.vy) > 100)) {
+            throw Error("expected vy in pt/s (>100): " + JSON.stringify(coast));
+        }
+        })()"#,
+    )
+    .expect("coasting phase reports velocity in pt/s");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn scroll_phase_listener_dispose_owner_cleanup_reentrancy_and_rebind() {
+    let mut app = launch(
+        r#"
+        import { Scroll, View, createScrollController, mount, signal } from "impasto";
+        const ctrl = createScrollController();
+        const showWatcher = signal(true);
+        const useSecond = signal(false);
+        const log = [];
+
+        let disposeA = () => {};
+        let disposeB = () => {};
+        disposeA = ctrl.onPhaseChange((phase) => {
+            log.push("A:" + phase);
+            // Re-entrant self-dispose and sibling-dispose during dispatch; idempotent double call.
+            disposeA();
+            disposeA();
+            disposeB();
+        });
+        disposeB = ctrl.onPhaseChange((phase) => {
+            log.push("B:" + phase);
+        });
+
+        function OwnerWatcher() {
+            ctrl.onPhaseChange((phase) => {
+                log.push("OWNER:" + phase);
+            });
+            return <View style={{ width: 10, height: 10 }} />;
+        }
+
+        mount(() => (
+            <View style={{ width: 200, height: 220 }}>
+                <Scroll
+                    scrollController={useSecond() ? undefined : ctrl}
+                    style={{ width: 200, height: 100 }}
+                >
+                    <View style={{ width: 200, height: 400 }} />
+                </Scroll>
+                <Scroll
+                    scrollController={useSecond() ? ctrl : undefined}
+                    style={{ width: 200, height: 100 }}
+                >
+                    <View style={{ width: 200, height: 400 }} />
+                </Scroll>
+                <If when={showWatcher()}>{() => <OwnerWatcher />}</If>
+            </View>
+        ));
+
+        globalThis.hideWatcher = () => showWatcher.set(false);
+        globalThis.switchScroll = () => useSecond.set(true);
+        globalThis.addPostRebind = () => {
+            ctrl.onPhaseChange((phase) => log.push("REBOUND:" + phase));
+        };
+        globalThis.getLog = () => log.slice();
+        "#,
+    );
+    pump_first(&mut app);
+
+    // Trigger drag on first scroll: A runs and disposes A + B; B must NOT run; OWNER runs.
+    app.pointer(PointerEvent::new(Phase::Down, 50.0, 20.0, 20.0));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 60.0, 36.0));
+    app.frame(FrameTime::at(52.0));
+    app.test_eval(
+        r#"(() => {
+        const l = getLog();
+        if (!l.includes("A:dragging")) throw Error("A should have fired once: " + JSON.stringify(l));
+        if (l.includes("B:dragging")) throw Error("B was disposed re-entrantly and must not run: " + JSON.stringify(l));
+        if (!l.includes("OWNER:dragging")) throw Error("OWNER should have fired: " + JSON.stringify(l));
+        })()"#,
+    )
+    .expect("re-entrant dispose prevented sibling and subsequent self calls");
+
+    // Unmount OwnerWatcher -> flush reactive owner cleanup so OWNER listener is disposed before release.
+    app.test_eval("hideWatcher()").expect("hide watcher");
+    app.frame(FrameTime::at(60.0));
+    app.pointer(PointerEvent::new(Phase::Up, 50.0, 60.0, 68.0));
+    let mut t = 68.0;
+    for _ in 0..45 {
+        t += 16.0;
+        app.frame(FrameTime::at(t));
+    }
+    app.test_eval(
+        r#"(() => {
+        const l = getLog();
+        if (l.filter(x => x.startsWith("A:")).length !== 1) {
+            throw Error("disposed A fired again: " + JSON.stringify(l));
+        }
+        if (l.some(x => x === "OWNER:idle" || x === "OWNER:settling")) {
+            throw Error("unmounted OWNER listener fired after cleanup: " + JSON.stringify(l));
+        }
+        })()"#,
+    )
+    .expect("reactive owner cleanup disposed listener");
+
+    // Rebind controller to second scroll: dragging first scroll must not fire REBOUND,
+    // dragging second scroll must fire REBOUND.
+    app.test_eval("switchScroll(); addPostRebind();")
+        .expect("rebind controller");
+    t += 32.0;
+    app.frame(FrameTime::at(t));
+
+    // Drag first scroll (y = 20..60).
+    app.pointer(PointerEvent::new(Phase::Down, 50.0, 20.0, t + 16.0));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 60.0, t + 32.0));
+    app.pointer(PointerEvent::new(Phase::Up, 50.0, 60.0, t + 48.0));
+    app.frame(FrameTime::at(t + 64.0));
+    app.test_eval(
+        r#"(() => {
+        const l = getLog();
+        if (l.some(x => x.startsWith("REBOUND:"))) {
+            throw Error("first scroll should no longer dispatch to rebound controller: " + JSON.stringify(l));
+        }
+        })()"#,
+    )
+    .expect("old scroll unlinked on rebind");
+
+    // Drag second scroll (y = 120..160).
+    t += 100.0;
+    app.pointer(PointerEvent::new(Phase::Down, 50.0, 120.0, t));
+    app.pointer(PointerEvent::new(Phase::Move, 50.0, 160.0, t + 16.0));
+    app.frame(FrameTime::at(t + 32.0));
+    app.test_eval(
+        r#"(() => {
+        const l = getLog();
+        if (!l.includes("REBOUND:dragging")) {
+            throw Error("second scroll must dispatch to rebound controller: " + JSON.stringify(l));
+        }
+        })()"#,
+    )
+    .expect("new scroll dispatches to rebound controller");
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
 fn inline_align_error_leaves_tree_and_js_children_unchanged() {
     let mut app = launch(
         r#"
@@ -771,4 +1036,192 @@ fn js_scroll_to_animated_uses_250_30_spring_even_with_custom_snap() {
     ))
     .unwrap();
     assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn on_size_change_lifecycle_scroll_eligibility_coexistence_and_reentrancy() {
+    let mut app = launch(
+        r#"
+        import { Scroll, View, createScrollController, mount, signal } from "impasto";
+        const ctrl = createScrollController();
+        const boxWidth = signal(120);
+        const boxTx = signal(0);
+        const withLayout = signal(false);
+        const withSize = signal(true);
+        const sizeEvents = [];
+        const layoutEvents = [];
+        let reentrantRemoved = false;
+        const sizeHandler = (s) => {
+            sizeEvents.push({ width: s.width, height: s.height, node: s.node });
+            if (globalThis.triggerReentrantRemove && !reentrantRemoved) {
+                reentrantRemoved = true;
+                withSize.set(false);
+            }
+            if (globalThis.triggerThrow) {
+                globalThis.triggerThrow = false;
+                throw new Error("boom in onSizeChange");
+            }
+        };
+        const layoutHandler = (r) => {
+            layoutEvents.push({
+                width: r.width,
+                height: r.height,
+                sceneY: r.sceneY,
+                node: r.node,
+            });
+        };
+        mount(() => (
+            <Scroll scrollController={ctrl} style={{ width: 200, height: 120 }}>
+                <View style={{ width: 200, height: 600 }}>
+                    <View
+                        onSizeChange={withSize() ? sizeHandler : undefined}
+                        onLayout={withLayout() ? layoutHandler : undefined}
+                        style={{
+                            width: boxWidth(),
+                            height: 40,
+                            transform: `translateX(${boxTx()}px)`,
+                        }}
+                    />
+                </View>
+            </Scroll>
+        ));
+        globalThis.setBoxWidth = (w) => boxWidth.set(w);
+        globalThis.setBoxTx = (tx) => boxTx.set(tx);
+        globalThis.setWithLayout = (v) => withLayout.set(v);
+        globalThis.setWithSize = (v) => withSize.set(v);
+        globalThis.scrollTo = (y) => ctrl.scrollTo(0, y, false);
+        globalThis.fling = () => ctrl.node().fling(0, -1.2);
+        globalThis.sizeCount = () => sizeEvents.length;
+        globalThis.lastSize = () => sizeEvents[sizeEvents.length - 1];
+        globalThis.layoutCount = () => layoutEvents.length;
+        globalThis.lastLayout = () => layoutEvents[layoutEvents.length - 1];
+        globalThis.triggerReentrantRemove = false;
+        globalThis.triggerThrow = false;
+        "#,
+    );
+    pump_first(&mut app);
+
+    // 1. Initial layout fires onSizeChange once with { width, height, node }.
+    app.test_eval(
+        r#"(() => {
+            if (sizeCount() !== 1) throw Error("expected 1 size event, got " + sizeCount());
+            const s = lastSize();
+            if (s.width !== 120 || s.height !== 40 || typeof s.node !== "number") {
+                throw Error("unexpected initial size: " + JSON.stringify(s));
+            }
+            if (layoutCount() !== 0) throw Error("onLayout should not fire when unset");
+        })()"#,
+    )
+    .expect("initial onSizeChange");
+
+    // 2. Pure scroll & pure transform do NOT fire onSizeChange, and scroll fling stays compositor-eligible!
+    app.test_eval("scrollTo(60); setBoxTx(20);").unwrap();
+    app.frame(FrameTime::at(32.0));
+    app.test_eval(
+        "if (sizeCount() !== 1) throw Error('scroll/translate must not fire onSizeChange: ' + sizeCount());",
+    )
+    .expect("no fire on scroll or translate");
+
+    app.test_eval("fling()").unwrap();
+    let fling_out = app.frame(FrameTime::at(48.0));
+    let layers = fling_out.layers.expect("scroll fling layers");
+    assert_eq!(
+        app.compositor_eligibility(&layers.tracks),
+        Ok(()),
+        "descendant onSizeChange must keep scroll compositor-eligible"
+    );
+
+    // 3. Resize fires onSizeChange with updated width.
+    app.test_eval("setBoxWidth(160)").unwrap();
+    app.frame(FrameTime::at(64.0));
+    app.test_eval(
+        r#"(() => {
+            if (sizeCount() !== 2) throw Error("expected 2 size events after resize, got " + sizeCount());
+            if (lastSize().width !== 160 || lastSize().height !== 40) {
+                throw Error("wrong resized dims: " + JSON.stringify(lastSize()));
+            }
+        })()"#,
+    )
+    .expect("resize fires onSizeChange");
+
+    // 4. Coexistence with onLayout: enabling onLayout fires onLayout without spuriously re-firing
+    //    onSizeChange, blocks scroll compositing while attached, and removing onLayout restores eligibility.
+    app.test_eval("setWithLayout(true)").unwrap();
+    app.frame(FrameTime::at(80.0));
+    app.test_eval(
+        r#"(() => {
+            if (sizeCount() !== 2) throw Error("enabling onLayout must not spuriously re-fire onSizeChange: " + sizeCount());
+            if (layoutCount() !== 1) throw Error("expected 1 onLayout event, got " + layoutCount());
+            if (lastLayout().width !== 160) throw Error("wrong onLayout width");
+        })()"#,
+    )
+    .expect("onLayout coexistence");
+
+    app.test_eval("fling()").unwrap();
+    let blocked_out = app.frame(FrameTime::at(96.0));
+    let blocked_layers = blocked_out.layers.expect("blocked layers");
+    assert!(
+        matches!(
+            app.compositor_eligibility(&blocked_layers.tracks),
+            Err(engine::scene::CompositorBlockReason::GeometryObserver { .. })
+        ),
+        "descendant onLayout must block scroll compositing"
+    );
+
+    app.test_eval("setWithLayout(false)").unwrap();
+    app.frame(FrameTime::at(112.0));
+    app.test_eval("fling()").unwrap();
+    let restored_out = app.frame(FrameTime::at(128.0));
+    let restored_layers = restored_out.layers.expect("restored layers");
+    assert_eq!(
+        app.compositor_eligibility(&restored_layers.tracks),
+        Ok(()),
+        "removing onLayout while keeping onSizeChange must restore compositor eligibility"
+    );
+
+    // 5. Exception thrown inside onSizeChange is cleanly reported without breaking subsequent frames.
+    app.test_eval("globalThis.triggerThrow = true; setBoxWidth(180);")
+        .unwrap();
+    app.frame(FrameTime::at(144.0));
+    let faults = app.take_faults();
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.message.contains("boom in onSizeChange")),
+        "expected reported onSizeChange exception, got {faults:?}"
+    );
+
+    // 6. Re-entrant removal of onSizeChange inside callback works cleanly and stops future callbacks.
+    app.test_eval("globalThis.triggerReentrantRemove = true; setBoxWidth(140);")
+        .unwrap();
+    app.frame(FrameTime::at(160.0));
+    app.test_eval("setBoxWidth(100)").unwrap();
+    app.frame(FrameTime::at(176.0));
+    app.test_eval(
+        "if (sizeCount() !== 4) throw Error('expected callback to stop after re-entrant removal, got ' + sizeCount());",
+    )
+    .expect("re-entrant removal");
+    assert!(app.take_faults().is_empty());
+
+    // 7. VM teardown and fresh session recreation with onSizeChange succeeds cleanly.
+    drop(app);
+    let mut second = launch(
+        r#"
+        import { View, mount } from "impasto";
+        globalThis.measured = null;
+        mount(() => (
+            <View
+                onSizeChange={(s) => { globalThis.measured = s; }}
+                style={{ width: 88, height: 44 }}
+            />
+        ));
+        "#,
+    );
+    pump_first(&mut second);
+    second
+        .test_eval(
+            "if (!measured || measured.width !== 88 || measured.height !== 44) throw Error('recreated VM failed: ' + JSON.stringify(measured));",
+        )
+        .expect("recreated VM onSizeChange");
+    assert!(second.take_faults().is_empty());
 }

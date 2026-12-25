@@ -157,7 +157,7 @@ fn public_type(name: &str) -> &'static str {
         }
         "bindMotion" => "(node: T.Node, bindings: T.MotionBindings) => T.Dispose",
         "bindScroll" => {
-            "(scrollNode: T.Node, target: T.MotionValue, options?: { axis?: \"x\" | \"y\" }) => T.Dispose"
+            "(scrollNode: T.Node, target: T.MotionValue, options?: { axis?: \"x\" | \"y\" | \"overscrollX\" | \"overscrollY\" | \"paintX\" | \"paintY\"; includeOverscroll?: boolean }) => T.Dispose"
         }
         "timing" => "T.TimingBuilder",
         "spring" => "T.SpringBuilder",
@@ -416,6 +416,7 @@ export interface ViewProps<S = ViewStyle> {
   onScroll?: (x: number, y: number) => void;
   observeScrollOffset?: (x: number, y: number) => void;
   onLayout?: (rect: Rect & { node: number; sceneX: number; sceneY: number; contentW: number; contentH: number }) => void;
+  onSizeChange?: (size: { width: number; height: number; node: number }) => void;
   onText?: (text: string) => void;
   onComposing?: (text: string | null) => void;
   onTextReplaced?: (text: string, start?: number, end?: number, composeStart?: number, composeEnd?: number) => void;
@@ -434,8 +435,9 @@ export interface ScrollPhysicsConfig {
   chain?: boolean;
   accept?: "content" | "always" | "never" | "overflow";
 }
+export type ScrollMotionPhase = "idle" | "dragging" | "coasting" | "settling";
 export type ScrollPhysics = "bouncing" | "clamping" | ScrollPhysicsConfig;
-export interface ScrollProps extends ViewProps<ScrollStyle> { axis?: "vertical" | "horizontal" | "both"; scrollController?: ScrollController; physics?: ScrollPhysics }
+export interface ScrollProps extends ViewProps<ScrollStyle> { axis?: "vertical" | "horizontal" | "both"; scrollController?: ScrollController; physics?: ScrollPhysics; onScrollPhaseChange?: (phase: ScrollMotionPhase, info: { vx: number; vy: number }) => void }
 export interface InputProps extends ViewProps<InputStyle> { value?: string; placeholder?: string; multiline?: boolean; secure?: boolean; readOnly?: boolean; keyboardType?: string; returnKeyType?: string; autofill?: string; onChange?: (text: string) => void; onSubmit?: () => void; onImeAction?: (action: ImeAction) => boolean | void; onSelectionChange?: (start: number, end: number) => void }
 export interface ImageAsset { uri: string; width: number; height: number; scales?: readonly number[] }
 export interface ImageLoad { source: string; width: number; height: number }
@@ -564,10 +566,10 @@ export interface ListRangeInfo { visible: { start: number; end: number }; mounte
 export interface ListViewabilityConfig { itemVisiblePercentThreshold?: number; minimumViewTimeMs?: number; waitForInteraction?: boolean }
 export interface ListViewabilityInfo { viewable: readonly number[]; entered: readonly number[]; exited: readonly number[] }
 export type ListProps<V, K = unknown> = ScrollProps & (
-  | { items: readonly V[]; key?: (item: V, index: number) => string | number | bigint; itemCount?: never; queryRange?: never; store?: never }
-  | { items?: never; key?: (item: V, index: number) => string | number | bigint; itemCount?: never; queryRange: (offset: number, limit: number) => { total: number; rows: readonly V[] }; store?: never }
-  | { items?: never; key?: (item: V, index: number) => string | number | bigint; itemCount: number; queryRange: (offset: number, limit: number) => readonly V[] | { total: number; rows: readonly V[] }; store?: never }
-  | { items?: never; key?: never; itemCount?: never; queryRange?: never; store: ListStore<V> }
+  | { items: readonly V[]; key?: (item: V, index: number) => string | number | bigint; itemCount?: never; queryRange?: never; store?: never; filter?: never }
+  | { items?: never; key?: (item: V, index: number) => string | number | bigint; itemCount?: never; queryRange: (offset: number, limit: number) => { total: number; rows: readonly V[] }; store?: never; filter?: never }
+  | { items?: never; key?: (item: V, index: number) => string | number | bigint; itemCount: number; queryRange: (offset: number, limit: number) => readonly V[] | { total: number; rows: readonly V[] }; store?: never; filter?: never }
+  | { items?: never; key?: never; itemCount?: never; queryRange?: never; store: ListStore<V>; filter?: ((item: V, rawIndex: number) => boolean) | null }
 ) & {
   followEnd?: boolean;
   renderItem: (item: Accessor<V>, index: Accessor<number>, type: K) => Child;
@@ -686,6 +688,6 @@ export interface KeyboardAnimation { durationMs: number; curve: "linear" | "ease
 export interface WindowMetrics { width: number; height: number; readonly pixelWidth: number; readonly pixelHeight: number; scale: number; safeAreaInsets: Insets; viewInsets: Insets; padding: Insets; devicePixelRatio: number; displayId: number; refreshRate: number; displayFeatures: readonly DisplayFeature[]; systemGestureInsets: Insets; titlebarArea: Rect; isFullscreen: boolean; keyboardAnimation?: KeyboardAnimation; keyboardOcclusion?: Rect }
 export interface PlatformSettings { colorScheme: ColorScheme; brightness: ColorScheme; boldText: boolean; highContrast: boolean; textScale: number; reduceMotion: boolean; reduceTransparency: boolean; locale: string; direction: "ltr" | "rtl" }
 export type ListAlign = "start" | "center" | "end";
-export interface ScrollController { node(): Node | null; scrollTo(x: number, y: number, animated?: boolean): void; scrollToIndex(index: number, options?: { align?: ListAlign; animated?: boolean }): void; visibleRange(): { start: number; end: number } | null; offset(): { x: number; y: number }; overscroll(): { x: number; y: number }; stopScroll(): void; onThreshold(options: { axis?: "x" | "y" | "overscrollX" | "overscrollY"; value: number; fromEnd?: boolean; hysteresis?: number }, cb: (passed: boolean) => void): Dispose }
+export interface ScrollController { node(): Node | null; scrollTo(x: number, y: number, animated?: boolean): void; scrollToIndex(index: number, options?: { align?: ListAlign; animated?: boolean }): void; visibleRange(): { start: number; end: number } | null; offset(): { x: number; y: number }; overscroll(): { x: number; y: number }; phase(): ScrollMotionPhase; stopScroll(): void; onThreshold(options: { axis?: "x" | "y" | "overscrollX" | "overscrollY"; value: number; fromEnd?: boolean; hysteresis?: number }, cb: (passed: boolean) => void): Dispose; onPhaseChange(cb: (phase: ScrollMotionPhase, info: { vx: number; vy: number }) => void): Dispose }
 export interface Debug { snapshot(maxNodes?: number): string | null; layoutIssues(): string | null; memory(): string | null; sceneRect(id: number): Rect | null; rect(node: Node): Rect; setPointerTrace(enabled: boolean, consume: boolean): void; lastPointer(): string | null; probe(x: number, y: number): string; setDebugOwned(node: Node, owned: boolean): void; nodeDetail(id: number): string }
 "#;

@@ -243,6 +243,81 @@ impl Host {
             || bindings::has_route(self, id, EventRoute::bubble(EventKind::ScrollOffset))
     }
 
+    pub(in crate::player) fn dispatch_scroll_phase(
+        &self,
+        id: u64,
+        phase: engine::motion::ScrollPhase,
+        vx: f32,
+        vy: f32,
+    ) -> Result<(), String> {
+        self.check_exhausted()?;
+        let node_id = engine::NodeId::from_raw(id);
+        let has_route = bindings::has_route(self, id, EventRoute::bubble(EventKind::ScrollPhase));
+        let has_controller = self.dom.scroll_controllers.borrow().contains(&node_id);
+        if !has_route && !has_controller {
+            return Ok(());
+        }
+        let _budget = self.budget("scrollPhase", id);
+        self.with_turn(|ctx| {
+            let route_cb = has_route
+                .then(|| {
+                    node::handler(
+                        self,
+                        &ctx,
+                        node_id,
+                        HandlerId::Route(EventRoute::bubble(EventKind::ScrollPhase)),
+                    )
+                })
+                .flatten();
+            let (controller_handle, controller_cbs) = if has_controller {
+                drivers::snapshot_phase_listeners(self, &ctx, node_id)
+            } else {
+                (None, Vec::new())
+            };
+            if route_cb.is_none() && controller_cbs.is_empty() {
+                return Ok(());
+            }
+            let phase_name = phase.name();
+            let vx_per_sec = f64::from(vx) * 1000.0;
+            let vy_per_sec = f64::from(vy) * 1000.0;
+            fn make_args<'js>(
+                ctx: &Ctx<'js>,
+                phase_name: &str,
+                vx_per_sec: f64,
+                vy_per_sec: f64,
+            ) -> js::Result<Vec<Value<'js>>> {
+                let info = Object::new(ctx.clone())?;
+                info.set("vx", vx_per_sec)?;
+                info.set("vy", vy_per_sec)?;
+                Ok(vec![phase_name.into_js(ctx)?, info.into_value()])
+            }
+            let mut first_err: Option<String> = None;
+            if let Some(callback) = route_cb {
+                let res = make_args(&ctx, phase_name, vx_per_sec, vy_per_sec)
+                    .and_then(|args| self.call_node_listener(&ctx, &callback, args));
+                if let Err(err) = self.listener_result(&ctx, res, "scroll phase") {
+                    first_err.get_or_insert(err);
+                }
+            }
+            for (listener_id, callback) in controller_cbs {
+                if let Some(ctrl) = controller_handle.as_ref()
+                    && !drivers::has_phase_listener(&ctx, ctrl, listener_id)
+                {
+                    continue;
+                }
+                let res = make_args(&ctx, phase_name, vx_per_sec, vy_per_sec)
+                    .and_then(|args| self.call_node_listener(&ctx, &callback, args));
+                if let Err(err) = self.listener_result(&ctx, res, "scroll phase") {
+                    first_err.get_or_insert(err);
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })
+    }
+
     pub(in crate::player) fn dispatch(
         &self,
         id: u64,
@@ -646,36 +721,58 @@ impl Host {
 
     pub(in crate::player) fn rect_changes(
         &self,
-        changes: &[(engine::tree::NodeId, engine::tree::NodeRectChange)],
+        changes: &[(
+            engine::tree::NodeId,
+            engine::tree::ObservationMask,
+            engine::tree::NodeRectChange,
+        )],
     ) -> Result<(), String> {
+        use engine::tree::ObservationMask;
+
         let _budget = self.budget("rectChanges", 0);
         self.with_turn(|ctx| {
             let result = (|| {
-                let listeners: Vec<_> = changes
-                    .iter()
-                    .filter_map(|(id, rect)| {
-                        node::handler(self, &ctx, *id, HandlerId::Prop(protocol::PropId::OnLayout))
-                            .map(|listener| (id, rect, listener))
-                    })
-                    .collect();
-                for (id, rect, listener) in listeners {
-                    let item = Object::new(ctx.clone())?;
-                    item.set("node", id.to_raw() as f64)?;
-                    for (key, value) in [
-                        ("x", rect.x),
-                        ("y", rect.y),
-                        ("w", rect.w),
-                        ("h", rect.h),
-                        ("sceneX", rect.scene_x),
-                        ("sceneY", rect.scene_y),
-                        ("contentW", rect.content_w),
-                        ("contentH", rect.content_h),
-                    ] {
-                        item.set(key, value)?;
+                for &(id, changed_mask, rect) in changes {
+                    if changed_mask.intersects(ObservationMask::LAYOUT_SIZE)
+                        && let Some(listener) = node::handler(
+                            self,
+                            &ctx,
+                            id,
+                            HandlerId::Prop(protocol::PropId::OnSizeChange),
+                        )
+                    {
+                        let item = Object::new(ctx.clone())?;
+                        item.set("node", id.to_raw() as f64)?;
+                        item.set("width", rect.w)?;
+                        item.set("height", rect.h)?;
+                        self.call_node_listener(&ctx, &listener, vec![item.into_value()])?;
                     }
-                    item.set("width", rect.w)?;
-                    item.set("height", rect.h)?;
-                    self.call_node_listener(&ctx, &listener, vec![item.into_value()])?;
+                    if changed_mask.intersects(ObservationMask::FULL_LAYOUT)
+                        && let Some(listener) = node::handler(
+                            self,
+                            &ctx,
+                            id,
+                            HandlerId::Prop(protocol::PropId::OnLayout),
+                        )
+                    {
+                        let item = Object::new(ctx.clone())?;
+                        item.set("node", id.to_raw() as f64)?;
+                        for (key, value) in [
+                            ("x", rect.x),
+                            ("y", rect.y),
+                            ("w", rect.w),
+                            ("h", rect.h),
+                            ("sceneX", rect.scene_x),
+                            ("sceneY", rect.scene_y),
+                            ("contentW", rect.content_w),
+                            ("contentH", rect.content_h),
+                        ] {
+                            item.set(key, value)?;
+                        }
+                        item.set("width", rect.w)?;
+                        item.set("height", rect.h)?;
+                        self.call_node_listener(&ctx, &listener, vec![item.into_value()])?;
+                    }
                 }
                 Ok(Value::new_undefined(ctx.clone()))
             })();

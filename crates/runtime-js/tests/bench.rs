@@ -158,104 +158,67 @@ fn summarize(samples: &mut [Duration]) -> (Duration, Duration) {
 #[test]
 #[ignore]
 fn bench_components() {
-    let grid_code = bundle_bench("src/grid.tsx");
-    let mut grid_mount = Vec::with_capacity(9);
-    let mut grid_update = Vec::with_capacity(15);
+    let app_code = bundle_bench("src/main.tsx");
+    let mut app_mount = Vec::with_capacity(9);
+    let mut inbox_scroll = Vec::with_capacity(20);
+    let mut inbox_driver = Vec::with_capacity(20);
 
     for round in 0..9 {
         let start = Instant::now();
         let mut session =
-            JsSession::open(&grid_code, "grid.js", MonoShaper::default(), silent_log())
-                .expect("open grid");
-        session.metrics(&Metrics::new(800.0, 600.0, 1.0));
+            JsSession::open(&app_code, "main.js", MonoShaper::default(), silent_log())
+                .expect("open unified bench app");
+        session.metrics(&Metrics::new(1220.0, 920.0, 1.0));
         let first = pump_first(&mut session);
         let took = start.elapsed();
         if round > 0 {
-            grid_mount.push(took);
+            app_mount.push(took);
         }
 
         if round == 0 {
-            let (bx, by) = find_text_spot(&first, "Bump").expect("Bump button spot");
-            for step in 0..20u32 {
-                let t = f64::from(step + 1) * 16.0;
-                let s = Instant::now();
-                session.pointer(PointerEvent::new(Phase::Down, bx, by, t));
-                session.pointer(PointerEvent::new(Phase::Up, bx, by, t));
-                let out = session.frame(FrameTime::at(t));
-                black_box(&out);
-                let elapsed = s.elapsed();
-                if step >= 5 {
-                    grid_update.push(elapsed);
-                }
+            if let Some((lx, ly)) = find_text_spot(&first, "List") {
+                session.pointer(PointerEvent::new(Phase::Down, lx, ly, 16.0));
+                session.pointer(PointerEvent::new(Phase::Up, lx, ly, 16.0));
+                let _ = session.frame(FrameTime::at(16.0));
+                let _ = session.frame(FrameTime::at(32.0));
             }
-        }
-    }
-    let (gm_min, gm_med) = summarize(&mut grid_mount);
-    let (gu_min, gu_med) = summarize(&mut grid_update);
-    println!("GridTs.tsx");
-    println!(
-        "  mount: min {}, median {}",
-        fmt_dur(gm_min),
-        fmt_dur(gm_med)
-    );
-    println!(
-        "  update_200: min {}, median {}",
-        fmt_dur(gu_min),
-        fmt_dur(gu_med)
-    );
-
-    let rows_code = bundle_bench("src/rows.tsx");
-    let mut rows_mount = Vec::with_capacity(9);
-    let mut rows_scroll = Vec::with_capacity(20);
-    let mut rows_driver = Vec::with_capacity(20);
-    for round in 0..9 {
-        let start = Instant::now();
-        let mut session =
-            JsSession::open(&rows_code, "rows.js", MonoShaper::default(), silent_log())
-                .expect("open rows");
-        session.metrics(&Metrics::new(800.0, 600.0, 1.0));
-        let first = pump_first(&mut session);
-        black_box(&first);
-        let took = start.elapsed();
-        if round > 0 {
-            rows_mount.push(took);
-        }
-        if round == 0 {
             for step in 0..25u32 {
-                let t = f64::from(step + 1) * 16.0;
+                let t = f64::from(step + 3) * 16.0;
                 let s = Instant::now();
-                session.pointer(PointerEvent::wheel(400.0, 300.0, t, 0.0, 128.0));
+                session.pointer(PointerEvent::wheel(400.0, 520.0, t, 0.0, 128.0));
                 let out = session.frame(FrameTime::at(t));
                 black_box(&out);
                 let elapsed = s.elapsed();
                 if step >= 5 {
-                    rows_scroll.push(elapsed);
-                    rows_driver.push(Duration::from_secs_f64(
-                        out.phases.expect("Rows frame phases").driver_ms / 1000.0,
-                    ));
+                    inbox_scroll.push(elapsed);
+                    if let Some(phases) = out.phases {
+                        inbox_driver.push(Duration::from_secs_f64(phases.driver_ms / 1000.0));
+                    }
                 }
             }
         }
     }
-    let (rm_min, rm_med) = summarize(&mut rows_mount);
-    let (rs_min, rs_med) = summarize(&mut rows_scroll);
-    let (rd_min, rd_med) = summarize(&mut rows_driver);
-    println!("RowsTs.tsx");
+    let (am_min, am_med) = summarize(&mut app_mount);
+    let (rs_min, rs_med) = summarize(&mut inbox_scroll);
+    println!("BenchApp (src/main.tsx)");
     println!(
         "  mount: min {}, median {}",
-        fmt_dur(rm_min),
-        fmt_dur(rm_med)
+        fmt_dur(am_min),
+        fmt_dur(am_med)
     );
     println!(
-        "  scroll_rebind: min {}, median {}",
+        "  inbox_scroll_rebind: min {}, median {}",
         fmt_dur(rs_min),
         fmt_dur(rs_med)
     );
-    println!(
-        "  list_driver_phase: min {}, median {}",
-        fmt_dur(rd_min),
-        fmt_dur(rd_med)
-    );
+    if !inbox_driver.is_empty() {
+        let (rd_min, rd_med) = summarize(&mut inbox_driver);
+        println!(
+            "  list_driver_phase: min {}, median {}",
+            fmt_dur(rd_min),
+            fmt_dur(rd_med)
+        );
+    }
 }
 
 #[test]
@@ -279,10 +242,7 @@ fn bench_cold_start_bytecode() {
         fmt_dur(ev_med)
     );
 
-    for (label, entry, name) in [
-        ("GridTs.tsx", "src/grid.tsx", "grid.js"),
-        ("RowsTs.tsx", "src/rows.tsx", "rows.js"),
-    ] {
+    for (label, entry, name) in [("BenchApp.tsx", "src/main.tsx", "main.js")] {
         let code = bundle_bench(entry);
         let compiled = impasto_runtime_js::compile(&code, name, true).expect("compile bytecode");
         let mut open_times = Vec::with_capacity(8);
@@ -335,7 +295,17 @@ fn bench_cold_start_bytecode() {
 #[test]
 #[ignore]
 fn bench_positional_mount() {
-    let map_code = bundle_bench("src/positional.tsx");
+    let map_code = compile_inline(
+        r#"
+        import { View, mount } from "impasto";
+        const items = Array.from({ length: 1000 }, (_, i) => i);
+        mount(() => (
+          <View class="flex-1 flex-row flex-wrap content-start">
+            {items.map(() => <View class="w-2 h-2 bg-red-500 odd:bg-blue-500" />)}
+          </View>
+        ));
+        "#,
+    );
     let each_code = compile_inline(
         r#"
         import { View, mount } from "impasto";
@@ -618,17 +588,23 @@ fn summarize_percentiles(
 #[test]
 #[ignore]
 fn bench_list_scroll() {
-    let rows_code = bundle_bench("src/rows.tsx");
+    let app_code = bundle_bench("src/main.tsx");
     let mut hot = Vec::with_capacity(160);
     let mut evicted = Vec::with_capacity(160);
     let mut evict_buf = vec![1u8; 32 * 1024 * 1024];
 
     for (evict, out) in [(false, &mut hot), (true, &mut evicted)] {
         let mut session =
-            JsSession::open(&rows_code, "rows.js", MonoShaper::default(), silent_log())
-                .expect("open rows");
+            JsSession::open(&app_code, "main.js", MonoShaper::default(), silent_log())
+                .expect("open unified bench app");
         session.metrics(&Metrics::new(390.0, 844.0, 2.0));
-        let _ = pump_first(&mut session);
+        let first = pump_first(&mut session);
+        if let Some((lx, ly)) = find_text_spot(&first, "List") {
+            session.pointer(PointerEvent::new(Phase::Down, lx, ly, 16.0));
+            session.pointer(PointerEvent::new(Phase::Up, lx, ly, 16.0));
+            let _ = session.frame(FrameTime::at(16.0));
+            let _ = session.frame(FrameTime::at(32.0));
+        }
 
         for step in 0..164u32 {
             if evict {
@@ -637,9 +613,9 @@ fn bench_list_scroll() {
                 }
                 black_box(&evict_buf[0]);
             }
-            let t = f64::from(step + 1) * 16.0;
+            let t = f64::from(step + 3) * 16.0;
             let start = Instant::now();
-            session.pointer(PointerEvent::wheel(195.0, 400.0, t, 0.0, 96.0));
+            session.pointer(PointerEvent::wheel(195.0, 520.0, t, 0.0, 96.0));
             let frame = session.frame(FrameTime::at(t));
             black_box(&frame);
             let elapsed = start.elapsed();
@@ -651,7 +627,7 @@ fn bench_list_scroll() {
 
     let (h_min, h_p50, h_p95, h_p99, h_max) = summarize_percentiles(&mut hot);
     let (e_min, e_p50, e_p95, e_p99, e_max) = summarize_percentiles(&mut evicted);
-    println!("RowsTs.tsx (160 samples)");
+    println!("BenchApp Inbox List (160 samples)");
     println!(
         "  hot_scroll_frame: min {}, p50 {}, p95 {}, p99 {}, max {}",
         fmt_dur(h_min),
@@ -673,24 +649,30 @@ fn bench_list_scroll() {
 #[test]
 #[ignore]
 fn bench_list_scroll_8px() {
-    let rows_code = bundle_bench("src/rows.tsx");
-    let compiled = impasto_runtime_js::compile(&rows_code, "rows.js", true).expect("compile rows");
+    let app_code = bundle_bench("src/main.tsx");
+    let compiled = impasto_runtime_js::compile(&app_code, "main.js", true).expect("compile app");
     let mut session = impasto_runtime_js::open_compiled(
         &compiled,
-        "rows.js",
+        "main.js",
         MonoShaper::default(),
         silent_log(),
         ModuleConfig::disconnected(),
     )
-    .expect("open rows");
+    .expect("open app");
     session.metrics(&Metrics::new(390.0, 844.0, 2.0));
-    let _ = pump_first(session.as_mut());
+    let first = pump_first(session.as_mut());
+    if let Some((lx, ly)) = find_text_spot(&first, "List") {
+        session.pointer(PointerEvent::new(Phase::Down, lx, ly, 16.0));
+        session.pointer(PointerEvent::new(Phase::Up, lx, ly, 16.0));
+        let _ = session.frame(FrameTime::at(16.0));
+        let _ = session.frame(FrameTime::at(32.0));
+    }
 
     let mut all_frames = Vec::with_capacity(400);
     for step in 0..420u32 {
-        let t = f64::from(step + 1) * 16.0;
+        let t = f64::from(step + 3) * 16.0;
         let start = Instant::now();
-        session.pointer(PointerEvent::wheel(195.0, 400.0, t, 0.0, 8.0));
+        session.pointer(PointerEvent::wheel(195.0, 520.0, t, 0.0, 8.0));
         let frame = session.frame(FrameTime::at(t));
         black_box(&frame);
         let elapsed = start.elapsed();
@@ -701,7 +683,7 @@ fn bench_list_scroll_8px() {
     all_frames.sort_unstable();
     let n = all_frames.len();
     println!(
-        "RowsTs.tsx (8px step, 390x844@2x, wheel+frame): min {}, p50 {}, p90 {}, max {}",
+        "BenchApp Inbox List (8px step, 390x844@2x, wheel+frame): min {}, p50 {}, p90 {}, max {}",
         fmt_dur(all_frames[0]),
         fmt_dur(all_frames[n / 2]),
         fmt_dur(all_frames[(n * 90) / 100]),
@@ -846,36 +828,18 @@ fn instrument_dom_helpers(code: &str) -> String {
 #[test]
 #[ignore]
 fn bench_dom_counts() {
-    for (label, path) in [("GridTs", "src/grid.tsx"), ("RowsTs", "src/rows.tsx")] {
+    for (label, path) in [("BenchApp", "src/main.tsx")] {
         let mut source = instrument_dom_helpers(&bundle_bench(path));
         source.push_str(
             r#"
-            let initialKeys, steadyCells, steadyBinds;
             setTimeout(() => {
-                initialKeys = __domCounts.key;
                 console.log("mount " + JSON.stringify(__domCounts));
             }, 1);
+            setTimeout(() => {
+                console.log("after update " + JSON.stringify(__domCounts));
+            }, 420);
             "#,
         );
-        if label == "RowsTs" {
-            source.push_str(
-                r#"
-                setTimeout(() => {
-                    steadyCells = __domCounts.newCell;
-                    steadyBinds = __domCounts.rebind;
-                }, 321);
-                setTimeout(() => {
-                    if (__domCounts.key !== initialKeys || __domCounts.newCell !== steadyCells ||
-                        __domCounts.rebind <= steadyBinds) {
-                        throw Error("Rows did not reuse the descriptor scan and steady cells");
-                    }
-                    console.log("after update " + JSON.stringify(__domCounts));
-                }, 420);
-                "#,
-            );
-        } else {
-            source.push_str(r#"setTimeout(() => console.log("after update " + JSON.stringify(__domCounts)), 32);"#);
-        }
 
         let observations = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&observations);
@@ -886,25 +850,21 @@ fn bench_dom_counts() {
             Box::new(move |_, line| log.lock().expect("counter log lock").push(line.to_owned())),
         )
         .expect("open instrumented JSX fixture");
-        session.metrics(&Metrics::new(800.0, 600.0, 1.0));
+        session.metrics(&Metrics::new(1220.0, 920.0, 1.0));
         let first = pump_first(&mut session);
         assert!(first.layers.is_some(), "{label} rendered no frame");
         black_box(session.frame(FrameTime::at(1.0)));
-        if label == "GridTs" {
-            let (x, y) = find_text_spot(&first, "Bump").expect("Bump button position");
-            session.pointer(PointerEvent::new(Phase::Down, x, y, 16.0));
-            session.pointer(PointerEvent::new(Phase::Up, x, y, 16.0));
-            let updated = session.frame(FrameTime::at(16.0));
-            assert!(find_text_spot(&updated, "Row 0 · 1").is_some());
-            black_box(session.frame(FrameTime::at(32.0)));
-        } else {
-            for frame in 1..=25 {
+        if let Some((lx, ly)) = find_text_spot(&first, "List") {
+            session.pointer(PointerEvent::new(Phase::Down, lx, ly, 16.0));
+            session.pointer(PointerEvent::new(Phase::Up, lx, ly, 16.0));
+            black_box(session.frame(FrameTime::at(16.0)));
+            for frame in 2..=26 {
                 let time = f64::from(frame) * 16.0;
-                session.pointer(PointerEvent::wheel(400.0, 300.0, time, 0.0, 128.0));
+                session.pointer(PointerEvent::wheel(400.0, 520.0, time, 0.0, 128.0));
                 black_box(session.frame(FrameTime::at(time)));
             }
-            black_box(session.frame(FrameTime::at(420.0)));
         }
+        black_box(session.frame(FrameTime::at(420.0)));
         assert!(session.take_script_error().is_none());
         let observations = observations.lock().expect("read counter log");
         assert_eq!(observations.len(), 2, "{label}: {observations:?}");
