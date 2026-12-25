@@ -157,11 +157,6 @@ struct StoreNode {
     rt: *mut qjs::JSRuntime,
     raw: JsValue,
     is_array: bool,
-    /// Whether the primary `StoreObject` / `StoreArrayHandler` is still live.
-    primary_alive: bool,
-    /// Live `StoreDraftHandler` opaque pointers sharing this `StoreNode`, so
-    /// QuickJS GC marks `raw` and `children` at most once across all owners.
-    draft_owners: Vec<usize>,
     /// Per-property lazy version signals; keys are owned `JSAtom`s.
     props: FxHashMap<qjs::JSAtom, VersionSignal>,
     /// Structural / key-set / array-length version signal.
@@ -176,8 +171,6 @@ impl StoreNode {
             rt,
             raw,
             is_array,
-            primary_alive: true,
-            draft_owners: Vec::new(),
             props: FxHashMap::default(),
             own_keys: None,
             children: FxHashMap::default(),
@@ -201,6 +194,9 @@ impl Drop for StoreNode {
 
 struct DraftData {
     node: Rc<RefCell<StoreNode>>,
+    /// Strong QuickJS reference (`dup_value`) to the primary `StoreObject` / `StoreArray` proxy,
+    /// making the draft -> primary -> raw/children ownership edge unconditionally visible to `JS_RunGC`.
+    primary: JsValue,
     revoked: Rc<Cell<bool>>,
 }
 

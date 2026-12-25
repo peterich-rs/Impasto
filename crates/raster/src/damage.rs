@@ -897,15 +897,15 @@ fn collect_picture_effects_and_dynamic(
                     filter_depth = filter_depth.saturating_add(1);
                 }
             }
-            Command::PushBlur { sigma, .. } => {
-                if sigma.is_finite() && *sigma > 0.0 {
+            Command::PushBlur { .. } => {
+                if cmd.pushes_scope() {
                     ctm_stack.push(cur);
                     filter_stack.push(true);
                     filter_depth = filter_depth.saturating_add(1);
                 }
             }
-            Command::PushBlend { mode, .. } => {
-                if *mode != engine::scene::BlendMode::SrcOver {
+            Command::PushBlend { .. } => {
+                if cmd.pushes_scope() {
                     ctm_stack.push(cur);
                     filter_stack.push(false);
                 }

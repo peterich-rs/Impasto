@@ -586,3 +586,199 @@ fn quick_reject_skips_offscreen_opacity_and_backdrop_shader_passes_on_full_redra
         "offscreen backdrop shaders/blurs/materials must skip backdrop passes"
     );
 }
+
+#[test]
+fn four_way_push_pop_agreement_with_skipped_noop_blur_and_blend() {
+    use engine::scene::{BlendMode, PaintBounds, RectPaint};
+
+    let commands: Arc<[Command]> = Arc::from([
+        // Offscreen opacity group (`rejects_local_rect` enters `skip_depth = 1`).
+        Command::PushOpacity {
+            x: 400.0,
+            y: 20.0,
+            w: 100.0,
+            h: 80.0,
+            alpha: 160,
+        },
+        // No-op pushes inside the skipped group: none of these emit a matching Pop.
+        Command::PushBlur {
+            x: 400.0,
+            y: 20.0,
+            w: 100.0,
+            h: 80.0,
+            sigma: 0.0,
+        },
+        Command::PushBlur {
+            x: 400.0,
+            y: 20.0,
+            w: 100.0,
+            h: 80.0,
+            sigma: f32::NAN,
+        },
+        Command::PushBlend {
+            x: 400.0,
+            y: 20.0,
+            w: 100.0,
+            h: 80.0,
+            mode: BlendMode::SrcOver,
+        },
+        // Valid nested push inside the skipped group (HAS matching Pop).
+        Command::PushTransform {
+            translate_x: 5.0,
+            translate_y: 5.0,
+            rotate_rad: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        },
+        RectPaint {
+            color: [0, 255, 0, 255],
+            ..Default::default()
+        }
+        .command([400.0, 20.0, 40.0, 40.0], 0.0, None),
+        Command::Pop, // closes PushTransform
+        Command::Pop, // closes PushOpacity — skip_depth MUST return to 0!
+        // Onscreen visible red rect after the skipped group, plus active blur & blend scopes.
+        Command::PushBlur {
+            x: 10.0,
+            y: 10.0,
+            w: 20.0,
+            h: 20.0,
+            sigma: 0.0,
+        },
+        Command::PushBlend {
+            x: 10.0,
+            y: 10.0,
+            w: 20.0,
+            h: 20.0,
+            mode: BlendMode::SrcOver,
+        },
+        RectPaint {
+            color: [255, 0, 0, 255],
+            ..Default::default()
+        }
+        .command([10.0, 10.0, 20.0, 20.0], 0.0, None),
+        // Active scopes with matching Pops.
+        Command::PushBlend {
+            x: 40.0,
+            y: 10.0,
+            w: 16.0,
+            h: 16.0,
+            mode: BlendMode::Multiply,
+        },
+        Command::PushBlur {
+            x: 40.0,
+            y: 10.0,
+            w: 16.0,
+            h: 16.0,
+            sigma: 2.0,
+        },
+        RectPaint {
+            color: [0, 0, 255, 255],
+            ..Default::default()
+        }
+        .command([40.0, 10.0, 16.0, 16.0], 0.0, None),
+        Command::Pop, // closes PushBlur(2.0)
+        Command::Pop, // closes PushBlend(Multiply)
+    ]);
+
+    // 1. Command::pushes_scope() balance check.
+    let mut depth: isize = 0;
+    for cmd in commands.iter() {
+        if cmd.pushes_scope() {
+            depth += 1;
+        } else if matches!(cmd, Command::Pop) {
+            depth -= 1;
+            assert!(depth >= 0, "command stream popped below zero");
+        }
+    }
+    assert_eq!(depth, 0, "pushes_scope() and Pop counts must agree");
+
+    // 2. compute_picture_meta (via Picture::new) agrees on scope bounds.
+    let pic_id = PictureId(42);
+    let picture = Arc::new(Picture::new(pic_id, 1, (0.0, 0.0), commands));
+    let PaintBounds::Finite(meta_bounds) = picture.bounds() else {
+        panic!("expected finite picture bounds, got {:?}", picture.bounds());
+    };
+    assert!(
+        meta_bounds[0] <= 10.0
+            && meta_bounds[1] <= 10.0
+            && meta_bounds[0] + meta_bounds[2] >= 445.0,
+        "unexpected compute_picture_meta bounds: {meta_bounds:?}"
+    );
+
+    // 3. damage::compute_layer_bounds agrees on world bounds without CTM/filter stack misalignment.
+    let mut tree = LayerTree::empty();
+    tree.pictures.push(picture);
+    let mut tails = Vec::new();
+    let root = push_layer(
+        &mut tree,
+        &mut tails,
+        None,
+        LayerKind::Offset { x: 0.0, y: 0.0 },
+    );
+    let pic_layer = push_layer(
+        &mut tree,
+        &mut tails,
+        Some(root),
+        LayerKind::Picture { picture: pic_id },
+    );
+    let mut picture_index = FxHashMap::default();
+    picture_index.insert(pic_id, 0);
+    let overrides = HashMap::new();
+    let layer_bounds = crate::damage::compute_layer_bounds(&tree, &picture_index, &overrides);
+    assert_eq!(
+        layer_bounds.world_bounds[pic_layer.0 as usize],
+        PaintBounds::Finite(meta_bounds),
+        "damage::compute_layer_bounds must match compute_picture_meta"
+    );
+
+    // 4. Playback renders the onscreen red rect (proving skip_depth returned to 0).
+    let Some(mut surface) = skia_safe::surfaces::raster_n32_premul((96, 64)) else {
+        panic!("failed to create raster test surface");
+    };
+    let fonts = FontLibrary::default();
+    let textures = FxHashMap::default();
+    let mut effects = RuntimeEffectCache::default();
+    let mut path_cache = crate::canvas2d::SkPathCache::default();
+    let mut text_cache = TextPlaybackCache::default();
+    let mut shadows = ShadowCache::default();
+    let uniforms = HashMap::new();
+
+    let out = render_tree(
+        &mut surface,
+        &tree,
+        None,
+        &fonts,
+        &textures,
+        &mut effects,
+        &mut path_cache,
+        &mut text_cache,
+        &mut shadows,
+        None,
+        &overrides,
+        &uniforms,
+        None,
+        None,
+        1.0,
+        PixelSize::new(96, 64),
+        0.0,
+    );
+    assert!(out.effect_failures.is_empty());
+    // Only the active Multiply + Blur(2.0) offscreen layers should run, NOT the offscreen Opacity.
+    assert_eq!(out.stats.offscreen_passes, 2);
+
+    let mut rgba = vec![0u8; 96 * 64 * 4];
+    let info = skia_safe::ImageInfo::new(
+        (96, 64),
+        skia_safe::ColorType::RGBA8888,
+        AlphaType::Premul,
+        None,
+    );
+    assert!(surface.read_pixels(&info, &mut rgba, 96 * 4, (0, 0)));
+    let px = (15 * 96 + 15) * 4;
+    assert_eq!(
+        &rgba[px..px + 4],
+        &[255, 0, 0, 255],
+        "onscreen red rect after skipped offscreen opacity + noop blur/blend must be rendered"
+    );
+}

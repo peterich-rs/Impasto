@@ -4,6 +4,62 @@ use crate::text::MonoShaper;
 use crate::tree::Tree;
 
 #[test]
+fn scroll_zero_blur_omits_flat_push_blur_but_preserves_compositor_layer_anchor()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_viewport(0.0, 0.0, 120.0, 80.0)?;
+    tree.set_size(viewport, 120.0, 80.0)?;
+    let content = tree.column(0.0)?;
+    let card = tree.sized(120.0, 160.0)?;
+    tree.set_class_str(card, "bg-blue-500")?;
+    tree.add_child(viewport, content)?;
+    tree.add_child(content, card)?;
+    tree.add_scroll_binding(
+        viewport,
+        ScrollSource::Y,
+        card,
+        ScrollTargetProp::BlurSigma,
+        ScrollCurve::Linear {
+            factor: 0.1,
+            offset: 0.0,
+            maximum: Some(12.0),
+        },
+    )?;
+    tree.layout()?;
+    tree.record_layers()?;
+
+    // Layer tree MUST preserve the zero-sigma Blur anchor so scroll-driven BlurSigma
+    // compositor tracks can bind to `layers.blur`.
+    let layer_tree = tree.layer_tree();
+    assert!(
+        layer_tree.layers.iter().any(|layer| matches!(
+            layer.kind,
+            crate::scene::LayerKind::Blur { sigma, .. } if sigma == 0.0
+        )),
+        "push_effect_layers must retain zero-sigma Blur anchor for scroll BlurSigma bindings"
+    );
+
+    // Flat command stream MUST omit no-op PushBlur(0.0) and maintain exact push/pop balance.
+    let draw_list = tree.record()?;
+    let mut depth: isize = 0;
+    for cmd in &draw_list.commands {
+        assert!(
+            !matches!(cmd, crate::scene::Command::PushBlur { sigma, .. } if !sigma.is_finite() || *sigma <= 0.0),
+            "Tree::record() must not emit non-positive PushBlur: {cmd:?}"
+        );
+        if cmd.pushes_scope() {
+            depth += 1;
+        } else if matches!(cmd, crate::scene::Command::Pop) {
+            depth -= 1;
+            assert!(depth >= 0, "flat command stream popped below zero");
+        }
+    }
+    assert_eq!(depth, 0, "flat command stream ended with unbalanced stack");
+    Ok(())
+}
+
+#[test]
 fn stale_retained_patch_references_fall_back_to_full_record_without_panicking()
 -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::new());

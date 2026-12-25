@@ -231,6 +231,29 @@ impl RectPaint {
 }
 
 impl Command {
+    /// Single source of truth for the command-stream stack invariant:
+    /// returns `true` iff executing this command pushes a scope that consumes a matching [`Command::Pop`].
+    #[must_use]
+    pub fn pushes_scope(&self) -> bool {
+        match self {
+            Self::PushBlur { sigma, .. } => sigma.is_finite() && *sigma > 0.0,
+            Self::PushBlend { mode, .. } => *mode != BlendMode::SrcOver,
+            Self::PushClip { .. }
+            | Self::PushCornerClip { .. }
+            | Self::PushClipPath { .. }
+            | Self::PushPathClip { .. }
+            | Self::PushOpacity { .. }
+            | Self::PushTransform { .. }
+            | Self::PushTransformMatrix { .. }
+            | Self::PushMask { .. }
+            | Self::PushColorFilter { .. }
+            | Self::PushDropShadow { .. }
+            | Self::PushBackdropBlur { .. }
+            | Self::PushBackdropMaterial { .. } => true,
+            _ => false,
+        }
+    }
+
     pub fn clip(bounds: [f32; 4], radius: f32, corners: Option<CornerShape>) -> Self {
         if let Some(corners) = corners {
             Self::PushCornerClip { bounds, corners }

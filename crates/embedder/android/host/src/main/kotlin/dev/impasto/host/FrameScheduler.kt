@@ -77,8 +77,11 @@ internal class FrameScheduler(private val view: ImpastoView) {
         val token = if (primedByTouch) 0L else pending
         primedByTouch = false
         pending = null
-        if (token == null) return
-        if (view.handle != 0L) NativeBridge.nativeOnVsync(view.handle, token, frame, target, interval)
+        if (token == null || view.handle == 0L) return
+        val consumedOrder = NativeBridge.nativeOnVsync(view.handle, token, frame, target, interval)
+        if (java.lang.Long.compareUnsigned(consumedOrder, latestOrder) > 0) {
+            latestOrder = consumedOrder
+        }
     }
 
     private fun frameInterval(): Long {

@@ -165,7 +165,7 @@ internal object NativeBridge {
         frameTimeNanos: Long,
         targetNanos: Long,
         intervalNanos: Long,
-    )
+    ): Long
 
     external fun nativeSemanticsEnabled(handle: Long, enabled: Boolean, autofill: Boolean)
 

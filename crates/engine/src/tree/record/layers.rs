@@ -310,7 +310,7 @@ impl LayerPaint {
                 shadows: Arc::clone(shadows),
             });
         }
-        if let Some(sigma) = self.blur {
+        if let Some(sigma) = self.blur.and_then(positive_sigma) {
             pushed += 1;
             out.push(Command::PushBlur {
                 x: self.at.0,

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use engine::scene::{BlendMode, Command, CornerShape, RetainedRect};
+use engine::scene::{Command, CornerShape, RetainedRect};
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
     AlphaType, ClipOp, Color, FilterMode, MipmapMode, Paint, Rect, SamplingOptions, TileMode,
@@ -229,20 +229,7 @@ impl<'a> Playback<'a> {
         command: &Command,
     ) {
         match command {
-            Command::PushClip { .. }
-            | Command::PushCornerClip { .. }
-            | Command::PushClipPath { .. }
-            | Command::PushPathClip { .. }
-            | Command::PushOpacity { .. }
-            | Command::PushTransform { .. }
-            | Command::PushTransformMatrix { .. }
-            | Command::PushMask { .. }
-            | Command::PushBlur { .. }
-            | Command::PushColorFilter { .. }
-            | Command::PushDropShadow { .. }
-            | Command::PushBackdropBlur { .. }
-            | Command::PushBackdropMaterial { .. }
-            | Command::PushBlend { .. } => {
+            cmd if cmd.pushes_scope() => {
                 *skip_depth += 1;
                 stack.push(PushEntry::Skipped);
             }
@@ -559,7 +546,7 @@ impl<'a> Playback<'a> {
                 });
             }
             Command::PushBlur { x, y, w, h, sigma } => {
-                if !sigma.is_finite() || *sigma <= 0.0 {
+                if !command.pushes_scope() {
                     return;
                 }
                 let margin = *sigma * 3.0;
@@ -654,7 +641,7 @@ impl<'a> Playback<'a> {
                 }
             }
             Command::PushBlend { x, y, w, h, mode } => {
-                if *mode == BlendMode::SrcOver {
+                if !command.pushes_scope() {
                     return;
                 }
                 let mut paint = Paint::default();

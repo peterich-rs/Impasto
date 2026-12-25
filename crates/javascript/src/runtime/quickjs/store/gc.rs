@@ -102,7 +102,6 @@ pub(super) unsafe extern "C" fn store_node_finalize(rt: *mut qjs::JSRuntime, obj
         }
         Rc::from_raw(ptr)
     };
-    node.borrow_mut().primary_alive = false;
     release_store_node(rt, node);
 }
 
@@ -118,34 +117,24 @@ pub(super) unsafe extern "C" fn draft_mark(
         if ptr.is_null() {
             return;
         }
-        let state = (*ptr).node.borrow();
-        // Only one owner marks `raw` and `children` per `StoreNode` so QuickJS
-        // GC never double-decrements their refcounts.
-        if state.primary_alive || state.draft_owners.first().copied() != Some(ptr.addr()) {
-            return;
-        }
-        qjs::JS_MarkValue(rt, state.raw, mark_fn);
-        for &child in state.children.values() {
-            qjs::JS_MarkValue(rt, child, mark_fn);
-        }
+        qjs::JS_MarkValue(rt, (*ptr).primary, mark_fn);
     }
 }
 
 #[expect(unsafe_code, reason = "QuickJS finalizer for StoreDraftHandler")]
 pub(super) unsafe extern "C" fn draft_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: `obj` owns one boxed `DraftData` in its opaque slot.
-    let (draft, addr) = unsafe {
+    let draft = unsafe {
         let ptr = qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)).cast::<DraftData>();
         if ptr.is_null() {
             return;
         }
-        (*Box::from_raw(ptr), ptr.addr())
+        *Box::from_raw(ptr)
     };
-    draft
-        .node
-        .borrow_mut()
-        .draft_owners
-        .retain(|&id| id != addr);
+    // SAFETY: `draft.primary` is a QuickJS value duplicated for this `DraftData` on `rt`.
+    unsafe {
+        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, draft.primary);
+    }
     release_store_node(rt, draft.node);
 }
 

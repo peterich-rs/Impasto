@@ -10,6 +10,7 @@ use super::*;
 )]
 pub(super) fn wrap_draft(
     cx: *mut JsContext,
+    primary_proxy: JsValue,
     node: &Rc<RefCell<StoreNode>>,
     revoked: &Rc<Cell<bool>>,
 ) -> Result<JsValue, JsValue> {
@@ -17,18 +18,22 @@ pub(super) fn wrap_draft(
     // SAFETY: constructs a QuickJS Proxy with a native `DraftData` handler on `cx`.
     unsafe {
         let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, node.borrow().raw);
+        let primary = crate::runtime::quickjs::ffi_counters::dup_value(cx, primary_proxy);
         let handler = qjs::JS_NewObjectClass(cx, sc.draft_handler);
         if qjs::JS_IsException(handler) {
+            crate::runtime::quickjs::ffi_counters::free_value(cx, primary);
             crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return Err(handler);
         }
         let data = Box::new(DraftData {
             node: Rc::clone(node),
+            primary,
             revoked: Rc::clone(revoked),
         });
         let ptr = Box::into_raw(data).cast();
         if qjs::JS_SetOpaque(handler, ptr) != 0 {
-            let _ = Box::from_raw(ptr.cast::<DraftData>());
+            let reclaimed = Box::from_raw(ptr.cast::<DraftData>());
+            crate::runtime::quickjs::ffi_counters::free_value(cx, reclaimed.primary);
             crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
             crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
             return Err(qjs::JS_ThrowInternalError(
@@ -36,7 +41,6 @@ pub(super) fn wrap_draft(
                 c"draft handler init failed".as_ptr(),
             ));
         }
-        node.borrow_mut().draft_owners.push(ptr.addr());
         let proxy = qjs::JS_NewProxy(cx, raw, handler);
         crate::runtime::quickjs::ffi_counters::free_value(cx, handler);
         crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
@@ -54,11 +58,12 @@ pub(super) fn wrap_draft(
 )]
 pub(super) fn produce_node(
     cx: *mut JsContext,
+    primary_proxy: JsValue,
     node: &Rc<RefCell<StoreNode>>,
     func: JsValue,
 ) -> Result<(), JsValue> {
     let revoked = Rc::new(Cell::new(false));
-    let draft = wrap_draft(cx, node, &revoked)?;
+    let draft = wrap_draft(cx, primary_proxy, node, &revoked)?;
     // SAFETY: invokes `func(draft)` on live `cx` and revokes/frees `draft` immediately after.
     unsafe {
         let res = r::untracked(JsBackend(cx), || {
@@ -107,17 +112,19 @@ pub(super) unsafe extern "C" fn draft_trap_get(
         let frozen = is_frozen_data_prop(cx, &data.node, atom);
         crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
         if let Some(child_node) = node_of_proxy(cx, child) {
-            crate::runtime::quickjs::ffi_counters::free_value(cx, child);
             if frozen {
+                crate::runtime::quickjs::ffi_counters::free_value(cx, child);
                 return crate::runtime::quickjs::ffi_counters::dup_value(
                     cx,
                     child_node.borrow().raw,
                 );
             }
-            match wrap_draft(cx, &child_node, &data.revoked) {
+            let out = match wrap_draft(cx, child, &child_node, &data.revoked) {
                 Ok(d) => d,
                 Err(exc) => exc,
-            }
+            };
+            crate::runtime::quickjs::ffi_counters::free_value(cx, child);
+            out
         } else {
             child
         }
@@ -485,11 +492,12 @@ pub(super) unsafe extern "C" fn draft_trap_get_own_prop_desc(
                 if qjs::JS_IsException(wrapped) {
                     wrapped
                 } else if let Some(child_node) = node_of_proxy(cx, wrapped) {
-                    crate::runtime::quickjs::ffi_counters::free_value(cx, wrapped);
-                    match wrap_draft(cx, &child_node, &data.revoked) {
+                    let out = match wrap_draft(cx, wrapped, &child_node, &data.revoked) {
                         Ok(d) => d,
                         Err(exc) => exc,
-                    }
+                    };
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, wrapped);
+                    out
                 } else {
                     wrapped
                 }

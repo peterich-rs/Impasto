@@ -2122,3 +2122,114 @@ fn changed_upstream_retries_rejected_async_memo() {
         .eval_script("dispose();", "dispose.js")
         .expect("dispose");
 }
+
+#[test]
+fn store_cyclic_retained_draft_gc_and_vm_rebuild() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            (() => {
+                const [s, setS] = N.store({
+                    fn: null,
+                    child: { x: 1, grand: { y: 2 } },
+                });
+                // Make the root store proxy part of an unreachable reference cycle
+                // (return a closure from the updater so `raw.fn` stores `() => s`),
+                // and populate `StoreNode.children` on both root (`child`) and child (`grand`).
+                setS("fn", () => () => s);
+                void s.child.grand;
+                // Escape ONLY the child draft proxy while dropping all JS references to `s` and `setS`.
+                setS(N.produce((d) => {
+                    globalThis.leakedChildDraft = d.child;
+                }));
+            })();
+            "#,
+            "cyclic-retained-draft.js",
+        )
+        .expect("setup cyclic store with retained child draft");
+
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc while child draft retained");
+    }
+
+    // Revoked draft still throws TypeError on read and must not UAF.
+    assert!(eval::<bool>(
+        &runtime,
+        r#"
+        (() => {
+            try {
+                void globalThis.leakedChildDraft.x;
+                return false;
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        })()
+        "#
+    ));
+
+    runtime
+        .eval_script("globalThis.leakedChildDraft = null;", "drop-draft.js")
+        .expect("drop retained child draft");
+
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc after dropping child draft");
+    }
+
+    // Also cover:
+    // 1. Unreachable cyclic array store with escaped nested array draft + multiple drafts.
+    // 2. Unreachable self-cyclic draft referencing itself through the store.
+    runtime
+        .eval_script(
+            r#"
+            (() => {
+                const [arr, setArr] = N.store([{ fn: null, nested: [{ z: 3 }] }]);
+                setArr(0, "fn", () => () => arr);
+                void arr[0].nested[0];
+                setArr(N.produce((d) => {
+                    globalThis.leakedArrA = d[0].nested;
+                    globalThis.leakedArrB = d[0].nested;
+                }));
+            })();
+            (() => {
+                const [cy, setCy] = N.store({ fn: null, child: { v: 1 } });
+                void cy.child;
+                setCy(N.produce((d) => {
+                    d.fn = () => d;
+                }));
+            })();
+            "#,
+            "cyclic-array-and-self-draft.js",
+        )
+        .expect("cyclic array and self-cyclic draft setup");
+
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc with retained array drafts");
+    }
+    runtime
+        .eval_script(
+            "globalThis.leakedArrA = null; globalThis.leakedArrB = null;",
+            "drop-array-drafts.js",
+        )
+        .expect("drop array drafts");
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc after dropping array drafts");
+    }
+
+    runtime.shutdown();
+
+    // Verify clean VM teardown and fresh VM recreation.
+    let mut rebuilt = boot(RuntimeLimits::default());
+    rebuilt
+        .eval_script(
+            r#"
+            const [s, setS] = N.store({ a: { b: 1 } });
+            setS(N.produce((d) => { d.a.b = 42; }));
+            if (s.a.b !== 42) throw new Error("rebuilt store mismatch");
+            "#,
+            "rebuilt-vm.js",
+        )
+        .expect("rebuilt VM store works");
+    rebuilt.run_gc().expect("gc on rebuilt VM");
+    rebuilt.shutdown();
+}

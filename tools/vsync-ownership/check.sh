@@ -2,8 +2,87 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SKILL_FILE="${REPO_ROOT}/.agents/skills/verify-vsync-ownership/SKILL.md"
 DEFAULT_SPEC="${SCRIPT_DIR}/VsyncOwnership.tla"
 DEFAULT_CFG="${SCRIPT_DIR}/VsyncOwnership.cfg"
+
+COVERED_FILES=(
+  "crates/embedder/common/src/scheduler.rs"
+  "crates/embedder/common/src/host/compositor_animation.rs"
+  "crates/embedder/common/src/host.rs"
+  "crates/embedder/common/src/host/boot.rs"
+  "crates/embedder/common/src/host/raster_engine.rs"
+  "crates/embedder/common/src/host/frame_cmds.rs"
+  "crates/embedder/common/src/host/ui_frame.rs"
+  "crates/embedder/common/src/host/session_cmds.rs"
+  "crates/embedder/common/src/host/surface_cmds.rs"
+  "crates/embedder/common/src/queue.rs"
+  "crates/embedder/android/src/vsync.rs"
+  "crates/embedder/macos/src/vsync.rs"
+  "crates/embedder/ios/src/vsync.rs"
+)
+
+read_sync_commit() {
+  if [ ! -r "$SKILL_FILE" ]; then
+    echo "error: verify-vsync-ownership SKILL.md not found: $SKILL_FILE" >&2
+    return 2
+  fi
+  local sha=""
+  sha="$(sed -nE 's/^- \*\*`sync_commit`\*\*: `([0-9a-fA-F]{7,40})`.*$/\1/p' "$SKILL_FILE" | head -n 1)"
+  if [ -z "$sha" ]; then
+    echo "error: could not parse sync_commit from $SKILL_FILE" >&2
+    return 2
+  fi
+  printf '%s\n' "$sha"
+}
+
+check_sync_commit() {
+  local sha=""
+  sha="$(read_sync_commit)"
+  if ! git -C "$REPO_ROOT" rev-parse --verify "${sha}^{commit}" >/dev/null 2>&1; then
+    echo "error: sync_commit ${sha} in ${SKILL_FILE} is not a valid commit in this repository" >&2
+    return 1
+  fi
+  if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" HEAD; then
+    echo "error: sync_commit ${sha} in ${SKILL_FILE} is not an ancestor of HEAD (likely an un-squashed branch SHA)" >&2
+    return 1
+  fi
+  echo "ok: sync_commit ${sha} is a reachable ancestor of HEAD"
+}
+
+check_drift() {
+  local sha=""
+  sha="$(read_sync_commit)"
+  check_sync_commit >/dev/null
+  if ! git -C "$REPO_ROOT" diff --quiet "${sha}..HEAD" -- "${COVERED_FILES[@]}"; then
+    echo "drift detected across covered vsync-ownership files since ${sha}:" >&2
+    git -C "$REPO_ROOT" diff --stat "${sha}..HEAD" -- "${COVERED_FILES[@]}" >&2
+    echo "Audit VsyncOwnership.tla against these changes, run 'just vsync-check', and update sync_commit." >&2
+    return 1
+  fi
+  echo "ok: no drift across ${#COVERED_FILES[@]} covered files since ${sha}"
+}
+
+case "${1:-}" in
+  --check-sync-commit)
+    check_sync_commit
+    exit 0
+    ;;
+  --check-drift)
+    check_drift
+    exit 0
+    ;;
+  -h|--help)
+    cat <<'EOF'
+Usage:
+  check.sh [SPEC] [CFG]       Run TLC model checking on VsyncOwnership.tla
+  check.sh --check-sync-commit Verify SKILL.md sync_commit is an ancestor of HEAD
+  check.sh --check-drift       Verify no unaudited diff in the 13 covered files since sync_commit
+EOF
+    exit 0
+    ;;
+esac
 
 SPEC="${1:-$DEFAULT_SPEC}"
 CFG="${2:-$DEFAULT_CFG}"

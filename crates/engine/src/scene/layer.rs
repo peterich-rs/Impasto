@@ -885,7 +885,7 @@ fn compute_picture_meta(commands: &[Command], images: &[(Arc<str>, bool)]) -> Pi
                 });
             }
             Command::PushBlur { sigma, .. } => {
-                if sigma.is_finite() && *sigma > 0.0 {
+                if cmd.pushes_scope() {
                     cost = cost.saturating_add(5);
                     stack.push(ScopeFrame {
                         kind: ScopeKind::Blur(*sigma),
@@ -917,8 +917,8 @@ fn compute_picture_meta(commands: &[Command], images: &[(Arc<str>, bool)]) -> Pi
                     bounds: rect,
                 });
             }
-            Command::PushBlend { mode, .. } => {
-                if *mode != BlendMode::SrcOver {
+            Command::PushBlend { .. } => {
+                if cmd.pushes_scope() {
                     flags.insert(PictureFlags::HAS_NON_SRCOVER_BLEND);
                     cost = cost.saturating_add(2);
                     stack.push(ScopeFrame {
