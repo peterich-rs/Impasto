@@ -4,6 +4,39 @@ use crate::text::MonoShaper;
 use crate::tree::Tree;
 
 #[test]
+fn stale_retained_patch_references_fall_back_to_full_record_without_panicking()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(0.0)?;
+    let box_node = tree.sized(60.0, 40.0)?;
+    tree.set_class_str(box_node, "bg-red-500")?;
+    tree.add_child(root, box_node)?;
+    let stale_node = tree.sized(10.0, 10.0)?;
+    tree.add_child(root, stale_node)?;
+    tree.remove(root, stale_node)?;
+    tree.set_viewport(0.0, 0.0, 120.0, 120.0)?;
+    tree.layout()?;
+    tree.record_layers()?;
+
+    // 1. Stale NodeId in picture_patches triggers invalidation + full record fallback.
+    tree.scene.retained.picture_patches.insert(stale_node);
+    tree.scene.needs_paint = true;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()?;
+
+    // 2. Out-of-bounds LayerId in pending triggers invalidation + full record fallback.
+    tree.scene.retained.pending.insert(
+        crate::scene::LayerId(u32::MAX),
+        crate::scene::LayerKind::Offset { x: 1.0, y: 2.0 },
+    );
+    tree.scene.needs_paint = true;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
 fn scroll_offset_only_moves_layers_and_refreshes_hidden_image_demand() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::new());
     let viewport = tree.scroll_with(ScrollAxis::Vertical)?;

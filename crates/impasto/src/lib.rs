@@ -28,7 +28,10 @@ pub use impasto_macros::{
     ImpastoError, ImpastoEvents, ImpastoType, export, method, module, object,
 };
 pub use javascript::host::CancelToken;
-pub use path_registry::{CanonicalPathRegistry, canonicalize_target};
+pub use path_registry::{
+    CanonicalPathLease, CanonicalPathRegistry, PathReserveError, canonicalize_target,
+    normalize_lexical_path,
+};
 pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
 #[cfg(target_os = "android")]
 pub use texture::{AndroidHardwareBuffer, HardwareBufferRelease};

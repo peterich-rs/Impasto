@@ -38,11 +38,9 @@ mod store {
 
     use rustc_hash::FxHashMap;
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-    use skia_safe::Data;
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     use skia_safe::gpu::ContextOptions;
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-    use skia_safe::wrapper::{NativeTransmutableWrapper, PointerWrapper};
+    use skia_safe::wrapper::NativeTransmutableWrapper;
 
     use super::PipelineCacheStats;
 
@@ -503,22 +501,28 @@ mod store {
                 return existing;
             }
             let dir = self.root.join(id.dir_name());
+            let preload_dir = dir.clone();
             let partition = Arc::new(PartitionCache {
                 shared: Arc::clone(self),
                 id: id.clone(),
                 dir,
                 memory: Mutex::new(MemoryCache::new(memory_budget_bytes)),
                 preload_done: AtomicBool::new(false),
+                preload_cancel: AtomicBool::new(false),
+                preload_thread: Mutex::new(None),
                 stats: Mutex::new(PipelineCacheStats::default()),
             });
             partitions.insert(id, Arc::downgrade(&partition));
             drop(partitions);
 
-            // Preload existing partition entries into RAM off the render thread.
-            let preload_target = Arc::clone(&partition);
-            let _ = std::thread::Builder::new()
+            // Preload existing partition entries into RAM off the render thread using a Weak
+            // reference so dropping the partition cancels and joins the preload thread cleanly.
+            let weak_partition = Arc::downgrade(&partition);
+            let handle = std::thread::Builder::new()
                 .name("impasto-pcache-preload".to_owned())
-                .spawn(move || preload_target.run_preload());
+                .spawn(move || PartitionCache::run_preload(weak_partition, preload_dir))
+                .ok();
+            *lock(&partition.preload_thread) = handle;
             partition
         }
 
@@ -731,17 +735,30 @@ mod store {
         dir: PathBuf,
         memory: Mutex<MemoryCache>,
         preload_done: AtomicBool,
+        preload_cancel: AtomicBool,
+        preload_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
         stats: Mutex<PipelineCacheStats>,
     }
 
     impl PartitionCache {
-        fn run_preload(&self) {
-            let Ok(entries) = fs::read_dir(&self.dir) else {
-                self.preload_done.store(true, Ordering::Release);
-                lock(&self.stats).preload_finished = true;
+        fn run_preload(weak: Weak<Self>, dir: PathBuf) {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                if let Some(this) = weak.upgrade() {
+                    this.preload_done.store(true, Ordering::Release);
+                    lock(&this.stats).preload_finished = true;
+                }
                 return;
             };
             for entry in entries.flatten() {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                if this.preload_cancel.load(Ordering::Acquire) {
+                    this.preload_done.store(true, Ordering::Release);
+                    lock(&this.stats).preload_finished = true;
+                    return;
+                }
+                drop(this);
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("impc") {
                     continue;
@@ -751,7 +768,9 @@ mod store {
                 };
                 if meta.len() > (MAX_ENTRY_BYTES + ENTRY_HEADER_BYTES) as u64 {
                     let _ = fs::remove_file(&path);
-                    lock(&self.stats).corrupt_entries += 1;
+                    if let Some(this) = weak.upgrade() {
+                        lock(&this.stats).corrupt_entries += 1;
+                    }
                     continue;
                 }
                 let Ok(bytes) = fs::read(&path) else {
@@ -759,18 +778,25 @@ mod store {
                 };
                 match decode_entry(&bytes) {
                     DecodeResult::Ok { key, value } => {
+                        let Some(this) = weak.upgrade() else {
+                            return;
+                        };
                         let key_hash = hash_key(&key);
                         // Never overwrite newer entries written in this session.
-                        lock(&self.memory).insert(key_hash, Arc::from(key), value, false, true);
+                        lock(&this.memory).insert(key_hash, Arc::from(key), value, false, true);
                     }
                     DecodeResult::Corrupt => {
                         let _ = fs::remove_file(&path);
-                        lock(&self.stats).corrupt_entries += 1;
+                        if let Some(this) = weak.upgrade() {
+                            lock(&this.stats).corrupt_entries += 1;
+                        }
                     }
                 }
             }
-            self.preload_done.store(true, Ordering::Release);
-            lock(&self.stats).preload_finished = true;
+            if let Some(this) = weak.upgrade() {
+                this.preload_done.store(true, Ordering::Release);
+                lock(&this.stats).preload_finished = true;
+            }
         }
 
         pub(crate) fn load(&self, key: &[u8]) -> Option<Arc<[u8]>> {
@@ -790,8 +816,13 @@ mod store {
                 }
                 return Some(hit);
             }
-            // If preload is still running (or evicted from RAM), read the single file directly
-            // so first-demand Vulkan pipeline cache load never misses due to preload timing.
+            // Once background preload has finished, every persisted entry is already in RAM;
+            // never block the render thread on synchronous `fs::read` for cold shader misses.
+            if self.preload_done.load(Ordering::Acquire) {
+                return None;
+            }
+            // Preload is still running: read the single file directly so first-demand
+            // Vulkan pipeline cache load never misses due to preload timing.
             let path = self.dir.join(key_filename(&key_hash));
             let bytes = fs::read(&path).ok()?;
             match decode_entry(&bytes) {
@@ -855,6 +886,12 @@ mod store {
 
     impl Drop for PartitionCache {
         fn drop(&mut self) {
+            self.preload_cancel.store(true, Ordering::Release);
+            if let Some(handle) = lock(&self.preload_thread).take()
+                && handle.thread().id() != std::thread::current().id()
+            {
+                let _ = handle.join();
+            }
             self.shared.release_lease(&self.id);
         }
     }
@@ -867,7 +904,15 @@ mod store {
     unsafe extern "C" {
         fn impasto_persistent_cache_new(
             ctx: *mut c_void,
-            load_fn: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void,
+            load_fn: unsafe extern "C" fn(
+                *mut c_void,
+                *const u8,
+                usize,
+                *mut *const u8,
+                *mut usize,
+                *mut *mut c_void,
+            ) -> bool,
+            release_fn: unsafe extern "C" fn(*mut c_void),
             store_fn: unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize),
             drop_fn: unsafe extern "C" fn(*mut c_void),
         ) -> *mut c_void;
@@ -878,15 +923,24 @@ mod store {
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     #[expect(
         unsafe_code,
-        reason = "C++ callback bridge invoking Rust PartitionCache::load and returning owned SkData*"
+        reason = "C++ callback bridge invoking Rust PartitionCache::load and returning borrowed Arc<[u8]> with release callback"
     )]
     unsafe extern "C" fn cache_load_cb(
         ctx: *mut c_void,
         key_ptr: *const u8,
         key_len: usize,
-    ) -> *mut c_void {
-        if ctx.is_null() || key_ptr.is_null() || key_len == 0 {
-            return std::ptr::null_mut();
+        out_bytes_ptr: *mut *const u8,
+        out_bytes_len: *mut usize,
+        out_owner: *mut *mut c_void,
+    ) -> bool {
+        if ctx.is_null()
+            || key_ptr.is_null()
+            || key_len == 0
+            || out_bytes_ptr.is_null()
+            || out_bytes_len.is_null()
+            || out_owner.is_null()
+        {
+            return false;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: `ctx` is an `Arc<PartitionCache>` raw pointer owned by `ImpastoPersistentCache`
@@ -895,13 +949,31 @@ mod store {
             // SAFETY: `key_ptr..key_len` is a valid non-null byte range borrowed from Skia's `SkData`.
             let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
             let value = partition.load(key)?;
-            // Hand ownership of a refcount-1 `SkData*` to C++ `sk_sp<SkData>(owned)` via `PointerWrapper`.
-            let sk_data = Data::new_with_owner(value);
-            Some(sk_data.unwrap().cast::<c_void>())
+            let ptr = value.as_ptr();
+            let len = value.len();
+            let boxed = Box::into_raw(Box::new(value));
+            // SAFETY: out pointers were verified non-null by the caller guard above; `ptr..len`
+            // points into the heap allocation owned by `Arc<[u8]>` inside `boxed` until
+            // `cache_release_owner_cb` drops it.
+            unsafe {
+                *out_bytes_ptr = ptr;
+                *out_bytes_len = len;
+                *out_owner = boxed.cast::<c_void>();
+            }
+            Some(())
         }));
-        match result {
-            Ok(Some(ptr)) => ptr,
-            _ => std::ptr::null_mut(),
+        matches!(result, Ok(Some(())))
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[expect(
+        unsafe_code,
+        reason = "releasing boxed Arc<[u8]> owned by SkData::MakeWithProc"
+    )]
+    unsafe extern "C" fn cache_release_owner_cb(owner: *mut c_void) {
+        if !owner.is_null() {
+            // SAFETY: `owner` was created via `Box::into_raw(Box::new(Arc<[u8]>))` in `cache_load_cb`.
+            let _ = unsafe { Box::from_raw(owner.cast::<Arc<[u8]>>()) };
         }
     }
 
@@ -968,7 +1040,13 @@ mod store {
             )]
             // SAFETY: `ctx_ptr` owns one Arc reference released in `cache_drop_cb` upon delete.
             let raw = unsafe {
-                impasto_persistent_cache_new(ctx_ptr, cache_load_cb, cache_store_cb, cache_drop_cb)
+                impasto_persistent_cache_new(
+                    ctx_ptr,
+                    cache_load_cb,
+                    cache_release_owner_cb,
+                    cache_store_cb,
+                    cache_drop_cb,
+                )
             };
             let Some(raw) = NonNull::new(raw) else {
                 #[expect(unsafe_code, reason = "reclaim Arc reference if C++ allocation failed")]
@@ -1030,6 +1108,11 @@ mod store {
             let pid = PartitionId::compute("test", "fp-corrupt");
             let part = shared.open_partition(pid, 1024 * 1024);
 
+            // Wait for initial background preload to exit before simulating a pre-preload direct load.
+            if let Some(handle) = lock(&part.preload_thread).take() {
+                let _ = handle.join();
+            }
+            part.preload_done.store(false, Ordering::Release);
             let key = b"shader-key-1";
             let key_hash = hash_key(key);
             let path = part.dir.join(key_filename(&key_hash));
@@ -1049,6 +1132,44 @@ mod store {
             assert!(part.load(key).is_none());
             assert!(!path.exists());
 
+            drop(part);
+            drop(shared);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn post_preload_cold_miss_skips_synchronous_disk_read_and_drop_joins_preload_thread() {
+            let dir = temp_cache_dir("post-preload");
+            let shared = PipelineCacheCoordinator::open(&dir);
+            let pid = PartitionId::compute("mtl", "gpu-preload");
+            let part = shared.open_partition(pid, 1024 * 1024);
+
+            // Wait for background preload to finish.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !part.preload_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(part.preload_done.load(Ordering::Acquire));
+
+            // Write a valid entry to disk AFTER preload completed: load() must NOT perform
+            // synchronous fs::read once preload_done == true.
+            let late_key = b"late-disk-only-key";
+            let late_hash = hash_key(late_key);
+            let late_path = part.dir.join(key_filename(&late_hash));
+            let _ = fs::create_dir_all(&part.dir);
+            let Some(encoded) = encode_entry(late_key, b"late-payload") else {
+                panic!("encode_entry failed");
+            };
+            fs::write(&late_path, &encoded).expect("write late disk entry");
+            assert!(
+                part.load(late_key).is_none(),
+                "post-preload load must skip synchronous fs::read on RAM miss"
+            );
+            assert_eq!(part.stats().disk_hits, 0);
+
+            // Dropping PartitionCache cancels and joins the preload thread cleanly.
+            assert!(lock(&part.preload_thread).is_some());
             drop(part);
             drop(shared);
             let _ = fs::remove_dir_all(&dir);

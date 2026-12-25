@@ -340,6 +340,9 @@ enum SdkCommand {
         /// Import from a local `.tar.gz` SDK archive instead of downloading.
         #[arg(long)]
         archive: Option<PathBuf>,
+        /// Expected SHA-256 hex digest for `--archive` verification.
+        #[arg(long)]
+        sha256: Option<String>,
     },
     /// Remove cached SDK versions.
     Clean {
@@ -608,9 +611,15 @@ pub fn main_entry() -> ExitCode {
         }),
         Command::Sdk { command } => match command {
             SdkCommand::Path => finish(sdk::run_path()),
-            SdkCommand::Install { version, archive } => {
-                finish(sdk::run_install(version.as_deref(), archive.as_deref()))
-            }
+            SdkCommand::Install {
+                version,
+                archive,
+                sha256,
+            } => finish(sdk::run_install(
+                version.as_deref(),
+                archive.as_deref(),
+                sha256.as_deref(),
+            )),
             SdkCommand::Clean { all } => finish(sdk::run_clean(all)),
         },
         Command::Symbolicate {

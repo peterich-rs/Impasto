@@ -48,6 +48,62 @@ fn clamp_array_len(len: i64) -> u32 {
     u32::try_from(len.clamp(0, i64::from(u32::MAX))).unwrap_or(0)
 }
 
+/// Consumes ALL owned fields (`value`, `getter`, `setter`) of a hit `JSPropertyDescriptor`
+/// (`JS_GetOwnProperty` == 1) and returns a descriptor object or `qjs::JS_EXCEPTION`.
+/// Never short-circuits `desc.setter` when `JS_SetPropertyStr(cx, out, c"get", desc.getter) < 0`.
+#[expect(
+    unsafe_code,
+    reason = "consumes QuickJS JSPropertyDescriptor fields on live cx"
+)]
+pub(super) unsafe fn build_js_descriptor(
+    cx: *mut JsContext,
+    desc: qjs::JSPropertyDescriptor,
+    map_data_value: impl FnOnce(*mut JsContext, JsValue, c_int) -> JsValue,
+) -> JsValue {
+    // SAFETY: `cx` is live and `desc.{value,getter,setter}` are owned values from `JS_GetOwnProperty`.
+    unsafe {
+        let out = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(out) {
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.value);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.getter);
+            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.setter);
+            return out;
+        }
+        let is_getset = (desc.flags & qjs::JS_PROP_GETSET as c_int) != 0;
+        let is_configurable = (desc.flags & qjs::JS_PROP_CONFIGURABLE as c_int) != 0;
+        let is_writable = (desc.flags & qjs::JS_PROP_WRITABLE as c_int) != 0;
+        let body_ok = if is_getset {
+            let get_rc = qjs::JS_SetPropertyStr(cx, out, c"get".as_ptr(), desc.getter);
+            if get_rc < 0 {
+                crate::runtime::quickjs::ffi_counters::free_value(cx, desc.setter);
+                false
+            } else {
+                qjs::JS_SetPropertyStr(cx, out, c"set".as_ptr(), desc.setter) >= 0
+            }
+        } else {
+            let mapped = map_data_value(cx, desc.value, desc.flags);
+            !qjs::JS_IsException(mapped)
+                && qjs::JS_SetPropertyStr(cx, out, c"value".as_ptr(), mapped) >= 0
+                && qjs::JS_SetPropertyStr(cx, out, c"writable".as_ptr(), js_bool(is_writable)) >= 0
+        };
+        let ok = body_ok
+            && qjs::JS_SetPropertyStr(
+                cx,
+                out,
+                c"enumerable".as_ptr(),
+                js_bool((desc.flags & qjs::JS_PROP_ENUMERABLE as c_int) != 0),
+            ) >= 0
+            && qjs::JS_SetPropertyStr(cx, out, c"configurable".as_ptr(), js_bool(is_configurable))
+                >= 0;
+        if ok {
+            out
+        } else {
+            crate::runtime::quickjs::ffi_counters::free_value(cx, out);
+            qjs::JS_EXCEPTION
+        }
+    }
+}
+
 /// Context-scoped class IDs, prototype intrinsics, and private symbols for stores.
 #[derive(Clone, Copy)]
 pub(crate) struct StoreClasses {

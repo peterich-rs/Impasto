@@ -1057,6 +1057,18 @@ def dependencies(package, *features, default_features=False):
     return {line.split()[0] for line in output.splitlines() if line.strip()} - {package}
 
 
+def verify_plugin_workspace_membership(
+    workspace_root: Path,
+    workspace_crates: set[Path],
+) -> None:
+    for _plugin_dir, manifest in discover_plugin_rust_projects(workspace_root):
+        resolved_manifest = manifest.resolve()
+        if resolved_manifest not in workspace_crates:
+            raise SystemExit(
+                f"{manifest.relative_to(workspace_root)} is missing from the workspace"
+            )
+
+
 def main():
     if api_deps := dependencies("impasto-api"):
         raise SystemExit(f"impasto-api must remain dependency-free: {sorted(api_deps)}")
@@ -1146,10 +1158,9 @@ def main():
     packages_meta = json.loads(metadata_raw)["packages"]
     crates = {Path(p["manifest_path"]).resolve(): p["name"] for p in packages_meta}
 
+    verify_plugin_workspace_membership(ROOT, set(crates.keys()))
     for plugin_dir, manifest in discover_plugin_rust_projects(ROOT):
         resolved_manifest = manifest.resolve()
-        if resolved_manifest not in crates:
-            raise SystemExit(f"{manifest.relative_to(root)} is missing from the workspace")
         name = crates[resolved_manifest]
         if forbidden := {
             dep

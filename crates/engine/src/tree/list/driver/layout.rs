@@ -6,6 +6,25 @@ use super::super::window::{HEIGHT_EPS, sticky_translate, thumb_offset};
 use super::{ListAxis, ListDriver, Slot};
 
 impl ListDriver {
+    #[inline]
+    fn fallback_item_extent(&self) -> f32 {
+        let scaled = self.estimate * self.scale;
+        if scaled.is_finite() && scaled >= 0.0 {
+            scaled
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn sanitize_extent(raw: f32, fallback: f32) -> (Option<f32>, f32) {
+        if raw.is_finite() && raw >= 0.0 {
+            (Some(raw), raw)
+        } else {
+            (None, fallback)
+        }
+    }
+
     pub fn layout_and_measure(&mut self, tree: &mut Tree) -> bool {
         let Some(viewport) = self.nodes.viewport else {
             return false;
@@ -91,7 +110,7 @@ impl ListDriver {
             if let Some(node) = node {
                 tree.set_cell_spare(node, !visible);
                 let next = if visible {
-                    measured(tree, node, axis, cross)
+                    measured(tree, node, axis, cross).map(|raw| Self::sanitize_extent(raw, 0.0).1)
                 } else {
                     Some(0.0)
                 };
@@ -112,16 +131,18 @@ impl ListDriver {
         for slot in &self.slots {
             if let Some((index, node)) = slot.bound() {
                 let item_cross = self.item_cross(index as usize, cross);
-                if let Some(extent) = measured(tree, node, axis, item_cross) {
-                    if extent.is_nan() {
-                        self.sizes.remove(&index);
+                if let Some(raw) = measured(tree, node, axis, item_cross) {
+                    let (stored, effective) =
+                        Self::sanitize_extent(raw, self.fallback_item_extent());
+                    if let Some(valid) = stored {
+                        self.sizes.insert(index, valid);
                     } else {
-                        self.sizes.insert(index, extent);
+                        self.sizes.remove(&index);
                     }
                     let index = index as usize;
                     let prev = self.prefix.height_at(index);
-                    if (extent - prev).abs() > f32::EPSILON {
-                        self.prefix.add(index, extent - prev);
+                    if (effective - prev).abs() > f32::EPSILON && self.prefix.set(index, effective)
+                    {
                         if uses_masonry {
                             masonry_dirty = true;
                         } else if uses_span_grid {
@@ -129,8 +150,7 @@ impl ListDriver {
                         } else if has_row_prefix {
                             let row = index / cols;
                             let next = self.row_extent(row);
-                            self.row_prefix
-                                .add(row, next - self.row_prefix.height_at(row));
+                            self.row_prefix.set(row, next);
                         }
                         changed = true;
                     }

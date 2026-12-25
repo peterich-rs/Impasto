@@ -301,49 +301,11 @@ pub(super) unsafe extern "C" fn array_trap_get_own_prop_desc(
                 UNDEFINED
             };
         }
-        let out = qjs::JS_NewObject(cx);
-        if qjs::JS_IsException(out) {
-            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
-            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.value);
-            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.getter);
-            crate::runtime::quickjs::ffi_counters::free_value(cx, desc.setter);
-            return out;
-        }
-        let is_getset = (desc.flags & qjs::JS_PROP_GETSET as c_int) != 0;
-        let body_ok = if is_getset {
-            qjs::JS_SetPropertyStr(cx, out, c"get".as_ptr(), desc.getter) >= 0
-                && qjs::JS_SetPropertyStr(cx, out, c"set".as_ptr(), desc.setter) >= 0
-        } else {
-            let wrapped = wrap_child(cx, &node, atom, desc.value);
-            !qjs::JS_IsException(wrapped)
-                && qjs::JS_SetPropertyStr(cx, out, c"value".as_ptr(), wrapped) >= 0
-                && qjs::JS_SetPropertyStr(
-                    cx,
-                    out,
-                    c"writable".as_ptr(),
-                    js_bool((desc.flags & qjs::JS_PROP_WRITABLE as c_int) != 0),
-                ) >= 0
-        };
-        let ok = body_ok
-            && qjs::JS_SetPropertyStr(
-                cx,
-                out,
-                c"enumerable".as_ptr(),
-                js_bool((desc.flags & qjs::JS_PROP_ENUMERABLE as c_int) != 0),
-            ) >= 0
-            && qjs::JS_SetPropertyStr(
-                cx,
-                out,
-                c"configurable".as_ptr(),
-                js_bool((desc.flags & qjs::JS_PROP_CONFIGURABLE as c_int) != 0),
-            ) >= 0;
+        let out = build_js_descriptor(cx, desc, |cx, value, _flags| {
+            wrap_child(cx, &node, atom, value)
+        });
         crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
-        if ok {
-            out
-        } else {
-            crate::runtime::quickjs::ffi_counters::free_value(cx, out);
-            qjs::JS_EXCEPTION
-        }
+        out
     }
 }
 

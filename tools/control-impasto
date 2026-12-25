@@ -155,10 +155,27 @@ def read_run_state(run_id: str) -> tuple[Path, dict[str, Any]]:
         raise ControlError(f"Corrupt run metadata at {run_file}: {exc}") from exc
 
 
+def find_session_file(discovery_dir: Path, pid: int) -> Path | None:
+    sessions_dir = discovery_dir / "sessions"
+    if not sessions_dir.is_dir():
+        return None
+    matches = sorted(
+        (p for p in sessions_dir.glob(f"{pid}-*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime_ns,
+        reverse=True,
+    )
+    if matches:
+        return matches[0]
+    legacy = sessions_dir / f"{pid}.json"
+    return legacy if legacy.is_file() else None
+
+
 def read_session_entry(discovery_dir: Path, pid: int) -> dict[str, Any]:
-    session_file = discovery_dir / "sessions" / f"{pid}.json"
-    if not session_file.is_file():
-        raise ControlError(f"Missing DevTools discovery registration: {session_file}")
+    session_file = find_session_file(discovery_dir, pid)
+    if session_file is None:
+        raise ControlError(
+            f"Missing DevTools discovery registration under {discovery_dir / 'sessions'} for pid {pid}"
+        )
     try:
         entry = json.loads(session_file.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -595,8 +612,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
             raise ControlError(
                 f"Host exited prematurely with code {rc}.\n--- host.log ---\n{log_tail}"
             )
-        session_file = discovery_dir / "sessions" / f"{proc.pid}.json"
-        if session_file.is_file():
+        session_file = find_session_file(discovery_dir, proc.pid)
+        if session_file is not None:
             try:
                 entry = read_session_entry(discovery_dir, proc.pid)
                 port = int(entry["port"])

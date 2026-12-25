@@ -21,7 +21,7 @@ pub(crate) fn uses_file_transport() -> bool {
         || std::env::var_os("ANDROID_ADB_SERVER_ADDRESS").is_some()
 }
 
-fn validate_package(package: &str) -> Result<()> {
+pub(crate) fn validate_package(package: &str) -> Result<()> {
     let mut parts = package.split('.');
     let first = parts.next().unwrap_or_default();
     let rest: Vec<_> = parts.collect();

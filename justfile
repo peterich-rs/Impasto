@@ -22,6 +22,7 @@ declarations-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js declarations_match_native_exports
 
 boundaries:
+    @if command -v pyflakes >/dev/null 2>&1; then pyflakes "{{root}}/tools"; elif python3 -c "import pyflakes" >/dev/null 2>&1; then python3 -m pyflakes "{{root}}/tools"; else python3 -m py_compile "{{root}}"/tools/*.py "{{root}}/tools/control-impasto"; fi
     python3 "{{root}}/tools/check-javascript-boundaries.py"
     python3 "{{root}}/tools/test-repo-invariants.py"
 

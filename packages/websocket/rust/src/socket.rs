@@ -1,7 +1,9 @@
 //! Native async WebSocket runner and platform transport contract.
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+#[cfg(test)]
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::trace;
@@ -113,13 +115,21 @@ pub(crate) struct TransportEvents<'a> {
     pub sent: Option<&'a mut SentObserver<'a>>,
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(crate) trait WebSocketTransport: Send + Sync {
     fn run(
         &self,
         url: &str,
         protocols: &[String],
         settings: &WebSocketSettings,
-        commands: std_mpsc::Receiver<WebSocketCommand>,
+        commands: mpsc::Receiver<WebSocketCommand>,
         active: &dyn Fn() -> bool,
         events: TransportEvents<'_>,
     ) -> Result<(), String>;
@@ -907,12 +917,12 @@ async fn run_blocking_transport<S: BlockingEventSink>(
         return;
     }
 
-    let (std_tx, std_rx) = std_mpsc::sync_channel::<WebSocketCommand>(CMD_CHANNEL_CAP);
+    let (forward_tx, cmd_rx) = mpsc::channel::<WebSocketCommand>(CMD_CHANNEL_CAP);
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     let forward_buffered = Arc::clone(&shared.buffered_bytes);
-    let forward_tx = std_tx;
     let close_notify = Arc::clone(&shared.close_notify);
     let pending_close_for_forward = Arc::clone(&shared.pending_close);
-    let forward_task = handle.spawn(async move {
+    let _forward_guard = AbortOnDrop(handle.spawn(async move {
         loop {
             let mut notified = std::pin::pin!(close_notify.notified());
             notified.as_mut().enable();
@@ -929,7 +939,11 @@ async fn run_blocking_transport<S: BlockingEventSink>(
             if let Some((code, reason)) = unqueued_close {
                 while let Ok(QueuedCommand { len, command }) = rx.try_recv() {
                     let is_close = matches!(command, WebSocketCommand::Close { .. });
-                    let send_ok = forward_tx.send(command).is_ok();
+                    let send_ok = tokio::select! {
+                        biased;
+                        _ = &mut done_rx => false,
+                        res = forward_tx.send(command) => res.is_ok(),
+                    };
                     if len > 0 {
                         forward_buffered.fetch_sub(len, Ordering::AcqRel);
                     }
@@ -937,23 +951,34 @@ async fn run_blocking_transport<S: BlockingEventSink>(
                         return;
                     }
                 }
-                let _ = forward_tx.send(WebSocketCommand::Close { code, reason });
+                tokio::select! {
+                    biased;
+                    _ = &mut done_rx => {}
+                    _ = forward_tx.send(WebSocketCommand::Close { code, reason }) => {}
+                }
                 break;
             }
             enum ForwardStep {
+                Done,
                 Command(Option<QueuedCommand>),
                 Close,
             }
             let step = tokio::select! {
+                biased;
+                _ = &mut done_rx => ForwardStep::Done,
                 () = &mut notified => ForwardStep::Close,
                 cmd = rx.recv() => ForwardStep::Command(cmd),
             };
             match step {
+                ForwardStep::Done | ForwardStep::Command(None) => break,
                 ForwardStep::Close => continue,
-                ForwardStep::Command(None) => break,
                 ForwardStep::Command(Some(QueuedCommand { len, command })) => {
                     let is_close = matches!(command, WebSocketCommand::Close { .. });
-                    let send_ok = forward_tx.send(command).is_ok();
+                    let send_ok = tokio::select! {
+                        biased;
+                        _ = &mut done_rx => false,
+                        res = forward_tx.send(command) => res.is_ok(),
+                    };
                     if len > 0 {
                         forward_buffered.fetch_sub(len, Ordering::AcqRel);
                     }
@@ -963,7 +988,7 @@ async fn run_blocking_transport<S: BlockingEventSink>(
                 }
             }
         }
-    });
+    }));
 
     let active_cancel = shared.cancel.clone();
     let active_sink_cancel = shared.sink_cancel.clone();
@@ -985,7 +1010,7 @@ async fn run_blocking_transport<S: BlockingEventSink>(
                 &url,
                 &protocols,
                 &settings,
-                std_rx,
+                cmd_rx,
                 &|| !active_cancel.is_cancelled() && !active_sink_cancel.is_cancelled(),
                 TransportEvents {
                     emit: &mut |event| {
@@ -1054,7 +1079,7 @@ async fn run_blocking_transport<S: BlockingEventSink>(
     });
 
     let _ = join.await;
-    forward_task.abort();
+    let _ = done_tx.send(());
 }
 
 async fn emit_error_and_close(
@@ -1283,12 +1308,12 @@ mod tests {
                 _url: &str,
                 _protocols: &[String],
                 _settings: &WebSocketSettings,
-                commands: std_mpsc::Receiver<WebSocketCommand>,
+                mut commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 _events: TransportEvents<'_>,
             ) -> Result<(), String> {
-                match commands.recv_timeout(Duration::from_secs(2)) {
-                    Ok(WebSocketCommand::Close { code, reason }) => {
+                match commands.blocking_recv() {
+                    Some(WebSocketCommand::Close { code, reason }) => {
                         assert_eq!(code, Some(4002));
                         assert_eq!(reason, "abort handshake");
                         Ok(())
@@ -1352,13 +1377,13 @@ mod tests {
                 _url: &str,
                 _protocols: &[String],
                 _settings: &WebSocketSettings,
-                commands: std_mpsc::Receiver<WebSocketCommand>,
+                mut commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 events: TransportEvents<'_>,
             ) -> Result<(), String> {
                 self.entered.store(true, Ordering::Release);
-                match commands.recv_timeout(Duration::from_secs(2)) {
-                    Ok(WebSocketCommand::Close { .. }) => {
+                match commands.blocking_recv() {
+                    Some(WebSocketCommand::Close { .. }) => {
                         assert!((events.emit)(WebSocketEvent::Open {
                             protocol: "chat".to_owned(),
                         }));
@@ -1426,7 +1451,7 @@ mod tests {
                 _url: &str,
                 _protocols: &[String],
                 _settings: &WebSocketSettings,
-                _commands: std_mpsc::Receiver<WebSocketCommand>,
+                _commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 _events: TransportEvents<'_>,
             ) -> Result<(), String> {
@@ -1481,15 +1506,15 @@ mod tests {
                 _url: &str,
                 _protocols: &[String],
                 _settings: &WebSocketSettings,
-                commands: std_mpsc::Receiver<WebSocketCommand>,
+                mut commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 events: TransportEvents<'_>,
             ) -> Result<(), String> {
                 assert!((events.emit)(WebSocketEvent::Open {
                     protocol: "chat".to_owned(),
                 }));
-                match commands.recv_timeout(Duration::from_secs(2)) {
-                    Ok(WebSocketCommand::Close { code, reason }) => {
+                match commands.blocking_recv() {
+                    Some(WebSocketCommand::Close { code, reason }) => {
                         assert_eq!(code, Some(4001));
                         assert_eq!(reason, "bye");
                         Ok(())
@@ -1549,5 +1574,96 @@ mod tests {
             ),
             "unexpected events: {events:?}"
         );
+    }
+
+    #[test]
+    fn blocking_transport_full_command_channel_does_not_stall_single_threaded_tokio() {
+        struct StalledTransport {
+            opened: Arc<std::sync::atomic::AtomicBool>,
+            release: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl WebSocketTransport for StalledTransport {
+            fn run(
+                &self,
+                _url: &str,
+                _protocols: &[String],
+                _settings: &WebSocketSettings,
+                _commands: mpsc::Receiver<WebSocketCommand>,
+                active: &dyn Fn() -> bool,
+                events: TransportEvents<'_>,
+            ) -> Result<(), String> {
+                let _ = (events.emit)(WebSocketEvent::Open {
+                    protocol: String::new(),
+                });
+                self.opened.store(true, Ordering::Release);
+                while active() && !self.release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(())
+            }
+        }
+
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let limiter = ConnectionLimiter::default();
+        let session = SocketSession::open(
+            "ws://127.0.0.1:9/chat".to_owned(),
+            Vec::new(),
+            WebSocketSettings::default(),
+            &limiter,
+            Some(Arc::new(StalledTransport {
+                opened: Arc::clone(&opened),
+                release: Arc::clone(&release),
+            })),
+            None,
+        )
+        .expect("open session");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("single-thread tokio runtime");
+        let (tx, _rx) = std_mpsc::channel();
+        let cancel = CancelToken::new();
+        runtime.block_on(async {
+            let stream_session = Arc::clone(&session);
+            let stream_cancel = cancel.clone();
+            let stream_task = tokio::spawn(async move {
+                let _ = stream_session
+                    .start_stream_for_test(tx, stream_cancel)
+                    .await;
+            });
+
+            while !opened.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            // Fill both the forward channel (CMD_CHANNEL_CAP) and push 16 more commands + close.
+            for _ in 0..(CMD_CHANNEL_CAP + 16) {
+                let _ = session.send_text("x".to_owned());
+                tokio::task::yield_now().await;
+            }
+            let _ = session.close(Some(1000), "done".to_owned());
+
+            // A sibling timer on the same single-threaded runtime must complete promptly (< 20ms).
+            let timer = tokio::time::timeout(
+                Duration::from_millis(20),
+                tokio::time::sleep(Duration::from_millis(2)),
+            )
+            .await;
+            assert!(
+                timer.is_ok(),
+                "forward_task must not block the single-threaded Tokio worker"
+            );
+
+            release.store(true, Ordering::Release);
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), stream_task)
+                .await
+                .expect("stream task exits cleanly")
+                .expect("stream task join");
+        });
+        assert_eq!(limiter.active_count(), 0);
     }
 }

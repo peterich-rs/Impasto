@@ -6,8 +6,10 @@
 )]
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 
 use crate::socket::{
     TransportEvents, WebSocketCommand, WebSocketEvent, WebSocketSettings, WebSocketTransport,
@@ -258,7 +260,7 @@ impl WebSocketTransport for WebSocket {
         url: &str,
         protocols: &[String],
         settings: &WebSocketSettings,
-        commands: Receiver<WebSocketCommand>,
+        mut commands: Receiver<WebSocketCommand>,
         active: &dyn Fn() -> bool,
         TransportEvents { emit, mut sent }: TransportEvents<'_>,
     ) -> Result<(), String> {

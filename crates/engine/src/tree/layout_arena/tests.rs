@@ -593,10 +593,10 @@ fn repeated_root_layout_does_not_duplicate_fixed_children_and_reuses_removed_slo
             .arena
             .compute_layout_with_measure(&store.nodes, root, available, measure);
         assert_eq!(store.arena.hoisted[&root].as_slice(), [fixed]);
-        assert_eq!(store.arena.hoisted_count, 1);
+        assert_eq!(store.arena.containing.len(), 1);
     }
     store.remove(fixed);
-    assert_eq!(store.arena.hoisted_count, 0);
+    assert_eq!(store.arena.containing.len(), 0);
     assert!(!store.arena.hoisted.contains_key(&root));
     assert!(!store.arena.can_relayout(&store.nodes, fixed));
     store.arena.release_slot(fixed);
@@ -608,7 +608,7 @@ fn repeated_root_layout_does_not_duplicate_fixed_children_and_reuses_removed_slo
         .arena
         .compute_layout_with_measure(&store.nodes, root, available, measure);
     assert_eq!(store.arena.hoisted[&root].as_slice(), [reused]);
-    assert_eq!(store.arena.hoisted_count, 1);
+    assert_eq!(store.arena.containing.len(), 1);
     Ok(())
 }
 
@@ -711,7 +711,7 @@ fn changes_to_hoisted_children_invalidate_the_containing_block() -> Result<(), E
         item_style.display = Display::None;
         store.set_style(item, Rc::new(item_style));
         assert_eq!(store.arena.containing.get(&item).copied(), None);
-        assert_eq!(store.arena.hoisted_count, 0);
+        assert_eq!(store.arena.containing.len(), 0);
     }
     Ok(())
 }

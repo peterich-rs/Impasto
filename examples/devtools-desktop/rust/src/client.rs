@@ -752,10 +752,10 @@ impl Worker {
     fn command(&mut self, command: Command) {
         match command {
             Command::Attach(id, reply) => {
-                let Some(target) = discovery::targets()
-                    .into_iter()
-                    .find(|target| target.summary().id == id)
-                else {
+                let Some(target) = discovery::targets().into_iter().find(|target| {
+                    let summary = target.summary();
+                    summary.id == id || summary.pid.is_some_and(|pid| pid.to_string() == id)
+                }) else {
                     let _ = reply.send(Err(DesktopError::new("Target session is unavailable")));
                     return;
                 };

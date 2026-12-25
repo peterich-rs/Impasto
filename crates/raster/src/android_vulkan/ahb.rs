@@ -10,7 +10,7 @@ use ash::vk::{self, Handle};
 use skia_safe::gpu::{self, SurfaceOrigin, ganesh};
 use skia_safe::{AlphaType, ColorSpace, ColorType};
 
-use super::{VulkanCore, to_skia_format, vk_handle_ptr};
+use super::{VulkanCore, to_skia_format, vk_nondispatchable_handle};
 use crate::{GpuImage, PixelSize, Rasterizer, Status};
 
 fn to_skia_swizzle(swizzle: vk::ComponentSwizzle) -> gpu::vk::ComponentSwizzle {
@@ -345,7 +345,7 @@ impl Rasterizer {
         // SAFETY: `memory` is kept alive by `VulkanAhbLease` until Skia releases the image.
         let skia_alloc = unsafe {
             gpu::vk::Alloc::from_device_memory(
-                vk_handle_ptr(memory.as_raw()),
+                vk_nondispatchable_handle(memory.as_raw()),
                 0,
                 allocation_size,
                 gpu::vk::AllocFlag::empty(),
@@ -354,7 +354,7 @@ impl Rasterizer {
         // SAFETY: `vk_image` and `skia_alloc` are live and remain owned by `VulkanAhbLease`.
         let mut vk_info = unsafe {
             gpu::vk::ImageInfo::new(
-                vk_handle_ptr(vk_image.as_raw()),
+                vk_nondispatchable_handle(vk_image.as_raw()),
                 skia_alloc,
                 gpu::vk::ImageTiling::OPTIMAL,
                 gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,

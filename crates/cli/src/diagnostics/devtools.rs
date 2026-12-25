@@ -138,7 +138,11 @@ fn device_filename(kind: &str, serial: &str) -> Result<String> {
 }
 
 fn local_sessions() -> Result<Vec<LocalSessionEntry>> {
-    let directory = discovery_root().join("sessions");
+    local_sessions_in(&discovery_root())
+}
+
+fn local_sessions_in(root: &Path) -> Result<Vec<LocalSessionEntry>> {
+    let directory = root.join("sessions");
     let files = match std::fs::read_dir(&directory) {
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -146,18 +150,14 @@ fn local_sessions() -> Result<Vec<LocalSessionEntry>> {
     };
     let mut sessions = Vec::new();
     for file in files.flatten() {
-        let Some(pid) = file
-            .path()
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|pid| pid.parse::<u32>().ok())
-        else {
+        let path = file.path();
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        if file
-            .path()
-            .extension()
-            .is_none_or(|extension| extension != "json")
+        let Some((pid, _port)) = LocalSessionEntry::parse_registration_stem(stem) else {
+            continue;
+        };
+        if path.extension().is_none_or(|extension| extension != "json")
             || !file.file_type().is_ok_and(|kind| kind.is_file())
         {
             continue;
@@ -168,11 +168,11 @@ fn local_sessions() -> Result<Vec<LocalSessionEntry>> {
             .status()
             .map(|status| status.success());
         if matches!(live, Ok(false)) {
-            let _ = std::fs::remove_file(file.path());
+            let _ = std::fs::remove_file(&path);
             continue;
         }
-        if let Ok(entry) = read_registration::<LocalSessionEntry>(&file.path())
-            && entry.pid == pid
+        if let Ok(entry) = read_registration::<LocalSessionEntry>(&path)
+            && entry.matches_stem(stem)
         {
             sessions.push(entry);
         }
@@ -247,17 +247,33 @@ pub(crate) fn launch_native(attach: Option<&str>) -> Result<()> {
     crate::project::toolchain::run(command, "Launch Impasto DevTools")
 }
 
+pub(crate) fn validate_devtools_endpoint(port: u16, token: &str) -> Result<()> {
+    anyhow::ensure!(port != 0, "DevTools port must be non-zero");
+    anyhow::ensure!(
+        (32..=128).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid DevTools token: expected 32..=128 ASCII hex characters"
+    );
+    Ok(())
+}
+
 pub(crate) fn configure_android(
     adb: &impl Fn() -> Command,
     package: &str,
     port: u16,
     token: &str,
 ) -> Result<()> {
+    crate::platforms::android::watch::validate_package(package)?;
+    validate_devtools_endpoint(port, token)?;
     let mut child = adb()
-        .args(["shell", "-T"])
-        .arg(format!(
-            "run-as {package} sh -c 'umask 077 && cat > cache/impasto-devtools.tmp && mv cache/impasto-devtools.tmp cache/impasto-devtools'"
-        ))
+        .args([
+            "shell",
+            "-T",
+            "run-as",
+            package,
+            "sh",
+            "-c",
+            "umask 077 && cat > cache/impasto-devtools.tmp && mv cache/impasto-devtools.tmp cache/impasto-devtools",
+        ])
         .stdin(Stdio::piped())
         .spawn()?;
     let write = child
@@ -300,4 +316,83 @@ pub(crate) fn run(options: Options) -> Result<()> {
         None
     };
     launch_native(options.attach.as_deref().or(device.as_deref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configure_android_rejects_shell_injection_and_invalid_endpoints_before_running_adb() {
+        let valid_token = "0123456789abcdef0123456789abcdef";
+        let fail_adb = || -> Command {
+            panic!("adb closure must not be called when validation fails");
+        };
+
+        for bad_pkg in ["com.a;id", "com.a$(id)", "singleword", "com.a b", ""] {
+            assert!(
+                configure_android(&fail_adb, bad_pkg, 9222, valid_token).is_err(),
+                "expected invalid package {bad_pkg:?} to be rejected"
+            );
+        }
+        assert!(configure_android(&fail_adb, "com.example.app", 0, valid_token).is_err());
+        for bad_token in [
+            "",
+            "short",
+            "0123456789abcdef0123456789abcdeg", // non-hex 'g'
+            "0123456789abcdef0123456789abcd\n",
+        ] {
+            assert!(
+                configure_android(&fail_adb, "com.example.app", 9222, bad_token).is_err(),
+                "expected invalid token {bad_token:?} to be rejected"
+            );
+        }
+        assert!(validate_devtools_endpoint(9222, valid_token).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_sessions_discovers_same_pid_dual_port_and_legacy_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("mkdir");
+        let pid = std::process::id();
+        let make = |port, started| LocalSessionEntry {
+            pid,
+            app_name: "DualWindow".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            port,
+            token: "0123456789abcdef0123456789abcdef".to_owned(),
+            protocol_version: devtools_protocol::PROTOCOL_VERSION,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms: started,
+        };
+        let win1 = make(9301, 100);
+        let win2 = make(9302, 200);
+        let legacy = make(9303, 150);
+
+        let write_private = |path: &Path, entry: &LocalSessionEntry| {
+            std::fs::write(path, serde_json::to_vec(entry).expect("json")).expect("write");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        };
+        let p1 = sessions_dir.join(win1.registration_filename());
+        let p2 = sessions_dir.join(win2.registration_filename());
+        let p_legacy = sessions_dir.join(format!("{pid}.json"));
+        write_private(&p1, &win1);
+        write_private(&p2, &win2);
+        write_private(&p_legacy, &legacy);
+
+        let found = local_sessions_in(dir.path()).expect("local_sessions_in");
+        let ports: Vec<u16> = found.iter().map(|e| e.port).collect();
+        assert_eq!(ports, vec![9302, 9303, 9301]);
+
+        std::fs::remove_file(&p1).expect("drop win1");
+        let after = local_sessions_in(dir.path()).expect("after drop");
+        let ports_after: Vec<u16> = after.iter().map(|e| e.port).collect();
+        assert_eq!(ports_after, vec![9302, 9303]);
+    }
 }

@@ -342,8 +342,90 @@ fn choose_config_with_surface_type(
     (ok != EGL_FALSE && count > 0 && !config.is_null()).then_some(config)
 }
 
-fn choose_config(api: &EglApi, display: EglDisplay, renderable_bit: c_int) -> Option<EglConfig> {
-    choose_config_with_surface_type(api, display, EGL_WINDOW_BIT, renderable_bit)
+impl EglCore {
+    /// Unified EGL display + ES3/ES2 context + 1x1 pbuffer fallback (when `!supports_surfaceless_context`)
+    /// shared by both `EglContext::new` and `EglWindowSurface::open_with_context`.
+    #[expect(
+        unsafe_code,
+        reason = "initializing EGL display, ES context, and optional 1x1 pbuffer fallback"
+    )]
+    fn init_shared() -> Result<(Arc<Self>, c_int, c_int), Status> {
+        let api = EglApi::load().ok_or(Status::NoDevice(RasterBackend::Gles))?;
+        // SAFETY: `EGL_DEFAULT_DISPLAY` is standard on Android.
+        let display = unsafe { (api.get_display)(EGL_DEFAULT_DISPLAY) };
+        if display == EGL_NO_DISPLAY {
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        }
+        let mut major = 0;
+        let mut minor = 0;
+        // SAFETY: `major` and `minor` point to writable locals for `eglInitialize`.
+        if unsafe { (api.initialize)(display, &mut major, &mut minor) } == EGL_FALSE {
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        }
+        let surfaceless = supports_surfaceless_context(&api, display, major, minor);
+        let (config, context, pbuffer_capable) = if let Some((cfg, ctx)) =
+            create_es_context(&api, display, EGL_WINDOW_BIT | EGL_PBUFFER_BIT)
+        {
+            (cfg, ctx, true)
+        } else if surfaceless
+            && let Some((cfg, ctx)) = create_es_context(&api, display, EGL_WINDOW_BIT)
+        {
+            (cfg, ctx, false)
+        } else {
+            // SAFETY: `display` was initialized above; terminate on setup failure.
+            let _ = unsafe { (api.terminate)(display) };
+            return Err(Status::NoDevice(RasterBackend::Gles));
+        };
+
+        let mut pbuffer = EGL_NO_SURFACE;
+        let bound_surfaceless = surfaceless && {
+            // SAFETY: `display` and `context` are initialized and `surfaceless` support was verified above.
+            let ok =
+                unsafe { (api.make_current)(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) };
+            ok != EGL_FALSE
+        };
+        if !bound_surfaceless {
+            if !pbuffer_capable {
+                // SAFETY: `context` and `display` were created above and are unbound on failure.
+                unsafe {
+                    (api.destroy_context)(display, context);
+                    (api.terminate)(display);
+                }
+                return Err(Status::NoDevice(RasterBackend::Gles));
+            }
+            let pb_attrs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
+            // SAFETY: `pb_attrs` is terminated by `EGL_NONE` and `config` has `EGL_PBUFFER_BIT`.
+            pbuffer = unsafe { (api.create_pbuffer_surface)(display, config, pb_attrs.as_ptr()) };
+            let bound_pbuffer = pbuffer != EGL_NO_SURFACE && {
+                // SAFETY: `display`, `pbuffer`, and `context` are live EGL handles.
+                let ok = unsafe { (api.make_current)(display, pbuffer, pbuffer, context) };
+                ok != EGL_FALSE
+            };
+            if !bound_pbuffer {
+                // SAFETY: clean up newly created EGL handles before returning error.
+                unsafe {
+                    if !pbuffer.is_null() {
+                        (api.destroy_surface)(display, pbuffer);
+                    }
+                    (api.destroy_context)(display, context);
+                    (api.terminate)(display);
+                }
+                return Err(Status::NoDevice(RasterBackend::Gles));
+            }
+        }
+
+        Ok((
+            Arc::new(Self {
+                api,
+                display,
+                config,
+                context,
+                pbuffer,
+            }),
+            major,
+            minor,
+        ))
+    }
 }
 
 fn supports_surfaceless_context(
@@ -451,77 +533,8 @@ impl EglContext {
         reason = "initializing surface-less EGL display, context, optional 1x1 pbuffer, and Skia GL DirectContext"
     )]
     pub(crate) fn new(cache_dir: Option<&Path>) -> Result<Self, Status> {
-        let api = EglApi::load().ok_or(Status::NoDevice(RasterBackend::Gles))?;
-        // SAFETY: `EGL_DEFAULT_DISPLAY` is standard on Android.
-        let display = unsafe { (api.get_display)(EGL_DEFAULT_DISPLAY) };
-        if display == EGL_NO_DISPLAY {
-            return Err(Status::NoDevice(RasterBackend::Gles));
-        }
-        let mut major = 0;
-        let mut minor = 0;
-        // SAFETY: `major` and `minor` point to writable locals for `eglInitialize`.
-        if unsafe { (api.initialize)(display, &mut major, &mut minor) } == EGL_FALSE {
-            return Err(Status::NoDevice(RasterBackend::Gles));
-        }
-        let surfaceless = supports_surfaceless_context(&api, display, major, minor);
-        let (config, context, pbuffer_capable) = if let Some((cfg, ctx)) =
-            create_es_context(&api, display, EGL_WINDOW_BIT | EGL_PBUFFER_BIT)
-        {
-            (cfg, ctx, true)
-        } else if surfaceless
-            && let Some((cfg, ctx)) = create_es_context(&api, display, EGL_WINDOW_BIT)
-        {
-            (cfg, ctx, false)
-        } else {
-            // SAFETY: `display` was initialized above; terminate on setup failure.
-            let _ = unsafe { (api.terminate)(display) };
-            return Err(Status::NoDevice(RasterBackend::Gles));
-        };
-
-        let mut pbuffer = EGL_NO_SURFACE;
-        let bound_surfaceless = surfaceless && {
-            // SAFETY: `display` and `context` are initialized and `surfaceless` support was verified above.
-            let ok =
-                unsafe { (api.make_current)(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) };
-            ok != EGL_FALSE
-        };
-        if !bound_surfaceless {
-            if !pbuffer_capable {
-                // SAFETY: `context` and `display` were created above and are unbound on failure.
-                unsafe {
-                    (api.destroy_context)(display, context);
-                    (api.terminate)(display);
-                }
-                return Err(Status::NoDevice(RasterBackend::Gles));
-            }
-            let pb_attrs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
-            // SAFETY: `pb_attrs` is terminated by `EGL_NONE` and `config` has `EGL_PBUFFER_BIT`.
-            pbuffer = unsafe { (api.create_pbuffer_surface)(display, config, pb_attrs.as_ptr()) };
-            let bound_pbuffer = pbuffer != EGL_NO_SURFACE && {
-                // SAFETY: `display`, `pbuffer`, and `context` are live EGL handles.
-                let ok = unsafe { (api.make_current)(display, pbuffer, pbuffer, context) };
-                ok != EGL_FALSE
-            };
-            if !bound_pbuffer {
-                // SAFETY: clean up newly created EGL handles before returning error.
-                unsafe {
-                    if !pbuffer.is_null() {
-                        (api.destroy_surface)(display, pbuffer);
-                    }
-                    (api.destroy_context)(display, context);
-                    (api.terminate)(display);
-                }
-                return Err(Status::NoDevice(RasterBackend::Gles));
-            }
-        }
-
-        let core = Arc::new(EglCore {
-            api,
-            display,
-            config,
-            context,
-            pbuffer,
-        });
+        let (core, major, minor) = EglCore::init_shared()?;
+        let bound_surfaceless = core.pbuffer.is_null();
         let interface = gpu::gl::Interface::new_native().or_else(|| {
             gpu::gl::Interface::new_load_with_cstr(|name: &CStr| {
                 // SAFETY: `name` is a valid NUL-terminated ASCII GL function name while EGL is current.
@@ -577,7 +590,7 @@ impl EglContext {
         }
     }
 
-    fn make_current(&self, surface: EglSurface) -> Result<(), Status> {
+    fn make_current(&mut self, surface: EglSurface) -> Result<(), Status> {
         #[expect(
             unsafe_code,
             reason = "binding EGL context and surface on raster thread"
@@ -587,24 +600,40 @@ impl EglContext {
             (self.core.api.make_current)(self.core.display, surface, surface, self.core.context)
         };
         if ok == EGL_FALSE {
-            return Err(map_egl_error(&self.core.api));
+            let err = map_egl_error(&self.core.api);
+            if err == Status::DeviceLost {
+                self.lost = true;
+            }
+            return Err(err);
         }
         Ok(())
     }
 
+    /// Binds `self.core.pbuffer` (or `EGL_NO_SURFACE` when surfaceless) before any offscreen Ganesh GL call.
+    pub(crate) fn make_offscreen_current(&mut self) -> Result<(), Status> {
+        let pbuffer = self.core.pbuffer;
+        self.make_current(pbuffer)
+    }
+
+    /// Binds `surface` as current draw/read surface on the raster thread.
+    pub(crate) fn make_window_current(&mut self, surface: &EglWindowSurface) -> Result<(), Status> {
+        self.make_current(surface.surface)
+    }
+
     pub(crate) fn sync_idle(&mut self) {
+        let _ = self.make_offscreen_current();
         let _ = self.direct_context.flush_submit_and_sync_cpu();
     }
 
     pub(crate) fn try_sync_idle(&mut self) -> bool {
-        if self.is_lost() || self.make_current(self.core.pbuffer).is_err() {
+        if self.is_lost() || self.make_offscreen_current().is_err() {
             return false;
         }
         self.direct_context.flush_submit_and_sync_cpu().is_ok()
     }
 
     pub(crate) fn trim_gpu(&mut self) {
-        if self.make_current(self.core.pbuffer).is_ok() {
+        if self.make_offscreen_current().is_ok() {
             self.direct_context.free_gpu_resources();
         }
     }
@@ -629,67 +658,7 @@ impl EglWindowSurface {
         _pixels: PixelSize,
         cache_dir: Option<&Path>,
     ) -> Result<(EglContext, Self), Status> {
-        let api = EglApi::load().ok_or(Status::NoDevice(RasterBackend::Gles))?;
-        // SAFETY: `EGL_DEFAULT_DISPLAY` is standard on Android.
-        let display = unsafe { (api.get_display)(EGL_DEFAULT_DISPLAY) };
-        if display == EGL_NO_DISPLAY {
-            return Err(Status::NoDevice(RasterBackend::Gles));
-        }
-        let mut major = 0;
-        let mut minor = 0;
-        // SAFETY: `major` and `minor` point to writable locals for `eglInitialize`.
-        if unsafe { (api.initialize)(display, &mut major, &mut minor) } == EGL_FALSE {
-            return Err(Status::NoDevice(RasterBackend::Gles));
-        }
-
-        let (config, context) = if let Some(cfg) = choose_config(&api, display, EGL_OPENGL_ES3_BIT)
-        {
-            let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
-            // SAFETY: `ctx_attrs` is terminated by `EGL_NONE`.
-            let ctx =
-                unsafe { (api.create_context)(display, cfg, EGL_NO_CONTEXT, ctx_attrs.as_ptr()) };
-            if !ctx.is_null() {
-                (cfg, ctx)
-            } else {
-                // SAFETY: `display` is initialized; fallback to GLES 2 on restricted drivers.
-                let cfg2 = choose_config(&api, display, EGL_OPENGL_ES2_BIT)
-                    .ok_or(Status::NoDevice(RasterBackend::Gles))?;
-                let ctx_attrs2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
-                // SAFETY: `ctx_attrs2` is terminated by `EGL_NONE` and `cfg2` belongs to `display`.
-                let ctx2 = unsafe {
-                    (api.create_context)(display, cfg2, EGL_NO_CONTEXT, ctx_attrs2.as_ptr())
-                };
-                if ctx2.is_null() {
-                    // SAFETY: `display` was initialized above; terminate on fatal setup failure.
-                    let _ = unsafe { (api.terminate)(display) };
-                    return Err(Status::NoDevice(RasterBackend::Gles));
-                }
-                (cfg2, ctx2)
-            }
-        } else if let Some(cfg) = choose_config(&api, display, EGL_OPENGL_ES2_BIT) {
-            let ctx_attrs2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
-            // SAFETY: `ctx_attrs2` is terminated by `EGL_NONE`.
-            let ctx =
-                unsafe { (api.create_context)(display, cfg, EGL_NO_CONTEXT, ctx_attrs2.as_ptr()) };
-            if ctx.is_null() {
-                // SAFETY: `display` was initialized above; terminate on fatal setup failure.
-                let _ = unsafe { (api.terminate)(display) };
-                return Err(Status::NoDevice(RasterBackend::Gles));
-            }
-            (cfg, ctx)
-        } else {
-            // SAFETY: `display` was initialized above; terminate when no config matches.
-            let _ = unsafe { (api.terminate)(display) };
-            return Err(Status::NoDevice(RasterBackend::Gles));
-        };
-
-        let core = Arc::new(EglCore {
-            api,
-            display,
-            config,
-            context,
-            pbuffer: EGL_NO_SURFACE,
-        });
+        let (core, major, minor) = EglCore::init_shared()?;
         // SAFETY: `window` is a valid `ANativeWindow` and `core` holds an initialized display.
         let win_surface = unsafe { Self::new_with_core(&core, window)? };
         // SAFETY: `core.display`, `win_surface.surface`, and `core.context` are live handles.
@@ -845,9 +814,32 @@ impl Rasterizer {
         surface: &mut RenderSurface,
         pixels: PixelSize,
     ) -> Result<(), Status> {
-        let _generation = self.prepare_window_present(surface, pixels)?;
+        if !pixels.is_usable() {
+            return Err(Status::AcquireMiss);
+        }
         let width = i32::try_from(pixels.width).map_err(|_| Status::BadScene)?;
         let height = i32::try_from(pixels.height).map_err(|_| Status::BadScene)?;
+
+        // Bind the EGL context BEFORE `prepare_window_present` so offscreen Ganesh GL work
+        // (GPU view caches, OffscreenCanvas textures) always executes on a current context.
+        {
+            let device = self.device.as_ref().ok_or(Status::NotReady)?;
+            let mut gpu_ref = device.gpu.borrow_mut();
+            let egl = match gpu_ref.as_mut() {
+                Some(crate::GpuBackend::Gles(egl)) => egl,
+                _ => return Err(Status::NotReady),
+            };
+            if egl.is_lost() {
+                return Err(Status::DeviceLost);
+            }
+            let egl_surface = match &surface.backend {
+                Some(crate::surface::SurfaceBackend::Gles(s)) => s,
+                _ => return Err(Status::SurfaceLost),
+            };
+            egl.make_window_current(egl_surface)?;
+        }
+
+        let _generation = self.prepare_window_present(surface, pixels)?;
 
         let present_start = Instant::now();
         let mut skia_surface = {
@@ -864,12 +856,7 @@ impl Rasterizer {
                 Some(crate::surface::SurfaceBackend::Gles(s)) => s,
                 _ => return Err(Status::SurfaceLost),
             };
-            if let Err(err) = egl.make_current(egl_surface.surface) {
-                if err == Status::DeviceLost {
-                    egl.lost = true;
-                }
-                return Err(err);
-            }
+            egl.make_window_current(egl_surface)?;
 
             let fb = gpu::gl::FramebufferInfo {
                 fboid: 0,

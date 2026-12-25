@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use impasto::{
     Bytes, CancelToken, CanonicalPathRegistry, DiagnosticsSink, ImpastoType, PluginContext,
-    TypedSink, canonicalize_target,
+    TypedSink,
 };
 use impasto_file_system::{Scope, resolve_path};
 
@@ -277,31 +277,39 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 struct Destination {
-    key: PathBuf,
+    _lease: impasto::CanonicalPathLease<'static, ()>,
     path: PathBuf,
+    partial_paths: Option<(PathBuf, PathBuf)>,
 }
 static DOWNLOADS: OnceLock<CanonicalPathRegistry<()>> = OnceLock::new();
 
 impl Destination {
-    fn reserve(path: PathBuf) -> Result<Self, HttpError> {
-        let key = canonicalize_target(&path).map_err(io_error)?;
-        let mut live = DOWNLOADS
+    fn reserve(
+        ctx: &PluginContext,
+        scope: Scope,
+        destination_path: &str,
+        resume: bool,
+    ) -> Result<Self, HttpError> {
+        let path = scoped(ctx, scope, destination_path)?;
+        let partial = scoped(ctx, scope, &format!("{destination_path}.part"))?;
+        let validator = scoped(ctx, scope, &format!("{destination_path}.part.validator"))?;
+        let lease = DOWNLOADS
             .get_or_init(CanonicalPathRegistry::new)
-            .lock()
-            .map_err(|_| error("io", "Download destination is unavailable"))?;
-        if live.insert(key.clone(), ()).is_some() {
-            return Err(error("io", "A download already owns this destination"));
-        }
-        Ok(Self { key, path })
-    }
-}
-impl Drop for Destination {
-    fn drop(&mut self) {
-        if let Some(live) = DOWNLOADS.get()
-            && let Ok(mut live) = live.lock()
-        {
-            live.remove(&self.key);
-        }
+            .reserve_group([path.as_path(), partial.as_path(), validator.as_path()])
+            .map_err(|err| match err {
+                impasto::PathReserveError::Io(io) => io_error(io),
+                impasto::PathReserveError::Occupied(_) => {
+                    error("io", "A download already owns this destination")
+                }
+                impasto::PathReserveError::Poisoned => {
+                    error("io", "Download destination is unavailable")
+                }
+            })?;
+        Ok(Self {
+            _lease: lease,
+            path,
+            partial_paths: resume.then_some((partial, validator)),
+        })
     }
 }
 struct Partial {
@@ -498,7 +506,8 @@ fn prepare_download(
 ) -> Result<PreparedDownload, HttpError> {
     check_cancel(cancel)?;
     let scope = options.scope.unwrap_or(Scope::Cache);
-    let destination = Destination::reserve(scoped(ctx, scope, &options.destination_path)?)?;
+    let keep = options.resume.unwrap_or(false);
+    let destination = Destination::reserve(ctx, scope, &options.destination_path, keep)?;
     let path = &destination.path;
     let overwrite = options.overwrite.unwrap_or(true);
     if !overwrite && path.exists() {
@@ -509,35 +518,29 @@ fn prepare_download(
         .ok_or_else(|| error("io", "Download directory is unavailable"))?
         .to_path_buf();
     fs::create_dir_all(&root).map_err(io_error)?;
-    let keep = options.resume.unwrap_or(false);
-    let (file, partial, validator_path, temporary) = if keep {
-        let partial = scoped(ctx, scope, &format!("{}.part", options.destination_path))?;
-        let validator = scoped(
-            ctx,
-            scope,
-            &format!("{}.part.validator", options.destination_path),
-        )?;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&partial)
-            .map_err(io_error)?;
-        (file, partial, validator, None)
-    } else {
-        let temp = tempfile::Builder::new()
-            .suffix(".part")
-            .tempfile_in(&root)
-            .map_err(io_error)?;
-        let (file, temporary) = temp.into_parts();
-        (
-            file,
-            temporary.to_path_buf(),
-            PathBuf::new(),
-            Some(temporary),
-        )
-    };
+    let (file, partial, validator_path, temporary) =
+        if let Some((partial, validator)) = destination.partial_paths.clone() {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&partial)
+                .map_err(io_error)?;
+            (file, partial, validator, None)
+        } else {
+            let temp = tempfile::Builder::new()
+                .suffix(".part")
+                .tempfile_in(&root)
+                .map_err(io_error)?;
+            let (file, temporary) = temp.into_parts();
+            (
+                file,
+                temporary.to_path_buf(),
+                PathBuf::new(),
+                Some(temporary),
+            )
+        };
     let partial = Partial {
         file,
         path: partial,
@@ -795,7 +798,8 @@ pub(crate) fn download(
     diagnostics: Option<&Arc<dyn DiagnosticsSink>>,
 ) -> Result<(), HttpError> {
     let scope = options.scope.unwrap_or(Scope::Cache);
-    let destination = Destination::reserve(scoped(ctx, scope, &options.destination_path)?)?;
+    let keep = options.resume.unwrap_or(false);
+    let destination = Destination::reserve(ctx, scope, &options.destination_path, keep)?;
     let path = &destination.path;
     let overwrite = options.overwrite.unwrap_or(true);
     if !overwrite && path.exists() {
@@ -805,35 +809,29 @@ pub(crate) fn download(
         .parent()
         .ok_or_else(|| error("io", "Download directory is unavailable"))?;
     fs::create_dir_all(root).map_err(io_error)?;
-    let keep = options.resume.unwrap_or(false);
-    let (file, partial, validator, temporary) = if keep {
-        let partial = scoped(ctx, scope, &format!("{}.part", options.destination_path))?;
-        let validator = scoped(
-            ctx,
-            scope,
-            &format!("{}.part.validator", options.destination_path),
-        )?;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&partial)
-            .map_err(io_error)?;
-        (file, partial, validator, None)
-    } else {
-        let temp = tempfile::Builder::new()
-            .suffix(".part")
-            .tempfile_in(root)
-            .map_err(io_error)?;
-        let (file, temporary) = temp.into_parts();
-        (
-            file,
-            temporary.to_path_buf(),
-            PathBuf::new(),
-            Some(temporary),
-        )
-    };
+    let (file, partial, validator, temporary) =
+        if let Some((partial, validator)) = destination.partial_paths.clone() {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&partial)
+                .map_err(io_error)?;
+            (file, partial, validator, None)
+        } else {
+            let temp = tempfile::Builder::new()
+                .suffix(".part")
+                .tempfile_in(root)
+                .map_err(io_error)?;
+            let (file, temporary) = temp.into_parts();
+            (
+                file,
+                temporary.to_path_buf(),
+                PathBuf::new(),
+                Some(temporary),
+            )
+        };
     let mut partial = Partial {
         file,
         path: partial,
@@ -1051,7 +1049,7 @@ mod tests {
         assert!(!ctx.is_hosted());
 
         let dest_path = scoped(&ctx, Scope::Cache, "download.bin").unwrap();
-        let dest = Destination::reserve(dest_path.clone()).unwrap();
+        let dest = Destination::reserve(&ctx, Scope::Cache, "download.bin", false).unwrap();
         let temp = tempfile::Builder::new()
             .suffix(".part")
             .tempfile_in(dest_path.parent().unwrap())
@@ -1109,7 +1107,7 @@ mod tests {
             "temporary partial file must be cleaned up on pre-commit cancel"
         );
         // Destination lock was released, so a new reservation succeeds.
-        assert!(Destination::reserve(dest_path).is_ok());
+        assert!(Destination::reserve(&ctx, Scope::Cache, "download.bin", false).is_ok());
     }
 
     #[test]
@@ -1129,31 +1127,64 @@ mod tests {
         let path_b = scoped(&ctx_b, Scope::Cache, "shared.bin").unwrap();
         assert_eq!(path_a, path_b);
 
-        let first = Destination::reserve(path_a).unwrap();
-        let second = Destination::reserve(path_b.clone());
+        let first = Destination::reserve(&ctx_a, Scope::Cache, "shared.bin", false).unwrap();
+        let second = Destination::reserve(&ctx_b, Scope::Cache, "shared.bin", false);
         assert!(
             second.is_err(),
             "second window targeting the same canonical path must be rejected while first is active"
         );
         drop(first);
         assert!(
-            Destination::reserve(path_b).is_ok(),
+            Destination::reserve(&ctx_b, Scope::Cache, "shared.bin", false).is_ok(),
             "destination must be reservable after the first transfer completes"
         );
+    }
+
+    #[test]
+    fn resume_reservation_blocks_concurrent_part_and_validator_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        let first = Destination::reserve(&ctx, Scope::Cache, "a.bin", true).unwrap();
+        assert!(Destination::reserve(&ctx, Scope::Cache, "a.bin.part", false).is_err());
+        assert!(Destination::reserve(&ctx, Scope::Cache, "a.bin.part.validator", false).is_err());
+        drop(first);
+        assert!(Destination::reserve(&ctx, Scope::Cache, "a.bin.part", false).is_ok());
+        assert!(Destination::reserve(&ctx, Scope::Cache, "a.bin.part.validator", false).is_ok());
     }
 
     #[cfg(unix)]
     #[test]
     fn symlink_alias_cannot_bypass_download_destination_exclusivity() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real");
-        let link = dir.path().join("link");
+        let ctx = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        let cache = ctx.paths().cache_dir().unwrap();
+        let real = cache.join("real");
+        let link = cache.join("link");
         fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let first = Destination::reserve(real.join("asset.bin")).unwrap();
-        assert!(Destination::reserve(link.join("asset.bin")).is_err());
+        let first = Destination::reserve(&ctx, Scope::Cache, "real/asset.bin", true).unwrap();
+        assert!(Destination::reserve(&ctx, Scope::Cache, "link/asset.bin", false).is_err());
+        assert!(Destination::reserve(&ctx, Scope::Cache, "link/asset.bin.part", false).is_err());
+        assert!(
+            Destination::reserve(&ctx, Scope::Cache, "link/asset.bin.part.validator", false)
+                .is_err()
+        );
         drop(first);
-        assert!(Destination::reserve(link.join("asset.bin")).is_ok());
+        assert!(Destination::reserve(&ctx, Scope::Cache, "link/asset.bin", true).is_ok());
+
+        // Intra-group symlink alias (alias.bin.part -> alias.bin) must also be rejected atomically.
+        let alias_target = real.join("alias.bin");
+        fs::write(&alias_target, b"x").unwrap();
+        std::os::unix::fs::symlink(&alias_target, real.join("alias.bin.part")).unwrap();
+        assert!(Destination::reserve(&ctx, Scope::Cache, "real/alias.bin", true).is_err());
     }
 }

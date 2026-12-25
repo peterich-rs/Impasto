@@ -1,21 +1,89 @@
 //! Canonical path normalization and process-wide path-keyed coordination.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LockResult, Mutex, MutexGuard};
 
-/// Canonicalizes the deepest existing ancestor of `path` and joins the normalized
-/// non-existent suffix onto it.
-///
-/// On Apple platforms (default case-insensitive APFS), non-existent normal suffix
-/// components are folded to lowercase so case-variant aliases targeting the same
-/// future file collide on one registry key.
+/// Error returned when reserving one or more canonical paths fails.
+#[derive(Debug)]
+pub enum PathReserveError {
+    /// Failed to resolve or canonicalize one of the requested paths.
+    Io(io::Error),
+    /// One of the requested canonical paths is already reserved or aliased within the group.
+    Occupied(PathBuf),
+    /// The underlying registry lock was poisoned.
+    Poisoned,
+}
+
+impl fmt::Display for PathReserveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "failed to canonicalize path: {error}"),
+            Self::Occupied(path) => {
+                write!(f, "canonical path already reserved: {}", path.display())
+            }
+            Self::Poisoned => write!(f, "canonical path registry lock poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for PathReserveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Occupied(_) | Self::Poisoned => None,
+        }
+    }
+}
+
+/// Lexically collapses `.` and pops `..` on an absolute path (clamped at root).
+pub fn normalize_lexical_path(absolute: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+                normal_depth = 0;
+            }
+            Component::RootDir => {
+                normalized.push(component.as_os_str());
+                normal_depth = 0;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 && normalized.pop() {
+                    normal_depth -= 1;
+                }
+            }
+            Component::Normal(part) => {
+                normalized.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+    normalized
+}
+
+/// Resolves relative paths against `current_dir()`, lexically normalizes `.`/`..`,
+/// canonicalizes the deepest existing ancestor (propagating non-`NotFound` I/O errors),
+/// and case-folds non-existent suffix components on Apple APFS.
 pub fn canonicalize_target(path: &Path) -> io::Result<PathBuf> {
-    for ancestor in path.ancestors() {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let normalized = normalize_lexical_path(&absolute);
+    for ancestor in normalized.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
         match ancestor.canonicalize() {
             Ok(parent) => {
-                let suffix = path.strip_prefix(ancestor).map_err(|_| {
+                let suffix = normalized.strip_prefix(ancestor).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "path prefix mismatch")
                 })?;
                 if suffix.as_os_str().is_empty() {
@@ -51,6 +119,30 @@ pub fn canonicalize_target(path: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+/// RAII lease holding an atomic group of reserved canonical paths in a [`CanonicalPathRegistry`].
+#[must_use = "dropping CanonicalPathLease immediately releases all reserved canonical paths"]
+pub struct CanonicalPathLease<'a, T> {
+    registry: &'a CanonicalPathRegistry<T>,
+    keys: Box<[PathBuf]>,
+}
+
+impl<T> CanonicalPathLease<'_, T> {
+    /// Returns the canonical path keys owned by this lease.
+    pub fn keys(&self) -> &[PathBuf] {
+        &self.keys
+    }
+}
+
+impl<T> Drop for CanonicalPathLease<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.registry.lock() {
+            for key in &self.keys {
+                entries.remove(key);
+            }
+        }
+    }
+}
+
 /// Process-wide registry coordinating shared resources by canonical filesystem path.
 pub struct CanonicalPathRegistry<T> {
     entries: Mutex<BTreeMap<PathBuf, T>>,
@@ -73,6 +165,57 @@ impl<T> CanonicalPathRegistry<T> {
     /// Locks the underlying canonical-path map.
     pub fn lock(&self) -> LockResult<MutexGuard<'_, BTreeMap<PathBuf, T>>> {
         self.entries.lock()
+    }
+
+    /// Canonicalizes all `paths` up front; under ONE lock rejects intra-group alias collisions
+    /// (e.g. symlink `a.bin.part -> a.bin`) and any existing registry key; inserts all or none.
+    pub fn reserve_many<'a, I, P>(
+        &'a self,
+        paths: I,
+        mut make_value: impl FnMut(&Path) -> T,
+    ) -> Result<CanonicalPathLease<'a, T>, PathReserveError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut keys = Vec::new();
+        for path in paths {
+            let key = canonicalize_target(path.as_ref()).map_err(PathReserveError::Io)?;
+            keys.push(key);
+        }
+
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| PathReserveError::Poisoned)?;
+        let mut seen = BTreeSet::new();
+        for key in &keys {
+            if !seen.insert(key) || entries.contains_key(key) {
+                return Err(PathReserveError::Occupied(key.clone()));
+            }
+        }
+        for key in &keys {
+            let value = make_value(key);
+            entries.insert(key.clone(), value);
+        }
+        Ok(CanonicalPathLease {
+            registry: self,
+            keys: keys.into_boxed_slice(),
+        })
+    }
+}
+
+impl CanonicalPathRegistry<()> {
+    /// Atomically reserves a group of canonical paths with unit values.
+    pub fn reserve_group<'a, I, P>(
+        &'a self,
+        paths: I,
+    ) -> Result<CanonicalPathLease<'a, ()>, PathReserveError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        self.reserve_many(paths, |_| ())
     }
 }
 
@@ -125,5 +268,28 @@ mod tests {
             let lower = canonicalize_target(&real.join("mixed/data.sqlite")).expect("lower");
             assert_eq!(upper, lower);
         }
+    }
+
+    #[test]
+    fn reserve_group_rejects_duplicates_and_releases_on_drop() {
+        let dir = TempDir::new();
+        let reg = CanonicalPathRegistry::new();
+        let a = dir.0.join("a.bin");
+        let b = dir.0.join("a.bin.part");
+        let lease = reg.reserve_group([&a, &b]).expect("reserve group");
+        assert_eq!(lease.keys().len(), 2);
+        assert!(matches!(
+            reg.reserve_group([&b]),
+            Err(PathReserveError::Occupied(_))
+        ));
+        // Intra-group duplicate must be rejected atomically without inserting anything.
+        let c = dir.0.join("c.bin");
+        assert!(matches!(
+            reg.reserve_group([&c, &c]),
+            Err(PathReserveError::Occupied(_))
+        ));
+        assert!(reg.reserve_group([&c]).is_ok());
+        drop(lease);
+        assert!(reg.reserve_group([&a, &b]).is_ok());
     }
 }

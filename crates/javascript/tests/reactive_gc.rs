@@ -1835,6 +1835,64 @@ fn store_draft_traps_enforce_revocation_notify_define_property_and_respect_freez
 }
 
 #[test]
+fn store_and_draft_get_own_property_descriptor_oom_propagates_and_tears_down_cleanly() {
+    // Sweep memory limits tightly around OOM while inspecting getter+setter descriptors
+    // on both StoreArray proxy and produce() draft proxy, ensuring desc.setter is never leaked.
+    let mut observed_oom = false;
+    for limit_kb in (256..=1536).step_by(32) {
+        let limits = RuntimeLimits {
+            heap_bytes: limit_kb * 1024,
+            ..RuntimeLimits::default()
+        };
+        let Ok(mut runtime) = Runtime::builder().limits(limits).build() else {
+            continue;
+        };
+        let installed = runtime.extension().with(|ctx| {
+            let api = r::install(&ctx)?;
+            ctx.globals().set("N", api)
+        });
+        if installed.is_err() {
+            let _ = runtime.run_gc();
+            drop(runtime);
+            continue;
+        }
+        let res = runtime.eval_script(
+            r#"
+            const arr = [1, 2];
+            Object.defineProperty(arr, "acc", {
+                get() { return 1; },
+                set(_v) {},
+                enumerable: true,
+                configurable: true,
+            });
+            const [s, setS] = N.store(arr);
+            const stash = [];
+            for (let i = 0; i < 400; i++) {
+                stash.push(Object.getOwnPropertyDescriptor(s, "acc"));
+            }
+            N.flush(() => {
+                setS(N.produce((draft) => {
+                    for (let i = 0; i < 400; i++) {
+                        stash.push(Object.getOwnPropertyDescriptor(draft, "acc"));
+                    }
+                }));
+            });
+            "#,
+            "store-descriptor-oom.js",
+        );
+        if res.is_err() {
+            observed_oom = true;
+        }
+        let _ = runtime.run_gc();
+        drop(runtime);
+    }
+    assert!(
+        observed_oom,
+        "tight memory limit sweep should hit OOM while building property descriptors"
+    );
+}
+
+#[test]
 fn unrelated_dirty_memo_does_not_retry_rejected_async_memo() {
     let mut runtime = boot(RuntimeLimits::default());
     runtime

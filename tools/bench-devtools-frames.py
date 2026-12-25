@@ -499,7 +499,7 @@ def run_soak(binary: Path, page: str, duration: float, batch_ms: int, frames_per
     srv_thread = threading.Thread(target=mock_server, daemon=True)
     srv_thread.start()
 
-    mock_reg = sess_dir / f"{os.getpid()}.json"
+    mock_reg = sess_dir / f"{os.getpid()}-{mock_port}.json"
     mock_reg.write_text(
         json.dumps(
             {
@@ -529,13 +529,21 @@ def run_soak(binary: Path, page: str, duration: float, batch_ms: int, frames_per
     )
 
     try:
-        dt_reg = sess_dir / f"{proc.pid}.json"
+        def find_dt_reg() -> Path | None:
+            matches = sorted(sess_dir.glob(f"{proc.pid}-*.json"))
+            if matches:
+                return matches[0]
+            legacy = sess_dir / f"{proc.pid}.json"
+            return legacy if legacy.exists() else None
+
+        dt_reg = find_dt_reg()
         deadline = time.time() + 12.0
-        while not dt_reg.exists() and time.time() < deadline:
+        while dt_reg is None and time.time() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(f"devtools-desktop exited early ({proc.returncode}): {log_path.read_text()[-1000:]}")
             time.sleep(0.05)
-        if not dt_reg.exists():
+            dt_reg = find_dt_reg()
+        if dt_reg is None:
             raise TimeoutError("devtools-desktop did not write DevTools registration")
 
         info = json.loads(dt_reg.read_text())

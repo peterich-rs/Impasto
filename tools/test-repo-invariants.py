@@ -137,6 +137,15 @@ class RepoInvariantChecksTest(unittest.TestCase):
                 boundaries.check_plugin_conventions(root, {sys_manifest: "mmkv-sys"})
             self.assertIn("missing from the workspace", str(ctx.exception))
 
+            # verify_plugin_workspace_membership reports exact relative path without NameError.
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.verify_plugin_workspace_membership(root, {sys_manifest.resolve()})
+            self.assertIn("packages/storage/rust/impasto-storage/Cargo.toml", str(ctx.exception))
+            self.assertIn("missing from the workspace", str(ctx.exception))
+            boundaries.verify_plugin_workspace_membership(
+                root, {entry.resolve(), sys_manifest.resolve()}
+            )
+
     def test_repo_hygiene(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

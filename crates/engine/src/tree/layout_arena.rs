@@ -130,7 +130,6 @@ pub(super) struct LayoutArena {
     pub(super) inline_owner: FxHashMap<SlotIdx, SlotIdx>,
     pub(super) baseline: FxHashMap<SlotIdx, f32>,
     pub(super) last_available: FxHashMap<SlotIdx, Size<AvailableSpace>>,
-    hoisted_count: u32,
     had_inline: bool,
     // Count in reverse depth order during replay so a boundary sees the
     // results of any changed boundaries inside it.
@@ -237,7 +236,6 @@ impl LayoutArena {
             for child in hoisted_children {
                 if self.containing.get(&child) == Some(&idx) {
                     self.containing.remove(&child);
-                    self.hoisted_count -= 1;
                 }
             }
         }
@@ -331,7 +329,6 @@ impl LayoutArena {
 
     pub(super) fn detach_from_containing(&mut self, child: SlotIdx) -> Option<SlotIdx> {
         let containing = self.containing.remove(&child)?;
-        self.hoisted_count -= 1;
         if let Some(list) = self.hoisted.get_mut(&containing) {
             list.retain(|&id| id != child);
             if list.is_empty() {
@@ -349,7 +346,7 @@ impl LayoutArena {
         root: SlotIdx,
         origin: SlotIdx,
     ) {
-        if self.hoisted_count == 0 {
+        if self.containing.is_empty() {
             return;
         }
         let mut subtree = FxHashSet::default();

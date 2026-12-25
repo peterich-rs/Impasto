@@ -556,7 +556,6 @@ where
         for child in previous {
             if self.arena.containing.get(&child) == Some(&idx) {
                 self.arena.containing.remove(&child);
-                self.arena.hoisted_count -= 1;
             }
         }
     }
@@ -575,7 +574,6 @@ where
             self.arena.detach_from_containing(child);
             self.arena.containing.insert(child, idx);
             self.arena.hoisted.entry(idx).or_default().push(child);
-            self.arena.hoisted_count += 1;
         }
     }
 

@@ -28,13 +28,22 @@ use crate::{DamageRect, PixelSize, RasterBackend, Rasterizer, RenderSurface, Sta
 const VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME: &CStr =
     c"VK_EXT_pipeline_creation_cache_control";
 
+pub(super) fn vk_dispatchable_ptr<T>(raw: u64) -> *mut T {
+    std::ptr::with_exposed_provenance_mut(usize::try_from(raw).unwrap_or(0))
+}
+
 #[cfg(target_pointer_width = "64")]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "converting 64-bit Vulkan raw handle to Skia's opaque pointer representation"
+    reason = "converting 64-bit Vulkan non-dispatchable handle to Skia's opaque pointer representation"
 )]
-pub(super) fn vk_handle_ptr<T>(raw: u64) -> *mut T {
+pub(super) fn vk_nondispatchable_handle<T>(raw: u64) -> *mut T {
     std::ptr::with_exposed_provenance_mut(raw as usize)
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+pub(super) fn vk_nondispatchable_handle(raw: u64) -> u64 {
+    raw
 }
 
 pub(super) fn to_skia_format(format: vk::Format) -> gpu::vk::Format {
@@ -520,11 +529,11 @@ pub(super) unsafe fn build_vulkan_context(
         vk::api_version_patch(api_version) as usize,
     );
     let mut builder = gpu::vk::BackendContext::new_builder(
-        vk_handle_ptr(core.instance.handle().as_raw()),
-        vk_handle_ptr(core.physical_device.as_raw()),
-        vk_handle_ptr(core.device.handle().as_raw()),
+        vk_dispatchable_ptr(core.instance.handle().as_raw()),
+        vk_dispatchable_ptr(core.physical_device.as_raw()),
+        vk_dispatchable_ptr(core.device.handle().as_raw()),
         (
-            vk_handle_ptr(core.queue.as_raw()),
+            vk_dispatchable_ptr(core.queue.as_raw()),
             core.queue_family_index as usize,
         ),
         &get_proc,
@@ -715,7 +724,7 @@ impl Rasterizer {
             // SAFETY: `vk_image` belongs to the live swapchain and stays alive until queue idle.
             let mut image_info = unsafe {
                 gpu::vk::ImageInfo::new(
-                    vk_handle_ptr(acquired.vk_image.as_raw()),
+                    vk_nondispatchable_handle(acquired.vk_image.as_raw()),
                     gpu::vk::Alloc::default(),
                     gpu::vk::ImageTiling::OPTIMAL,
                     to_skia_layout(acquired.current_layout),
@@ -748,7 +757,7 @@ impl Rasterizer {
             )]
             // SAFETY: `image_available` is signaled by `acquire_next_image` and not deleted by Skia.
             let wait_sem = unsafe {
-                ganesh::vk::backend_semaphores::make_vk(vk_handle_ptr(
+                ganesh::vk::backend_semaphores::make_vk(vk_nondispatchable_handle(
                     acquired.image_available.as_raw(),
                 ))
             };
@@ -849,7 +858,7 @@ impl Rasterizer {
             )]
             // SAFETY: `render_finished` is kept alive by `VulkanWindowSurface`.
             let mut signal_sems = [unsafe {
-                ganesh::vk::backend_semaphores::make_vk(vk_handle_ptr(
+                ganesh::vk::backend_semaphores::make_vk(vk_nondispatchable_handle(
                     acquired.render_finished.as_raw(),
                 ))
             }];

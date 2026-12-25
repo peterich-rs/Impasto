@@ -295,7 +295,7 @@ impl LayoutPlan {
             let next = max_h + gap;
             let prev = self.row_prefix.height_at(r);
             if (next - prev).abs() > f32::EPSILON {
-                self.row_prefix.add(r, next - prev);
+                self.row_prefix.set(r, next);
             }
         }
     }

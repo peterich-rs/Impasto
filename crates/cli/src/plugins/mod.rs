@@ -360,7 +360,7 @@ pub struct NativeBuild {
     pub package: String,
     data: Manifest,
     crates: Vec<(PathBuf, String)>,
-    _lock: fs::File,
+    _lock: crate::project::file_lock::FileLock,
 }
 
 impl NativeBuild {
@@ -410,11 +410,18 @@ impl NativeBuild {
         {
             return Ok(None);
         }
-        use std::hash::{Hash as _, Hasher as _};
-        let mut hash = std::hash::DefaultHasher::new();
-        self.workspace.hash(&mut hash);
-        self.data.platform.hash(&mut hash);
-        let name = format!("impasto-native-tests-{:016x}", hash.finish());
+        let name = format!(
+            "impasto-native-tests-{}",
+            generated::stable_short_sha256(|hasher| {
+                use sha2::Digest as _;
+                let ws = self.workspace.as_os_str().as_encoded_bytes();
+                hasher.update((ws.len() as u64).to_le_bytes());
+                hasher.update(ws);
+                let plat = self.data.platform.as_bytes();
+                hasher.update((plat.len() as u64).to_le_bytes());
+                hasher.update(plat);
+            })
+        );
         let registry = format!("registry-{}", self.data.platform);
         let directory = self.workspace.join(&name);
         fs::create_dir_all(directory.join("src"))?;
@@ -541,7 +548,7 @@ pub(crate) fn cargo_package(root: &Path) -> Result<(PathBuf, String)> {
 }
 
 #[derive(Default)]
-struct Resolved {
+pub(crate) struct Resolved {
     crates: Vec<(PathBuf, String)>,
     rust_features: BTreeMap<String, BTreeSet<String>>,
     allowed: BTreeMap<String, BTreeSet<String>>,
