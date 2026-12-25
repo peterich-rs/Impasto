@@ -6,6 +6,12 @@ targets = ["macos"]
 icon = "assets/logo.png"
 
 [macos.window]
-title = "Impasto Benchmarks"
-width = 800
-height = 600
+title = "Impasto Benchmark — 12 iOS Layouts & Motion"
+width = 1220
+height = 920
+min_width = 760
+min_height = 600
+
+[dependencies]
+"@impasto/glisse" = "builtin"
+"@impasto/linking" = "builtin"
