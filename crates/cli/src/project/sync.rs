@@ -30,7 +30,7 @@ pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bo
         || !app.android.permissions.is_empty()
         || !app.android.deep_links.is_empty()
         || crate::project::branding::android_icon(app).is_some()
-        || crate::project::branding::android_theme(app).starts_with("@style/")
+        || app.branding.has_launch_color()
 }
 
 pub fn run_with_policy(
@@ -441,7 +441,7 @@ pub(crate) fn write_android_into_with_permissions(
     fs::create_dir_all(directory.join("kotlin"))?;
     crate::project::branding::android(app, directory)?;
     let theme = crate::project::branding::android_theme(app);
-    if theme.starts_with("@style/") {
+    if app.branding.has_launch_color() {
         let gradle = app.root.join("android/app/build.gradle.kts");
         let manifest = app.root.join("android/app/src/main/AndroidManifest.xml");
         if gradle.is_file() && manifest.is_file() {
@@ -662,11 +662,12 @@ fn android_app_manifest(app: &App, inputs: &Platform) -> Result<String> {
         }
         xml.push_str(">\n");
         if !app.android.deep_links.is_empty() {
-            xml.push_str(
+            let target_activity = resolve_android_main_activity(app);
+            writeln!(
+                xml,
                 r#"        <activity-alias android:name="dev.impasto.runner.DeepLinkActivity"
-            android:targetActivity="dev.impasto.runner.MainActivity" android:exported="true">
-"#,
-            );
+            android:targetActivity="{target_activity}" android:exported="true">"#
+            )?;
             for link in &app.android.deep_links {
                 let path = link
                     .path_prefix
@@ -694,6 +695,57 @@ fn android_app_manifest(app: &App, inputs: &Platform) -> Result<String> {
     }
     xml.push_str(suffix);
     Ok(xml)
+}
+
+fn resolve_android_main_activity(app: &App) -> String {
+    let manifest_path = app.root.join("android/app/src/main/AndroidManifest.xml");
+    let gradle_path = app.root.join("android/app/build.gradle.kts");
+    let namespace = fs::read_to_string(&gradle_path)
+        .ok()
+        .and_then(|text| parse_gradle_namespace(&text));
+    if let Ok(manifest) = fs::read_to_string(&manifest_path)
+        && let Some(name) = parse_manifest_main_activity(&manifest)
+    {
+        if name.starts_with('.') {
+            if let Some(ns) = namespace {
+                return format!("{ns}{name}");
+            }
+            return format!("{}{name}", app.android_id());
+        }
+        return name;
+    }
+    namespace.map_or_else(
+        || "dev.impasto.runner.MainActivity".to_owned(),
+        |ns| format!("{ns}.MainActivity"),
+    )
+}
+
+fn parse_gradle_namespace(gradle: &str) -> Option<String> {
+    for line in gradle.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("namespace") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let value = rest.trim().trim_matches('"');
+                if !value.is_empty() {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_manifest_main_activity(manifest: &str) -> Option<String> {
+    let activity_pos = manifest.find("<activity")?;
+    let after = &manifest[activity_pos..];
+    let tag_end = after.find('>')?;
+    let tag = &after[..tag_end];
+    let attr = "android:name=\"";
+    let start = tag.find(attr)? + attr.len();
+    let end = tag[start..].find('"')?;
+    let name = &tag[start..start + end];
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn darwin(app: &App, target: &str, framework: &Path, inputs: &Platform) -> Result<()> {

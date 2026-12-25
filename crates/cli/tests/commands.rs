@@ -374,13 +374,77 @@ FLAVOR_VALUE = "'production'"
             image::image_dimensions(sandbox.0.join("assets/logo.png")).expect("starter icon"),
             (1024, 1024)
         );
-        let android = sandbox.0.join(".impasto/android");
-        let manifest = fs::read_to_string(android.join("permissions/src/main/AndroidManifest.xml"))
-            .expect("generated Android manifest");
-        assert!(manifest.contains(r#"android:icon="@mipmap/impasto_brand_icon""#));
+        // Standard native project assets live directly in the editable platform directories.
+        let android_res = sandbox.0.join("android/app/src/main/res");
+        assert_eq!(
+            image::image_dimensions(android_res.join("mipmap-mdpi/ic_launcher.png"))
+                .expect("mdpi launcher"),
+            (48, 48)
+        );
+        assert_eq!(
+            image::image_dimensions(android_res.join("mipmap-xxxhdpi/ic_launcher.png"))
+                .expect("xxxhdpi launcher"),
+            (192, 192)
+        );
         assert!(
-            android
-                .join("branding/mipmap-anydpi-v26/impasto_brand_icon.xml")
+            android_res
+                .join("mipmap-anydpi-v26/ic_launcher.xml")
+                .is_file()
+        );
+        assert!(android_res.join("drawable/launch_background.xml").is_file());
+        assert!(android_res.join("values/styles.xml").is_file());
+        assert!(android_res.join("values-night/styles.xml").is_file());
+        assert!(android_res.join("values-v31/styles.xml").is_file());
+        assert!(
+            sandbox
+                .0
+                .join("android/app/src/debug/AndroidManifest.xml")
+                .is_file()
+        );
+        assert!(
+            sandbox
+                .0
+                .join("android/app/src/main/kotlin/dev/impasto/sample/MainActivity.kt")
+                .is_file()
+        );
+        assert!(
+            !sandbox.0.join(".impasto/android/branding").exists(),
+            "new apps own icons natively and should not generate hidden branding glue by default"
+        );
+        assert_eq!(
+            image::image_dimensions(
+                sandbox.0.join(
+                    "ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png"
+                )
+            )
+            .expect("iOS 1024 icon"),
+            (1024, 1024)
+        );
+        assert!(
+            sandbox
+                .0
+                .join("ios/Runner/Base.lproj/LaunchScreen.storyboard")
+                .is_file()
+        );
+        assert_eq!(
+            image::image_dimensions(
+                sandbox
+                    .0
+                    .join("macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png")
+            )
+            .expect("macOS 512 icon"),
+            (512, 512)
+        );
+        assert!(
+            sandbox
+                .0
+                .join("macos/Runner/DebugProfile.entitlements")
+                .is_file()
+        );
+        assert!(
+            sandbox
+                .0
+                .join("macos/Runner/Release.entitlements")
                 .is_file()
         );
         let mut names = fs::read_dir(&sandbox.0)
@@ -788,7 +852,7 @@ void check().catch(error => console.error(error));
         assert!(sandbox.0.join("rust/Cargo.toml").is_file());
         let activity = sandbox
             .0
-            .join("android/app/src/main/kotlin/dev/impasto/runner/MainActivity.kt");
+            .join("android/app/src/main/kotlin/dev/impasto/managed/MainActivity.kt");
         let customized = fs::read_to_string(&activity).expect("Android entry")
             + "\n// Application customization\n";
         fs::write(&activity, &customized).expect("custom activity");
@@ -1148,6 +1212,102 @@ fn builds_dependency_first() {
             &example,
             &["analyze", "--all-targets", "--deny-warnings"],
         ));
+    }
+
+    #[test]
+    fn create_supports_custom_org_platforms_and_branding_sync() {
+        let mut sandbox = Sandbox::new();
+        success(sandbox.cli(&[
+            "create",
+            "acme-app",
+            "--org",
+            "com.acme",
+            "--platforms",
+            "android,ios,macos",
+        ]));
+        sandbox.0.push("acme-app");
+
+        let manifest = fs::read_to_string(sandbox.0.join("app.toml")).expect("app.toml");
+        assert!(manifest.contains("application_id = \"com.acme.acme_app\""));
+        assert!(manifest.contains("bundle_id = \"com.acme.acme-app\""));
+        assert!(!manifest.contains("[branding]"));
+
+        let activity = fs::read_to_string(
+            sandbox
+                .0
+                .join("android/app/src/main/kotlin/com/acme/acme_app/MainActivity.kt"),
+        )
+        .expect("MainActivity.kt");
+        assert!(activity.contains("package com.acme.acme_app"));
+        assert!(activity.contains("import dev.impasto.runner.GeneratedPluginRegistrant"));
+
+        let gradle =
+            fs::read_to_string(sandbox.0.join("android/app/build.gradle.kts")).expect("app gradle");
+        assert!(gradle.contains("namespace = \"com.acme.acme_app\""));
+        assert!(gradle.contains("applicationId = \"com.acme.acme_app\""));
+
+        // Regenerate native branding assets with custom colors using `impasto branding sync`.
+        success(sandbox.cli(&[
+            "branding",
+            "sync",
+            "--icon",
+            "assets/logo.png",
+            "--icon-background",
+            "#112233",
+            "--launch-background",
+            "#f3f1ec",
+            "--launch-background-dark",
+            "#171a20",
+        ]));
+
+        let icon_bg = fs::read_to_string(
+            sandbox
+                .0
+                .join("android/app/src/main/res/values/ic_launcher_background.xml"),
+        )
+        .expect("icon bg xml");
+        assert!(icon_bg.contains("#112233"), "{icon_bg}");
+        let light_bg =
+            fs::read_to_string(sandbox.0.join("android/app/src/main/res/values/colors.xml"))
+                .expect("light colors xml");
+        assert!(light_bg.contains("#f3f1ec"), "{light_bg}");
+        let dark_bg = fs::read_to_string(
+            sandbox
+                .0
+                .join("android/app/src/main/res/values-night/colors.xml"),
+        )
+        .expect("dark colors xml");
+        assert!(dark_bg.contains("#171a20"), "{dark_bg}");
+
+        let ios_launch_color = fs::read_to_string(
+            sandbox
+                .0
+                .join("ios/Runner/Assets.xcassets/LaunchBackground.colorset/Contents.json"),
+        )
+        .expect("iOS LaunchBackground Contents.json");
+        assert!(ios_launch_color.contains("\"appearance\": \"luminosity\""));
+        assert!(
+            sandbox
+                .0
+                .join("macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_1024.png")
+                .is_file()
+        );
+
+        #[cfg(target_os = "macos")]
+        for plist in [
+            "ios/Runner/Info.plist",
+            "ios/Runner/PrivacyInfo.xcprivacy",
+            "macos/Runner/Info.plist",
+            "macos/Runner/DebugProfile.entitlements",
+            "macos/Runner/Release.entitlements",
+        ] {
+            let lint = Command::new("plutil")
+                .args(["-lint"])
+                .arg(sandbox.0.join(plist))
+                .output()
+                .expect("plutil -lint");
+            success(lint);
+        }
     }
 
     #[test]

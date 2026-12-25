@@ -84,7 +84,7 @@ class ImpastoAndroidPlugin : Plugin<Project> {
         val defaultProps = loadDefaultProperties(appRoot)
         val selectedAbis = resolveAbis(project, extension, defaultProps)
 
-        configureNonClobberingDefaults(androidExt, compat, defaultProps, selectedAbis)
+        configureNonClobberingDefaults(project, androidExt, compat, defaultProps, selectedAbis)
         configureExplicitSigning(project, androidExt)
         configureKotlinToolchain(project)
 
@@ -224,6 +224,7 @@ class ImpastoAndroidPlugin : Plugin<Project> {
     }
 
     private fun configureNonClobberingDefaults(
+        project: Project,
         androidExt: ApplicationExtension,
         compat: CompatManifest,
         props: Properties,
@@ -258,9 +259,14 @@ class ImpastoAndroidPlugin : Plugin<Project> {
                 "impastoAppLabel",
                 props.getProperty("appName", "Impasto"),
             )
+            val defaultLaunchTheme = if (project.file("src/main/res/values/styles.xml").isFile) {
+                "@style/LaunchTheme"
+            } else {
+                "@android:style/Theme.DeviceDefault.NoActionBar"
+            }
             manifestPlaceholders.putIfAbsent(
                 "impastoLaunchTheme",
-                props.getProperty("launchTheme", "@android:style/Theme.DeviceDefault.NoActionBar"),
+                props.getProperty("launchTheme", defaultLaunchTheme),
             )
             if (ndk.abiFilters.isEmpty()) {
                 ndk.abiFilters.addAll(selectedAbis)

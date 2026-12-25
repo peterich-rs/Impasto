@@ -17,6 +17,56 @@ use crate::{plugins, project::app::App, project::toolchain};
 const APP_ICON: &str = "ImpastoBrandIcon";
 const LAUNCH_COLOR: &str = "ImpastoBrandLaunchColor";
 const MAC_ICON: &str = "ImpastoBrand.icns";
+const DEFAULT_ICON_PATH: &str = "assets/logo.png";
+const DEFAULT_ICON_BACKGROUND: &str = "#ffffff";
+const DEFAULT_LAUNCH_BACKGROUND: &str = "#ffffff";
+const DEFAULT_LAUNCH_BACKGROUND_DARK: &str = "#121212";
+
+/// Options for syncing native launcher icons and launch assets into platform projects.
+#[derive(Debug, Default)]
+pub(crate) struct SyncNativeOptions {
+    pub(crate) icon: Option<PathBuf>,
+    pub(crate) icon_background: Option<String>,
+    pub(crate) launch_background: Option<String>,
+    pub(crate) launch_background_dark: Option<String>,
+    pub(crate) platform: Option<String>,
+}
+
+/// Decoded source image and colors used to populate native platform resources.
+pub(crate) struct NativeAssetsSpec {
+    pub(crate) icon: RgbaImage,
+    pub(crate) icon_background: Rgba<u8>,
+    pub(crate) launch_background: Rgba<u8>,
+    pub(crate) launch_background_dark: Rgba<u8>,
+}
+
+impl NativeAssetsSpec {
+    pub(crate) fn from_png_bytes(bytes: &[u8]) -> Result<Self> {
+        let icon = decode_icon_bytes(bytes)?;
+        Ok(Self {
+            icon,
+            icon_background: parse_color(DEFAULT_ICON_BACKGROUND)?,
+            launch_background: parse_color(DEFAULT_LAUNCH_BACKGROUND)?,
+            launch_background_dark: parse_color(DEFAULT_LAUNCH_BACKGROUND_DARK)?,
+        })
+    }
+
+    pub(crate) fn from_path(
+        root: &Path,
+        icon: &Path,
+        icon_background: &str,
+        launch_background: &str,
+        launch_background_dark: &str,
+    ) -> Result<Self> {
+        let icon = load_icon_from_path(root, icon)?;
+        Ok(Self {
+            icon,
+            icon_background: parse_color(icon_background)?,
+            launch_background: parse_color(launch_background)?,
+            launch_background_dark: parse_color(launch_background_dark)?,
+        })
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -65,7 +115,7 @@ impl Branding {
         self.icon.as_deref()
     }
 
-    fn has_launch_color(&self) -> bool {
+    pub(crate) fn has_launch_color(&self) -> bool {
         self.launch_background.is_some() || self.launch_background_dark.is_some()
     }
 
@@ -80,35 +130,375 @@ impl Branding {
         let Some(relative) = &self.icon else {
             return Ok(None);
         };
-        let path = root.join(relative);
-        let source = path
-            .canonicalize()
-            .with_context(|| format!("Read icon {}", path.display()))?;
-        ensure!(
-            source.starts_with(root),
-            "branding.icon must resolve within the application directory"
-        );
-        let mut reader = ImageReader::with_format(
-            std::io::BufReader::new(fs::File::open(&source)?),
-            ImageFormat::Png,
-        );
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        reader.limits(limits);
-        let icon = reader
-            .decode()
-            .with_context(|| format!("Decode icon {}", path.display()))?;
-        ensure!(
-            icon.width() == icon.height() && icon.width() >= 1024,
-            "branding.icon must be a square PNG from 1024 to 4096 pixels wide"
-        );
-        Ok(Some(icon.into_rgba8()))
+        load_icon_from_path(root, relative).map(Some)
     }
 
     fn icon_color(&self) -> Result<Rgba<u8>> {
-        parse_color(self.icon_background.as_deref().unwrap_or("#ffffff"))
+        parse_color(
+            self.icon_background
+                .as_deref()
+                .unwrap_or(DEFAULT_ICON_BACKGROUND),
+        )
     }
+}
+
+fn validate_icon_image(icon: image::DynamicImage) -> Result<RgbaImage> {
+    ensure!(
+        icon.width() == icon.height() && (1024..=4096).contains(&icon.width()),
+        "branding.icon must be a square PNG from 1024 to 4096 pixels wide"
+    );
+    Ok(icon.into_rgba8())
+}
+
+fn decode_icon_bytes(bytes: &[u8]) -> Result<RgbaImage> {
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    let icon = reader.decode().context("Decode starter icon PNG")?;
+    validate_icon_image(icon)
+}
+
+fn load_icon_from_path(root: &Path, relative: &Path) -> Result<RgbaImage> {
+    ensure!(
+        relative
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            && relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
+        "branding.icon must be a relative path to a PNG inside the application directory"
+    );
+    let path = root.join(relative);
+    let source = path
+        .canonicalize()
+        .with_context(|| format!("Read icon {}", path.display()))?;
+    ensure!(
+        source.starts_with(root),
+        "branding.icon must resolve within the application directory"
+    );
+    let mut reader = ImageReader::with_format(
+        std::io::BufReader::new(fs::File::open(&source)?),
+        ImageFormat::Png,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    let icon = reader
+        .decode()
+        .with_context(|| format!("Decode icon {}", path.display()))?;
+    validate_icon_image(icon)
+}
+
+fn format_hex_color(color: Rgba<u8>) -> String {
+    let [r, g, b, _] = color.0;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn catalog_color_rgba(color: Rgba<u8>) -> serde_json::Value {
+    let [r, g, b, _] = color.0;
+    json!({
+        "idiom": "universal",
+        "color": {
+            "color-space": "srgb",
+            "components": {
+                "red": format!("{:.6}", f32::from(r) / 255.0),
+                "green": format!("{:.6}", f32::from(g) / 255.0),
+                "blue": format!("{:.6}", f32::from(b) / 255.0),
+                "alpha": "1.000"
+            }
+        }
+    })
+}
+
+fn opaque_png(path: &Path, icon: &RgbaImage, size: u32, background: Rgba<u8>) -> Result<()> {
+    fs::create_dir_all(path.parent().context("Missing icon output directory")?)?;
+    let mut canvas = RgbaImage::from_pixel(size, size, background);
+    imageops::overlay(&mut canvas, &scaled(icon, size), 0, 0);
+    let rgb = image::DynamicImage::ImageRgba8(canvas).into_rgb8();
+    rgb.save_with_format(path, ImageFormat::Png)?;
+    Ok(())
+}
+
+/// Synchronizes launcher icons and launch colors directly into editable native platform projects.
+pub(crate) fn sync_native(options: SyncNativeOptions) -> Result<()> {
+    let app = App::current()?;
+    let icon_path = options
+        .icon
+        .or_else(|| app.branding.source().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ICON_PATH));
+    let icon_bg = options
+        .icon_background
+        .or_else(|| app.branding.icon_background.clone())
+        .unwrap_or_else(|| DEFAULT_ICON_BACKGROUND.to_owned());
+    let launch_bg = options
+        .launch_background
+        .or_else(|| app.branding.launch_background.clone())
+        .unwrap_or_else(|| DEFAULT_LAUNCH_BACKGROUND.to_owned());
+    let launch_bg_dark = options
+        .launch_background_dark
+        .or_else(|| app.branding.launch_background_dark.clone())
+        .unwrap_or_else(|| DEFAULT_LAUNCH_BACKGROUND_DARK.to_owned());
+
+    let spec =
+        NativeAssetsSpec::from_path(&app.root, &icon_path, &icon_bg, &launch_bg, &launch_bg_dark)?;
+
+    let targets: Vec<String> = if let Some(platform) = options.platform {
+        app.require(&platform)?;
+        vec![platform]
+    } else {
+        app.targets.clone()
+    };
+
+    let mut updated = Vec::new();
+    for target in &targets {
+        match target.as_str() {
+            "android" => {
+                let res_dir = app.root.join("android/app/src/main/res");
+                ensure!(
+                    app.root.join("android").is_dir(),
+                    "Missing android/ project directory; run `impasto sync --platform android` first"
+                );
+                write_android_native_assets(&res_dir, &spec)?;
+                updated.push(res_dir);
+            }
+            "ios" => {
+                let xcassets = app.root.join("ios/Runner/Assets.xcassets");
+                ensure!(
+                    app.root.join("ios/Runner").is_dir(),
+                    "Missing ios/Runner directory; run `impasto sync --platform ios` first"
+                );
+                write_ios_native_assets(&xcassets, &spec)?;
+                updated.push(xcassets);
+            }
+            "macos" => {
+                let xcassets = app.root.join("macos/Runner/Assets.xcassets");
+                ensure!(
+                    app.root.join("macos/Runner").is_dir(),
+                    "Missing macos/Runner directory; run `impasto sync --platform macos` first"
+                );
+                write_macos_native_assets(&xcassets, &spec)?;
+                updated.push(xcassets);
+            }
+            other => bail!("Unsupported platform {other:?}"),
+        }
+    }
+    for path in updated {
+        let display = path.strip_prefix(&app.root).unwrap_or(&path);
+        println!("Updated {}", display.display());
+    }
+    Ok(())
+}
+
+/// Writes standard multi-density Android launcher icons, adaptive icons, and launch colors
+/// directly into an editable `android/app/src/main/res` directory.
+pub(crate) fn write_android_native_assets(res_dir: &Path, spec: &NativeAssetsSpec) -> Result<()> {
+    for (density, size) in [
+        ("mdpi", 48),
+        ("hdpi", 72),
+        ("xhdpi", 96),
+        ("xxhdpi", 144),
+        ("xxxhdpi", 192),
+    ] {
+        png(
+            &res_dir.join(format!("mipmap-{density}/ic_launcher.png")),
+            &scaled(&spec.icon, size),
+        )?;
+        let canvas_size = size * 9 / 4;
+        let picture = scaled(&spec.icon, canvas_size * 2 / 3);
+        let offset = i64::from((canvas_size - picture.width()) / 2);
+        let mut foreground = RgbaImage::new(canvas_size, canvas_size);
+        imageops::overlay(&mut foreground, &picture, offset, offset);
+        png(
+            &res_dir.join(format!("drawable-{density}/ic_launcher_foreground.png")),
+            &foreground,
+        )?;
+    }
+
+    let adaptive = res_dir.join("mipmap-anydpi-v26");
+    fs::create_dir_all(&adaptive)?;
+    plugins::write(
+        &adaptive.join("ic_launcher.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>
+"#,
+    )?;
+
+    let values = res_dir.join("values");
+    fs::create_dir_all(&values)?;
+    plugins::write(
+        &values.join("ic_launcher_background.xml"),
+        &format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"ic_launcher_background\">{}</color>\n</resources>\n",
+            format_hex_color(spec.icon_background)
+        ),
+    )?;
+    plugins::write(
+        &values.join("colors.xml"),
+        &format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"launch_background\">{}</color>\n</resources>\n",
+            format_hex_color(spec.launch_background)
+        ),
+    )?;
+
+    let values_night = res_dir.join("values-night");
+    fs::create_dir_all(&values_night)?;
+    plugins::write(
+        &values_night.join("colors.xml"),
+        &format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"launch_background\">{}</color>\n</resources>\n",
+            format_hex_color(spec.launch_background_dark)
+        ),
+    )?;
+    Ok(())
+}
+
+/// Writes a standard Xcode `Assets.xcassets` catalog (full AppIcon matrix, LaunchImage,
+/// and light/dark LaunchBackground color set) for iOS.
+pub(crate) fn write_ios_native_assets(xcassets_dir: &Path, spec: &NativeAssetsSpec) -> Result<()> {
+    let info = json!({"author": "xcode", "version": 1});
+    catalog_entry(xcassets_dir, "", json!({"info": info}))?;
+
+    let appicon_entries = [
+        ("20x20", "iphone", "2x", "Icon-App-20x20@2x.png", 40),
+        ("20x20", "iphone", "3x", "Icon-App-20x20@3x.png", 60),
+        ("29x29", "iphone", "1x", "Icon-App-29x29@1x.png", 29),
+        ("29x29", "iphone", "2x", "Icon-App-29x29@2x.png", 58),
+        ("29x29", "iphone", "3x", "Icon-App-29x29@3x.png", 87),
+        ("40x40", "iphone", "2x", "Icon-App-40x40@2x.png", 80),
+        ("40x40", "iphone", "3x", "Icon-App-40x40@3x.png", 120),
+        ("60x60", "iphone", "2x", "Icon-App-60x60@2x.png", 120),
+        ("60x60", "iphone", "3x", "Icon-App-60x60@3x.png", 180),
+        ("20x20", "ipad", "1x", "Icon-App-20x20@1x.png", 20),
+        ("20x20", "ipad", "2x", "Icon-App-20x20@2x.png", 40),
+        ("29x29", "ipad", "1x", "Icon-App-29x29@1x.png", 29),
+        ("29x29", "ipad", "2x", "Icon-App-29x29@2x.png", 58),
+        ("40x40", "ipad", "1x", "Icon-App-40x40@1x.png", 40),
+        ("40x40", "ipad", "2x", "Icon-App-40x40@2x.png", 80),
+        ("76x76", "ipad", "1x", "Icon-App-76x76@1x.png", 76),
+        ("76x76", "ipad", "2x", "Icon-App-76x76@2x.png", 152),
+        ("83.5x83.5", "ipad", "2x", "Icon-App-83.5x83.5@2x.png", 167),
+        (
+            "1024x1024",
+            "ios-marketing",
+            "1x",
+            "Icon-App-1024x1024@1x.png",
+            1024,
+        ),
+    ];
+
+    let images: Vec<serde_json::Value> = appicon_entries
+        .iter()
+        .map(|(size, idiom, scale, filename, _)| {
+            json!({
+                "size": size,
+                "idiom": idiom,
+                "filename": filename,
+                "scale": scale,
+            })
+        })
+        .collect();
+    let appicon_dir = catalog_entry(
+        xcassets_dir,
+        "AppIcon.appiconset",
+        json!({"images": images, "info": info}),
+    )?;
+
+    let mut written = std::collections::BTreeSet::new();
+    for (_, _, _, filename, pixels) in appicon_entries {
+        if written.insert(filename) {
+            opaque_png(
+                &appicon_dir.join(filename),
+                &spec.icon,
+                pixels,
+                spec.icon_background,
+            )?;
+        }
+    }
+
+    let launch_dir = catalog_entry(
+        xcassets_dir,
+        "LaunchImage.imageset",
+        json!({
+            "images": [
+                {"idiom": "universal", "filename": "LaunchImage.png", "scale": "1x"},
+                {"idiom": "universal", "filename": "LaunchImage@2x.png", "scale": "2x"},
+                {"idiom": "universal", "filename": "LaunchImage@3x.png", "scale": "3x"},
+            ],
+            "info": info,
+        }),
+    )?;
+    for (filename, pixels) in [
+        ("LaunchImage.png", 120),
+        ("LaunchImage@2x.png", 240),
+        ("LaunchImage@3x.png", 360),
+    ] {
+        png(&launch_dir.join(filename), &scaled(&spec.icon, pixels))?;
+    }
+
+    let mut dark = catalog_color_rgba(spec.launch_background_dark);
+    dark["appearances"] = json!([{"appearance": "luminosity", "value": "dark"}]);
+    catalog_entry(
+        xcassets_dir,
+        "LaunchBackground.colorset",
+        json!({
+            "colors": [catalog_color_rgba(spec.launch_background), dark],
+            "info": info,
+        }),
+    )?;
+    Ok(())
+}
+
+/// Writes a standard Xcode `Assets.xcassets` catalog (full macOS AppIcon matrix) for macOS.
+pub(crate) fn write_macos_native_assets(
+    xcassets_dir: &Path,
+    spec: &NativeAssetsSpec,
+) -> Result<()> {
+    let info = json!({"author": "xcode", "version": 1});
+    catalog_entry(xcassets_dir, "", json!({"info": info}))?;
+
+    let appicon_entries = [
+        ("16x16", "1x", "app_icon_16.png", 16),
+        ("16x16", "2x", "app_icon_32.png", 32),
+        ("32x32", "1x", "app_icon_32.png", 32),
+        ("32x32", "2x", "app_icon_64.png", 64),
+        ("128x128", "1x", "app_icon_128.png", 128),
+        ("128x128", "2x", "app_icon_256.png", 256),
+        ("256x256", "1x", "app_icon_256.png", 256),
+        ("256x256", "2x", "app_icon_512.png", 512),
+        ("512x512", "1x", "app_icon_512.png", 512),
+        ("512x512", "2x", "app_icon_1024.png", 1024),
+    ];
+
+    let images: Vec<serde_json::Value> = appicon_entries
+        .iter()
+        .map(|(size, scale, filename, _)| {
+            json!({
+                "size": size,
+                "idiom": "mac",
+                "filename": filename,
+                "scale": scale,
+            })
+        })
+        .collect();
+    let appicon_dir = catalog_entry(
+        xcassets_dir,
+        "AppIcon.appiconset",
+        json!({"images": images, "info": info}),
+    )?;
+
+    let mut written = std::collections::BTreeSet::new();
+    for (_, _, filename, pixels) in appicon_entries {
+        if written.insert(filename) {
+            png(&appicon_dir.join(filename), &scaled(&spec.icon, pixels))?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_color(color: &str) -> Result<Rgba<u8>> {
@@ -250,6 +640,12 @@ pub(crate) fn android_icon(app: &App) -> Option<&'static str> {
 pub(crate) fn android_theme(app: &App) -> &'static str {
     if app.branding.has_launch_color() {
         "@style/ImpastoBrandLaunch"
+    } else if app
+        .root
+        .join("android/app/src/main/res/values/styles.xml")
+        .is_file()
+    {
+        "@style/LaunchTheme"
     } else {
         "@android:style/Theme.DeviceDefault.NoActionBar"
     }
@@ -523,6 +919,92 @@ mod tests {
         fs::write(directory.join("app.toml"), manifest)?;
         let pixels = RgbaImage::from_pixel(1024, 1024, Rgba([96, 140, 190, 128]));
         png(&directory.join("icon.png"), &pixels)
+    }
+
+    #[test]
+    fn native_asset_generators_emit_full_platform_icon_matrices() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let spec = NativeAssetsSpec {
+            icon: RgbaImage::from_pixel(1024, 1024, Rgba([40, 120, 210, 200])),
+            icon_background: parse_color("#112233")?,
+            launch_background: parse_color("#ffffff")?,
+            launch_background_dark: parse_color("#121212")?,
+        };
+
+        let android_res = root.join("android_res");
+        write_android_native_assets(&android_res, &spec)?;
+        for (density, size) in [
+            ("mdpi", 48),
+            ("hdpi", 72),
+            ("xhdpi", 96),
+            ("xxhdpi", 144),
+            ("xxxhdpi", 192),
+        ] {
+            assert_eq!(
+                image::image_dimensions(
+                    android_res.join(format!("mipmap-{density}/ic_launcher.png"))
+                )?,
+                (size, size)
+            );
+            let fg_size = size * 9 / 4;
+            assert_eq!(
+                image::image_dimensions(
+                    android_res.join(format!("drawable-{density}/ic_launcher_foreground.png"))
+                )?,
+                (fg_size, fg_size)
+            );
+        }
+        assert!(
+            android_res
+                .join("mipmap-anydpi-v26/ic_launcher.xml")
+                .is_file()
+        );
+        assert!(
+            fs::read_to_string(android_res.join("values/ic_launcher_background.xml"))?
+                .contains("#112233")
+        );
+
+        let ios_assets = root.join("ios.xcassets");
+        write_ios_native_assets(&ios_assets, &spec)?;
+        for (file, size) in [
+            ("Icon-App-20x20@1x.png", 20),
+            ("Icon-App-60x60@3x.png", 180),
+            ("Icon-App-83.5x83.5@2x.png", 167),
+            ("Icon-App-1024x1024@1x.png", 1024),
+        ] {
+            assert_eq!(
+                image::image_dimensions(ios_assets.join("AppIcon.appiconset").join(file))?,
+                (size, size)
+            );
+        }
+        assert_eq!(
+            image::image_dimensions(ios_assets.join("LaunchImage.imageset/LaunchImage@3x.png"))?,
+            (360, 360)
+        );
+        assert!(
+            ios_assets
+                .join("LaunchBackground.colorset/Contents.json")
+                .is_file()
+        );
+
+        let mac_assets = root.join("macos.xcassets");
+        write_macos_native_assets(&mac_assets, &spec)?;
+        for (file, size) in [
+            ("app_icon_16.png", 16),
+            ("app_icon_32.png", 32),
+            ("app_icon_64.png", 64),
+            ("app_icon_128.png", 128),
+            ("app_icon_256.png", 256),
+            ("app_icon_512.png", 512),
+            ("app_icon_1024.png", 1024),
+        ] {
+            assert_eq!(
+                image::image_dimensions(mac_assets.join("AppIcon.appiconset").join(file))?,
+                (size, size)
+            );
+        }
+        Ok(())
     }
 
     #[test]

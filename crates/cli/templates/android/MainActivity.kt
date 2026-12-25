@@ -1,9 +1,8 @@
-package dev.impasto.runner
+package @ANDROID_NAMESPACE@
 
 import dev.impasto.host.ImpastoActivity
 import dev.impasto.host.ImpastoHost
-
-class MainActivity : ImpastoActivity() {
+@REGISTRANT_IMPORT@class MainActivity : ImpastoActivity() {
     override fun registerPlugins(host: ImpastoHost) {
         GeneratedPluginRegistrant.register(host)
     }
