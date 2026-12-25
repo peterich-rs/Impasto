@@ -26,7 +26,7 @@ pub struct RunOptions {
     pub defines: Vec<String>,
 }
 
-pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
+pub fn run_in(project_root: &Path, options: RunOptions, flavor: Option<&str>) -> Result<()> {
     anyhow::ensure!(
         !options.devtools || std::env::var("IMPASTO_DEVTOOLS").as_deref() != Ok("0"),
         "--devtools requires the DevTools agent to be enabled"
@@ -40,7 +40,7 @@ pub fn run(options: RunOptions, flavor: Option<&str>) -> Result<()> {
         protocol_version: IDE_PROTOCOL_VERSION,
         cli_version: env!("CARGO_PKG_VERSION").to_owned(),
     });
-    let app = App::current_flavor(flavor)?;
+    let app = App::in_dir_flavor(project_root, flavor)?;
     let device = options
         .device
         .as_deref()

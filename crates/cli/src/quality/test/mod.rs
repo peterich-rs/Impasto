@@ -20,6 +20,7 @@ pub(crate) struct Options {
 }
 
 pub fn test(
+    project_root: &Path,
     bundle: Option<PathBuf>,
     framework_suite: bool,
     platform: Option<&str>,
@@ -38,12 +39,13 @@ pub fn test(
             return run_project(&root, &root, None, &options, None, None);
         }
     }
-    let root = std::env::current_dir()?;
-    let app = if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
-        App::for_plugin(root)?
-    } else {
-        App::current()?
-    };
+    let bundle = bundle.map(|path| project_root.join(path));
+    let app =
+        if !project_root.join("app.toml").is_file() && project_root.join("plugin.toml").is_file() {
+            App::for_plugin(project_root.to_path_buf())?
+        } else {
+            App::in_dir(project_root)?
+        };
     let snapshots = options.gpu.then(|| testing::SnapshotOptions {
         root: app.root.join("tests/__snapshots__"),
         update: options.update,

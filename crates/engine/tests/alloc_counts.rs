@@ -298,8 +298,9 @@ fn steady_text_editor_ascii_insert_with_max_length() {
         "ALLOC_BASELINE name=steady_text_editor_ascii_insert_with_max_length rounds={ROUNDS} allocs={allocs} bytes={bytes}"
     );
     // Tightened in T4.19 after eliminating `self.clone()` of the entire undo/redo stack on every edit.
+    // Measured after T4.19: 261 allocs / 64,944 bytes across 20 Insert+Backspace rounds.
     assert!(
-        allocs <= 5_000,
-        "unexpectedly high baseline allocations: {allocs} ({bytes} bytes)"
+        allocs <= 350 && bytes <= 96_000,
+        "unexpectedly high TextEditor allocations after T4.19: {allocs} allocs ({bytes} bytes)"
     );
 }

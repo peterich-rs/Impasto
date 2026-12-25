@@ -82,8 +82,12 @@ pub enum Edit {
     Insert(String),
     /// Insert a hard line break.
     Newline,
-    /// `None` commits the open composition. `Some` replaces it.
-    Composing(Option<String>),
+    /// Start or replace the active IME composition span (empty string clears composition).
+    SetComposing(String),
+    /// Cancel and delete the active IME composition text.
+    ClearComposing,
+    /// Confirm the active IME composition text in place, clearing only the marked range.
+    CommitComposing,
     Paste(String),
     Copy,
     Cut,
@@ -176,8 +180,8 @@ impl Edit {
 #[derive(Clone, Debug)]
 pub struct TextEditor {
     value: TextEditingValue,
-    undo: Vec<TextEditingValue>,
-    redo: Vec<TextEditingValue>,
+    undo: std::collections::VecDeque<TextEditingValue>,
+    redo: std::collections::VecDeque<TextEditingValue>,
     /// Text copied by the last `Copy` or `Cut`. The host writes the pasteboard.
     clipboard: Option<String>,
     /// Horizontal anchor for a run of vertical motions.
@@ -185,6 +189,14 @@ pub struct TextEditor {
     revision: u64,
     /// UTF-16 limit. `None` does not reject. An over-limit edit is returned unchanged.
     max_length: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryPolicy {
+    None,
+    RecordAndClearRedo,
+    RecordKeepRedo,
+    Reset,
 }
 
 /// Word, caret, and hit queries used while applying one edit.
@@ -201,8 +213,8 @@ impl TextEditor {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             value: TextEditingValue::at_end(text),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: std::collections::VecDeque::new(),
+            redo: std::collections::VecDeque::new(),
             clipboard: None,
             column_x: None,
             revision: 0,
@@ -277,18 +289,34 @@ impl TextEditor {
     /// `lines` is the paragraph the text currently occupies. An empty slice
     /// falls back to grapheme steps, which is what a single unwrapped line does.
     pub fn apply_in<Q: EditQuery>(&mut self, edit: Edit, lines: &[TextLine], query: &mut Q) {
-        let saved = self.max_length.map(|_| self.clone());
-        if !self.apply_motion(&edit, lines, query) {
-            self.apply_mutation(edit, lines, query);
+        if let Some(limit) = self.max_length {
+            match edit {
+                Edit::Undo if self.undo.back().is_some_and(|v| utf16_len(&v.text) > limit) => {
+                    return;
+                }
+                Edit::Redo if self.redo.back().is_some_and(|v| utf16_len(&v.text) > limit) => {
+                    return;
+                }
+                _ => {}
+            }
         }
+        if self.apply_motion(&edit, lines, query) {
+            self.revision = self.revision.saturating_add(1);
+            return;
+        }
+        let prior_value = self.value.clone();
+        let prior_clipboard = self.clipboard.clone();
+        let prior_column_x = self.column_x;
+        let policy = self.apply_mutation_staged(edit, lines, query);
         if let Some(limit) = self.max_length
             && utf16_len(&self.value.text) > limit
         {
-            if let Some(saved) = saved {
-                *self = saved;
-            }
+            self.value = prior_value;
+            self.clipboard = prior_clipboard;
+            self.column_x = prior_column_x;
             return;
         }
+        self.commit_history(prior_value, policy);
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -352,40 +380,75 @@ impl TextEditor {
         true
     }
 
-    fn apply_mutation<Q: EditQuery>(&mut self, edit: Edit, lines: &[TextLine], query: &mut Q) {
+    fn apply_mutation_staged<Q: EditQuery>(
+        &mut self,
+        edit: Edit,
+        lines: &[TextLine],
+        query: &mut Q,
+    ) -> HistoryPolicy {
         match edit {
             Edit::Backspace => {
-                self.checkpoint();
                 self.delete_backward();
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::ForwardDelete => {
-                self.checkpoint();
                 self.delete_forward();
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Insert(text) => {
                 self.commit_composing();
-                self.checkpoint();
                 self.insert(&text);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Newline => {
                 self.commit_composing();
-                self.checkpoint();
                 self.insert("\n");
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Paste(text) => {
                 self.commit_composing();
-                self.checkpoint();
                 self.insert(&text);
+                HistoryPolicy::RecordAndClearRedo
             }
-            Edit::Composing(next) => self.set_composing(next),
-            Edit::Copy => self.copy(),
+            Edit::SetComposing(next) => {
+                if next.is_empty() {
+                    self.delete_composing_text();
+                    HistoryPolicy::None
+                } else {
+                    let started = self.value.composing.is_none();
+                    self.set_composing(next);
+                    if started {
+                        HistoryPolicy::RecordAndClearRedo
+                    } else {
+                        HistoryPolicy::None
+                    }
+                }
+            }
+            Edit::ClearComposing => {
+                self.delete_composing_text();
+                HistoryPolicy::None
+            }
+            Edit::CommitComposing => {
+                self.commit_composing();
+                HistoryPolicy::None
+            }
+            Edit::Copy => {
+                self.copy();
+                HistoryPolicy::None
+            }
             Edit::Cut => {
                 self.copy();
-                self.checkpoint();
                 self.delete_selection();
+                HistoryPolicy::RecordAndClearRedo
             }
-            Edit::Undo => self.undo(),
-            Edit::Redo => self.redo(),
+            Edit::Undo => {
+                self.undo();
+                HistoryPolicy::None
+            }
+            Edit::Redo => {
+                self.redo();
+                HistoryPolicy::None
+            }
             Edit::SelectAll => {
                 let end = utf16_len(&self.value.text);
                 self.value.selection = TextSelection {
@@ -395,13 +458,13 @@ impl TextEditor {
                 };
                 self.value.composing = None;
                 self.column_x = None;
+                HistoryPolicy::None
             }
             Edit::Load(text) => {
-                self.undo.clear();
-                self.redo.clear();
                 self.value = TextEditingValue::at_end(text);
                 self.clipboard = None;
                 self.column_x = None;
+                HistoryPolicy::Reset
             }
             Edit::SetValue(mut value) => {
                 let bounds = grapheme_bounds(&value.text);
@@ -418,11 +481,9 @@ impl TextEditor {
                     });
                 self.value = value;
                 self.column_x = None;
+                HistoryPolicy::None
             }
             Edit::Replace { text, record_undo } => {
-                if record_undo {
-                    self.checkpoint();
-                }
                 let bounds = grapheme_bounds(&text);
                 let limit = bounds.last().copied().unwrap_or(0);
                 self.value.text = text;
@@ -436,25 +497,29 @@ impl TextEditor {
                     *range = start..end;
                 }
                 self.column_x = None;
+                if record_undo {
+                    HistoryPolicy::RecordKeepRedo
+                } else {
+                    HistoryPolicy::None
+                }
             }
             Edit::DeleteWordBackward => {
-                self.checkpoint();
                 self.delete_word(query, -1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteWordForward => {
-                self.checkpoint();
                 self.delete_word(query, 1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteToLineStart => {
-                self.checkpoint();
                 self.delete_to_line_edge(lines, -1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteToLineEnd => {
-                self.checkpoint();
                 self.delete_to_line_edge(lines, 1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteRange { start, end } => {
-                self.checkpoint();
                 let bounds = grapheme_bounds(&self.value.text);
                 let limit = bounds.last().copied().unwrap_or(0);
                 self.value.selection = TextSelection {
@@ -463,17 +528,19 @@ impl TextEditor {
                     affinity: Affinity::Downstream,
                 };
                 self.delete_selection();
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Commit(text) => {
-                self.checkpoint();
                 self.delete_composing_text();
                 self.insert(&text);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::SetSelection { start, end } => {
                 let bounds = grapheme_bounds(&self.value.text);
                 let boundary = |unit| bounds[bounds.partition_point(|bound| *bound <= unit) - 1];
                 self.place(boundary(start), Affinity::Downstream, false);
                 self.place(boundary(end), Affinity::Downstream, true);
+                HistoryPolicy::None
             }
             Edit::Left
             | Edit::Right
@@ -496,28 +563,50 @@ impl TextEditor {
             | Edit::ExtendDocumentStart
             | Edit::ExtendDocumentEnd
             | Edit::SetCaret(_)
-            | Edit::ExtendCaret(_) => {}
+            | Edit::ExtendCaret(_) => HistoryPolicy::None,
         }
     }
 
-    fn checkpoint(&mut self) {
-        self.undo.push(self.value.clone());
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
+    fn commit_history(&mut self, mut prior: TextEditingValue, policy: HistoryPolicy) {
+        match policy {
+            HistoryPolicy::None => {}
+            HistoryPolicy::RecordAndClearRedo => {
+                let changed = self.value.text != prior.text
+                    || (prior.composing.is_none() && self.value.composing.is_some());
+                if changed {
+                    prior.composing = None;
+                    self.undo.push_back(prior);
+                    if self.undo.len() > UNDO_LIMIT {
+                        self.undo.pop_front();
+                    }
+                    self.redo.clear();
+                }
+            }
+            HistoryPolicy::RecordKeepRedo => {
+                if self.value.text != prior.text {
+                    self.undo.push_back(prior);
+                    if self.undo.len() > UNDO_LIMIT {
+                        self.undo.pop_front();
+                    }
+                }
+            }
+            HistoryPolicy::Reset => {
+                self.undo.clear();
+                self.redo.clear();
+            }
         }
-        self.redo.clear();
     }
 
     fn step_history(
         value: &mut TextEditingValue,
         column_x: &mut Option<f32>,
-        from: &mut Vec<TextEditingValue>,
-        to: &mut Vec<TextEditingValue>,
+        from: &mut std::collections::VecDeque<TextEditingValue>,
+        to: &mut std::collections::VecDeque<TextEditingValue>,
     ) {
-        let Some(previous) = from.pop() else {
+        let Some(previous) = from.pop_back() else {
             return;
         };
-        to.push(std::mem::replace(value, previous));
+        to.push_back(std::mem::replace(value, previous));
         *column_x = None;
     }
 
@@ -760,12 +849,9 @@ impl TextEditor {
         self.value.selection = TextSelection::collapsed(start);
     }
 
-    fn set_composing(&mut self, next: Option<String>) {
-        if self.value.composing.is_none() && next.is_some() {
-            self.checkpoint();
-            if !self.value.selection.is_collapsed() {
-                self.delete_selection();
-            }
+    fn set_composing(&mut self, extra: String) {
+        if self.value.composing.is_none() && !self.value.selection.is_collapsed() {
+            self.delete_selection();
         }
         if let Some(range) = self.value.composing.take() {
             let (start, end) = if range.start <= range.end {
@@ -776,9 +862,6 @@ impl TextEditor {
             self.value.text = delete_utf16(&self.value.text, start, end);
             self.value.selection = TextSelection::collapsed(start);
         }
-        let Some(extra) = next else {
-            return;
-        };
         let at = self.value.selection.extent;
         let (next_text, actual_at) = insert_utf16_snapped(&self.value.text, at, &extra);
         self.value.text = next_text;
@@ -1163,7 +1246,7 @@ mod tests {
                 start: "hello world",
                 caret: 11,
                 base: None,
-                edit: Edit::Composing(Some("x".into())),
+                edit: Edit::SetComposing("x".into()),
                 text: "hello worldx",
                 expect_base: 12,
                 expect_extent: 12,
@@ -1172,7 +1255,7 @@ mod tests {
                 start: "hello world",
                 caret: 11,
                 base: None,
-                edit: Edit::Composing(None),
+                edit: Edit::ClearComposing,
                 text: "hello world",
                 expect_base: 11,
                 expect_extent: 11,
@@ -1542,5 +1625,62 @@ mod tests {
         assert_eq!(editor.value().selection.extent, 0);
         editor.apply(Edit::DeleteRange { start: 1, end: 3 });
         assert_eq!(editor.value().text, "");
+    }
+
+    #[test]
+    fn over_limit_and_noop_edits_leave_undo_redo_and_revision_intact() {
+        let mut editor = TextEditor::new("a");
+        editor.set_max_length(Some(2));
+        editor.apply(Edit::Insert("b".to_owned()));
+        assert_eq!(editor.value().text, "ab");
+        editor.apply(Edit::Undo);
+        assert_eq!(editor.value().text, "a");
+
+        // Over-limit edit is rejected without touching undo, redo, or revision.
+        let rev_before = editor.revision();
+        editor.apply(Edit::Insert("zz".to_owned()));
+        assert_eq!(editor.value().text, "a");
+        assert_eq!(editor.revision(), rev_before);
+
+        // Redo still restores "ab"!
+        editor.apply(Edit::Redo);
+        assert_eq!(editor.value().text, "ab");
+
+        // No-op Backspace at position 0 and empty-selection Cut do not wipe Redo stack.
+        editor.apply(Edit::Undo);
+        assert_eq!(editor.value().text, "a");
+        editor.apply(Edit::SetCaret(0));
+        editor.apply(Edit::Backspace);
+        editor.apply(Edit::Cut);
+        editor.apply(Edit::Redo);
+        assert_eq!(editor.value().text, "ab");
+    }
+
+    #[test]
+    fn composing_three_variants_set_clear_and_commit() {
+        let mut editor = TextEditor::new("hi ");
+        editor.apply(Edit::SetComposing("ni".to_owned()));
+        assert_eq!(editor.value().text, "hi ni");
+        assert_eq!(editor.value().composing, Some(3..5));
+
+        // ClearComposing deletes the active composing text.
+        editor.apply(Edit::ClearComposing);
+        assert_eq!(editor.value().text, "hi ");
+        assert_eq!(editor.value().composing, None);
+
+        // SetComposing followed by CommitComposing keeps the text in place and clears the marked range.
+        editor.apply(Edit::SetComposing("你".to_owned()));
+        assert_eq!(editor.value().text, "hi 你");
+        assert_eq!(editor.value().composing, Some(3..4));
+        editor.apply(Edit::CommitComposing);
+        assert_eq!(editor.value().text, "hi 你");
+        assert_eq!(editor.value().composing, None);
+
+        // SetComposing("") clears composing text.
+        editor.apply(Edit::SetComposing("ha".to_owned()));
+        assert_eq!(editor.value().text, "hi 你ha");
+        editor.apply(Edit::SetComposing(String::new()));
+        assert_eq!(editor.value().text, "hi 你");
+        assert_eq!(editor.value().composing, None);
     }
 }

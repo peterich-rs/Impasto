@@ -500,7 +500,10 @@ impl ActiveNode {
                     )
                 });
                 let elapsed = (now_ms - s_ms).max(0.0);
-                if spring.done(elapsed) {
+                if !elapsed.is_finite()
+                    || elapsed >= Spring::MAX_DURATION_MS
+                    || spring.done(elapsed)
+                {
                     graph.set_with_velocity(*target, spring.target, 0.0);
                     *completed_end_ms = Some(now_ms);
                     StepOutcome::Completed { end_ms: now_ms }
@@ -872,7 +875,8 @@ impl ActiveTimeline {
     /// Advances the timeline to `now_ms`, writing updated values into `graph`.
     pub fn tick(&mut self, now_ms: f64, graph: &mut MotionGraph) -> TimelineTick {
         if !now_ms.is_finite() {
-            return TimelineTick::Running;
+            self.root.snap_to_end(graph);
+            return TimelineTick::Completed;
         }
         if !self.first_frame_checked {
             self.first_frame_checked = true;
@@ -887,15 +891,7 @@ impl ActiveTimeline {
             }
         }
         match self.root.tick(self.started_ms, now_ms, graph) {
-            StepOutcome::Running => {
-                // Prevent past-deadline busy-spinning on non-converging springs past 30s.
-                if let Some(end) = &mut self.expected_end_ms
-                    && *end <= now_ms
-                {
-                    *end = now_ms + 1_000.0;
-                }
-                TimelineTick::Running
-            }
+            StepOutcome::Running => TimelineTick::Running,
             StepOutcome::Completed { .. } => TimelineTick::Completed,
         }
     }

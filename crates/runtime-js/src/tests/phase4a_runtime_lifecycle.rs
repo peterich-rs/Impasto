@@ -256,7 +256,8 @@ fn t4_4_staged_insert_and_range_fault_injection_preserve_topology() {
 }
 
 #[test]
-fn t4_5_list_store_update_many_throw_and_reentrant_updater_keep_filtered_and_unfiltered_consistent() {
+fn t4_5_list_store_update_many_throw_and_reentrant_updater_keep_filtered_and_unfiltered_consistent()
+{
     let source = tsx(r#"
         import { List, View, Text, createListStore, mount } from "impasto";
         const store = createListStore([
@@ -381,7 +382,9 @@ fn t4_6_list_b_on_end_reached_throw_leaves_list_a_intact() {
     );
     let faults = app.take_faults();
     assert!(
-        faults.iter().any(|f| f.message.contains("end-reached-boom")),
+        faults
+            .iter()
+            .any(|f| f.message.contains("end-reached-boom")),
         "expected end-reached-boom fault, got: {faults:?}"
     );
 }
@@ -459,5 +462,49 @@ fn t4_7_gesture_reads_current_frame_clock_and_timeline_finished_updates_same_fra
         texts(&settled_frame),
         vec!["settled-same-frame"],
         "anim.finished.then() must flush before layout/record in the same frame"
+    );
+}
+
+#[test]
+fn t4_21_js_motion_spec_admission_rejects_zero_stiffness_or_damping_and_invalid_decay() {
+    let source = tsx(r#"
+        import { View, mount, play, spring, decay } from "impasto";
+        let target;
+        mount(() => <View ref={n => { target = n; }} style={{ width: 50, height: 50 }} />);
+        globalThis.testInvalidSpecs = () => {
+            const cases = [
+                () => play(spring(target, { opacity: [0, 1] }, { stiffness: 0, damping: 10 })),
+                () => play(spring(target, { opacity: [0, 1] }, { stiffness: 100, damping: 0 })),
+                () => play(spring(target, { opacity: [0, 1] }, { stiffness: 100, damping: 10, mass: 0 })),
+                () => play(decay(target, { translateX: 0 }, { velocity: 500, deceleration: 1 })),
+                () => play(decay(target, { translateX: 0 }, { velocity: 500, deceleration: 0 })),
+            ];
+            for (let i = 0; i < cases.length; i++) {
+                let threw = false;
+                try {
+                    cases[i]();
+                } catch (e) {
+                    threw = true;
+                }
+                if (!threw) throw new Error("case " + i + " should have been rejected");
+            }
+        };
+    "#);
+    let mut app = crate::JsSession::open(
+        &source,
+        "t4_21.js",
+        engine::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+
+    app.test_eval("testInvalidSpecs()")
+        .expect("invalid spring/decay specs must be rejected");
+    assert_eq!(
+        app.test_motion_counts(),
+        (0, 0, 0),
+        "rejected motion specs must leak zero motion values/timelines/resolvers"
     );
 }

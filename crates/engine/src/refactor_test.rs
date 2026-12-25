@@ -64,7 +64,7 @@ fn baseline_row_shifts_16_28_40_and_a_column_is_unchanged() -> Result<(), crate:
 #[test]
 fn commit_replaces_composing_and_insert_keeps_it() {
     let mut editor = TextEditor::new("");
-    editor.apply(Edit::Composing(Some("ni".to_owned())));
+    editor.apply(Edit::SetComposing("ni".to_owned()));
     let mut inserted = editor.clone();
     inserted.apply(Edit::Insert("!".to_owned()));
     assert_eq!(inserted.value().text, "ni!");
@@ -79,7 +79,7 @@ fn set_text_clamps_composing_and_undo_still_restores() -> Result<(), crate::Erro
     let mut tree = Tree::new(MonoShaper::default());
     let text = tree.text("hello", 16.0, color())?;
     tree.text_edit(text, Edit::Insert("hello".to_owned()))?;
-    tree.text_edit(text, Edit::Composing(Some("xx".to_owned())))?;
+    tree.text_edit(text, Edit::SetComposing("xx".to_owned()))?;
     tree.set_text(text, "ab")?;
     let (_, value) = tree.editor_snapshot(text).unwrap();
     assert_eq!(value.text, "ab");

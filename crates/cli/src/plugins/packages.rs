@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
-pub fn get_with_policy(policy: crate::workflow::request::ResolutionPolicy) -> Result<()> {
-    crate::project::sync::run_with_policy(
+pub fn get_with_policy_in(
+    root: &Path,
+    policy: crate::workflow::request::ResolutionPolicy,
+) -> Result<()> {
+    crate::project::sync::run_with_policy_in(
+        root,
         None,
         None,
         crate::workflow::plan::BuildMode::Debug,
@@ -16,11 +20,11 @@ pub fn get_with_policy(policy: crate::workflow::request::ResolutionPolicy) -> Re
     )
 }
 
-pub(crate) fn remove(package: &str) -> Result<()> {
+pub(crate) fn remove(root: &Path, package: &str) -> Result<()> {
     use toml_edit::{DocumentMut, Item};
 
-    let mut tx = Transaction::new(&std::env::current_dir()?)?;
-    let (app, manifest) = project()?;
+    let mut tx = Transaction::new(root)?;
+    let (app, manifest) = project(root)?;
     tx.track_file(&manifest)?;
     let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
     let dependencies = document
@@ -56,17 +60,17 @@ pub(crate) fn remove(package: &str) -> Result<()> {
         crate::plugins::write(&path, &document.to_string())?;
     }
     crate::plugins::write(&manifest, &document.to_string())?;
-    let (app, _) = project()?;
+    let (app, _) = project(root)?;
     crate::project::sync::sync(&app, None)?;
     tx.commit();
     Ok(())
 }
 
-pub(crate) fn update(package: Option<&str>, tag: Option<&str>) -> Result<()> {
+pub(crate) fn update(root: &Path, package: Option<&str>, tag: Option<&str>) -> Result<()> {
     use toml_edit::{DocumentMut, Item, value};
 
-    let mut tx = Transaction::new(&std::env::current_dir()?)?;
-    let (mut app, manifest) = project()?;
+    let mut tx = Transaction::new(root)?;
+    let (mut app, manifest) = project(root)?;
     tx.track_file(&manifest)?;
     if let Some(tag) = tag {
         let package = package.context("--tag requires a direct Git dependency")?;
@@ -89,13 +93,15 @@ pub(crate) fn update(package: Option<&str>, tag: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn project() -> Result<(crate::project::app::App, PathBuf)> {
-    let root = std::env::current_dir()?;
+fn project(root: &Path) -> Result<(crate::project::app::App, PathBuf)> {
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
         let manifest = root.join("plugin.toml");
-        Ok((crate::project::app::App::for_plugin(root)?, manifest))
+        Ok((
+            crate::project::app::App::for_plugin(root.to_path_buf())?,
+            manifest,
+        ))
     } else {
-        let app = crate::project::app::App::current()?;
+        let app = crate::project::app::App::in_dir(root)?;
         let manifest = app.root.join("app.toml");
         Ok((app, manifest))
     }
@@ -107,15 +113,15 @@ pub enum Source<'a> {
 }
 
 /// Selects an external source using the same dependency resolver as `get`.
-pub fn add_source(package: &str, source: Source<'_>) -> Result<()> {
+pub fn add_source_in(root: &Path, package: &str, source: Source<'_>) -> Result<()> {
     use anyhow::bail;
     use toml_edit::{DocumentMut, InlineTable, Item, Value};
 
     if !crate::plugins::valid_package_name(package) {
         bail!("Invalid Impasto package name {package:?}");
     }
-    let mut tx = Transaction::new(&std::env::current_dir()?)?;
-    let (app, manifest) = project()?;
+    let mut tx = Transaction::new(root)?;
+    let (app, manifest) = project(root)?;
     tx.track_file(&manifest)?;
     let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
     let mut spec = InlineTable::new();
@@ -140,27 +146,26 @@ pub fn add_source(package: &str, source: Source<'_>) -> Result<()> {
     }
     document["dependencies"][package] = Item::Value(Value::InlineTable(spec));
     crate::plugins::write(&manifest, &document.to_string())?;
-    let (app, _) = project()?;
+    let (app, _) = project(root)?;
     crate::project::sync::sync(&app, None)?;
     tx.commit();
     Ok(())
 }
 
 /// Adds a bundled Impasto dependency and optionally exposes its Rust crate.
-pub fn add(package: &str, rust: bool) -> Result<()> {
+pub fn add_in(root: &Path, package: &str, rust: bool) -> Result<()> {
     use anyhow::bail;
     use toml_edit::{DocumentMut, InlineTable, Item, Value};
 
     if !crate::plugins::valid_package_name(package) {
         bail!("Invalid Impasto package name {package:?}");
     }
-    let cwd = std::env::current_dir()?;
-    let mut tx = Transaction::new(&cwd)?;
-    let plugin = cwd.join("plugin.toml").is_file() && !cwd.join("app.toml").is_file();
+    let mut tx = Transaction::new(root)?;
+    let plugin = root.join("plugin.toml").is_file() && !root.join("app.toml").is_file();
     let app = if plugin {
-        crate::project::app::App::for_plugin(cwd)?
+        crate::project::app::App::for_plugin(root.to_path_buf())?
     } else {
-        crate::project::app::App::current()?
+        crate::project::app::App::in_dir(root)?
     };
     let framework = crate::project::toolchain::framework()?;
     let bundled = crate::plugins::dependencies::builtin(&framework, package)?;

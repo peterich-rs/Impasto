@@ -44,7 +44,16 @@ impl Simulation for Friction {
     }
 
     fn done(&self, t_ms: f64) -> bool {
-        self.dx(t_ms).abs() < 0.02
+        if !t_ms.is_finite()
+            || !self.x0.is_finite()
+            || !self.v0.is_finite()
+            || !self.tau_ms.is_finite()
+            || self.tau_ms <= 0.0
+        {
+            return true;
+        }
+        let v = self.dx(t_ms);
+        !v.is_finite() || v.abs() < 0.02
     }
 
     fn terminal(&self) -> f32 {
@@ -182,17 +191,17 @@ pub struct MotionEndEvent {
 }
 
 /// Shared rest check used by both [`Spring::done`] and [`MotionCurve::sample`].
+/// Non-finite state settles immediately so NaN never causes an infinite animation loop.
 pub(crate) fn spring_is_at_rest(
     x: f32,
     v_per_ms: f32,
     target: f32,
     threshold: RestThreshold,
 ) -> bool {
-    x.is_finite()
-        && v_per_ms.is_finite()
-        && target.is_finite()
-        && (x - target).abs() < threshold.displacement
-        && v_per_ms.abs() < threshold.velocity
+    if !x.is_finite() || !v_per_ms.is_finite() || !target.is_finite() || !threshold.is_valid() {
+        return true;
+    }
+    (x - target).abs() < threshold.displacement && v_per_ms.abs() < threshold.velocity
 }
 
 /// Validates spring physics parameters and endpoints.
@@ -213,6 +222,18 @@ pub fn is_valid_spring_params(
         && threshold.is_valid()
 }
 
+/// Error returned by [`Spring::try_from_params`] when spring physics parameters are invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidSpringParams;
+
+impl std::fmt::Display for InvalidSpringParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid spring parameters: stiffness, damping, mass, and threshold must be positive finite numbers")
+    }
+}
+
+impl std::error::Error for InvalidSpringParams {}
+
 /// Damped spring toward `target`. `stiffness` is per second squared and
 /// `damping` is per second (already divided by mass). `v0` and [`Simulation::dx`]
 /// stay in scene units per millisecond, matching [`Friction`].
@@ -227,6 +248,41 @@ pub struct Spring {
 }
 
 impl Spring {
+    /// Upper time bound (ms) after which any spring snaps to its target and completes.
+    pub const MAX_DURATION_MS: f64 = 30_000.0;
+
+    /// Validates finite `x0`, `velocity_per_sec`, `target`,
+    /// finite `stiffness > 0.0`, `damping > 0.0`, `mass > 0.0`, and `threshold.is_valid()`.
+    pub fn try_from_params(
+        x0: f32,
+        velocity_per_sec: f32,
+        target: f32,
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
+        threshold: RestThreshold,
+    ) -> Result<Self, InvalidSpringParams> {
+        if !velocity_per_sec.is_finite()
+            || !is_valid_spring_params(x0, target, stiffness, damping, mass, threshold)
+        {
+            return Err(InvalidSpringParams);
+        }
+        let k = stiffness / mass;
+        let c = damping / mass;
+        let v0 = velocity_per_sec / 1000.0;
+        if !k.is_finite() || k <= 0.0 || !c.is_finite() || c <= 0.0 || !v0.is_finite() {
+            return Err(InvalidSpringParams);
+        }
+        Ok(Self {
+            x0,
+            v0,
+            target,
+            stiffness: k,
+            damping: c,
+            threshold,
+        })
+    }
+
     /// Normalizes public-API physics parameters (`velocity_per_sec` in units/s, `mass > 0`).
     pub fn from_params(
         x0: f32,
@@ -277,14 +333,30 @@ impl Spring {
 
 impl Simulation for Spring {
     fn x(&self, t_ms: f64) -> f32 {
-        spring_sample(self, crate::cast::f32_from_f64(t_ms)).0
+        let safe_target = if self.target.is_finite() {
+            self.target
+        } else {
+            0.0
+        };
+        if !t_ms.is_finite() || t_ms >= Self::MAX_DURATION_MS {
+            return safe_target;
+        }
+        let x = spring_sample(self, crate::cast::f32_from_f64(t_ms)).0;
+        if x.is_finite() { x } else { safe_target }
     }
 
     fn dx(&self, t_ms: f64) -> f32 {
-        spring_sample(self, crate::cast::f32_from_f64(t_ms)).1
+        if !t_ms.is_finite() || t_ms >= Self::MAX_DURATION_MS {
+            return 0.0;
+        }
+        let v = spring_sample(self, crate::cast::f32_from_f64(t_ms)).1;
+        if v.is_finite() { v } else { 0.0 }
     }
 
     fn done(&self, t_ms: f64) -> bool {
+        if !t_ms.is_finite() || t_ms >= Self::MAX_DURATION_MS {
+            return true;
+        }
         let (x, v) = spring_sample(self, crate::cast::f32_from_f64(t_ms));
         spring_is_at_rest(x, v, self.target, self.threshold)
     }
@@ -362,45 +434,98 @@ impl DecaySimulation {
         self.v0 * (-t / self.tau_ms).exp()
     }
 
-    /// Samples `(x, v_per_ms, done)` handling optional clamp and boundary bounce.
+    /// Analytical boundary impact time `(t_impact_ms, boundary_val)` against `clamp = Some([min, max])`:
+    /// solves `x0 + v0 * tau_ms * (1 - exp(-t / tau_ms)) == boundary`.
+    pub fn impact_time_ms(&self) -> Option<(f64, f32)> {
+        let [min, max] = self.clamp?;
+        if !min.is_finite()
+            || !max.is_finite()
+            || min > max
+            || !self.x0.is_finite()
+            || !self.v0.is_finite()
+            || !self.tau_ms.is_finite()
+            || self.tau_ms <= 0.0
+        {
+            return None;
+        }
+        if self.x0 < min {
+            return Some((0.0, min));
+        }
+        if self.x0 > max {
+            return Some((0.0, max));
+        }
+        if self.v0 == 0.0 {
+            return None;
+        }
+        let boundary = if self.v0 < 0.0 { min } else { max };
+        let delta = f64::from(boundary) - f64::from(self.x0);
+        let tau = f64::from(self.tau_ms);
+        let disp = f64::from(self.v0) * tau;
+        if !disp.is_finite() || disp == 0.0 {
+            return None;
+        }
+        let ratio = delta / disp;
+        let exp_term = 1.0 - ratio;
+        if !exp_term.is_finite() || exp_term <= 0.0 {
+            return None;
+        }
+        let t_impact = (-tau * exp_term.ln()).max(0.0);
+        t_impact.is_finite().then_some((t_impact, boundary))
+    }
+
+    /// Evaluates pure exponential decay for `t_ms < t_impact`; at `t_ms >= t_impact`,
+    /// clamps to `(boundary, 0.0, true)` when `!bounce`, or hands off at `(x0 = boundary, v0 = raw_dx(t_impact))`
+    /// to a critically-damped `Spring` (`zeta = 1.0`) evaluated at `dt = t_ms - t_impact` when `bounce == true`
+    /// (guaranteeing C0 position and C1 velocity continuity across `t_impact`).
+    /// Any NaN/non-finite input immediately settles (`done = true`, velocity `0.0`).
     pub fn sample_all(&self, t_ms: f64) -> (f32, f32, bool) {
+        if !t_ms.is_finite()
+            || !self.x0.is_finite()
+            || !self.v0.is_finite()
+            || !self.tau_ms.is_finite()
+            || self.tau_ms <= 0.0
+            || !self.threshold.is_valid()
+        {
+            let fallback = if self.x0.is_finite() { self.x0 } else { 0.0 };
+            return (fallback, 0.0, true);
+        }
+        if let Some((t_impact, boundary)) = self.impact_time_ms()
+            && t_ms >= t_impact
+        {
+            if !self.bounce {
+                return (boundary, 0.0, true);
+            }
+            const BOUNCE_STIFFNESS: f32 = 180.0;
+            let bounce_damping = 2.0 * BOUNCE_STIFFNESS.sqrt();
+            let start_x = if t_impact == 0.0 { self.x0 } else { boundary };
+            let v_impact = self.raw_dx(t_impact);
+            let spring = Spring {
+                x0: start_x,
+                v0: v_impact,
+                target: boundary,
+                stiffness: BOUNCE_STIFFNESS,
+                damping: bounce_damping,
+                threshold: self.threshold,
+            };
+            let dt = (t_ms - t_impact).max(0.0);
+            if !dt.is_finite() || dt >= Spring::MAX_DURATION_MS {
+                return (boundary, 0.0, true);
+            }
+            let (sx, sv) = spring_sample(&spring, crate::cast::f32_from_f64(dt));
+            if !sx.is_finite() || !sv.is_finite() {
+                return (boundary, 0.0, true);
+            }
+            let done = spring_is_at_rest(sx, sv, boundary, self.threshold);
+            return if done {
+                (boundary, 0.0, true)
+            } else {
+                (sx, sv, false)
+            };
+        }
         let raw_x = self.raw_x(t_ms);
         let raw_v = self.raw_dx(t_ms);
-        if let Some([min, max]) = self.clamp
-            && min <= max
-            && min.is_finite()
-            && max.is_finite()
-        {
-            if raw_x < min {
-                if self.bounce {
-                    let over = min - raw_x;
-                    let damped =
-                        min + over * 0.35 * (-crate::cast::f32_from_f64(t_ms) / 180.0).exp();
-                    let settled = (damped - min).abs() < self.threshold.displacement
-                        && raw_v.abs() < self.threshold.velocity;
-                    return (
-                        if settled { min } else { damped },
-                        if settled { 0.0 } else { -raw_v * 0.35 },
-                        settled,
-                    );
-                }
-                return (min, 0.0, true);
-            }
-            if raw_x > max {
-                if self.bounce {
-                    let over = raw_x - max;
-                    let damped =
-                        max - over * 0.35 * (-crate::cast::f32_from_f64(t_ms) / 180.0).exp();
-                    let settled = (damped - max).abs() < self.threshold.displacement
-                        && raw_v.abs() < self.threshold.velocity;
-                    return (
-                        if settled { max } else { damped },
-                        if settled { 0.0 } else { -raw_v * 0.35 },
-                        settled,
-                    );
-                }
-                return (max, 0.0, true);
-            }
+        if !raw_x.is_finite() || !raw_v.is_finite() {
+            return (self.x0, 0.0, true);
         }
         let done = raw_v.abs() < self.threshold.velocity;
         (raw_x, raw_v, done)
@@ -1242,5 +1367,165 @@ mod tests {
         assert_eq!(AnimProp::Color.script_name(), "color");
         assert_eq!(AnimProp::OverscrollX.script_name(), "overscrollX");
         assert_eq!(AnimProp::OverscrollY.script_name(), "overscrollY");
+    }
+
+    #[test]
+    fn spring_try_from_params_rejects_invalid_and_max_duration_snaps() {
+        assert_eq!(
+            Spring::try_from_params(0.0, 0.0, 100.0, 0.0, 10.0, 1.0, RestThreshold::POINTS),
+            Err(InvalidSpringParams)
+        );
+        assert_eq!(
+            Spring::try_from_params(0.0, 0.0, 100.0, 100.0, 0.0, 1.0, RestThreshold::POINTS),
+            Err(InvalidSpringParams)
+        );
+        assert_eq!(
+            Spring::try_from_params(0.0, 0.0, 100.0, 100.0, 10.0, 0.0, RestThreshold::POINTS),
+            Err(InvalidSpringParams)
+        );
+        assert_eq!(
+            Spring::try_from_params(
+                f32::NAN,
+                0.0,
+                100.0,
+                100.0,
+                10.0,
+                1.0,
+                RestThreshold::POINTS
+            ),
+            Err(InvalidSpringParams)
+        );
+
+        // Very lightly damped spring still settles deterministically at MAX_DURATION_MS.
+        let low_damping =
+            Spring::try_from_params(0.0, 0.0, 100.0, 200.0, 0.001, 1.0, RestThreshold::POINTS)
+                .expect("valid spring");
+        assert!(low_damping.done(Spring::MAX_DURATION_MS));
+        assert_eq!(low_damping.x(Spring::MAX_DURATION_MS), 100.0);
+        assert_eq!(low_damping.dx(Spring::MAX_DURATION_MS), 0.0);
+
+        // ActiveTimeline also settles at MAX_DURATION_MS without extending indefinitely.
+        let mut graph = MotionGraph::new();
+        let target = graph.create_value(0.0);
+        let spec = TimelineSpec::Spring {
+            target,
+            from: Some(0.0),
+            to: 100.0,
+            stiffness: 200.0,
+            damping: 0.001,
+            mass: 1.0,
+            velocity: Some(0.0),
+            threshold: RestThreshold::POINTS,
+        };
+        let mut tl =
+            ActiveTimeline::new(TimelineId(1), &spec, 0.0, StartPolicy::AbsoluteTime, None);
+        assert_eq!(
+            tl.tick(Spring::MAX_DURATION_MS, &mut graph),
+            TimelineTick::Completed
+        );
+        assert_eq!(graph.get(target), Some(100.0));
+    }
+
+    #[test]
+    fn decay_bounce_is_c0_and_c1_continuous_across_impact_time() {
+        let decay = DecaySimulation::from_params(
+            0.0,
+            1500.0, // +1.5 units/ms -> terminal = 0 + 1.5 * ~500 = 750 > 200
+            0.998,
+            Some([0.0, 200.0]),
+            true,
+            RestThreshold::POINTS,
+        );
+        let (t_impact, boundary) = decay.impact_time_ms().expect("must hit upper bound");
+        assert_eq!(boundary, 200.0);
+        assert!(t_impact > 10.0 && t_impact.is_finite());
+
+        let (x_before, v_before, done_before) = decay.sample_all(t_impact - 1.0);
+        let (x_at, v_at, done_at) = decay.sample_all(t_impact);
+        let (x_after, v_after, _done_after) = decay.sample_all(t_impact + 1.0);
+
+        assert!(!done_before);
+        assert!(!done_at);
+        // C0 position continuity across t_impact - 1ms, t_impact, t_impact + 1ms:
+        assert!(
+            (x_at - boundary).abs() < 1e-3,
+            "position at impact must equal boundary: x_at={x_at}"
+        );
+        assert!(
+            (x_at - x_before).abs() < v_before.abs() * 1.5 + 0.1,
+            "no position jump before impact: x_before={x_before}, x_at={x_at}"
+        );
+        assert!(
+            (x_after - x_at).abs() < v_at.abs() * 1.5 + 0.1,
+            "no position jump after impact: x_at={x_at}, x_after={x_after}"
+        );
+        assert!(
+            x_after > boundary,
+            "bounce must smoothly overshoot past boundary: x_after={x_after}"
+        );
+        // C1 velocity continuity across t_impact:
+        assert!(
+            (v_at - v_before).abs() < 0.05,
+            "velocity must be continuous at impact: v_before={v_before}, v_at={v_at}"
+        );
+        assert!(
+            (v_after - v_at).abs() < 0.05,
+            "velocity must be continuous right after impact: v_at={v_at}, v_after={v_after}"
+        );
+
+        // Eventually settles cleanly at boundary.
+        let (x_end, v_end, done_end) = decay.sample_all(t_impact + 5_000.0);
+        assert!(done_end);
+        assert_eq!(x_end, boundary);
+        assert_eq!(v_end, 0.0);
+    }
+
+    #[test]
+    fn nan_inputs_settle_immediately_across_all_simulations() {
+        let friction = Friction {
+            x0: 0.0,
+            v0: 1.0,
+            tau_ms: 500.0,
+        };
+        assert!(friction.done(f64::NAN));
+
+        let tween = Tween {
+            from: 0.0,
+            to: 100.0,
+            duration_ms: 300.0,
+            easing: Easing::Linear,
+        };
+        assert!(tween.done(f64::NAN));
+
+        let spring =
+            Spring::try_from_params(0.0, 0.0, 100.0, 200.0, 20.0, 1.0, RestThreshold::POINTS)
+                .expect("spring");
+        assert!(spring.done(f64::NAN));
+        assert_eq!(spring.dx(f64::NAN), 0.0);
+
+        let decay = DecaySimulation::from_params(
+            0.0,
+            1000.0,
+            0.998,
+            Some([0.0, 200.0]),
+            true,
+            RestThreshold::POINTS,
+        );
+        let (_, v_nan, done_nan) = decay.sample_all(f64::NAN);
+        assert!(done_nan);
+        assert_eq!(v_nan, 0.0);
+
+        let mut graph = MotionGraph::new();
+        let target = graph.create_value(0.0);
+        let spec = TimelineSpec::Timing {
+            target,
+            from: Some(0.0),
+            to: 50.0,
+            duration_ms: 300.0,
+            easing: Easing::Linear,
+        };
+        let mut tl =
+            ActiveTimeline::new(TimelineId(2), &spec, 0.0, StartPolicy::AbsoluteTime, None);
+        assert_eq!(tl.tick(f64::NAN, &mut graph), TimelineTick::Completed);
     }
 }

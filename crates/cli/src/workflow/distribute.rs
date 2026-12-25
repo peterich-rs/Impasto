@@ -21,10 +21,9 @@ const SKIP_ENTRIES: [&str; 14] = [
     "xcuserdata",
 ];
 
-pub(crate) fn write(output: &Path) -> Result<()> {
+pub(crate) fn write(base_dir: &Path, output: &Path) -> Result<()> {
     let framework = crate::project::toolchain::framework()?;
-    let cwd = env::current_dir()?;
-    let output = cwd.join(output);
+    let output = base_dir.join(output);
     let parent = output
         .parent()
         .context("distribution needs a parent directory")?;
@@ -73,10 +72,9 @@ pub(crate) fn write(output: &Path) -> Result<()> {
 
 /// Write a platform-independent `.tar.gz` archive containing `impasto-tools/framework`
 /// and `impasto-tools/compiler` for release distribution and `cargo impasto sdk install`.
-pub(crate) fn write_sdk_archive(output: &Path) -> Result<()> {
+pub(crate) fn write_sdk_archive(base_dir: &Path, output: &Path) -> Result<()> {
     let framework = crate::project::toolchain::framework()?;
-    let cwd = env::current_dir()?;
-    let output = cwd.join(output);
+    let output = base_dir.join(output);
     let parent = output
         .parent()
         .context("SDK archive needs a parent directory")?;

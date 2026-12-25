@@ -160,15 +160,36 @@ pub(super) fn resolve_text_style(
     Ok(out)
 }
 
+struct ApplyingStyleGuard<'a>(&'a mut Tree);
+
+impl std::ops::Deref for ApplyingStyleGuard<'_> {
+    type Target = Tree;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for ApplyingStyleGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl Drop for ApplyingStyleGuard<'_> {
+    fn drop(&mut self) {
+        self.0.style.applying = false;
+    }
+}
+
 /// Resolves dirty nodes in ancestor order.
 pub(super) fn flush_styles(tree: &mut Tree) -> Result<(), Error> {
     if !tree.style.has_pending_work() || tree.style.applying {
         return Ok(());
     }
     tree.style.applying = true;
-    let result = flush_style_queue(tree);
-    tree.style.applying = false;
-    result
+    let mut guard = ApplyingStyleGuard(tree);
+    flush_style_queue(&mut guard)
 }
 
 fn flush_style_queue(tree: &mut Tree) -> Result<(), Error> {

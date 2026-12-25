@@ -212,6 +212,16 @@ fn decode_spec<'js>(
             let from = opt_f32(ctx, &obj, "from")?;
             let to: f32 = obj.get("to")?;
             let duration_ms: f64 = obj.get("duration")?;
+            if !to.is_finite()
+                || from.is_some_and(|v| !v.is_finite())
+                || !duration_ms.is_finite()
+                || duration_ms < 0.0
+            {
+                return Err(Exception::throw_range(
+                    ctx,
+                    "timing requires finite from/to and a non-negative finite duration",
+                ));
+            }
             let easing = parse_easing(ctx, obj.get("easing")?)?;
             let (target, _) =
                 decode_target_value(host, ctx, &obj, from, owned_values, owned_bindings)?;
@@ -232,6 +242,21 @@ fn decode_spec<'js>(
             let velocity = opt_f32(ctx, &obj, "velocity")?;
             let rest_disp = opt_f32(ctx, &obj, "restDisplacement")?;
             let rest_vel = opt_f32(ctx, &obj, "restVelocity")?;
+            if !to.is_finite()
+                || from.is_some_and(|v| !v.is_finite())
+                || velocity.is_some_and(|v| !v.is_finite())
+                || !stiffness.is_finite()
+                || stiffness <= 0.0
+                || !damping.is_finite()
+                || damping <= 0.0
+                || !mass.is_finite()
+                || mass <= 0.0
+            {
+                return Err(Exception::throw_range(
+                    ctx,
+                    "spring requires finite targets and positive finite stiffness, damping, and mass",
+                ));
+            }
             let (target, prop) =
                 decode_target_value(host, ctx, &obj, from, owned_values, owned_bindings)?;
             let mut threshold = prop
@@ -242,6 +267,12 @@ fn decode_spec<'js>(
             }
             if let Some(v) = rest_vel {
                 threshold.velocity = v / 1000.0;
+            }
+            if !threshold.is_valid() {
+                return Err(Exception::throw_range(
+                    ctx,
+                    "spring restDisplacement and restVelocity must be positive finite numbers",
+                ));
             }
             TimelineSpec::Spring {
                 target,
@@ -259,14 +290,30 @@ fn decode_spec<'js>(
             let velocity = opt_f32(ctx, &obj, "velocity")?;
             let deceleration: f64 = obj.get("deceleration")?;
             let bounce: bool = obj.get("bounce")?;
+            if from.is_some_and(|v| !v.is_finite())
+                || velocity.is_some_and(|v| !v.is_finite())
+                || !deceleration.is_finite()
+                || deceleration <= 0.0
+                || deceleration >= 1.0
+            {
+                return Err(Exception::throw_range(
+                    ctx,
+                    "decay requires finite from/velocity and deceleration strictly between 0 and 1",
+                ));
+            }
             let clamp_val: Value<'js> = obj.get("clamp")?;
             let clamp = if let Some(arr) = clamp_val.as_array()
                 && arr.len() == 2
             {
-                Some([
-                    f32::from_js(ctx, arr.get(0)?)?,
-                    f32::from_js(ctx, arr.get(1)?)?,
-                ])
+                let min = f32::from_js(ctx, arr.get(0)?)?;
+                let max = f32::from_js(ctx, arr.get(1)?)?;
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    return Err(Exception::throw_range(
+                        ctx,
+                        "decay clamp must be a finite [min, max] pair with min <= max",
+                    ));
+                }
+                Some([min, max])
             } else {
                 None
             };

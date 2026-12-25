@@ -984,7 +984,9 @@ fn input_kind(event: &engine::session::InputEvent) -> &'static str {
         | engine::session::InputEvent::KeyUp(_)
         | engine::session::InputEvent::Back => "key",
         engine::session::InputEvent::Text(_) | engine::session::InputEvent::Paste { .. } => "text",
-        engine::session::InputEvent::Composing(_)
+        engine::session::InputEvent::SetComposing(_)
+        | engine::session::InputEvent::ClearComposing
+        | engine::session::InputEvent::CommitComposing
         | engine::session::InputEvent::DismissIme(_)
         | engine::session::InputEvent::ImeAction { .. } => "ime",
         engine::session::InputEvent::Copy

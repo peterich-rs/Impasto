@@ -21,11 +21,12 @@ pub(crate) struct CreateOptions<'a> {
     pub(crate) platforms: &'a [String],
 }
 
-pub(crate) fn create(name: &str, options: CreateOptions<'_>) -> Result<()> {
+pub(crate) fn create(parent: &Path, name: &str, options: CreateOptions<'_>) -> Result<()> {
     validate_name(name)?;
     validate_org(options.org)?;
     let platforms = normalize_platforms(options.platforms)?;
-    let root = Path::new(name);
+    let root = parent.join(name);
+    let root = root.as_path();
     if root.exists() {
         bail!("{} already exists", root.display());
     }
@@ -111,8 +112,8 @@ fn format_app_manifest(name: &str, org: &str, platforms: &[String]) -> Result<St
     Ok(manifest)
 }
 
-pub fn init_rust() -> Result<()> {
-    let app = App::current()?;
+pub fn init_rust_in(root: &Path) -> Result<()> {
+    let app = App::in_dir(root)?;
     rust_crate(&app)?;
     sync::sync(&App::load(&app.root)?, None)
 }
@@ -421,10 +422,11 @@ fn write_new(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
+pub(crate) fn plugin(parent: &Path, name: &str, platforms: &[String]) -> Result<()> {
     validate_name(name)?;
     let platforms = normalize_platforms(platforms)?;
-    let root = Path::new(name);
+    let root = parent.join(name);
+    let root = root.as_path();
     if root.exists() {
         bail!("{} already exists", root.display());
     }

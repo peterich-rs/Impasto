@@ -372,14 +372,10 @@ pub fn main_entry() -> ExitCode {
             "--flavor applies to run, build, pack, sync, and analyze"
         )));
     }
-    if let Some(project) = cli.project
-        && let Err(error) = std::env::set_current_dir(&project)
-    {
-        return finish(Err(anyhow::anyhow!(
-            "Could not enter {}: {error}",
-            project.display()
-        )));
-    }
+    let project_root = match resolve_project_root(cli.project.as_deref()) {
+        Ok(root) => root,
+        Err(error) => return finish(Err(error)),
+    };
     match cli.command {
         Command::Create {
             name,
@@ -388,9 +384,10 @@ pub fn main_entry() -> ExitCode {
             org,
             platforms,
         } => finish(if plugin {
-            create::plugin(&name, &platforms)
+            create::plugin(&project_root, &name, &platforms)
         } else {
             create::create(
+                &project_root,
                 &name,
                 create::CreateOptions {
                     with_rust,
@@ -406,15 +403,18 @@ pub fn main_entry() -> ExitCode {
                 launch_background,
                 launch_background_dark,
                 platform,
-            } => finish(branding::sync_native(branding::SyncNativeOptions {
-                icon,
-                icon_background,
-                launch_background,
-                launch_background_dark,
-                platform,
-            })),
+            } => finish(branding::sync_native(
+                &project_root,
+                branding::SyncNativeOptions {
+                    icon,
+                    icon_background,
+                    launch_background,
+                    launch_background_dark,
+                    platform,
+                },
+            )),
         },
-        Command::InitRust => finish(create::init_rust()),
+        Command::InitRust => finish(create::init_rust_in(&project_root)),
         Command::Run {
             device,
             debug: _,
@@ -426,7 +426,8 @@ pub fn main_entry() -> ExitCode {
             machine,
             defines,
             watch: _,
-        } => finish(run::run(
+        } => finish(run::run_in(
+            &project_root,
             run::RunOptions {
                 device,
                 release,
@@ -462,12 +463,20 @@ pub fn main_entry() -> ExitCode {
             defines,
         } => finish(build::pack_defines(&defines).and_then(|defines| {
             let resolution = resolution_policy(frozen, offline);
-            let app = app::App::current_flavor_with_policy(cli.flavor.as_deref(), resolution)?;
+            let app = app::App::in_dir_flavor_with_policy(
+                &project_root,
+                cli.flavor.as_deref(),
+                resolution,
+            )?;
             let script_mode = if debug {
                 request::ScriptMode::Debug
             } else {
                 request::ScriptMode::Release
             };
+            let export_options = export_options.map(|path| project_root.join(path));
+            let installed_manifest = installed_manifest.map(|path| project_root.join(path));
+            let maven_repo = maven_repo.map(|path| project_root.join(path));
+            let size_json = size_json.map(|path| project_root.join(path));
             build::build(
                 &app,
                 build::BuildOptions {
@@ -505,6 +514,7 @@ pub fn main_entry() -> ExitCode {
                 request::ScriptMode::Debug
             };
             build::pack(
+                &project_root,
                 &entry,
                 &output,
                 &build::BuildOptions {
@@ -530,7 +540,8 @@ pub fn main_entry() -> ExitCode {
                 plan::BuildMode::Debug
             };
             let policy = resolution_policy(frozen, offline);
-            finish(sync::run_with_policy(
+            finish(sync::run_with_policy_in(
+                &project_root,
                 platform.as_deref(),
                 cli.flavor.as_deref(),
                 mode,
@@ -541,7 +552,12 @@ pub fn main_entry() -> ExitCode {
             platform,
             dry_run,
             check,
-        } => finish(migrate::run(platform.as_deref(), dry_run, check)),
+        } => finish(migrate::run(
+            &project_root,
+            platform.as_deref(),
+            dry_run,
+            check,
+        )),
         Command::Assemble(args) => finish(assemble::run_cli(*args).map(|_| ())),
         Command::XcodeBackend { action, platform } => {
             finish(platforms::darwin::backend::run(&action, &platform))
@@ -558,7 +574,8 @@ pub fn main_entry() -> ExitCode {
         } else if framework {
             analyze::framework(tsc.as_deref())
         } else {
-            analyze::analyze(
+            analyze::analyze_in(
+                &project_root,
                 platform.as_deref(),
                 tsc.as_deref(),
                 all_targets,
@@ -573,16 +590,18 @@ pub fn main_entry() -> ExitCode {
             git,
             tag,
         } => finish(if let Some(path) = path.as_deref() {
-            packages::add_source(&package, packages::Source::Path(path))
+            packages::add_source_in(&project_root, &package, packages::Source::Path(path))
         } else if let Some((url, tag)) = git.as_deref().zip(tag.as_deref()) {
-            packages::add_source(&package, packages::Source::Git { url, tag })
+            packages::add_source_in(&project_root, &package, packages::Source::Git { url, tag })
         } else {
-            packages::add(&package, rust)
+            packages::add_in(&project_root, &package, rust)
         }),
-        Command::Remove { package } => finish(packages::remove(&package)),
-        Command::Update { package, tag } => {
-            finish(packages::update(package.as_deref(), tag.as_deref()))
-        }
+        Command::Remove { package } => finish(packages::remove(&project_root, &package)),
+        Command::Update { package, tag } => finish(packages::update(
+            &project_root,
+            package.as_deref(),
+            tag.as_deref(),
+        )),
         Command::Test {
             bundle,
             framework,
@@ -593,6 +612,7 @@ pub fn main_entry() -> ExitCode {
             watch,
             filter,
         } => finish(test::test(
+            &project_root,
             bundle,
             framework,
             platform.as_deref(),
@@ -605,9 +625,9 @@ pub fn main_entry() -> ExitCode {
             },
         )),
         Command::SdkDist { output, archive } => finish(if archive {
-            distribute::write_sdk_archive(&output)
+            distribute::write_sdk_archive(&project_root, &output)
         } else {
-            distribute::write(&output)
+            distribute::write(&project_root, &output)
         }),
         Command::Sdk { command } => match command {
             SdkCommand::Path => finish(sdk::run_path()),
@@ -615,11 +635,14 @@ pub fn main_entry() -> ExitCode {
                 version,
                 archive,
                 sha256,
-            } => finish(sdk::run_install(
-                version.as_deref(),
-                archive.as_deref(),
-                sha256.as_deref(),
-            )),
+            } => {
+                let archive = archive.map(|path| project_root.join(path));
+                finish(sdk::run_install(
+                    version.as_deref(),
+                    archive.as_deref(),
+                    sha256.as_deref(),
+                ))
+            }
             SdkCommand::Clean { all } => finish(sdk::run_clean(all)),
         },
         Command::Symbolicate {
@@ -629,20 +652,44 @@ pub fn main_entry() -> ExitCode {
             stack,
             trace,
             output,
-        } => finish(symbols::symbolicate(
-            &symbols,
-            line.zip(column),
-            stack.as_deref(),
-            trace.as_deref().zip(output.as_deref()),
-        )),
-        Command::Clean => finish(clean::clean()),
+        } => {
+            let symbols = project_root.join(symbols);
+            let stack = stack.map(|path| project_root.join(path));
+            let trace = trace.map(|path| project_root.join(path));
+            let output = output.map(|path| project_root.join(path));
+            finish(symbols::symbolicate(
+                &symbols,
+                line.zip(column),
+                stack.as_deref(),
+                trace.as_deref().zip(output.as_deref()),
+            ))
+        }
+        Command::Clean => {
+            finish(app::App::in_dir(&project_root).and_then(|app| clean::clean_in(&app.root)))
+        }
         Command::Devtools(options) => finish(devtools::run(options)),
         Command::Packages { command } => match command {
-            PackagesCommand::Get { frozen, offline } => finish(packages::get_with_policy(
+            PackagesCommand::Get { frozen, offline } => finish(packages::get_with_policy_in(
+                &project_root,
                 resolution_policy(frozen, offline),
             )),
         },
     }
+}
+
+fn resolve_project_root(project: Option<&Path>) -> anyhow::Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let Some(project) = project else {
+        return Ok(cwd);
+    };
+    let resolved = cwd.join(project);
+    if !resolved.is_dir() {
+        anyhow::bail!(
+            "Could not enter {}: directory does not exist",
+            project.display()
+        );
+    }
+    Ok(resolved)
 }
 
 fn resolution_policy(frozen: bool, offline: bool) -> request::ResolutionPolicy {

@@ -99,7 +99,9 @@ impl JsSession {
         match &event {
             InputEvent::Key(_) | InputEvent::KeyUp(_) | InputEvent::Back => bump(&inner.marks.keys),
             InputEvent::Text(_)
-            | InputEvent::Composing(_)
+            | InputEvent::SetComposing(_)
+            | InputEvent::ClearComposing
+            | InputEvent::CommitComposing
             | InputEvent::Copy
             | InputEvent::Cut
             | InputEvent::Paste { .. }
@@ -204,7 +206,9 @@ impl JsSession {
             let edit = match &event {
                 InputEvent::Text(text) => Some(Edit::Insert(text.clone())),
                 InputEvent::Paste { plain, .. } => Some(Edit::Paste(plain.clone())),
-                InputEvent::Composing(text) => Some(Edit::Composing(text.clone())),
+                InputEvent::SetComposing(text) => Some(Edit::SetComposing(text.clone())),
+                InputEvent::ClearComposing => Some(Edit::ClearComposing),
+                InputEvent::CommitComposing => Some(Edit::CommitComposing),
                 InputEvent::Copy => Some(Edit::Copy),
                 InputEvent::Cut => Some(Edit::Cut),
                 InputEvent::SelectAll => Some(Edit::SelectAll),
@@ -282,8 +286,11 @@ impl JsSession {
                             InputEvent::Text(text) => {
                                 Some((engine::input::EventKind::Text, Some(text.as_str())))
                             }
-                            InputEvent::Composing(text) => {
-                                Some((engine::input::EventKind::Composing, text.as_deref()))
+                            InputEvent::SetComposing(text) => {
+                                Some((engine::input::EventKind::Composing, Some(text.as_str())))
+                            }
+                            InputEvent::ClearComposing | InputEvent::CommitComposing => {
+                                Some((engine::input::EventKind::Composing, None))
                             }
                             _ => None,
                         };
@@ -349,7 +356,10 @@ impl JsSession {
             InputEvent::Text(text) | InputEvent::Paste { plain: text, .. } => {
                 (engine::input::EventKind::Text, Some(text))
             }
-            InputEvent::Composing(text) => (engine::input::EventKind::Composing, text),
+            InputEvent::SetComposing(text) => (engine::input::EventKind::Composing, Some(text)),
+            InputEvent::ClearComposing | InputEvent::CommitComposing => {
+                (engine::input::EventKind::Composing, None)
+            }
             InputEvent::Copy => (engine::input::EventKind::Key, Some("Copy".to_string())),
             InputEvent::Cut => (engine::input::EventKind::Key, Some("Cut".to_string())),
             InputEvent::SelectAll => (engine::input::EventKind::Key, Some("SelectAll".to_string())),

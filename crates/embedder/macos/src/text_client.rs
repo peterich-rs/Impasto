@@ -40,7 +40,7 @@ impl Marked {
         let mut events = Vec::new();
         if self.has_marked() {
             self.composing.clear();
-            events.push(InputEvent::Composing(None));
+            events.push(InputEvent::ClearComposing);
         }
         if !text.is_empty() {
             self.committed.push_str(text);
@@ -53,11 +53,11 @@ impl Marked {
     pub fn mark(&mut self, text: &str) -> Vec<InputEvent> {
         if text.is_empty() {
             self.composing.clear();
-            return vec![InputEvent::Composing(None)];
+            return vec![InputEvent::ClearComposing];
         }
         self.composing = text.to_owned();
         self.selection_at_end();
-        vec![InputEvent::Composing(Some(self.composing.clone()))]
+        vec![InputEvent::SetComposing(self.composing.clone())]
     }
 
     pub fn unmark(&mut self) -> Vec<InputEvent> {
@@ -65,16 +65,16 @@ impl Marked {
             return Vec::new();
         }
         self.composing.clear();
-        vec![InputEvent::Composing(None)]
+        vec![InputEvent::ClearComposing]
     }
 
     pub fn backspace(&mut self) -> Vec<InputEvent> {
         if !self.composing.is_empty() {
             pop_char(&mut self.composing);
             return if self.composing.is_empty() {
-                vec![InputEvent::Composing(None)]
+                vec![InputEvent::ClearComposing]
             } else {
-                vec![InputEvent::Composing(Some(self.composing.clone()))]
+                vec![InputEvent::SetComposing(self.composing.clone())]
             };
         }
         if self.committed.is_empty() {
@@ -152,12 +152,12 @@ mod tests {
         let mut marked = Marked::default();
         assert_eq!(
             marked.mark("ni"),
-            vec![InputEvent::Composing(Some("ni".to_string()))]
+            vec![InputEvent::SetComposing("ni".to_string())]
         );
         assert_eq!(
             marked.insert("你"),
             vec![
-                InputEvent::Composing(None),
+                InputEvent::ClearComposing,
                 InputEvent::Text("你".to_string())
             ]
         );
@@ -173,7 +173,7 @@ mod tests {
         marked.mark("ni");
         assert_eq!(
             marked.backspace(),
-            vec![InputEvent::Composing(Some("n".to_string()))]
+            vec![InputEvent::SetComposing("n".to_string())]
         );
         marked.unmark();
         assert_eq!(

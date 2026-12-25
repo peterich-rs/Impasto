@@ -70,7 +70,8 @@ pub enum Edit {
         end: u32,
     },
     Insert(String),
-    Composing(Option<String>),
+    SetComposing(String),
+    ClearComposing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,7 +154,10 @@ pub fn diff(previous: &Snapshot, next: &Snapshot) -> Vec<Edit> {
     let (new_committed, new_marked) = parts(next);
     let mut events = Vec::new();
     if old_marked != new_marked {
-        events.push(Edit::Composing(new_marked));
+        match new_marked {
+            Some(text) => events.push(Edit::SetComposing(text)),
+            None => events.push(Edit::ClearComposing),
+        }
     }
     events.extend(committed_edits(&old_committed, &new_committed));
     events
@@ -498,17 +502,17 @@ mod tests {
         let composing = marked("ni", Some((0, 2)));
         assert_eq!(
             diff(&empty, &composing),
-            vec![Edit::Composing(Some("ni".to_string()))]
+            vec![Edit::SetComposing("ni".to_string())]
         );
         let shorter = marked("n", Some((0, 1)));
         assert_eq!(
             diff(&composing, &shorter),
-            vec![Edit::Composing(Some("n".to_string()))]
+            vec![Edit::SetComposing("n".to_string())]
         );
         let confirmed = marked("你", None);
         assert_eq!(
             diff(&composing, &confirmed),
-            vec![Edit::Composing(None), Edit::Text("你".to_string())]
+            vec![Edit::ClearComposing, Edit::Text("你".to_string())]
         );
     }
 
@@ -536,7 +540,7 @@ mod tests {
         let next = marked("你好", Some((1, 2)));
         assert_eq!(
             diff(&previous, &next),
-            vec![Edit::Composing(Some("好".to_string()))]
+            vec![Edit::SetComposing("好".to_string())]
         );
     }
 
@@ -545,16 +549,16 @@ mod tests {
         let mut client = Client::new();
         assert_eq!(
             client.composing("ni"),
-            vec![Edit::Composing(Some("ni".to_string()))]
+            vec![Edit::SetComposing("ni".to_string())]
         );
         assert_eq!(
             client.commit("你"),
-            vec![Edit::Composing(None), Edit::Text("你".to_string())]
+            vec![Edit::ClearComposing, Edit::Text("你".to_string())]
         );
         client.composing("ni");
         assert_eq!(
             client.finish(),
-            vec![Edit::Composing(None), Edit::Text("ni".to_string())]
+            vec![Edit::ClearComposing, Edit::Text("ni".to_string())]
         );
     }
 
@@ -564,9 +568,9 @@ mod tests {
         client.composing("ni");
         assert_eq!(
             client.delete(1, 0),
-            vec![Edit::Composing(Some("n".to_string()))]
+            vec![Edit::SetComposing("n".to_string())]
         );
-        assert_eq!(client.delete(1, 0), vec![Edit::Composing(None)]);
+        assert_eq!(client.delete(1, 0), vec![Edit::ClearComposing]);
     }
 
     #[test]
@@ -575,7 +579,7 @@ mod tests {
         client.begin();
         assert!(client.composing("n").is_empty());
         assert!(client.composing("ni").is_empty());
-        assert_eq!(client.end(), vec![Edit::Composing(Some("ni".to_string()))]);
+        assert_eq!(client.end(), vec![Edit::SetComposing("ni".to_string())]);
         assert!(client.end().is_empty());
     }
 

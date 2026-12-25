@@ -137,7 +137,7 @@ fn buffered_input_value_keeps_composition_and_updates_the_autofill_baseline() {
         matches!(frame.ime, Some(ImeUpdate::Show(ref state)) if state.text == "seed"
         && state.selection == (4..4) && state.keyboard == session::KeyboardType::Email)
     );
-    app.input(InputEvent::Composing(Some("X".to_owned())));
+    app.input(InputEvent::SetComposing("X".to_owned()));
     app.test_eval("control()")
         .expect("replace the controlled value during composition");
     let frame = app.frame(FrameTime::at(32.0));

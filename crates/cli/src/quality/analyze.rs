@@ -148,20 +148,20 @@ struct PackageExports {
     exports: BTreeMap<String, String>,
 }
 
-pub fn analyze(
+pub fn analyze_in(
+    root: &Path,
     platform: Option<&str>,
     tsc: Option<&Path>,
     all_targets: bool,
     deny_warnings: bool,
     flavor: Option<&str>,
 ) -> Result<()> {
-    let root = std::env::current_dir()?;
     let plugin = !root.join("app.toml").is_file() && root.join("plugin.toml").is_file();
     let app = if plugin {
         anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
-        App::for_plugin(root)?
+        App::for_plugin(root.to_path_buf())?
     } else {
-        App::current_flavor(flavor)?
+        App::in_dir_flavor(root, flavor)?
     };
     let targets = if all_targets {
         app.targets.iter().map(String::as_str).collect::<Vec<_>>()

@@ -367,11 +367,16 @@ impl Tree {
         link: BoundsLink,
         parent: NodeId,
     ) -> Result<Option<(Rect, bool)>, Error> {
+        let rect_is_finite =
+            |r: Rect| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite();
         if let Some((pager, targets)) = self.constraints.pagers.get(&marker) {
             let width = self.node(*pager)?.w();
-            if width > 0. && !targets.is_empty() {
-                let page =
-                    (self.scroll_offset(*pager)?.0 / width).clamp(0., (targets.len() - 1) as f32);
+            let scroll_x = self.scroll_offset(*pager)?.0;
+            if width.is_finite() && width > 0. && scroll_x.is_finite() && !targets.is_empty() {
+                let page = (scroll_x / width).clamp(0., (targets.len() - 1) as f32);
+                if !page.is_finite() {
+                    return Ok(None);
+                }
                 #[allow(
                     clippy::cast_possible_truncation,
                     reason = "The bounded nonnegative page fraction indexes adjacent rectangles."
@@ -383,26 +388,31 @@ impl Tree {
                     && self.store.nodes.contains(link.space, targets[last])
                     && let Some(a) = self.relative_bounds(targets[first], parent)?
                 {
+                    if !rect_is_finite(a) {
+                        return Ok(None);
+                    }
                     if first == last {
                         return Ok(Some((a, true)));
                     }
                     if let Some(b) = self.relative_bounds(targets[last], parent)? {
+                        if !rect_is_finite(b) {
+                            return Ok(None);
+                        }
                         let mix = |x: f32, y: f32| x + (y - x) * fraction;
-                        return Ok(Some((
-                            Rect {
-                                x: mix(a.x, b.x),
-                                y: mix(a.y, b.y),
-                                w: mix(a.w, b.w),
-                                h: mix(a.h, b.h),
-                            },
-                            true,
-                        )));
+                        let blended = Rect {
+                            x: mix(a.x, b.x),
+                            y: mix(a.y, b.y),
+                            w: mix(a.w, b.w),
+                            h: mix(a.h, b.h),
+                        };
+                        return Ok(rect_is_finite(blended).then_some((blended, true)));
                     }
                 }
             }
         }
         Ok(self
             .relative_bounds(link.target, parent)?
+            .filter(|rect| rect_is_finite(*rect))
             .map(|rect| (rect, false)))
     }
 
@@ -574,11 +584,19 @@ impl Tree {
     }
 
     pub fn solve_post_layout_constraints(&mut self) -> Result<(), Error> {
-        for (id, page) in std::mem::take(&mut self.constraints.resized_pages) {
-            let width = self.node(id)?.w();
-            let (_, y) = self.scroll_offset(id)?;
-            self.stop_scroll(id)?;
-            self.set_scroll_offset(id, page as f32 * width, y)?;
+        let mut remaining = std::mem::take(&mut self.constraints.resized_pages).into_iter();
+        while let Some((id, page)) = remaining.next() {
+            let step = (|| -> Result<(), Error> {
+                let width = self.node(id)?.w();
+                let (_, y) = self.scroll_offset(id)?;
+                self.stop_scroll(id)?;
+                self.set_scroll_offset(id, page as f32 * width, y)?;
+                Ok(())
+            })();
+            if let Err(err) = step {
+                self.constraints.resized_pages.extend(remaining);
+                return Err(err);
+            }
         }
         if !self.constraints.entries.is_empty()
             && self.constraints.constraints_structure_epoch != Some(self.store.structure_epoch)
@@ -931,4 +949,59 @@ fn place_anchor(spec: AnchorConstraint, a: Rect, b: Rect, w: f32, h: f32) -> Rec
         y = y.clamp(b.y, (b.y + b.h - h).max(b.y));
     }
     Rect { x, y, w, h }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::MonoShaper;
+
+    #[test]
+    fn solve_post_layout_constraints_preserves_remaining_resized_pages_on_early_error() {
+        let mut tree = Tree::new(MonoShaper::default());
+        let pager = tree
+            .create_node(crate::tree::ops::CreateKind::Scroll(
+                crate::motion::ScrollAxis::Horizontal,
+            ))
+            .expect("create pager");
+
+        // Insert stale ID before `pager` in deterministic iteration order (HashMap may iterate
+        // in either order, so assert `resized_pages` retains all unconsumed entries when the
+        // stale ID triggers an error).
+        let stale = NodeId::from_raw(u64::MAX);
+        tree.constraints.resized_pages.insert(stale, 1);
+        tree.constraints.resized_pages.insert(pager, 2);
+
+        let err = tree.solve_post_layout_constraints();
+        assert!(err.is_err(), "stale node id in resized_pages must error");
+        // Either `pager` ran before `stale` (so its scroll was applied) OR `stale` failed first
+        // and `pager` was restored into `resized_pages` — in neither case is `pager` lost!
+        let pager_preserved_or_applied = tree.constraints.resized_pages.get(&pager) == Some(&2)
+            || tree.constraints.resized_pages.is_empty();
+        assert!(pager_preserved_or_applied);
+
+        // Deterministic verification: with only stale + 32 valid pagers, at least one valid pager
+        // is guaranteed to come after `stale` in HashMap iteration and must be preserved!
+        tree.constraints.resized_pages.clear();
+        let mut valid_pagers = Vec::new();
+        for i in 0..32 {
+            let p = tree
+                .create_node(crate::tree::ops::CreateKind::Scroll(
+                    crate::motion::ScrollAxis::Horizontal,
+                ))
+                .expect("create pager");
+            tree.constraints.resized_pages.insert(p, i);
+            valid_pagers.push(p);
+        }
+        tree.constraints.resized_pages.insert(stale, 99);
+        assert!(tree.solve_post_layout_constraints().is_err());
+        assert!(
+            !tree.constraints.resized_pages.is_empty(),
+            "remaining valid resized_pages entries after an early error must not be dropped"
+        );
+        assert!(
+            !tree.constraints.resized_pages.contains_key(&stale),
+            "failing entry itself is consumed while remaining entries are restored"
+        );
+    }
 }
