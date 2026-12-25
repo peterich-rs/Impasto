@@ -140,7 +140,10 @@ impl PropagatingAsyncGuard {
     )]
     fn matches_and_clear(&self, exception: JsValue) -> bool {
         // SAFETY: short borrow of the installed graph on `self.cx`.
-        let propagated = unsafe { graph(self.cx) }.data.propagating_async_error.take();
+        let propagated = unsafe { graph(self.cx) }
+            .data
+            .propagating_async_error
+            .take();
         match propagated {
             Some(propagated) => {
                 // SAFETY: `JS_IsStrictEqual` compares two live values without invoking JS.
@@ -544,8 +547,8 @@ use renderer::*;
 
 pub(super) use natives::{EXPORTS, api_object, native_value, new_graph, owned_value};
 pub(crate) use natives::{Native, arg, effect, free_all, lookup, new_function};
-pub(super) use objects::{finish, release_held, should_abort};
 pub(crate) use objects::{context_should_abort, graph, owner_handle};
+pub(super) use objects::{finish, release_held, should_abort};
 pub(crate) use renderer::{
     add_cleanup, bind_safe, dispose_owner, finish_value, flush_now, flush_with, memo, memo_pinned,
     new_signal, peek_number, provide, render_effect, resource_class, set_flush_mode, set_signal,
@@ -718,6 +721,7 @@ mod tests {
                 }
                 "#,
             )?;
+            // SAFETY: short read-only borrow of the live graph on `cx`.
             let remaining = unsafe { graph(cx) }.data.async_errors.len();
             assert_eq!(
                 remaining, 0,
@@ -807,9 +811,11 @@ mod tests {
                 "AbortSignal listener uncatchable error must propagate"
             );
             let caught = ctx.catch();
+            // SAFETY: inspects the caught QuickJS exception value on the active context.
             assert!(unsafe { qjs::JS_IsUncatchableError(caught.as_raw()) });
 
             // 2. Resource stop() triggering abort on disposal with a listener throwing uncatchable error.
+            // SAFETY: creates an uncatchable abort error on `cx`.
             let uncatchable2 = unsafe {
                 let err = abort_error(cx, c"resource-stop-boom");
                 Value::from_raw(ctx.clone(), err)
@@ -833,12 +839,15 @@ mod tests {
                 res.is_err(),
                 "resource stop abort listener uncatchable error must not be swallowed"
             );
+            // SAFETY: `cx` is a live context with an installed `VmOpaque`.
             let interrupted = unsafe { &(*opaque::of_context(cx)).execution }
                 .interrupted
                 .get();
             assert!(interrupted, "resource stop must mark VM interrupted");
             let caught2 = ctx.catch();
+            // SAFETY: inspects the caught QuickJS exception value on the active context.
             assert!(unsafe { qjs::JS_IsUncatchableError(caught2.as_raw()) });
+            // SAFETY: `cx` is a live context with an installed `VmOpaque`; reset flag for clean shutdown.
             unsafe { &(*opaque::of_context(cx)).execution }
                 .interrupted
                 .set(false);
@@ -975,7 +984,10 @@ mod tests {
                 }
             }
         }
-        assert!(succeeded, "store() must eventually succeed as headroom grows");
+        assert!(
+            succeeded,
+            "store() must eventually succeed as headroom grows"
+        );
         assert!(
             failures >= 4,
             "sweep must exercise multiple OOM rollback points inside store::register (saw {failures})"

@@ -187,11 +187,9 @@ pub(super) fn release_detached_cell<'js>(
     {
         match pool::from_value(ctx, &pool_val) {
             Ok(Some(pool_handle)) => {
-                if let Err(err) = reactive::write(
-                    ctx,
-                    &detached.index_val,
-                    &Value::new_int(ctx.clone(), -1),
-                ) {
+                if let Err(err) =
+                    reactive::write(ctx, &detached.index_val, &Value::new_int(ctx.clone(), -1))
+                {
                     record_first_err(ctx, &mut first_err, &mut first_exc, err);
                 } else {
                     match pool_handle.borrow_mut(ctx, |pool, pool_edges| {
@@ -660,11 +658,7 @@ fn read_item<'js>(
     get_index(ctx, &items, index)
 }
 
-fn commit_staged_cell<'js>(
-    host: &Host,
-    ctx: &Ctx<'js>,
-    staged: StagedCell<'js>,
-) -> js::Result<()> {
+fn commit_staged_cell<'js>(host: &Host, ctx: &Ctx<'js>, staged: StagedCell<'js>) -> js::Result<()> {
     let node = staged.node;
     let index_signal = staged.index_signal;
     let version_signal = staged.version_signal;
@@ -749,16 +743,15 @@ fn bind_single_batch<'js>(
             window.set("limit", batch.window.end - batch.window.start)?;
             reactive::write(ctx, &signal, window.as_value())?;
         }
-        for bind in
-            batch
-                .binds
-                .iter()
-                .copied()
-                .chain(batch.pin_index.map(|(index, type_id)| ListSlotBind {
-                    slot: PIN_SLOT,
-                    index,
-                    type_id,
-                }))
+        for bind in batch
+            .binds
+            .iter()
+            .copied()
+            .chain(batch.pin_index.map(|(index, type_id)| ListSlotBind {
+                slot: PIN_SLOT,
+                index,
+                type_id,
+            }))
         {
             if let Some(cell) =
                 bind_cell(host, ctx, &viewport, bind.slot, bind.index, bind.type_id)?
@@ -801,8 +794,9 @@ fn dispatch_list_notices<'js>(
     notices: Vec<PendingListNotice<'js>>,
 ) -> js::Result<()> {
     for notice in notices {
-        let props =
-            node::with_list(ctx, &notice.viewport, |list, edges| edges.get(ctx, list.props))?;
+        let props = node::with_list(ctx, &notice.viewport, |list, edges| {
+            edges.get(ctx, list.props)
+        })?;
         let Some(props) = props else {
             continue;
         };

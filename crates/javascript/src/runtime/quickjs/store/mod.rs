@@ -263,7 +263,11 @@ impl PartialStoreClasses {
         unsafe_code,
         reason = "converts a newly created symbol JSValue to an owned JSAtom and frees the symbol"
     )]
-    unsafe fn symbol_to_atom(&mut self, slot: usize, val: JsValue) -> rquickjs::Result<qjs::JSAtom> {
+    unsafe fn symbol_to_atom(
+        &mut self,
+        slot: usize,
+        val: JsValue,
+    ) -> rquickjs::Result<qjs::JSAtom> {
         // SAFETY: `val` was returned by QuickJS on `self.cx`.
         if unsafe { qjs::JS_IsException(val) } {
             return Err(rquickjs::Error::Exception);
@@ -407,8 +411,10 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             crate::runtime::quickjs::ffi_counters::dup_value(cx, object_proto),
         )?;
 
-        let raw_symbol =
-            guard.symbol_to_atom(0, qjs::JS_NewSymbol(cx, c"impasto.store.raw".as_ptr(), false))?;
+        let raw_symbol = guard.symbol_to_atom(
+            0,
+            qjs::JS_NewSymbol(cx, c"impasto.store.raw".as_ptr(), false),
+        )?;
         let handler_symbol = guard.symbol_to_atom(
             1,
             qjs::JS_NewSymbol(cx, c"impasto.store.handler".as_ptr(), false),

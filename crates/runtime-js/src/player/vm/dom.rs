@@ -344,7 +344,7 @@ fn queue_range(
                 let mut tree = host.inner().tree.borrow_mut();
                 let mut res = Ok(());
                 for inline in &prepared {
-                    if let Err(_) = inline.apply_to_tree(&mut tree) {
+                    if inline.apply_to_tree(&mut tree).is_err() {
                         res = Err(type_error(ctx, "invalid scene mutation"));
                         break;
                     }

@@ -400,8 +400,7 @@ pub(super) fn create<'js>(
                                 .and_then(|s| edges.get(&ctx, *s).ok())
                                 .and_then(|v| id(&host, &ctx, &v).ok())
                                 .unwrap_or(list.content_id);
-                            let mut pin_detached =
-                                take_slot_cell(&host, &ctx, list, edges, cell)?;
+                            let mut pin_detached = take_slot_cell(&host, &ctx, list, edges, cell)?;
                             pin_detached.parent_id = pin_parent;
                             pin_detached.pool_target = None;
                             detached.push(pin_detached);
