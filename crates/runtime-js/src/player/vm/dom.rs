@@ -7,6 +7,8 @@ pub(crate) use list::{
     test_last_reclaimed_key_slots, test_set_fail_key_edge_at, test_set_fail_stage3_diff,
     test_take_stage3_publish_log,
 };
+#[cfg(test)]
+pub(crate) use node::test_set_fail_stage_edge;
 pub(in crate::player) mod motion;
 pub(super) mod node;
 mod props;
@@ -153,7 +155,6 @@ fn insert_node_with(
     let InsertPlan::Place { mut before } = plan else {
         return Ok(());
     };
-    node::reserve_child(host, ctx, parent)?;
     let epoch = host.dom.structure_epoch.get();
     let prepared = if let Some(ready) = pre_read_inline {
         ready
@@ -177,21 +178,30 @@ fn insert_node_with(
     } else {
         old_parent
     };
-    {
+    let staged = node::StagedInsert::prepare(host, ctx, parent, child, old_parent)?;
+    let tree_res = {
         let mut tree = host.inner().tree.borrow_mut();
-        if let Some(inline) = &prepared {
+        let inline_res = if let Some(inline) = &prepared {
             inline
                 .apply_to_tree(&mut tree)
-                .map_err(|_| type_error(ctx, "invalid scene mutation"))?;
-        }
-        tree.insert(parent, child, before)
-            .map_err(|_| type_error(ctx, "invalid scene mutation"))?;
+                .map_err(|_| type_error(ctx, "invalid scene mutation"))
+        } else {
+            Ok(())
+        };
+        inline_res.and_then(|()| {
+            tree.insert(parent, child, before)
+                .map_err(|_| type_error(ctx, "invalid scene mutation"))
+        })
+    };
+    if let Err(err) = tree_res {
+        staged.rollback(ctx);
+        return Err(err);
     }
     bump_structure_epoch(host);
     if let Some(inline) = prepared {
         inline.commit_flag(host, ctx)?;
     }
-    node::retain_insert(host, ctx, parent, child, before, old_parent)?;
+    staged.commit(ctx, before)?;
     Ok(())
 }
 
@@ -224,13 +234,21 @@ fn detach_direct(
             Some(_) => {}
         }
     }
-    let gestures = {
+    let staged = node::StagedDetach::prepare(host, ctx, parent, child)?;
+    let tree_res = {
         let mut tree = host.inner().tree.borrow_mut();
         tree.detach(parent, child)
-            .map_err(|_| type_error(ctx, "invalid scene mutation"))?
+            .map_err(|_| type_error(ctx, "invalid scene mutation"))
+    };
+    let gestures = match tree_res {
+        Ok(gestures) => gestures,
+        Err(err) => {
+            staged.rollback(ctx);
+            return Err(err);
+        }
     };
     bump_structure_epoch(host);
-    node::retain_detach(host, ctx, parent, child)?;
+    staged.commit(ctx)?;
     Ok(gestures)
 }
 
@@ -321,21 +339,33 @@ fn queue_range(
                     }
                 }
             }
-            let gestures = {
+            let staged = node::StagedRange::prepare(host, ctx, parent, &desired)?;
+            let tree_res = {
                 let mut tree = host.inner().tree.borrow_mut();
+                let mut res = Ok(());
                 for inline in &prepared {
-                    inline
-                        .apply_to_tree(&mut tree)
-                        .map_err(|_| type_error(ctx, "invalid scene mutation"))?;
+                    if let Err(_) = inline.apply_to_tree(&mut tree) {
+                        res = Err(type_error(ctx, "invalid scene mutation"));
+                        break;
+                    }
                 }
-                tree.reconcile_range(parent, previous, next, before)
-                    .map_err(|_| type_error(ctx, "invalid scene mutation"))?
+                res.and_then(|()| {
+                    tree.reconcile_range(parent, previous, next, before)
+                        .map_err(|_| type_error(ctx, "invalid scene mutation"))
+                })
+            };
+            let gestures = match tree_res {
+                Ok(gestures) => gestures,
+                Err(err) => {
+                    staged.rollback(ctx);
+                    return Err(err);
+                }
             };
             bump_structure_epoch(host);
             for inline in prepared {
                 inline.commit_flag(host, ctx)?;
             }
-            node::retain_range(host, ctx, parent, &desired)?;
+            staged.commit(ctx)?;
             Ok(gestures)
         }
     }
@@ -901,14 +931,43 @@ fn show_range_value<'js>(
         _ => None,
     };
     inst.borrow_mut(ctx, |data, edges| {
-        data.single_literal = single_literal;
-        let previous = std::mem::take(&mut data.previous);
-        for (_, slot) in previous {
-            edges.remove(ctx, slot)?;
-        }
+        let mut next_previous = Vec::new();
+        next_previous
+            .try_reserve(next.len())
+            .map_err(|_| js::Error::Allocation)?;
+        let mut added_slots = Vec::new();
+        let mut kept = vec![false; data.previous.len()];
         for (id, value) in next {
-            let slot = edges.push(ctx, &value)?;
-            data.previous.push((id, slot));
+            if let Some(idx) = data
+                .previous
+                .iter()
+                .enumerate()
+                .find(|&(idx, &(prev_id, _))| prev_id == id && !kept[idx])
+                .map(|(idx, _)| idx)
+            {
+                kept[idx] = true;
+                next_previous.push(data.previous[idx]);
+                continue;
+            }
+            match edges.push(ctx, &value) {
+                Ok(slot) => {
+                    added_slots.push(slot);
+                    next_previous.push((id, slot));
+                }
+                Err(err) => {
+                    for slot in added_slots {
+                        let _ = edges.remove(ctx, slot);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let old_previous = std::mem::replace(&mut data.previous, next_previous);
+        data.single_literal = single_literal;
+        for (idx, (_, slot)) in old_previous.into_iter().enumerate() {
+            if !kept[idx] {
+                edges.remove(ctx, slot)?;
+            }
         }
         Ok(())
     })?;

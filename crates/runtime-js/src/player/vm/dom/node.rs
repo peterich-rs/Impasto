@@ -1,5 +1,11 @@
 //! Node identities are generational tree handles backed by safe managed instances.
 
+mod staged;
+
+#[cfg(test)]
+pub(crate) use staged::test_set_fail_stage_edge;
+pub(super) use staged::{StagedDetach, StagedInsert, StagedRange};
+
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -533,112 +539,6 @@ pub(in crate::player::vm) fn set_flag(
         })?;
     }
     Ok(())
-}
-
-pub(super) fn reserve_child(host: &Host, ctx: &Ctx<'_>, parent: engine::NodeId) -> js::Result<()> {
-    let Some(inst) = host.dom.index.borrow().get(parent) else {
-        return Ok(());
-    };
-    inst.borrow_mut(ctx, |data, _| {
-        data.children
-            .try_reserve(1)
-            .map_err(|_| js::Error::Allocation)
-    })
-}
-
-pub(super) fn retain_insert(
-    host: &Host,
-    ctx: &Ctx<'_>,
-    parent: engine::NodeId,
-    child: engine::NodeId,
-    before: Option<engine::NodeId>,
-    old: Option<engine::NodeId>,
-) -> js::Result<()> {
-    let (child_val, old_inst, parent_inst) = {
-        let index = host.dom.index.borrow();
-        let Some(child_inst) = index.get(child) else {
-            return Ok(());
-        };
-        (
-            child_inst.value(ctx)?,
-            old.and_then(|id| index.get(id)),
-            index.get(parent),
-        )
-    };
-    if let Some(old_inst) = old_inst {
-        old_inst.borrow_mut(ctx, |data, edges| {
-            if let Some(slot) = unlink(data, child) {
-                edges.remove(ctx, slot)?;
-            }
-            Ok(())
-        })?;
-    }
-    if let Some(parent_inst) = parent_inst {
-        parent_inst.borrow_mut(ctx, |node, edges| {
-            let position = before
-                .and_then(|id| node.children.iter().position(|&(c, _)| c == id))
-                .unwrap_or(node.children.len());
-            let slot = edges.push(ctx, &child_val)?;
-            node.children.insert(position, (child, slot));
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-pub(super) fn retain_detach(
-    host: &Host,
-    ctx: &Ctx<'_>,
-    parent: engine::NodeId,
-    child: engine::NodeId,
-) -> js::Result<()> {
-    let parent_inst = host.dom.index.borrow().get(parent);
-    if let Some(parent_inst) = parent_inst {
-        parent_inst.borrow_mut(ctx, |data, edges| {
-            if let Some(slot) = unlink(data, child) {
-                edges.remove(ctx, slot)?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-fn unlink(node: &mut NodeData, child: engine::NodeId) -> Option<EdgeSlot> {
-    let position = node.children.iter().position(|&(id, _)| id == child)?;
-    Some(node.children.remove(position).1)
-}
-
-pub(super) fn retain_range(
-    host: &Host,
-    ctx: &Ctx<'_>,
-    parent: engine::NodeId,
-    children: &[engine::NodeId],
-) -> js::Result<()> {
-    let (parent_inst, objs) = {
-        let index = host.dom.index.borrow();
-        let Some(parent_inst) = index.get(parent) else {
-            return Ok(());
-        };
-        let mut objs = Vec::with_capacity(children.len());
-        for &id in children {
-            if let Some(child_inst) = index.get(id) {
-                objs.push((id, child_inst.value(ctx)?));
-            }
-        }
-        (parent_inst, objs)
-    };
-    parent_inst.borrow_mut(ctx, |data, edges| {
-        let previous = std::mem::take(&mut data.children);
-        for (_, slot) in previous {
-            edges.remove(ctx, slot)?;
-        }
-        for (id, value) in objs {
-            let slot = edges.push(ctx, &value)?;
-            data.children.push((id, slot));
-        }
-        Ok(())
-    })
 }
 
 pub(in crate::player::vm) fn set_style(

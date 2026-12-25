@@ -10,8 +10,27 @@ use super::super::*;
 use super::parse::{range_update_to_js, viewability_to_js};
 use super::pool::{self, PoolTypeKey};
 use super::range::range_item;
-use super::state::{SlotCell, pool_key_for_type};
+use super::state::{ListData, SlotCell, pool_key_for_type};
 use super::store;
+
+pub(super) struct DetachedSlotCell<'js> {
+    pub(super) root: reactive::Owner,
+    pub(super) viewport_id: Rc<Cell<engine::NodeId>>,
+    pub(super) index_val: Value<'js>,
+    pub(super) version_val: Value<'js>,
+    pub(super) node: engine::NodeId,
+    pub(super) parent_id: engine::NodeId,
+    pub(super) axis: ListAxis,
+    pub(super) attached: bool,
+    pub(super) pool_target: Option<(Value<'js>, PoolTypeKey)>,
+}
+
+struct PendingListNotice<'js> {
+    viewport: Value<'js>,
+    range_update: Option<engine::tree::list::ListRangeUpdate>,
+    viewability: Option<engine::tree::list::ListViewabilityUpdate>,
+    end_reached: bool,
+}
 
 struct StagedCell<'js> {
     viewport: Value<'js>,
@@ -81,84 +100,231 @@ pub(super) fn write_slot_index<'js>(
     reactive::write(ctx, signal, &Value::new_int(ctx.clone(), index))
 }
 
-pub(super) fn release_slot_cell<'js>(
-    host: &Host,
+/// Phase 1 (INSIDE `node::with_list_mut`): removes `cell.index` & `cell.version` from `edges`
+/// and snapshots metadata without invoking any user JS (`onBlur` / `onCleanup` / signal listeners).
+pub(super) fn take_slot_cell<'js>(
+    _host: &Host,
     ctx: &Ctx<'js>,
-    parent_id: engine::NodeId,
-    axis: ListAxis,
-    pool_target: Option<(Value<'js>, PoolTypeKey)>,
-    cell: SlotCell,
+    list: &ListData,
     edges: &mut EdgeMut<'_>,
-) -> js::Result<()> {
+    cell: SlotCell,
+) -> js::Result<DetachedSlotCell<'js>> {
     let index_val = edges.get(ctx, cell.index)?;
     let version_val = edges.get(ctx, cell.version)?;
-    let node_val = lookup(host, ctx, cell.node)?;
     edges.remove(ctx, cell.index)?;
     edges.remove(ctx, cell.version)?;
-    if cell.attached {
-        let _ = drivers::set_attached(host, ctx, &[cell.node], false);
+    let axis = list.last_layout.unwrap_or_default().axis;
+    let pool_key = pool_key_for_type(list, cell.type_id);
+    let pool_target = list
+        .pool
+        .map(|slot| edges.get(ctx, slot))
+        .transpose()?
+        .map(|val| (val, pool_key));
+    Ok(DetachedSlotCell {
+        root: cell.root,
+        viewport_id: cell.viewport_id,
+        index_val,
+        version_val,
+        node: cell.node,
+        parent_id: list.content_id,
+        axis,
+        attached: cell.attached,
+        pool_target,
+    })
+}
+
+fn record_first_err<'js>(
+    ctx: &Ctx<'js>,
+    first_err: &mut Option<js::Error>,
+    first_exc: &mut Option<Value<'js>>,
+    err: js::Error,
+) {
+    if first_err.is_none() {
+        if ctx.has_exception() {
+            *first_exc = Some(ctx.catch());
+        }
+        *first_err = Some(err);
+    } else if ctx.has_exception() {
+        drop(ctx.catch());
     }
-    let _ = detach_node(host, ctx, parent_id, cell.node);
-    if !node_val.is_null()
-        && let Some((pool_val, pool_key)) = pool_target
-        && let Some(pool_handle) = pool::from_value(ctx, &pool_val)?
+}
+
+/// Phase 2 (OUTSIDE any `NodeData` / `ListPoolData` borrow): executes `drivers::set_attached`,
+/// `detach_node` (-> `onBlur`), `reactive::write`, `pool::put`, or `dispose_cell` (-> `onCleanup`),
+/// propagating any thrown JS exception while ensuring `detached.root` never leaks.
+pub(super) fn release_detached_cell<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    detached: DetachedSlotCell<'js>,
+) -> js::Result<()> {
+    let mut first_err: Option<js::Error> = None;
+    let mut first_exc: Option<Value<'js>> = None;
+
+    // Acquire a strong JS reference to the cell node BEFORE `detach_node` removes the parent's
+    // edge slot; otherwise the cell's refcount can drop to 0 during detach before `pool.put`.
+    let node_val = match lookup(host, ctx, detached.node) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            record_first_err(ctx, &mut first_err, &mut first_exc, err);
+            None
+        }
+    };
+
+    if detached.attached
+        && let Err(err) = drivers::set_attached(host, ctx, &[detached.node], false)
     {
-        let _ = reactive::write(ctx, &index_val, &Value::new_int(ctx.clone(), -1));
-        let stored = pool_handle.borrow_mut(ctx, |pool, pool_edges| {
-            pool.put(
-                ctx,
-                pool_edges,
-                pool_key,
-                axis,
-                cell.root,
-                cell.viewport_id,
-                &index_val,
-                &version_val,
-                &node_val,
-                cell.node,
-            )
-        })?;
-        if stored {
-            return Ok(());
+        record_first_err(ctx, &mut first_err, &mut first_exc, err);
+    }
+    if let Err(err) = detach_node(host, ctx, detached.parent_id, detached.node) {
+        record_first_err(ctx, &mut first_err, &mut first_exc, err);
+    }
+
+    let mut pooled = false;
+    if first_err.is_none()
+        && let Some(node_val) = node_val
+        && !node_val.is_null()
+        && let Some((pool_val, pool_key)) = detached.pool_target
+    {
+        match pool::from_value(ctx, &pool_val) {
+            Ok(Some(pool_handle)) => {
+                if let Err(err) = reactive::write(
+                    ctx,
+                    &detached.index_val,
+                    &Value::new_int(ctx.clone(), -1),
+                ) {
+                    record_first_err(ctx, &mut first_err, &mut first_exc, err);
+                } else {
+                    match pool_handle.borrow_mut(ctx, |pool, pool_edges| {
+                        pool.put(
+                            ctx,
+                            pool_edges,
+                            pool_key,
+                            detached.axis,
+                            detached.root,
+                            detached.viewport_id,
+                            &detached.index_val,
+                            &detached.version_val,
+                            &node_val,
+                            detached.node,
+                        )
+                    }) {
+                        Ok(stored) => pooled = stored,
+                        Err(err) => {
+                            record_first_err(ctx, &mut first_err, &mut first_exc, err);
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => record_first_err(ctx, &mut first_err, &mut first_exc, err),
         }
     }
-    rollback_cell(host, ctx, Some(cell.root), None);
+
+    if !pooled && let Err(err) = dispose_cell(host, ctx, Some(detached.root), None) {
+        record_first_err(ctx, &mut first_err, &mut first_exc, err);
+    }
+    if let Some(exc) = first_exc {
+        return Err(ctx.throw(exc));
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Normal retirement/unmount disposal: propagates JS exceptions thrown by `onCleanup`.
+pub(super) fn dispose_cell(
+    host: &Host,
+    ctx: &Ctx<'_>,
+    root: Option<reactive::Owner>,
+    attached_cell: Option<(engine::NodeId, engine::NodeId)>,
+) -> js::Result<()> {
+    let mut first_err: Option<js::Error> = None;
+    let mut first_exc = None;
+    let mut record = |err: js::Error| {
+        if first_err.is_none() {
+            if ctx.has_exception() {
+                first_exc = Some(ctx.catch());
+            }
+            first_err = Some(err);
+        } else if ctx.has_exception() {
+            drop(ctx.catch());
+        }
+    };
+    if let Some((parent, child)) = attached_cell {
+        if let Err(err) = drivers::set_attached(host, ctx, &[child], false) {
+            record(err);
+        }
+        if let Err(err) = detach_node(host, ctx, parent, child) {
+            record(err);
+        }
+    }
+    if let Some(root) = root
+        && reactive::is_owner_live(ctx, root)
+        && let Err(err) = reactive::dispose_owner(ctx, root)
+    {
+        record(err);
+    }
+    if let Some(exc) = first_exc {
+        return Err(ctx.throw(exc));
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Batch disposal for `<List>` unmount and `ListPool::clear`: disposes ALL items even if an earlier
+/// `onCleanup` throws, stashing and re-throwing the first JS exception at the end.
+pub(super) fn dispose_cells(
+    host: &Host,
+    ctx: &Ctx<'_>,
+    roots: impl IntoIterator<Item = reactive::Owner>,
+) -> js::Result<()> {
+    let mut first_err: Option<js::Error> = None;
+    let mut first_exc = None;
+    for root in roots {
+        if let Err(err) = dispose_cell(host, ctx, Some(root), None) {
+            if first_err.is_none() {
+                if ctx.has_exception() {
+                    first_exc = Some(ctx.catch());
+                }
+                first_err = Some(err);
+            } else if ctx.has_exception() {
+                drop(ctx.catch());
+            }
+        }
+    }
+    if let Some(exc) = first_exc {
+        return Err(ctx.throw(exc));
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(())
 }
 
 fn retire_cell(host: &Host, ctx: &Ctx<'_>, viewport: &Value<'_>, slot: u32) -> js::Result<()> {
-    let info = node::with_list_mut(ctx, viewport, |list, edges| {
+    let detached = node::with_list_mut(ctx, viewport, |list, edges| {
         let Some(cell) = list.cell_slot_mut(slot).take() else {
             return Ok(None);
         };
-        let parent_id = if slot == PIN_SLOT {
-            list.pin
+        let mut detached = take_slot_cell(host, ctx, list, edges, cell)?;
+        if slot == PIN_SLOT {
+            detached.parent_id = list
+                .pin
                 .as_ref()
-                .and_then(|slot| edges.get(ctx, *slot).ok())
+                .and_then(|pin_slot| edges.get(ctx, *pin_slot).ok())
                 .and_then(|v| id(host, ctx, &v).ok())
-                .unwrap_or(list.content_id)
-        } else {
-            list.content_id
-        };
-        let axis = list.last_layout.unwrap_or_default().axis;
-        let pool_val = if slot == PIN_SLOT {
-            None
-        } else {
-            list.pool.map(|s| edges.get(ctx, s)).transpose()?
-        };
-        let pool_key = pool_key_for_type(list, cell.type_id);
-        release_slot_cell(
-            host,
-            ctx,
-            parent_id,
-            axis,
-            pool_val.map(|v| (v, pool_key)),
-            cell,
-            edges,
-        )?;
-        Ok(Some(()))
-    })?;
-    let _ = info;
+                .unwrap_or(list.content_id);
+            detached.pool_target = None;
+        }
+        Ok(Some(detached))
+    })?
+    .flatten();
+    if let Some(detached) = detached {
+        release_detached_cell(host, ctx, detached)?;
+    }
     Ok(())
 }
 
@@ -494,151 +660,191 @@ fn read_item<'js>(
     get_index(ctx, &items, index)
 }
 
+fn commit_staged_cell<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    staged: StagedCell<'js>,
+) -> js::Result<()> {
+    let node = staged.node;
+    let index_signal = staged.index_signal;
+    let version_signal = staged.version_signal;
+    if reactive::is_owner_live(ctx, staged.root) {
+        let commit_res = node::with_list_mut(ctx, &staged.viewport, |list, edges| {
+            if list.cell(staged.slot).is_some() {
+                return Ok(false);
+            }
+            let signal_slot = edges.push(ctx, &index_signal)?;
+            let version_slot = match edges.push(ctx, &version_signal) {
+                Ok(slot) => slot,
+                Err(err) => {
+                    let _ = edges.remove(ctx, signal_slot);
+                    return Err(err);
+                }
+            };
+            let displaced = list.cell_slot_mut(staged.slot).replace(SlotCell {
+                root: staged.root,
+                viewport_id: staged.viewport_id,
+                index: signal_slot,
+                version: version_slot,
+                current_index: staged.index,
+                version_num: 0,
+                node,
+                type_id: staged.type_id,
+                attached: true,
+            });
+            if let Some(old) = displaced {
+                edges.remove(ctx, old.index)?;
+                edges.remove(ctx, old.version)?;
+            }
+            Ok(true)
+        });
+        match commit_res {
+            Ok(Some(true)) => {
+                note_cell_bound(host, staged.driver, staged.slot, node, staged.index);
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                rollback_cell(host, ctx, Some(staged.root), Some((staged.parent, node)));
+                return Err(err);
+            }
+        }
+    }
+    rollback_cell(host, ctx, Some(staged.root), Some((staged.parent, node)));
+    Ok(())
+}
+
+fn bind_single_batch<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    batch: &ListBindBatch,
+    notices: &mut Vec<PendingListNotice<'js>>,
+) -> js::Result<()> {
+    let Some(viewport_id) = host.dom.lists.borrow().get(batch.id) else {
+        return Ok(());
+    };
+    let viewport = lookup(host, ctx, viewport_id)?;
+    if viewport.is_null() {
+        return Ok(());
+    }
+    let has_list = node::with_list(ctx, &viewport, |_, _| Ok(())).is_ok_and(|x| x.is_some());
+    if !has_list {
+        return Ok(());
+    }
+    let mut staged = Vec::new();
+    let result = reactive::flush_with(ctx, || -> js::Result<()> {
+        for &slot in &batch.retired {
+            retire_cell(host, ctx, &viewport, slot)?;
+        }
+        if let Some(signal) = node::with_list(ctx, &viewport, |list, edges| {
+            list.source
+                .as_ref()
+                .map(|source| edges.get(ctx, source.window))
+                .transpose()
+        })?
+        .flatten()
+        {
+            let window = kernel::null_object(ctx)?;
+            window.set("offset", batch.window.start)?;
+            window.set("limit", batch.window.end - batch.window.start)?;
+            reactive::write(ctx, &signal, window.as_value())?;
+        }
+        for bind in
+            batch
+                .binds
+                .iter()
+                .copied()
+                .chain(batch.pin_index.map(|(index, type_id)| ListSlotBind {
+                    slot: PIN_SLOT,
+                    index,
+                    type_id,
+                }))
+        {
+            if let Some(cell) =
+                bind_cell(host, ctx, &viewport, bind.slot, bind.index, bind.type_id)?
+            {
+                staged.push(cell);
+            }
+        }
+        Ok(())
+    });
+    match result {
+        Ok(Ok(())) => {
+            for cell in staged {
+                commit_staged_cell(host, ctx, cell)?;
+            }
+            if batch.end_reached || batch.range_update.is_some() || batch.viewability.is_some() {
+                notices.push(PendingListNotice {
+                    viewport,
+                    range_update: batch.range_update.clone(),
+                    viewability: batch.viewability.clone(),
+                    end_reached: batch.end_reached,
+                });
+            }
+            Ok(())
+        }
+        Ok(Err(err)) | Err(err) => {
+            let pending_exc = ctx.has_exception().then(|| ctx.catch());
+            for cell in staged {
+                rollback_cell(host, ctx, Some(cell.root), Some((cell.parent, cell.node)));
+            }
+            if let Some(exc) = pending_exc {
+                return Err(ctx.throw(exc));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn dispatch_list_notices<'js>(
+    ctx: &Ctx<'js>,
+    notices: Vec<PendingListNotice<'js>>,
+) -> js::Result<()> {
+    for notice in notices {
+        let props =
+            node::with_list(ctx, &notice.viewport, |list, edges| edges.get(ctx, list.props))?;
+        let Some(props) = props else {
+            continue;
+        };
+        let props = Object::from_value(props)?;
+        if let Some(range) = &notice.range_update {
+            let on_range: Option<Function> = props.get("onRangeChange")?;
+            let on_prefetch: Option<Function> = props.get("onPrefetch")?;
+            if on_range.is_some() || on_prefetch.is_some() {
+                let info = range_update_to_js(ctx, range)?;
+                if let Some(cb) = on_range {
+                    cb.call::<_, ()>((info.clone(),))?;
+                }
+                if let Some(cb) = on_prefetch {
+                    cb.call::<_, ()>((info,))?;
+                }
+            }
+        }
+        if let Some(viewability) = &notice.viewability
+            && let Some(cb) = props.get::<_, Option<Function>>("onViewableItemsChanged")?
+        {
+            let info = viewability_to_js(ctx, viewability)?;
+            cb.call::<_, ()>((info,))?;
+        }
+        if notice.end_reached
+            && let Some(callback) = props.get::<_, Option<Function>>("onEndReached")?
+        {
+            callback.call::<_, ()>(())?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::player::vm) fn bind_lists<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     batches: &[ListBindBatch],
 ) -> js::Result<()> {
-    let mut staged = Vec::new();
-    let result = reactive::flush_with(ctx, || -> js::Result<()> {
-        for batch in batches {
-            let Some(viewport_id) = host.dom.lists.borrow().get(batch.id) else {
-                continue;
-            };
-            let viewport = lookup(host, ctx, viewport_id)?;
-            if viewport.is_null() {
-                continue;
-            }
-            let has_list =
-                node::with_list(ctx, &viewport, |_, _| Ok(())).is_ok_and(|x| x.is_some());
-            if !has_list {
-                continue;
-            }
-            for &slot in &batch.retired {
-                retire_cell(host, ctx, &viewport, slot)?;
-            }
-            if let Some(signal) = node::with_list(ctx, &viewport, |list, edges| {
-                list.source
-                    .as_ref()
-                    .map(|source| edges.get(ctx, source.window))
-                    .transpose()
-            })?
-            .flatten()
-            {
-                let window = kernel::null_object(ctx)?;
-                window.set("offset", batch.window.start)?;
-                window.set("limit", batch.window.end - batch.window.start)?;
-                reactive::write(ctx, &signal, window.as_value())?;
-            }
-            for bind in
-                batch
-                    .binds
-                    .iter()
-                    .copied()
-                    .chain(batch.pin_index.map(|(index, type_id)| ListSlotBind {
-                        slot: PIN_SLOT,
-                        index,
-                        type_id,
-                    }))
-            {
-                if let Some(cell) =
-                    bind_cell(host, ctx, &viewport, bind.slot, bind.index, bind.type_id)?
-                {
-                    staged.push(cell);
-                }
-            }
-            if batch.end_reached || batch.range_update.is_some() || batch.viewability.is_some() {
-                let props =
-                    node::with_list(ctx, &viewport, |list, edges| edges.get(ctx, list.props))?;
-                if let Some(props) = props {
-                    let props = Object::from_value(props)?;
-                    if let Some(range) = &batch.range_update {
-                        let on_range: Option<Function> = props.get("onRangeChange")?;
-                        let on_prefetch: Option<Function> = props.get("onPrefetch")?;
-                        if on_range.is_some() || on_prefetch.is_some() {
-                            let info = range_update_to_js(ctx, range)?;
-                            if let Some(cb) = on_range {
-                                cb.call::<_, ()>((info.clone(),))?;
-                            }
-                            if let Some(cb) = on_prefetch {
-                                cb.call::<_, ()>((info,))?;
-                            }
-                        }
-                    }
-                    if let Some(viewability) = &batch.viewability
-                        && let Some(cb) =
-                            props.get::<_, Option<Function>>("onViewableItemsChanged")?
-                    {
-                        let info = viewability_to_js(ctx, viewability)?;
-                        cb.call::<_, ()>((info,))?;
-                    }
-                    if batch.end_reached
-                        && let Some(callback) = props.get::<_, Option<Function>>("onEndReached")?
-                    {
-                        callback.call::<_, ()>(())?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    });
-    let ok = matches!(result, Ok(Ok(())));
-    let pending_exception = if ok {
-        None
-    } else {
-        ctx.has_exception().then(|| ctx.catch())
-    };
-    for cell_staged in staged {
-        let node = cell_staged.node;
-        let index_signal = cell_staged.index_signal;
-        let version_signal = cell_staged.version_signal;
-        if ok && reactive::is_owner_live(ctx, cell_staged.root) {
-            let committed = node::with_list_mut(ctx, &cell_staged.viewport, |list, edges| {
-                if list.cell(cell_staged.slot).is_some() {
-                    return Ok(false);
-                }
-                let signal_slot = edges.push(ctx, &index_signal)?;
-                let version_slot = edges.push(ctx, &version_signal)?;
-                let displaced = list.cell_slot_mut(cell_staged.slot).replace(SlotCell {
-                    root: cell_staged.root,
-                    viewport_id: cell_staged.viewport_id,
-                    index: signal_slot,
-                    version: version_slot,
-                    current_index: cell_staged.index,
-                    version_num: 0,
-                    node,
-                    type_id: cell_staged.type_id,
-                    attached: true,
-                });
-                if let Some(old) = displaced {
-                    edges.remove(ctx, old.index)?;
-                    edges.remove(ctx, old.version)?;
-                }
-                Ok(true)
-            })?
-            .unwrap_or(false);
-            if committed {
-                note_cell_bound(
-                    host,
-                    cell_staged.driver,
-                    cell_staged.slot,
-                    node,
-                    cell_staged.index,
-                );
-                continue;
-            }
-        }
-        rollback_cell(
-            host,
-            ctx,
-            Some(cell_staged.root),
-            Some((cell_staged.parent, node)),
-        );
+    let mut notices = Vec::new();
+    for batch in batches {
+        bind_single_batch(host, ctx, batch, &mut notices)?;
     }
-    if let Some(exception) = pending_exception {
-        return Err(ctx.throw(exception));
-    }
-    result?
+    dispatch_list_notices(ctx, notices)
 }
 
 pub(in crate::player::vm) fn events(

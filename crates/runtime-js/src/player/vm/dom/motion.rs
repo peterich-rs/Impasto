@@ -1,12 +1,90 @@
 //! Native QuickJS bindings for `MotionGraph`, `MotionTimeline`, and `MotionBinding`.
 
-use super::js::{self, Array, FromJs, Function, Object, Value};
+use super::js::{self, Array, FromJs, Function, Object, Opt, Value};
 use super::*;
 use engine::motion::{
     AnimProp, DerivedOp, Easing, Extrapolate, KeyframeStop, MotionEndReason, RestThreshold,
     StartPolicy, TimelineId, TimelineSpec, ValueId,
 };
 use engine::tree::{MotionBindingId, ScrollValueSource};
+
+struct OwnedMotionGuard<'a> {
+    host: &'a Host,
+    values: Vec<ValueId>,
+    bindings: Vec<MotionBindingId>,
+}
+
+impl<'a> OwnedMotionGuard<'a> {
+    fn new(host: &'a Host) -> Self {
+        Self {
+            host,
+            values: Vec::new(),
+            bindings: Vec::new(),
+        }
+    }
+
+    fn disarm(mut self) -> (Vec<ValueId>, Vec<MotionBindingId>) {
+        let values = std::mem::take(&mut self.values);
+        let bindings = std::mem::take(&mut self.bindings);
+        (values, bindings)
+    }
+}
+
+impl Drop for OwnedMotionGuard<'_> {
+    fn drop(&mut self) {
+        if self.values.is_empty() && self.bindings.is_empty() {
+            return;
+        }
+        let mut tree = self.host.inner().tree.borrow_mut();
+        for b in self.bindings.drain(..) {
+            tree.unbind_motion(b);
+        }
+        for v in self.values.drain(..) {
+            tree.release_motion_value(v);
+        }
+    }
+}
+
+fn parse_play_options<'js>(
+    ctx: &Ctx<'js>,
+    opts: Option<&Value<'js>>,
+) -> js::Result<(StartPolicy, Option<f32>)> {
+    let Some(opts) = opts else {
+        return Ok((StartPolicy::FirstDisplayFrame, None));
+    };
+    if opts.is_undefined() || opts.is_null() {
+        return Ok((StartPolicy::FirstDisplayFrame, None));
+    }
+    let obj = Object::from_value(opts.clone())
+        .map_err(|_| type_error(ctx, "playTimeline options must be an object"))?;
+    let raw_policy: Value<'js> = obj.get("startPolicy")?;
+    let start_policy = if raw_policy.is_undefined() || raw_policy.is_null() {
+        StartPolicy::FirstDisplayFrame
+    } else {
+        let policy_str = String::from_js(ctx, raw_policy)?;
+        match policy_str.as_str() {
+            "firstDisplayFrame" => StartPolicy::FirstDisplayFrame,
+            "absoluteTime" => StartPolicy::AbsoluteTime,
+            "continueFromPrevious" => StartPolicy::ContinueFromPrevious,
+            _ => {
+                return Err(type_error(
+                    ctx,
+                    &format!("unknown startPolicy: {policy_str}"),
+                ));
+            }
+        }
+    };
+    let frame_rate_hz = opt_f32(ctx, &obj, "frameRate")?;
+    if let Some(fps) = frame_rate_hz
+        && (!fps.is_finite() || fps <= 0.0)
+    {
+        return Err(Exception::throw_range(
+            ctx,
+            "playTimeline frameRate must be a positive finite number",
+        ));
+    }
+    Ok((start_policy, frame_rate_hz))
+}
 
 fn parse_prop(ctx: &Ctx<'_>, name: &str) -> js::Result<AnimProp> {
     if let Some(rest) = name.strip_prefix("uniform:") {
@@ -587,39 +665,22 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
         "playTimeline",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx<'js>, spec_val: Value<'js>, opts: Object<'js>| {
+            |ctx: Ctx<'js>, spec_val: Value<'js>, opts: Opt<Value<'js>>| {
                 let host = host_from_ctx(&ctx)?;
                 host.commit_pending()
                     .map_err(|e| type_error(&ctx, &e.to_string()))?;
-                let mut owned_values = Vec::new();
-                let mut owned_bindings = Vec::new();
-                let spec = match decode_spec(
+                let (start_policy, frame_rate_hz) = parse_play_options(&ctx, opts.0.as_ref())?;
+                let (promise, resolve, _reject) = ctx.promise()?;
+                let resolver_root = GcRoot::new(&ctx, resolve.into_value())?;
+                let mut owned = OwnedMotionGuard::new(&host);
+                let spec = decode_spec(
                     &host,
                     &ctx,
                     spec_val,
-                    &mut owned_values,
-                    &mut owned_bindings,
-                ) {
-                    Ok(spec) => spec,
-                    Err(err) => {
-                        let mut tree = host.inner().tree.borrow_mut();
-                        for b in owned_bindings {
-                            tree.unbind_motion(b);
-                        }
-                        for v in owned_values {
-                            tree.release_motion_value(v);
-                        }
-                        return Err(err);
-                    }
-                };
-                let policy_str: String = opts.get("startPolicy")?;
-                let start_policy = match policy_str.as_str() {
-                    "absoluteTime" => StartPolicy::AbsoluteTime,
-                    "continueFromPrevious" => StartPolicy::ContinueFromPrevious,
-                    _ => StartPolicy::FirstDisplayFrame,
-                };
-                let frame_rate_hz = opt_f32(&ctx, &opts, "frameRate")?;
-                let (promise, resolve, _reject) = ctx.promise()?;
+                    &mut owned.values,
+                    &mut owned.bindings,
+                )?;
+                let (owned_values, owned_bindings) = owned.disarm();
                 let id = host.inner().tree.borrow_mut().play_timeline(
                     spec,
                     start_policy,
@@ -630,7 +691,7 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
                 host.dom
                     .timeline_resolvers
                     .borrow_mut()
-                    .insert(id, GcRoot::new(&ctx, resolve.into_value())?);
+                    .insert(id, resolver_root);
                 if host.inner().reduce_motion.get() {
                     host.inner()
                         .tree

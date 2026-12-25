@@ -176,6 +176,7 @@ impl Session for JsSession {
     }
 
     fn prepare_frame_input(&mut self, time: engine::session::FrameTime) {
+        self.vm.host.sync_clock_only_f64(time.mono_ms);
         self.inner
             .tree
             .borrow_mut()
@@ -518,10 +519,14 @@ impl Session for JsSession {
         }
         host.set_clock(mono_ms);
         self.vm.drain_local_io();
-        let result = host
-            .fire_timers()
-            .and_then(|()| host.drain_jobs())
-            .and_then(|()| self.run_reactive());
+        let result = (if host.jobs_pending() {
+            host.drain_jobs()
+        } else {
+            Ok(())
+        })
+        .and_then(|()| host.fire_timers())
+        .and_then(|()| host.drain_jobs())
+        .and_then(|()| self.run_reactive());
         if let Err(error) = result {
             self.note_script_error(error);
             return ScriptInvalidation::Ui;
@@ -704,6 +709,13 @@ impl Session for JsSession {
         } else {
             sweep_detached(&self.vm.host);
             let _ = self.vm.host.settle_timelines();
+            if self.vm.host.jobs_pending() {
+                if let Err(error) = self.vm.host.drain_jobs() {
+                    self.note_script_error(error);
+                } else if let Err(error) = self.run_reactive() {
+                    self.note_script_error(error);
+                }
+            }
         }
     }
 

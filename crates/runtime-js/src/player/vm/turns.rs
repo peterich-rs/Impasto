@@ -1182,6 +1182,22 @@ impl Host {
         self.runtime.begin_timer_turn();
     }
 
+    /// Updates the runtime monotonic clock without advancing `timer_turn` (for pre-frame input delivery).
+    pub(in crate::player) fn sync_clock_only_f64(&self, mono_ms: f64) {
+        if let Some(mono) = clamp_mono_ms(mono_ms) {
+            self.runtime.set_clock(mono);
+        }
+    }
+
+    /// Checks `mono_ms.is_finite()`, rounds via `.round().clamp(0.0, i64::MAX as f64) as i64`,
+    /// sets the runtime clock, and advances `begin_timer_turn()`.
+    pub(in crate::player) fn set_clock_f64(&self, mono_ms: f64) {
+        if let Some(mono) = clamp_mono_ms(mono_ms) {
+            self.runtime.set_clock(mono);
+        }
+        self.runtime.begin_timer_turn();
+    }
+
     fn keep_first_error(
         &self,
         ctx: &Ctx<'_>,
@@ -1281,4 +1297,15 @@ impl Host {
         };
         deadline.filter(|deadline| *deadline > self.runtime.clock_ms())
     }
+}
+
+fn clamp_mono_ms(mono_ms: f64) -> Option<i64> {
+    if !mono_ms.is_finite() {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "mono_ms is verified finite and clamped to [0, i64::MAX] after rounding"
+    )]
+    Some(mono_ms.round().clamp(0.0, i64::MAX as f64) as i64)
 }

@@ -38,7 +38,7 @@ pub(super) struct AdoptedCell<'js> {
 pub(super) struct ListPoolData {
     max_per_type: u16,
     owner: Option<reactive::Owner>,
-    cleared: Cell<bool>,
+    disposed: Cell<bool>,
     buckets: RefCell<FxHashMap<(PoolTypeKey, ListAxis), Vec<PooledCell>>>,
 }
 
@@ -58,7 +58,7 @@ impl ListPoolData {
         ctx: &Ctx<'js>,
         edges: &mut kernel::EdgeMut<'_>,
     ) -> js::Result<Option<AdoptedCell<'js>>> {
-        if self.cleared.get() {
+        if self.disposed.get() {
             return Ok(None);
         }
         let mut buckets = self.buckets.borrow_mut();
@@ -102,7 +102,7 @@ impl ListPoolData {
         node_val: &Value<'_>,
         node: engine::NodeId,
     ) -> js::Result<bool> {
-        if self.cleared.get() || !reactive::is_owner_live(ctx, root) {
+        if self.disposed.get() || !reactive::is_owner_live(ctx, root) {
             return Ok(false);
         }
         if let Some(owner) = self.owner
@@ -129,17 +129,23 @@ impl ListPoolData {
         Ok(true)
     }
 
-    fn clear_all(&self, host: &Host, ctx: &Ctx<'_>, edges: &mut kernel::EdgeMut<'_>) {
-        self.cleared.set(true);
+    /// Inside `instance.borrow_mut`: drains `buckets`, removes all `EdgeSlot`s, returns `Vec<reactive::Owner>`.
+    fn drain_owners(
+        &self,
+        ctx: &Ctx<'_>,
+        edges: &mut kernel::EdgeMut<'_>,
+    ) -> js::Result<Vec<reactive::Owner>> {
         let drained = std::mem::take(&mut *self.buckets.borrow_mut());
+        let mut owners = Vec::new();
         for (_, bucket) in drained {
             for cell in bucket {
-                let _ = edges.remove(ctx, cell.index_signal);
-                let _ = edges.remove(ctx, cell.version_signal);
-                let _ = edges.remove(ctx, cell.node_val);
-                super::rollback_cell(host, ctx, Some(cell.root), None);
+                edges.remove(ctx, cell.index_signal)?;
+                edges.remove(ctx, cell.version_signal)?;
+                edges.remove(ctx, cell.node_val)?;
+                owners.push(cell.root);
             }
         }
+        Ok(owners)
     }
 }
 
@@ -151,11 +157,9 @@ pub(in crate::player::vm) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
         .method("clear", |ctx, instance, _| {
             let host = host_from_ctx(ctx)?;
             host.with_current(ctx, || {
-                instance.borrow_mut(ctx, |pool, edges| {
-                    pool.clear_all(&host, ctx, edges);
-                    pool.cleared.set(false);
-                    Ok(())
-                })?;
+                let owners =
+                    instance.borrow_mut(ctx, |pool, edges| pool.drain_owners(ctx, edges))?;
+                super::dispose_cells(&host, ctx, owners)?;
                 Ok(Value::new_undefined(ctx.clone()))
             })
         })
@@ -195,7 +199,7 @@ pub(in crate::player::vm) fn create<'js>(
         ListPoolData {
             max_per_type,
             owner,
-            cleared: Cell::new(false),
+            disposed: Cell::new(false),
             buckets: RefCell::default(),
         },
     )?;
@@ -203,10 +207,11 @@ pub(in crate::player::vm) fn create<'js>(
         let cleanup = bound_fn(ctx, std::slice::from_ref(&pool), move |ctx, _, _, data| {
             let host = host_from_ctx(ctx)?;
             if let Some(handle) = ClassToken::<ListPoolData>::of(ctx)?.instance(ctx, &data[0]) {
-                let _ = handle.borrow_mut(ctx, |pool, edges| {
-                    pool.clear_all(&host, ctx, edges);
-                    Ok(())
-                });
+                let owners = handle.borrow_mut(ctx, |pool, edges| {
+                    pool.disposed.set(true);
+                    pool.drain_owners(ctx, edges)
+                })?;
+                super::dispose_cells(&host, ctx, owners)?;
             }
             Ok(Value::new_undefined(ctx.clone()))
         })?;

@@ -1181,6 +1181,39 @@ pub(super) fn install_exports<'js>(ctx: &Ctx<'js>, core: &Object<'js>) -> js::Re
     core.set("bindCanvas", function)
 }
 
+struct OwnerGuard<'a, 'js> {
+    ctx: &'a Ctx<'js>,
+    owner: Option<reactive::Owner>,
+}
+
+impl<'a, 'js> OwnerGuard<'a, 'js> {
+    fn new(ctx: &'a Ctx<'js>, owner: Option<reactive::Owner>) -> Self {
+        Self { ctx, owner }
+    }
+
+    fn disarm(&mut self) -> Option<reactive::Owner> {
+        self.owner.take()
+    }
+}
+
+impl Drop for OwnerGuard<'_, '_> {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let saved = self.ctx.has_exception().then(|| self.ctx.catch());
+        if reactive::is_owner_live(self.ctx, owner)
+            && reactive::dispose_owner(self.ctx, owner).is_err()
+            && self.ctx.has_exception()
+        {
+            drop(self.ctx.catch());
+        }
+        if let Some(exc) = saved {
+            drop(self.ctx.throw(exc));
+        }
+    }
+}
+
 pub(super) fn bind_canvas<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -1247,24 +1280,9 @@ pub(super) fn bind_canvas<'js>(
     let revision = reactive::signal(ctx, &0.0_f64.into_js(ctx)?)?;
     let parent = reactive::owner_handle(ctx)?;
     let (owner, result) = reactive::with_root(ctx, || reactive::paint_effect(ctx, &paint_fn))?;
+    let mut owner_guard = OwnerGuard::new(ctx, owner);
     result?;
-    if let (Some(owner), Some(parent)) = (owner, parent) {
-        let cleanup = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
-            let host = host_from_ctx(&ctx)?;
-            host.with_current(&ctx, || release_binding(&host, index, generation));
-            Ok::<_, js::Error>(())
-        })?;
-        reactive::with_owner(ctx, parent, || reactive::on_cleanup(ctx, &cleanup))??;
-        reactive::dispose_with(ctx, owner, parent)?;
-    }
-    {
-        let mut session = host.inner().canvas.borrow_mut();
-        let binding = &mut session.bindings[binding_index(index)];
-        binding.revision = Some(GcRoot::new(ctx, revision)?);
-        binding.owner = owner;
-        binding.draw = Some(draw_saved);
-        binding.on_error = error_saved;
-    }
+    let revision_root = GcRoot::new(ctx, revision)?;
     let controller = ClassToken::<Controller>::of(ctx)?.instantiate(
         ctx,
         Controller {
@@ -1273,11 +1291,23 @@ pub(super) fn bind_canvas<'js>(
             released: Cell::new(false),
         },
     )?;
+    if let (Some(owner_id), Some(parent)) = (owner_guard.owner, parent) {
+        let cleanup = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+            let host = host_from_ctx(&ctx)?;
+            host.with_current(&ctx, || release_binding(&host, index, generation));
+            Ok::<_, js::Error>(())
+        })?;
+        reactive::with_owner(ctx, parent, || reactive::on_cleanup(ctx, &cleanup))??;
+        reactive::dispose_with(ctx, owner_id, parent)?;
+    }
     {
         let mut session = host.inner().canvas.borrow_mut();
-        if let Some(binding) = session.bindings.get_mut(binding_index(index)) {
-            binding.alive = true;
-        }
+        let binding = &mut session.bindings[binding_index(index)];
+        binding.revision = Some(revision_root);
+        binding.owner = owner_guard.disarm();
+        binding.draw = Some(draw_saved);
+        binding.on_error = error_saved;
+        binding.alive = true;
     }
     guard.keep = true;
     Ok(controller)

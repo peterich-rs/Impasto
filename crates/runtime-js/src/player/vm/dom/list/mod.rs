@@ -8,7 +8,7 @@ mod state;
 mod store;
 mod update;
 
-use bind::{release_slot_cell, rollback_cell};
+use bind::{dispose_cells, release_detached_cell, take_slot_cell};
 use parse::{parse_span_value, read_layout};
 use range::{RangeSource, range_source};
 use state::{KeyId, intern_type_value};
@@ -340,6 +340,7 @@ pub(super) fn create<'js>(
                 store_len: 0,
                 store_epoch: 0,
                 store_initialized: false,
+                store_dirty: false,
                 keys: Vec::new(),
                 type_interner: FxHashMap::default(),
                 type_values: Vec::new(),
@@ -364,48 +365,79 @@ pub(super) fn create<'js>(
         host.dom.lists.borrow_mut().insert(driver, viewport_id)?;
         let cleanup = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
             let host = host_from_ctx(&ctx)?;
-            if let Ok(vp) = lookup(&host, &ctx, viewport_id)
-                && !vp.is_null()
-            {
-                let _ = node::with_list_mut(&ctx, &vp, |list, edges| {
-                    if let Some(store_slot) = list.store
-                        && let Ok(val) = edges.get(&ctx, store_slot)
-                        && let Ok(Some(handle)) = store::from_value(&ctx, &val)
-                    {
-                        let _ = store::unsubscribe(&ctx, &handle, viewport_id);
+            let mut first_err: Option<js::Error> = None;
+            let mut first_exc: Option<Value<'js>> = None;
+            let mut record_err = |err: js::Error| {
+                if first_err.is_none() {
+                    if ctx.has_exception() {
+                        first_exc = Some(ctx.catch());
                     }
-                    if let Some(filter_slot) = list.store_filter.take() {
-                        let _ = edges.remove(&ctx, filter_slot);
+                    first_err = Some(err);
+                } else if ctx.has_exception() {
+                    drop(ctx.catch());
+                }
+            };
+            let mut store_val = None;
+            let mut detached = Vec::new();
+            match lookup(&host, &ctx, viewport_id) {
+                Ok(vp) if !vp.is_null() => {
+                    if let Err(err) = node::with_list_mut(&ctx, &vp, |list, edges| {
+                        if let Some(store_slot) = list.store {
+                            store_val = Some(edges.get(&ctx, store_slot)?);
+                        }
+                        if let Some(filter_slot) = list.store_filter.take() {
+                            edges.remove(&ctx, filter_slot)?;
+                        }
+                        list.store_projection = None;
+                        list.store_dirty = false;
+                        for cell in std::mem::take(&mut list.cells).into_iter().flatten() {
+                            detached.push(take_slot_cell(&host, &ctx, list, edges, cell)?);
+                        }
+                        if let Some(cell) = list.pinned_cell.take() {
+                            let pin_parent = list
+                                .pin
+                                .as_ref()
+                                .and_then(|s| edges.get(&ctx, *s).ok())
+                                .and_then(|v| id(&host, &ctx, &v).ok())
+                                .unwrap_or(list.content_id);
+                            let mut pin_detached =
+                                take_slot_cell(&host, &ctx, list, edges, cell)?;
+                            pin_detached.parent_id = pin_parent;
+                            pin_detached.pool_target = None;
+                            detached.push(pin_detached);
+                        }
+                        Ok(())
+                    }) {
+                        record_err(err);
                     }
-                    list.store_projection = None;
-                    let axis = list.last_layout.unwrap_or_default().axis;
-                    let pool_val = list.pool.map(|s| edges.get(&ctx, s)).transpose()?;
-                    for cell in std::mem::take(&mut list.cells).into_iter().flatten() {
-                        let key = state::pool_key_for_type(list, cell.type_id);
-                        let _ = release_slot_cell(
-                            &host,
-                            &ctx,
-                            list.content_id,
-                            axis,
-                            pool_val.clone().map(|v| (v, key)),
-                            cell,
-                            edges,
-                        );
+                }
+                Ok(_) => {}
+                Err(err) => record_err(err),
+            }
+            if let Some(val) = store_val {
+                match store::from_value(&ctx, &val) {
+                    Ok(Some(handle)) => {
+                        if let Err(err) = store::unsubscribe(&ctx, &handle, viewport_id) {
+                            record_err(err);
+                        }
                     }
-                    if let Some(cell) = list.pinned_cell.take() {
-                        let pin_parent = list
-                            .pin
-                            .as_ref()
-                            .and_then(|s| edges.get(&ctx, *s).ok())
-                            .and_then(|v| id(&host, &ctx, &v).ok())
-                            .unwrap_or(list.content_id);
-                        let _ = release_slot_cell(&host, &ctx, pin_parent, axis, None, cell, edges);
-                    }
-                    Ok(())
-                });
+                    Ok(None) => {}
+                    Err(err) => record_err(err),
+                }
+            }
+            for cell in detached {
+                if let Err(err) = release_detached_cell(&host, &ctx, cell) {
+                    record_err(err);
+                }
             }
             host.dom.lists.borrow_mut().remove(driver);
             host.enqueue(Op::ListRelease(driver));
+            if let Some(exc) = first_exc {
+                return Err(ctx.throw(exc));
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
             Ok::<_, js::Error>(())
         })?;
         reactive::on_cleanup(ctx, &cleanup)?;

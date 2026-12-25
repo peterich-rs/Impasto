@@ -247,6 +247,7 @@ mod gallery_tests;
 mod dom_and_canvas;
 mod list_and_scheduling;
 mod motion_and_lifecycle;
+mod phase4a_runtime_lifecycle;
 mod regressions;
 mod runtime_modules;
 

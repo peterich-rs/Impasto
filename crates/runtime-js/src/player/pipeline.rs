@@ -3,10 +3,6 @@
 use super::*;
 
 impl JsSession {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "JavaScript f64 timestamps convert to milliseconds for the host clock"
-    )]
     pub(super) fn run_script_stage(
         &mut self,
         host: &Host,
@@ -47,6 +43,16 @@ impl JsSession {
         drop(motion_span);
         let motion_ms = elapsed_ms(stamp);
 
+        let paused = inner.paused.get();
+        // Flush any pre-frame microtasks queued by between-frame I/O events under the previous
+        // frame clock before advancing the clock for this frame's gestures and timers.
+        if let Err(message) =
+            drain_job_checkpoint_if_pending(host, &inner.marks, &mut job_checkpoints_ms[0], 0)
+        {
+            return Err(FrameHold::Frame(message));
+        }
+        host.set_clock_f64(time.mono_ms);
+
         let mut dispatch_ms = 0.;
         if let Err(message) = measure_script(&inner.marks, &mut dispatch_ms, || {
             let _dispatch_span =
@@ -61,8 +67,6 @@ impl JsSession {
             return Err(FrameHold::Frame(message));
         }
 
-        let paused = inner.paused.get();
-        host.set_clock(time.mono_ms as i64);
         measure_script(&inner.marks, &mut io_ms, || {
             let _span = tracing::trace_span!(target: "impasto::script", "local_io").entered();
             if !paused {
@@ -72,6 +76,11 @@ impl JsSession {
             }
             self.vm.drain_local_io();
         });
+        if let Err(message) =
+            drain_job_checkpoint_if_pending(host, &inner.marks, &mut job_checkpoints_ms[0], 0)
+        {
+            return Err(FrameHold::Frame(message));
+        }
 
         let mut timer_ms = 0.;
         measure_script(&inner.marks, &mut timer_ms, || {
@@ -102,6 +111,11 @@ impl JsSession {
         // Settle completed/interrupted native timelines into JS Promises (zero JS cost if empty).
         if let Err(message) = host.settle_timelines() {
             self.note_script_error(message);
+        }
+        if let Err(message) =
+            drain_job_checkpoint_if_pending(host, &inner.marks, &mut job_checkpoints_ms[2], 2)
+        {
+            return Err(FrameHold::Frame(message));
         }
         // Consume the tree's legacy completion queue even without JavaScript listeners.
         drop(inner.tree.borrow_mut().take_motion_end_events());
@@ -157,6 +171,20 @@ impl JsSession {
                 self.note_script_error(message);
             }
         });
+        if host.jobs_pending() {
+            if let Err(message) =
+                drain_job_checkpoint_if_pending(host, &inner.marks, &mut job_checkpoints_ms[3], 3)
+            {
+                return Err(FrameHold::Frame(message));
+            }
+            let _trace =
+                tracing::debug_span!(target: "impasto::script", "reactive_post_settle").entered();
+            if let Err(error) = measure_script(&inner.marks, &mut flush_after_callbacks_ms, || {
+                self.run_reactive()
+            }) {
+                return Err(FrameHold::Frame(error));
+            }
+        }
         let script_ms = elapsed_ms(script_started);
         let script_sync_layout_ms = inner.marks.sync_layout_ms.get() - input_sync_layout_ms;
         Ok(ScriptStageTiming {
@@ -774,6 +802,18 @@ pub(super) fn drain_job_checkpoint(
             tracing::trace_span!(target: "impasto::script", "drain_jobs", checkpoint).entered();
         host.drain_jobs()
     })
+}
+
+pub(super) fn drain_job_checkpoint_if_pending(
+    host: &Host,
+    marks: &FrameMarks,
+    slot: &mut f64,
+    checkpoint: u8,
+) -> Result<(), String> {
+    if !host.jobs_pending() {
+        return Ok(());
+    }
+    drain_job_checkpoint(host, marks, slot, checkpoint)
 }
 
 pub(super) enum FrameHold {
