@@ -56,6 +56,7 @@ pub(crate) fn build_with_receipt(
 
     let info_plist = prepare_macos_info_plist(
         app,
+        configuration,
         &branding_dir,
         &build_out.join("Info.plist"),
         &plan.selection.usage_description_keys,

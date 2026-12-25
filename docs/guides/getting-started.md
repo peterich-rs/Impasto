@@ -41,10 +41,11 @@ Create a project with the installed CLI (or from a checkout via `cargo run -p im
 
 ```sh
 cargo impasto create my-app
+cargo impasto create my-app --org com.example --platforms android,ios,macos
 cd my-app
 ```
 
-Pass `--with-rust` to scaffold an application-local Rust crate under `rust/`, or add one later with `impasto init-rust`.
+Pass `--with-rust` to scaffold an application-local Rust crate under `rust/`, or add one later with `impasto init-rust`. Use `--org` to set the reverse-domain Android application ID / Kotlin package and Apple bundle identifier, and `--platforms` to choose a subset of `macos`, `android`, and `ios`.
 
 The starter imports `mount`, `View`, and `Text` from `impasto`. Edit `src/App.tsx` to change the first screen. Import `signal` for local state and update it with `state.set(value)` or `state.update(fn)`. Use the built-in JSX tags `<If when={…}>` and `<Each of={…}>` for conditional content and collections. Each row receives an item accessor and an index accessor.
 
@@ -130,9 +131,22 @@ impasto clean                       # Remove .impasto/ and build/
 
 ### Build flavors and native branding
 
-New apps use `assets/logo.png` for the welcome screen and the Android, iOS, and macOS app icons. Replace this file to change both. To use a separate launcher icon, change `branding.icon` in `app.toml`. Run `impasto sync` and rebuild the app after changing the icon.
+New apps generate standard native launcher icons, adaptive icons, and launch screens directly into each editable platform project:
 
-Put build-time expressions and native branding in `app.toml`. Select a flavor with `--flavor` in `run`, `build`, `pack`, `sync`, or `analyze`.
+- **Android**: `android/app/src/main/res/` (`mipmap-*/ic_launcher.png`, `drawable-*/ic_launcher_foreground.png`, `mipmap-anydpi-v26/ic_launcher.xml`, `values/styles.xml`, `values-night/styles.xml`, `values-v31/styles.xml`, `drawable/launch_background.xml`)
+- **iOS**: `ios/Runner/Assets.xcassets/` (`AppIcon.appiconset`, `LaunchImage.imageset`, `LaunchBackground.colorset`) and `ios/Runner/Base.lproj/LaunchScreen.storyboard`
+- **macOS**: `macos/Runner/Assets.xcassets/` (`AppIcon.appiconset`)
+
+Edit those platform assets directly in Android Studio or Xcode, or regenerate every platform's icons and launch colors from a single square 1024–4096 px PNG with:
+
+```sh
+impasto branding sync --icon assets/logo.png \
+  --icon-background "#ffffff" \
+  --launch-background "#f3f1ec" \
+  --launch-background-dark "#171a20"
+```
+
+Put build-time expressions and per-flavor overrides in `app.toml`. Select a flavor with `--flavor` in `run`, `build`, `pack`, `sync`, or `analyze`.
 
 ```toml
 [defines]

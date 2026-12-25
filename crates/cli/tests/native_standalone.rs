@@ -442,8 +442,12 @@ print(json.dumps(sorted(data.keys())))
             "created app/build.gradle.kts must apply dev.impasto.android:\n{app_gradle}"
         );
         assert!(
-            app_gradle.lines().count() <= 20,
-            "created app/build.gradle.kts should remain lean (<= 20 lines):\n{app_gradle}"
+            app_gradle.contains("namespace = \"dev.impasto.standalone_app\""),
+            "created app/build.gradle.kts should use app-specific namespace:\n{app_gradle}"
+        );
+        assert!(
+            app_gradle.lines().count() <= 35,
+            "created app/build.gradle.kts should remain lean (<= 35 lines):\n{app_gradle}"
         );
 
         for platform in ["ios", "macos"] {
@@ -452,6 +456,18 @@ print(json.dumps(sorted(data.keys())))
                 .join(platform)
                 .join("Runner.xcodeproj/project.pbxproj");
             let pbx = fs::read_to_string(&pbx_path).expect("project.pbxproj");
+            assert!(
+                pbx.contains("Assets.xcassets"),
+                "{platform} project.pbxproj should wire Runner/Assets.xcassets"
+            );
+            assert!(
+                project
+                    .root
+                    .join(platform)
+                    .join("Config/AppInfo.xcconfig")
+                    .is_file(),
+                "{platform} template should include Config/AppInfo.xcconfig"
+            );
             let phases = pbxproj_phase_order(&pbx);
             let assemble_idx = phases
                 .iter()

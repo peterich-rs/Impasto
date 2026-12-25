@@ -1,17 +1,30 @@
 use crate::{
     platforms::ios,
     project::app::{App, validate_name},
+    project::branding::{self, NativeAssetsSpec},
     project::sync,
     project::toolchain,
-    workflow::build::copy_tree,
+    workflow::build::{copy_tree, escape_xml},
 };
 use anyhow::{Context, Result, bail};
-use std::{fmt::Write as _, fs, path::Path};
+use std::{collections::BTreeSet, fmt::Write as _, fs, path::Path};
 
 const TSCONFIG: &str = "{\n  \"extends\": \"./.impasto/tsconfig.generated.json\"\n}\n";
+const DEFAULT_ORG: &str = "dev.impasto";
+const DEFAULT_PLATFORMS: [&str; 3] = ["macos", "android", "ios"];
+const DEFAULT_LOGO_PNG: &[u8] = include_bytes!("../../templates/app/logo.png");
 
-pub fn create(name: &str, with_rust: bool) -> Result<()> {
+/// Options for scaffolding a new Impasto application.
+pub(crate) struct CreateOptions<'a> {
+    pub(crate) with_rust: bool,
+    pub(crate) org: &'a str,
+    pub(crate) platforms: &'a [String],
+}
+
+pub(crate) fn create(name: &str, options: CreateOptions<'_>) -> Result<()> {
     validate_name(name)?;
+    validate_org(options.org)?;
+    let platforms = normalize_platforms(options.platforms)?;
     let root = Path::new(name);
     if root.exists() {
         bail!("{} already exists", root.display());
@@ -20,15 +33,10 @@ pub fn create(name: &str, with_rust: bool) -> Result<()> {
     fs::create_dir(root.join("src"))?;
     fs::create_dir(root.join("tests"))?;
     fs::create_dir(root.join("assets"))?;
-    fs::write(
-        root.join("assets/logo.png"),
-        include_bytes!("../../templates/app/logo.png"),
-    )?;
+    fs::write(root.join("assets/logo.png"), DEFAULT_LOGO_PNG)?;
     fs::write(
         root.join("app.toml"),
-        format!(
-            "name = \"{name}\"\nversion = \"0.1.0\"\ntargets = [\"macos\", \"android\", \"ios\"]\n\n[branding]\nicon = \"assets/logo.png\"\n\n[dependencies]\n"
-        ),
+        format_app_manifest(name, options.org, &platforms)?,
     )?;
     fs::write(
         root.join("src/main.tsx"),
@@ -43,12 +51,64 @@ pub fn create(name: &str, with_rust: bool) -> Result<()> {
         include_str!("../../templates/app/app.test.tsx"),
     )?;
     let app = App::load(root)?;
-    if with_rust {
+    if options.with_rust {
         rust_crate(&app)?;
     }
     let app = App::load(root)?;
     scaffold(&app)?;
     sync::sync(&app, None)
+}
+
+fn validate_org(org: &str) -> Result<()> {
+    if !org.contains('.')
+        || !org.split('.').all(|part| {
+            part.starts_with(|ch: char| ch.is_ascii_lowercase())
+                && part
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        })
+    {
+        bail!(
+            "--org must be a lowercase reverse-domain identifier (for example, com.example): {org:?}"
+        );
+    }
+    Ok(())
+}
+
+fn normalize_platforms(platforms: &[String]) -> Result<Vec<String>> {
+    let selected: Vec<String> = if platforms.is_empty() {
+        DEFAULT_PLATFORMS.into_iter().map(str::to_owned).collect()
+    } else {
+        platforms.to_vec()
+    };
+    let unique: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+    if unique.len() != selected.len()
+        || unique
+            .iter()
+            .any(|name| !matches!(*name, "ios" | "android" | "macos"))
+    {
+        bail!("--platforms expects unique values from ios, android, and macos");
+    }
+    Ok(selected)
+}
+
+fn format_app_manifest(name: &str, org: &str, platforms: &[String]) -> Result<String> {
+    let mut manifest = format!("name = \"{name}\"\nversion = \"0.1.0\"\ntargets = {platforms:?}\n");
+    if org != DEFAULT_ORG {
+        let android_id = format!("{org}.{}", name.replace('-', "_"));
+        let apple_id = format!("{org}.{}", name.replace('_', "-"));
+        if platforms.iter().any(|target| target == "android") {
+            writeln!(manifest, "\n[android]\napplication_id = \"{android_id}\"")?;
+        }
+        if platforms.iter().any(|target| target == "ios") {
+            writeln!(manifest, "\n[ios]\nbundle_id = \"{apple_id}\"")?;
+        }
+        if platforms.iter().any(|target| target == "macos") {
+            writeln!(manifest, "\n[macos]\nbundle_id = \"{apple_id}\"")?;
+        }
+    }
+    manifest.push_str("\n[dependencies]\n");
+    Ok(manifest)
 }
 
 pub fn init_rust() -> Result<()> {
@@ -90,24 +150,61 @@ pub(crate) fn scaffold(app: &App) -> Result<()> {
         "node_modules/\n.impasto/\n.cargo/config.toml\nrust/Cargo.lock\nbuild/\n.gradle/\n.kotlin/\nlocal.properties\nxcuserdata/\n",
     )?;
     write_new(&app.root.join("tsconfig.json"), TSCONFIG)?;
-    if app.targets.iter().any(|target| target == "android") {
-        android(app, &framework)?;
+    let needs_android =
+        app.targets.iter().any(|target| target == "android") && !app.root.join("android").is_dir();
+    let needs_ios =
+        app.targets.iter().any(|target| target == "ios") && !app.root.join("ios").is_dir();
+    let needs_macos =
+        app.targets.iter().any(|target| target == "macos") && !app.root.join("macos").is_dir();
+    if !(needs_android || needs_ios || needs_macos) {
+        return Ok(());
     }
-    for platform in ["ios", "macos"] {
-        if app.targets.iter().any(|target| target == platform) {
-            darwin(app, platform, &framework)?;
-        }
+    let assets = load_scaffold_assets(app)?;
+    if needs_android {
+        android(app, &framework, &assets)?;
+    }
+    if needs_ios {
+        darwin(app, "ios", &framework, &assets)?;
+    }
+    if needs_macos {
+        darwin(app, "macos", &framework, &assets)?;
     }
     Ok(())
 }
 
-fn android(app: &App, framework: &Path) -> Result<()> {
+fn load_scaffold_assets(app: &App) -> Result<NativeAssetsSpec> {
+    let candidate = app
+        .branding
+        .source()
+        .unwrap_or(Path::new("assets/logo.png"));
+    if app.root.join(candidate).is_file()
+        && let Ok(spec) =
+            NativeAssetsSpec::from_path(&app.root, candidate, "#ffffff", "#ffffff", "#121212")
+    {
+        return Ok(spec);
+    }
+    NativeAssetsSpec::from_png_bytes(DEFAULT_LOGO_PNG)
+}
+
+fn android(app: &App, framework: &Path, assets: &NativeAssetsSpec) -> Result<()> {
     let root = app.root.join("android");
     let template = framework.join("crates/embedder/android/apk");
     if root.is_dir() {
         return Ok(());
     }
+    let namespace = app.android_id();
+    let package_dir = namespace.replace('.', "/");
+    let registrant_import = if namespace == "dev.impasto.runner" {
+        "\n"
+    } else {
+        "import dev.impasto.runner.GeneratedPluginRegistrant\n\n"
+    };
+
     fs::create_dir(&root)?;
+    write_new(
+        &root.join(".gitignore"),
+        include_str!("../../templates/android/gitignore"),
+    )?;
     for name in ["gradlew", "gradlew.bat", "gradle.properties"] {
         let target = root.join(name);
         fs::create_dir_all(target.parent().context("Missing Android directory")?)?;
@@ -120,52 +217,99 @@ fn android(app: &App, framework: &Path) -> Result<()> {
     )?;
     write_new(
         &root.join("app/build.gradle.kts"),
-        include_str!("../../templates/android/app.build.gradle.kts"),
+        &include_str!("../../templates/android/app.build.gradle.kts")
+            .replace("@ANDROID_NAMESPACE@", &namespace)
+            .replace("@ANDROID_APPLICATION_ID@", &namespace),
+    )?;
+    write_new(
+        &root.join("app/proguard-rules.pro"),
+        include_str!("../../templates/android/proguard-rules.pro"),
     )?;
     write_new(
         &root.join("settings.gradle.kts"),
         include_str!("../../templates/android/settings.gradle.kts"),
     )?;
     write_new(
-        &root.join("app/src/main/kotlin/dev/impasto/runner/MainActivity.kt"),
-        include_str!("../../templates/android/MainActivity.kt"),
+        &root.join(format!("app/src/main/kotlin/{package_dir}/MainActivity.kt")),
+        &include_str!("../../templates/android/MainActivity.kt")
+            .replace("@ANDROID_NAMESPACE@", &namespace)
+            .replace("@REGISTRANT_IMPORT@", registrant_import),
     )?;
-    let manifest = fs::read_to_string(template.join("app/src/main/AndroidManifest.xml"))?.replace(
-        "    <uses-permission android:name=\"android.permission.INTERNET\" />\n",
-        "",
-    );
-    write_new(&root.join("app/src/main/res/.gitkeep"), "")?;
-    write_new(&root.join("app/src/main/AndroidManifest.xml"), &manifest)
+    write_new(
+        &root.join("app/src/main/AndroidManifest.xml"),
+        include_str!("../../templates/android/AndroidManifest.xml"),
+    )?;
+    write_new(
+        &root.join("app/src/debug/AndroidManifest.xml"),
+        include_str!("../../templates/android/debug.AndroidManifest.xml"),
+    )?;
+
+    let res = root.join("app/src/main/res");
+    write_new(
+        &res.join("drawable/launch_background.xml"),
+        include_str!("../../templates/android/res/drawable/launch_background.xml"),
+    )?;
+    write_new(
+        &res.join("drawable-v21/launch_background.xml"),
+        include_str!("../../templates/android/res/drawable-v21/launch_background.xml"),
+    )?;
+    write_new(
+        &res.join("values/styles.xml"),
+        include_str!("../../templates/android/res/values/styles.xml"),
+    )?;
+    write_new(
+        &res.join("values-night/styles.xml"),
+        include_str!("../../templates/android/res/values-night/styles.xml"),
+    )?;
+    write_new(
+        &res.join("values-v31/styles.xml"),
+        include_str!("../../templates/android/res/values-v31/styles.xml"),
+    )?;
+    branding::write_android_native_assets(&res, assets)
 }
 
-fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
+fn darwin(app: &App, platform: &str, framework: &Path, assets: &NativeAssetsSpec) -> Result<()> {
     let project = app.root.join(platform);
     let runner = project.join("Runner");
     if project.is_dir() {
         return Ok(());
     }
-    let ios = platform == "ios";
-    let product = if ios { "Impasto" } else { app.name.as_str() };
-    let mut extra_groups = String::from(", A00000000000000000000020");
-    let mut extra_resources = String::new();
-    let mut extra_references = String::from(
-        "A00000000000000000000020 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Runner/Info.plist; sourceTree = \"<group>\"; };",
-    );
+    let is_ios = platform == "ios";
+    let product = if is_ios { "Impasto" } else { app.name.as_str() };
+    let runner_children: &str;
+    let extra_resources: &str;
+    let extra_references: &str;
+
     fs::create_dir_all(&runner)?;
-    if ios {
-        extra_groups.push_str(", A00000000000000000000021, A00000000000000000000022");
-        extra_resources.push_str("A00000000000000000000023, A00000000000000000000024");
-        extra_references.push_str(r#"
-        A00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = Runner/LaunchScreen.storyboard; sourceTree = "<group>"; };
-        A00000000000000000000022 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Runner/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+    write_new(
+        &project.join(".gitignore"),
+        include_str!("../../templates/darwin/gitignore"),
+    )?;
+
+    if is_ios {
+        runner_children = "A00000000000000000000021,\n                A00000000000000000000022,";
+        extra_resources = "A00000000000000000000023,\n                A00000000000000000000024,";
+        extra_references = r#"A00000000000000000000021 = {isa = PBXVariantGroup; children = (A00000000000000000000027); name = LaunchScreen.storyboard; sourceTree = "<group>"; };
+        A00000000000000000000027 = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
+        A00000000000000000000022 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
         A00000000000000000000023 = {isa = PBXBuildFile; fileRef = A00000000000000000000021; };
-        A00000000000000000000024 = {isa = PBXBuildFile; fileRef = A00000000000000000000022; };"#);
+        A00000000000000000000024 = {isa = PBXBuildFile; fileRef = A00000000000000000000022; };"#;
+
         let host = framework.join("crates/embedder/ios");
-        let launch = app.ios.launch_storyboard.as_ref().map_or_else(
-            || host.join("host/LaunchScreen.storyboard"),
-            |path| app.root.join(path),
-        );
-        fs::copy(launch, runner.join("LaunchScreen.storyboard"))?;
+        let launch_dst = runner.join("Base.lproj/LaunchScreen.storyboard");
+        if let Some(custom_launch) = app.ios.launch_storyboard.as_ref() {
+            fs::create_dir_all(
+                launch_dst
+                    .parent()
+                    .context("Missing LaunchScreen directory")?,
+            )?;
+            fs::copy(app.root.join(custom_launch), &launch_dst)?;
+        } else {
+            write_new(
+                &launch_dst,
+                include_str!("../../templates/darwin/LaunchScreen.storyboard"),
+            )?;
+        }
         ios::write_privacy_manifest(
             &host.join("template/PrivacyInfo.xcprivacy"),
             app.ios
@@ -180,69 +324,89 @@ fn darwin(app: &App, platform: &str, framework: &Path) -> Result<()> {
             &runner.join("App.swift"),
             include_str!("../../templates/darwin/ios.swift"),
         )?;
+        branding::write_ios_native_assets(&runner.join("Assets.xcassets"), assets)?;
     } else {
-        extra_groups.push_str(", A00000000000000000000021");
-        extra_references.push_str(r#"
-        A00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Runner/Runner.entitlements; sourceTree = "<group>"; };"#);
-        let mut entries = String::from(
-            r#"
-<key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
-<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-<key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
-<key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
-<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
-<key>NSHighResolutionCapable</key><true/>
-"#,
+        runner_children = "A00000000000000000000021,\n                A00000000000000000000022,";
+        extra_resources = "";
+        extra_references = r#"A00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DebugProfile.entitlements; sourceTree = "<group>"; };
+        A00000000000000000000022 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Release.entitlements; sourceTree = "<group>"; };"#;
+
+        let display_name = app.display_name.as_deref().unwrap_or(&app.name);
+        let mac_plist = include_str!("../../templates/darwin/macos.Info.plist")
+            .replace("@DISPLAY_NAME@", &escape_xml(display_name))
+            .replace(
+                "<!-- @USAGE_DESCRIPTIONS@ -->",
+                &crate::platforms::darwin::info_plist::usage_descriptions_xml(
+                    &app.macos.usage_descriptions,
+                ),
+            );
+        write_new(&runner.join("Info.plist"), &mac_plist)?;
+
+        let mut debug_entries = String::from(
+            "\n  <key>com.apple.security.network.server</key>\n  <true/>\n  <key>com.apple.security.network.client</key>\n  <true/>\n",
         );
-        entries.push_str(
-            &crate::platforms::darwin::info_plist::usage_descriptions_xml(
-                &app.macos.usage_descriptions,
-            ),
-        );
-        write_new(&runner.join("Info.plist"), &ios::plist_xml(&entries))?;
-        let entitlements = app
-            .macos
-            .entitlements
-            .iter()
-            .map(|(key, value)| format!("<key>{key}</key><{value}/>\n"))
-            .collect::<String>();
+        let mut release_entries = String::new();
+        for (key, value) in &app.macos.entitlements {
+            if !matches!(
+                key.as_str(),
+                "com.apple.security.network.server" | "com.apple.security.network.client"
+            ) {
+                let _ = writeln!(debug_entries, "  <key>{key}</key>\n  <{value}/>");
+            }
+            let _ = writeln!(release_entries, "  <key>{key}</key>\n  <{value}/>");
+        }
         write_new(
-            &runner.join("Runner.entitlements"),
-            &ios::plist_xml(&entitlements),
+            &runner.join("DebugProfile.entitlements"),
+            &ios::plist_xml(&debug_entries),
+        )?;
+        write_new(
+            &runner.join("Release.entitlements"),
+            &ios::plist_xml(&release_entries),
         )?;
         write_new(
             &runner.join("App.swift"),
             include_str!("../../templates/darwin/macos.swift"),
         )?;
+        branding::write_macos_native_assets(&runner.join("Assets.xcassets"), assets)?;
     }
+
     let pbx = include_str!("../../templates/darwin/project.pbxproj")
         .replace("@PRODUCT@", product)
         .replace("@PLATFORM@", platform)
-        .replace("@SDK@", if ios { "iphoneos" } else { "macosx" })
-        .replace("@EXTRA_GROUPS@", &extra_groups)
-        .replace("@EXTRA_REFERENCES@", &extra_references)
-        .replace("@EXTRA_RESOURCES@", &extra_resources);
+        .replace("@SDK@", if is_ios { "iphoneos" } else { "macosx" })
+        .replace("@RUNNER_CHILDREN@", runner_children)
+        .replace("@EXTRA_REFERENCES@", extra_references)
+        .replace("@EXTRA_RESOURCES@", extra_resources);
     let xcode = project.join("Runner.xcodeproj");
     write_new(&xcode.join("project.pbxproj"), &pbx)?;
     write_new(
         &xcode.join("xcshareddata/xcschemes/Runner.xcscheme"),
         &include_str!("../../templates/darwin/Runner.xcscheme").replace("@PRODUCT@", product),
     )?;
-    let platform_settings = if ios {
+
+    let platform_info = if is_ios {
         "SUPPORTED_PLATFORMS = iphoneos iphonesimulator\nIPHONEOS_DEPLOYMENT_TARGET = 15.0\n"
     } else {
-        "MACOSX_DEPLOYMENT_TARGET = 13.0\nEXECUTABLE_NAME = impasto\nCODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements\n"
+        "MACOSX_DEPLOYMENT_TARGET = 13.0\nEXECUTABLE_NAME = impasto\n"
     };
-    let settings = format!(
-        "PRODUCT_NAME = {product}\nINFOPLIST_FILE = Runner/Info.plist\nSWIFT_VERSION = 5.0\nALWAYS_SEARCH_USER_PATHS = NO\nENABLE_USER_SCRIPT_SANDBOXING = NO\n{platform_settings}#include \"../../.impasto/darwin/{platform}/Generated.xcconfig\"\n"
-    );
+    write_new(
+        &project.join("Config/AppInfo.xcconfig"),
+        &format!(
+            "PRODUCT_NAME = {product}\nINFOPLIST_FILE = Runner/Info.plist\nASSETCATALOG_COMPILER_APPICON_NAME = AppIcon\nSWIFT_VERSION = 5.0\nALWAYS_SEARCH_USER_PATHS = NO\nENABLE_USER_SCRIPT_SANDBOXING = NO\n{platform_info}"
+        ),
+    )?;
     for config in ["Debug", "Release"] {
+        let entitlements_line = if is_ios {
+            ""
+        } else if config == "Debug" {
+            "CODE_SIGN_ENTITLEMENTS = Runner/DebugProfile.entitlements\n"
+        } else {
+            "CODE_SIGN_ENTITLEMENTS = Runner/Release.entitlements\n"
+        };
         write_new(
             &project.join(format!("Config/{config}.xcconfig")),
             &format!(
-                "{settings}#include? \"../../.impasto/darwin/{platform}/{config}.xcconfig\"\n"
+                "#include \"AppInfo.xcconfig\"\n{entitlements_line}#include \"../../.impasto/darwin/{platform}/Generated.xcconfig\"\n#include? \"../../.impasto/darwin/{platform}/{config}.xcconfig\"\n"
             ),
         )?;
     }
@@ -259,26 +423,10 @@ fn write_new(path: &Path, content: &str) -> Result<()> {
 
 pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
     validate_name(name)?;
+    let platforms = normalize_platforms(platforms)?;
     let root = Path::new(name);
     if root.exists() {
         bail!("{} already exists", root.display());
-    }
-    let defaults = ["ios", "android", "macos"].map(str::to_owned);
-    let platforms = if platforms.is_empty() {
-        &defaults
-    } else {
-        platforms
-    };
-    let unique = platforms
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>();
-    if unique.len() != platforms.len()
-        || unique
-            .iter()
-            .any(|name| !matches!(*name, "ios" | "android" | "macos"))
-    {
-        bail!("--platforms expects unique values from ios, android, and macos");
     }
     fs::create_dir(root)?;
     let package = format!("@plugins/{name}");
@@ -299,7 +447,7 @@ pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
         "[plugin]\nplatforms = {platforms:?}\nmin_impasto_version = {:?}\n\n[rust]\npath = \"rust\"\n",
         impasto::VERSION
     );
-    for target in platforms {
+    for target in &platforms {
         if target == "android" {
             writeln!(
                 manifest,
@@ -357,7 +505,7 @@ pub(crate) fn plugin(name: &str, platforms: &[String]) -> Result<()> {
         ),
     )?;
     sync::sync(&App::for_plugin(root.to_path_buf())?, None)?;
-    plugin_example(root, name, &package, platforms)
+    plugin_example(root, name, &package, &platforms)
 }
 
 fn plugin_example(root: &Path, name: &str, package: &str, platforms: &[String]) -> Result<()> {
@@ -366,14 +514,11 @@ fn plugin_example(root: &Path, name: &str, package: &str, platforms: &[String]) 
     fs::create_dir(example.join("src"))?;
     fs::create_dir(example.join("tests"))?;
     fs::create_dir(example.join("assets"))?;
-    fs::write(
-        example.join("assets/logo.png"),
-        include_bytes!("../../templates/app/logo.png"),
-    )?;
+    fs::write(example.join("assets/logo.png"), DEFAULT_LOGO_PNG)?;
     fs::write(
         example.join("app.toml"),
         format!(
-            "name = \"{name}-example\"\nversion = \"0.1.0\"\ntargets = {platforms:?}\n\n[branding]\nicon = \"assets/logo.png\"\n\n[dependencies]\n{package:?} = {{ path = \"..\" }}\n"
+            "name = \"{name}-example\"\nversion = \"0.1.0\"\ntargets = {platforms:?}\n\n[dependencies]\n{package:?} = {{ path = \"..\" }}\n"
         ),
     )?;
     fs::write(

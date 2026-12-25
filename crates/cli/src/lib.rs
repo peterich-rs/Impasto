@@ -10,7 +10,7 @@ mod workflow;
 use diagnostics::{devtools, symbols};
 use platforms::devices;
 use plugins::packages;
-use project::{app, clean, create, migrate, sdk, sync};
+use project::{app, branding, clean, create, migrate, sdk, sync};
 use quality::{analyze, doctor, size, test};
 use workflow::{assemble, build, distribute, ide_protocol, plan, request, run};
 
@@ -46,9 +46,17 @@ enum Command {
         /// Generate a native plugin with an `example/` host app instead of an application.
         #[arg(long, conflicts_with = "with_rust")]
         plugin: bool,
-        /// Platform projects to generate for a plugin.
-        #[arg(long, value_delimiter = ',', requires = "plugin")]
+        /// Organization identifier in reverse-domain notation (for example, `com.example`).
+        #[arg(long, default_value = "dev.impasto", conflicts_with = "plugin")]
+        org: String,
+        /// Platform projects to generate (`macos`, `android`, `ios`).
+        #[arg(long, value_delimiter = ',')]
         platforms: Vec<String>,
+    },
+    /// Generate or update native launcher icons and launch assets in editable platform projects.
+    Branding {
+        #[command(subcommand)]
+        command: BrandingCommand,
     },
     /// Add an application-local Rust crate.
     InitRust,
@@ -286,6 +294,28 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum BrandingCommand {
+    /// Generate multi-density Android icons and Xcode Assets.xcassets directly into native projects.
+    Sync {
+        /// Relative path to a square 1024-4096px PNG icon (defaults to `assets/logo.png`).
+        #[arg(long)]
+        icon: Option<PathBuf>,
+        /// `#RRGGBB` background color for Android adaptive icons and opaque iOS icons.
+        #[arg(long)]
+        icon_background: Option<String>,
+        /// `#RRGGBB` light-mode launch background color.
+        #[arg(long)]
+        launch_background: Option<String>,
+        /// `#RRGGBB` dark-mode launch background color.
+        #[arg(long)]
+        launch_background_dark: Option<String>,
+        /// Restrict asset generation to one platform (`android`, `ios`, or `macos`).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PackagesCommand {
     /// Resolve dependencies and synchronize the app.
     Get {
@@ -352,12 +382,35 @@ pub fn main_entry() -> ExitCode {
             name,
             with_rust,
             plugin,
+            org,
             platforms,
         } => finish(if plugin {
             create::plugin(&name, &platforms)
         } else {
-            create::create(&name, with_rust)
+            create::create(
+                &name,
+                create::CreateOptions {
+                    with_rust,
+                    org: &org,
+                    platforms: &platforms,
+                },
+            )
         }),
+        Command::Branding { command } => match command {
+            BrandingCommand::Sync {
+                icon,
+                icon_background,
+                launch_background,
+                launch_background_dark,
+                platform,
+            } => finish(branding::sync_native(branding::SyncNativeOptions {
+                icon,
+                icon_background,
+                launch_background,
+                launch_background_dark,
+                platform,
+            })),
+        },
         Command::InitRust => finish(create::init_rust()),
         Command::Run {
             device,

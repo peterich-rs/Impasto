@@ -1,0 +1,12 @@
+/.gradle
+/build
+/captures/
+/local.properties
+.cxx/
+.idea/
+*.iml
+
+# Never commit signing credentials.
+**/key.properties
+**/*.keystore
+**/*.jks

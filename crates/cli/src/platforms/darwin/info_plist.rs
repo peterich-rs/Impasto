@@ -360,6 +360,7 @@ pub(crate) fn prepare_ios_info_plist(
 /// usage descriptions, and required entitlements), writing compiled branding assets into `branding_dir`.
 pub(crate) fn prepare_macos_info_plist(
     app: &App,
+    configuration: &str,
     branding_dir: &Path,
     out_plist: &Path,
     usage_description_keys: &BTreeSet<String>,
@@ -368,10 +369,8 @@ pub(crate) fn prepare_macos_info_plist(
     if branding_dir.exists() {
         fs::remove_dir_all(branding_dir)?;
     }
-    verify_runner_entitlements(
-        &app.root.join("macos/Runner/Runner.entitlements"),
-        required_entitlements,
-    )?;
+    let entitlements_path = resolve_macos_entitlements_path(&app.root, configuration);
+    verify_runner_entitlements(&entitlements_path, required_entitlements)?;
     let brand = crate::project::branding::macos(app, branding_dir)?;
     crate::project::branding::record_product_files(branding_dir)?;
     let source = app.root.join("macos/Runner/Info.plist");
@@ -396,4 +395,18 @@ pub(crate) fn prepare_macos_info_plist(
         usage_description_keys,
     )?;
     Ok(info_plist)
+}
+
+fn resolve_macos_entitlements_path(app_root: &Path, configuration: &str) -> PathBuf {
+    let runner = app_root.join("macos/Runner");
+    let config_specific = if configuration.eq_ignore_ascii_case("Debug") {
+        runner.join("DebugProfile.entitlements")
+    } else {
+        runner.join("Release.entitlements")
+    };
+    if config_specific.is_file() {
+        config_specific
+    } else {
+        runner.join("Runner.entitlements")
+    }
 }
