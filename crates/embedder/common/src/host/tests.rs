@@ -1066,6 +1066,7 @@ fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() 
             remote_raster: Mutex::new(Some(Arc::clone(&slot))),
             handoff: Some(PlatformHandoff {
                 ui,
+                source: Arc::clone(&boot),
                 platform: Arc::clone(&platform) as Arc<dyn TaskRunner>,
                 pending: Mutex::default(),
             }),
@@ -1829,6 +1830,240 @@ fn surfaceless_excludes_gesture_and_list_deadlines_until_surface_restored() {
         list_only.wake_inbox.pop(),
         Some(Command::Deadline { .. })
     ));
+}
+
+#[test]
+fn closed_inbox_stops_animation_frame_sink_immediately() {
+    use super::cache_cmds::InboxImageSink;
+    use crate::images::ImageSink;
+
+    let inbox = Arc::new(Inbox::new());
+    let sink = InboxImageSink::new(Arc::downgrade(&inbox));
+    let make_handle = || ImageHandle {
+        geometry: Default::default(),
+        source: Arc::from("asset:anim.gif"),
+        generation: 1,
+        size: [1, 1],
+        original_size: [1, 1],
+        animated: true,
+        pixels: Arc::from([0u8, 0, 0, 255]),
+        gpu: None,
+    };
+    let token = Arc::new(impasto::CancelToken::new());
+    assert!(sink.on_animation_frame(1, make_handle(), Arc::clone(&token)));
+    inbox.close();
+    assert!(
+        !sink.on_animation_frame(1, make_handle(), token),
+        "closed inbox must return false so animated decoders stop immediately"
+    );
+}
+
+#[test]
+fn paused_host_suppresses_vsync_and_frames_for_background_commands() {
+    let mut harness = TestHarness::new();
+    harness.open_dummy();
+    // Arm a real token so we can deliver an in-flight Frame after pause, and start a pointer press
+    // so pause() creates frozen cancel input.
+    let inflight_token = harness
+        .vsync
+        .last_token()
+        .expect("surface open arms initial vsync");
+    assert!(
+        !harness.command(Command::Pointer(engine::input::PointerEvent::new(
+            engine::input::Phase::Down,
+            10.0,
+            10.0,
+            1.0,
+        )))
+    );
+    // Schedule a pending deadline before pausing.
+    harness.session.borrow_mut().script_deadline_ms = Some(10.0);
+    refresh_wake(&mut harness.runtime);
+    harness
+        .wake_runner
+        .advance(std::time::Duration::from_millis(20));
+    assert!(harness.wake_runner.run_next());
+    let pending_deadline = harness
+        .wake_inbox
+        .pop()
+        .expect("deadline queued before pause");
+
+    let vsync_before_pause = harness.vsync.token_count();
+    let frames_before_pause = harness.frame_count();
+    let pointers_before_pause = harness.session.borrow().pointer_frames.len();
+
+    assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Paused)));
+    assert!(harness.runtime.input.is_paused());
+    // Frozen pointer cancel was flushed directly to session.pointer without invoking session.frame or arming vsync.
+    assert!(harness.session.borrow().pointer_frames.len() > pointers_before_pause);
+    assert_eq!(harness.vsync.token_count(), vsync_before_pause);
+    assert_eq!(harness.frame_count(), frames_before_pause);
+
+    // Deliver ImageReady, Settings, stale Deadline, and in-flight Frame while paused.
+    harness.session.borrow_mut().wants = true;
+    assert!(!harness.command(Command::ImageReady(ImageReady::Missing {
+        source: Arc::from("asset:paused.png"),
+        generation: 1,
+    })));
+    assert!(!harness.command(Command::Settings(
+        engine::session::PlatformSettings::default()
+    )));
+    assert!(!harness.command(pending_deadline));
+    assert!(!harness.command(Command::Frame {
+        token: inflight_token,
+        time: now(),
+    }));
+
+    assert_eq!(
+        harness.vsync.token_count(),
+        vsync_before_pause,
+        "paused host must issue zero vsync requests"
+    );
+    assert_eq!(
+        harness.frame_count(),
+        frames_before_pause,
+        "paused host must run zero session.frame calls"
+    );
+}
+
+#[test]
+fn drop_wait_warns_after_stall_threshold_and_still_waits_for_ack() {
+    let acks = Arc::new(Acks::new());
+    let id = SurfaceId::fresh();
+    assert!(acks.arm(id));
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let capture = Capture(Arc::clone(&lines));
+    let signal_acks = Arc::clone(&acks);
+    let signaler = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        signal_acks.signal(id);
+    });
+
+    tracing::subscriber::with_default(capture, || {
+        let wait = DropWait {
+            acks: Arc::clone(&acks),
+        };
+        wait.wait_with_timeout(id, std::time::Duration::from_millis(15));
+    });
+    signaler.join().unwrap();
+
+    let lines = lock(&lines);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("surface destroy wait exceeded stall threshold")),
+        "expected stall warning log, got: {lines:?}"
+    );
+}
+
+#[test]
+fn shutdown_during_pending_platform_handoff_drops_ui_on_eligible_thread() {
+    use crate::TaskRunner;
+    use std::sync::atomic::AtomicBool;
+
+    let boot_thread = crate::ThreadTaskRunner::start("test-handoff-boot").unwrap();
+    let platform = Arc::new(crate::ManualTaskRunner::default());
+    let switchable = Arc::new(crate::SwitchableTaskRunner::new(
+        Arc::clone(&boot_thread) as Arc<dyn TaskRunner>
+    ));
+    let inbox = Arc::new(Inbox::new());
+    let acks = Arc::new(Acks::new());
+    let (done_tx, done_rx) = mpsc::channel();
+    let dropped_on_boot = Arc::new(AtomicBool::new(false));
+    let boot_id_slot = Arc::new(Mutex::new(None::<std::thread::ThreadId>));
+
+    struct ThreadCheckSession {
+        expected: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        dropped_on_expected: Arc<AtomicBool>,
+    }
+    impl engine::session::Session for ThreadCheckSession {
+        fn prepare_platform_handoff(&mut self) -> bool {
+            true
+        }
+        fn finish_platform_handoff(&mut self) {}
+        fn metrics(&mut self, _: &Metrics) {}
+        fn pointer(&mut self, _: engine::input::PointerEvent) {}
+        fn frame(&mut self, _: FrameTime) -> FrameOutput {
+            FrameOutput::unchanged()
+        }
+    }
+    impl Drop for ThreadCheckSession {
+        fn drop(&mut self) {
+            let expected = *lock(&self.expected);
+            assert_eq!(
+                Some(std::thread::current().id()),
+                expected,
+                "MigratedUi must never drop on an arbitrary caller thread"
+            );
+            self.dropped_on_expected.store(true, Ordering::Release);
+        }
+    }
+
+    let handoff = super::boot::PlatformHandoff {
+        ui: Arc::clone(&switchable),
+        source: Arc::clone(&boot_thread),
+        platform: Arc::clone(&platform) as Arc<dyn TaskRunner>,
+        pending: Mutex::new(None),
+    };
+    let shell = Arc::new(super::boot::WindowRuntime {
+        inbox: Arc::clone(&inbox),
+        acks: Arc::clone(&acks),
+        ui: crate::task_runner::ThreadBound::new(Arc::clone(&switchable) as Arc<dyn TaskRunner>),
+        remote_raster: Mutex::default(),
+        handoff: Some(handoff),
+        owned_threads: None,
+        worker_pool: Mutex::new(None),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        queued: AtomicBool::new(false),
+        draining: AtomicBool::new(false),
+        exit: Mutex::new(Some((
+            ExitGuard {
+                done: Some(done_tx),
+                acks: Arc::clone(&acks),
+                inbox: Arc::clone(&inbox),
+            },
+            Box::new(|_| {}),
+        ))),
+    });
+
+    // Install UiEngine on `ui-boot` and trigger `migrate()` while `platform` is NOT pumped.
+    let (migrated_tx, migrated_rx) = mpsc::channel();
+    let shell_boot = Arc::clone(&shell);
+    let boot_id_write = Arc::clone(&boot_id_slot);
+    let dropped_flag = Arc::clone(&dropped_on_boot);
+    assert!(boot_thread.post(Box::new(move || {
+        *lock(&boot_id_write) = Some(std::thread::current().id());
+        let mut harness = TestHarness::new();
+        harness.runtime.queue_placement = "ui-boot";
+        harness.runtime.compositor.handoff_ready = true;
+        harness.runtime.session = Some(Box::new(ThreadCheckSession {
+            expected: boot_id_write,
+            dropped_on_expected: dropped_flag,
+        }));
+        shell_boot.ui.install(harness.runtime);
+        assert!(shell_boot.migrate());
+        migrated_tx.send(()).unwrap();
+    })));
+    migrated_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    // Shutdown from a third arbitrary thread while `platform` has not drained `finish_pending_handoff`.
+    let shell_bg = Arc::clone(&shell);
+    let bg = std::thread::spawn(move || {
+        shell_bg.cancelled.store(true, Ordering::Release);
+        shell_bg.retire_pending_handoff();
+    });
+    bg.join().unwrap();
+
+    assert!(dropped_on_boot.load(Ordering::Acquire));
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok()
+    );
+    boot_thread.shutdown_and_join().unwrap();
 }
 
 mod external_images;

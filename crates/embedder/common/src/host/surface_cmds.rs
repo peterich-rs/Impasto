@@ -47,11 +47,17 @@ pub(super) fn retire(graphics: &mut RasterEngine, id: SurfaceId) -> bool {
 }
 
 pub(super) fn did_retire(runtime: &mut UiEngine, id: SurfaceId, _dropped: bool) {
-    if runtime.surface.active == Some(id) {
+    let matches_compositor = runtime.compositor.generation.is_some()
+        && runtime.compositor.mode.active_surface() == Some(id);
+    if runtime.surface.active == Some(id) || matches_compositor {
         tracing::info!(target: "impasto::render::surface", surface = id.0, "surface destroyed");
+        runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
+        if runtime.compositor.generation.is_some() {
+            runtime.compositor.epoch = runtime.compositor.epoch.wrapping_add(1);
+            super::compositor_animation::stop(runtime, None);
+        }
         runtime.surface.active = None;
         runtime.surface.present_retry_at = None;
-        runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
         runtime.cancel_vsync();
     }
 }

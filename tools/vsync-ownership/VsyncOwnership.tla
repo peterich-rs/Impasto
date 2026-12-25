@@ -338,7 +338,15 @@ UiHandleFrame ==
                             rasterUiFrames, rasterCompQueue >>
            ELSE
                \* Accept t (schedArmed := NONE, schedInFlight := TRUE), then run on_frame -> end_frame
-               \/ /\ (uiPaused \/ ~uiSurfaceOpen \/ uiFramesInFlight >= 1)
+               \/ /\ uiPaused
+                  /\ schedNext' = schedNext
+                  /\ schedArmed' = NONE
+                  /\ schedInFlight' = FALSE
+                  /\ schedPending' = FALSE
+                  /\ vsyncPending' = vsyncPending
+                  /\ UNCHANGED << uiFramesInFlight, rasterUiFrames >>
+               \/ /\ ~uiPaused
+                  /\ (~uiSurfaceOpen \/ uiFramesInFlight >= 1)
                   /\ CanEndFrameFromInFlight(NONE, schedPending, FALSE)
                   /\ LET ef == EndFrameFromInFlight(NONE, schedPending, vsyncPending, FALSE) IN
                      /\ schedNext' = ef.next
@@ -526,16 +534,22 @@ UiDidRetireSurface ==
     /\ inboxRetire
     /\ inboxRetire' = FALSE
     /\ IF uiSurfaceOpen THEN
-           LET cv == CancelUiVsyncStep(vsyncPending) IN
+           LET st == StopCompositorStep(vsyncPending)
+               cv == CancelUiVsyncStep(st.vsync)
+           IN
            /\ uiSurfaceOpen' = FALSE
+           /\ uiCompGen' = st.uiGen
+           /\ compExpected' = st.expected
+           /\ compActiveGen' = st.activeGen
            /\ schedArmed' = cv.armed
            /\ schedPending' = cv.pending
            /\ vsyncPending' = cv.vsync
        ELSE
-           UNCHANGED << uiSurfaceOpen, schedArmed, schedPending, vsyncPending >>
+           UNCHANGED << uiSurfaceOpen, uiCompGen, compExpected, compActiveGen,
+                        schedArmed, schedPending, vsyncPending >>
     /\ UNCHANGED << vsyncInFlight, schedNext, schedInFlight,
-                    uiCompGen, uiFramesInFlight, uiPaused,
-                    compExpected, compNext, compActiveGen,
+                    uiFramesInFlight, uiPaused,
+                    compNext,
                     rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
                     inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
                     inboxCompletions, inboxOpen,
@@ -566,12 +580,15 @@ RasterOpenSurface ==
 UiApplySurfaceOpened ==
     /\ inboxOpen
     /\ inboxOpen' = FALSE
-    /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
-    /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
-       /\ schedNext' = armRes.next
-       /\ schedArmed' = armRes.armed
-       /\ schedPending' = armRes.pending
-       /\ vsyncPending' = armRes.vsync
+    /\ IF ~uiPaused THEN
+           /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
+           /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
+              /\ schedNext' = armRes.next
+              /\ schedArmed' = armRes.armed
+              /\ schedPending' = armRes.pending
+              /\ vsyncPending' = armRes.vsync
+       ELSE
+           UNCHANGED << schedNext, schedArmed, schedPending, vsyncPending >>
     /\ uiSurfaceOpen' = TRUE
     /\ UNCHANGED << vsyncInFlight, schedInFlight,
                     uiCompGen, uiFramesInFlight, uiPaused,

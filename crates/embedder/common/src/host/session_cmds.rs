@@ -199,7 +199,10 @@ fn lifecycle(runtime: &mut UiEngine, state: engine::session::Lifecycle) {
             runtime.graphics.post(RasterEngine::persist_pipeline_cache);
             flush_gpu(runtime, "trim");
             runtime.idle_gc.cancel();
-            runtime.input.pause()
+            if runtime.input.pause() {
+                super::ui_frame::flush_frozen_input_on_pause(runtime);
+            }
+            false
         }
         (engine::session::Lifecycle::Resumed, _) | (engine::session::Lifecycle::Inactive, true) => {
             if let Some(hint) = runtime.performance_hint.as_ref() {

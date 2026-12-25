@@ -75,6 +75,11 @@ impl Poster {
     pub fn reload_image(&self, source: &str) {
         self.inbox.post(Command::ReloadImage(source.to_owned()));
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(inbox: Arc<Inbox>) -> Self {
+        Self { inbox }
+    }
 }
 
 struct Acks {
@@ -139,6 +144,10 @@ impl DropWait {
     /// Blocks until `id` is signalled, or until shutdown marks every ack done.
     /// Returns immediately when `id` was never armed or was already taken.
     pub fn wait(self, id: SurfaceId) {
+        self.wait_with_timeout(id, Duration::from_millis(crate::watchdog::STALL_MS));
+    }
+
+    pub(super) fn wait_with_timeout(self, id: SurfaceId, warn_after: Duration) {
         let _wait = tracing::info_span!(
             target: "impasto::render::surface",
             "surface_destroy_wait",
@@ -147,6 +156,8 @@ impl DropWait {
         )
         .entered();
         let mut state = lock(&self.acks.state);
+        let warn_deadline = Instant::now() + warn_after;
+        let mut warned = false;
         loop {
             match state.pending.get(&id).copied() {
                 Some(true) => {
@@ -155,11 +166,40 @@ impl DropWait {
                 }
                 None => return,
                 Some(false) => {
-                    state = self
-                        .acks
-                        .cv
-                        .wait(state)
-                        .unwrap_or_else(|error| error.into_inner());
+                    if !warned {
+                        let remaining = warn_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            warned = true;
+                            tracing::warn!(
+                                target: "impasto::render::surface",
+                                surface = id.0,
+                                waited_ms = u64::try_from(warn_after.as_millis()).unwrap_or(u64::MAX),
+                                "surface destroy wait exceeded stall threshold; continuing to wait for raster ack"
+                            );
+                            continue;
+                        }
+                        let (next, timeout) = self
+                            .acks
+                            .cv
+                            .wait_timeout(state, remaining)
+                            .unwrap_or_else(|error| error.into_inner());
+                        state = next;
+                        if timeout.timed_out() && state.pending.get(&id).copied() == Some(false) {
+                            warned = true;
+                            tracing::warn!(
+                                target: "impasto::render::surface",
+                                surface = id.0,
+                                waited_ms = u64::try_from(warn_after.as_millis()).unwrap_or(u64::MAX),
+                                "surface destroy wait exceeded stall threshold; continuing to wait for raster ack"
+                            );
+                        }
+                    } else {
+                        state = self
+                            .acks
+                            .cv
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
                 }
             }
         }
@@ -236,6 +276,7 @@ impl Link {
         let shell = lock(&self.shell).clone();
         if let Some(shell) = &shell {
             shell.finish_pending_handoff();
+            shell.retire_pending_handoff();
         }
         self.drain_inline();
         if let Some(shell) = shell
@@ -748,6 +789,9 @@ impl UiEngine {
 
 impl Drop for UiEngine {
     fn drop(&mut self) {
+        if let Some(service) = self.images.service.take() {
+            service.stop_all_animations();
+        }
         self.idle_gc.cancel();
         self.compositor.mode.cancel(self.vsync.as_ref());
         self.cancel_vsync();
@@ -818,10 +862,11 @@ fn on_command(
     command: Command,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
-    runtime.busy.enter(crate::command::command_tag(&command));
+    let busy = Arc::clone(&runtime.busy);
+    let busy_guard = busy.enter_guard(crate::command::command_tag(&command));
     if let Command::Deadline { ticket } = command {
         let outcome = frame_cmds::deadline(runtime, ticket, acks);
-        runtime.busy.leave();
+        drop(busy_guard);
         return match outcome {
             Some(result) => result,
             None => on_command(runtime, Command::Wake, acks),
@@ -872,7 +917,7 @@ fn on_command(
     {
         arm(runtime);
     }
-    runtime.busy.leave();
+    drop(busy_guard);
     result
 }
 
@@ -980,6 +1025,12 @@ fn end_frame(runtime: &mut UiEngine, again: bool, stop: bool) -> bool {
         runtime.wake.set(None);
         runtime.idle_gc.cancel();
         return true;
+    }
+    if runtime.input.is_paused() {
+        runtime.cancel_vsync();
+        let _ = runtime.scheduler.finish(false);
+        refresh_wake(runtime);
+        return false;
     }
     refresh_wake(runtime);
     let armed = runtime.scheduler.armed();
@@ -1112,6 +1163,9 @@ impl Drop for WakeTimer {
 }
 
 fn arm(runtime: &mut UiEngine) {
+    if runtime.input.is_paused() {
+        return;
+    }
     if runtime.compositor.generation.is_none()
         && let Some(token) = runtime.scheduler.request()
     {

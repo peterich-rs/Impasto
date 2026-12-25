@@ -265,12 +265,14 @@ pub(crate) fn external_textures(inbox: &Arc<Inbox>) -> impasto::ExternalTextureR
                 queue.post(Command::ExternalTexture { source, frame });
             }
             impasto::ExternalTextureOp::UpdateGeometry(geometry) => {
-                queue.post(Command::ExternalTextureGeometry { source, geometry })
+                queue.post(Command::ExternalTextureGeometry { source, geometry });
             }
-            impasto::ExternalTextureOp::Clear => queue.post(Command::ExternalTexture {
-                source,
-                frame: None,
-            }),
+            impasto::ExternalTextureOp::Clear => {
+                queue.post(Command::ExternalTexture {
+                    source,
+                    frame: None,
+                });
+            }
         }
         true
     })

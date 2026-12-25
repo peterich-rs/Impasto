@@ -43,15 +43,13 @@ impl ImageSink for InboxImageSink {
         handle: ImageHandle,
         playback: Arc<impasto::CancelToken>,
     ) -> bool {
-        let Some(inbox) = self.0.upgrade() else {
-            return false;
-        };
-        inbox.post(Command::AnimationFrame {
-            bucket,
-            handle,
-            playback,
-        });
-        true
+        self.0.upgrade().is_some_and(|inbox| {
+            inbox.post(Command::AnimationFrame {
+                bucket,
+                handle,
+                playback,
+            })
+        })
     }
 }
 

@@ -99,21 +99,31 @@ impl Compositor {
     }
     pub(super) fn attach(self: &Arc<Self>, poster: Poster) {
         ACTIVE.with_borrow_mut(|active| *active = Arc::downgrade(self));
-        self.state().poster = Some(poster);
+        let previous = self.state().poster.replace(poster);
+        drop(previous);
     }
     pub(super) fn close(&self) {
-        let mut state = self.state();
-        state.closed = true;
-        state.pending = None;
+        let (pending, poster, layers) = {
+            let mut state = self.state();
+            state.closed = true;
+            let pending = state.pending.take();
+            let poster = state.poster.take();
+            let layers = std::mem::take(&mut state.layers);
+            (pending, poster, layers)
+        };
         ACTIVE.with_borrow_mut(|active| *active = Weak::new());
-        state.poster = None;
-        state.layers.clear();
+        drop(pending);
+        drop(poster);
+        drop(layers);
     }
     pub(super) fn recover(&self) {
-        let mut state = self.state();
-        state.layers.clear();
-        state.pending = None;
-        state.requested = None;
+        let (layers, pending) = {
+            let mut state = self.state();
+            state.requested = None;
+            (std::mem::take(&mut state.layers), state.pending.take())
+        };
+        drop(layers);
+        drop(pending);
     }
     pub(super) fn targets(
         self: &Arc<Self>,
@@ -144,12 +154,17 @@ impl Compositor {
                     }
                 }
                 if !(this.layers)(with_exposed_provenance_mut(this.context), count) {
-                    let mut state = this.state();
-                    if state.requested == Some(count) {
-                        state.requested = None;
-                        if let Some(poster) = &state.poster {
-                            poster.post(Command::Invalidate);
+                    let poster = {
+                        let mut state = this.state();
+                        if state.requested == Some(count) {
+                            state.requested = None;
+                            state.poster.clone()
+                        } else {
+                            None
                         }
+                    };
+                    if let Some(poster) = poster {
+                        poster.post(Command::Invalidate);
                     }
                 }
             }));
@@ -202,19 +217,28 @@ impl Compositor {
         Ok(())
     }
     fn ack(&self, serial: u64, ok: bool) {
-        let mut state = self.state();
-        if state
-            .pending
-            .as_ref()
-            .is_none_or(|frame| frame.serial != serial)
-        {
-            return;
-        }
-        if state.pending.take().is_some_and(|frame| frame.resets) && ok {
-            state.configured = false;
-            state.layers.clear();
-        }
-        if !ok && let Some(poster) = &state.poster {
+        let (frame, layers, poster) = {
+            let mut state = self.state();
+            if state
+                .pending
+                .as_ref()
+                .is_none_or(|frame| frame.serial != serial)
+            {
+                return;
+            }
+            let frame = state.pending.take();
+            let layers = if frame.as_ref().is_some_and(|frame| frame.resets) && ok {
+                state.configured = false;
+                std::mem::take(&mut state.layers)
+            } else {
+                Vec::new()
+            };
+            let poster = (!ok).then(|| state.poster.clone()).flatten();
+            (frame, layers, poster)
+        };
+        drop(frame);
+        drop(layers);
+        if let Some(poster) = poster {
             poster.post(Command::Invalidate);
         }
     }
@@ -233,30 +257,34 @@ unsafe extern "C" fn impasto_macos_compositor_layers(
         let Some(host) = ACTIVE.with_borrow(Weak::upgrade) else {
             return false;
         };
-        let mut state = host.state();
-        if state.closed
-            || state.requested != Some(count)
-            || !(1..=12).contains(&count)
-            || layers.is_null()
-        {
-            return false;
-        }
-        // SAFETY: the Swift host lends the layer array for this main-thread call.
-        let pointers = unsafe { std::slice::from_raw_parts(layers, count) };
-        let retained = pointers
-            .iter()
-            .map(|p| {
-                // SAFETY: each pointer names a live CAMetalLayer retained by the Swift registry.
-                unsafe { Layer::retain(p.cast::<CAMetalLayer>()) }.map(Arc::new)
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(layers) = retained else {
-            return false;
+        let (old_layers, poster) = {
+            let mut state = host.state();
+            if state.closed
+                || state.requested != Some(count)
+                || !(1..=12).contains(&count)
+                || layers.is_null()
+            {
+                return false;
+            }
+            // SAFETY: the Swift host lends the layer array for this main-thread call.
+            let pointers = unsafe { std::slice::from_raw_parts(layers, count) };
+            let retained = pointers
+                .iter()
+                .map(|p| {
+                    // SAFETY: each pointer names a live CAMetalLayer retained by the Swift registry.
+                    unsafe { Layer::retain(p.cast::<CAMetalLayer>()) }.map(Arc::new)
+                })
+                .collect::<Option<Vec<_>>>();
+            let Some(new_layers) = retained else {
+                return false;
+            };
+            let old_layers = std::mem::replace(&mut state.layers, new_layers);
+            state.configured = true;
+            state.requested = None;
+            (old_layers, state.poster.clone())
         };
-        state.layers = layers;
-        state.configured = true;
-        state.requested = None;
-        if let Some(poster) = &state.poster {
+        drop(old_layers);
+        if let Some(poster) = poster {
             poster.post(Command::Invalidate);
         }
         true
@@ -325,5 +353,19 @@ mod tests {
         host.ack(9, true);
         assert!(host.state().pending.is_none());
         assert!(!host.state().configured);
+    }
+
+    #[test]
+    fn close_and_recover_release_lock_before_dropping_state() {
+        let host = Compositor::new(0, no_layers, no_commit);
+        host.state().pending = Some(Arc::new(Frame {
+            serial: 1,
+            resets: false,
+            addresses: vec![],
+        }));
+        host.recover();
+        assert!(host.state().pending.is_none());
+        host.close();
+        assert!(host.state().closed);
     }
 }

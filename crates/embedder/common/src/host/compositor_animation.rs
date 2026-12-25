@@ -401,6 +401,10 @@ impl CompositorMode {
         self.expected.load(Ordering::Acquire) != 0
     }
 
+    pub(super) fn active_surface(&self) -> Option<SurfaceId> {
+        lock(&self.active).as_ref().and_then(|run| run.surface)
+    }
+
     pub(super) fn prepare_content(&self, generation: u64) -> bool {
         if !self.running() {
             return false;
@@ -714,8 +718,14 @@ pub(super) fn stop(runtime: &mut UiEngine, announced: Option<Arc<CompositorSnaps
         .take()
         .filter(|active| active.generation == generation);
     let latest = active.and_then(|active| {
-        runtime.surface.active = active.surface;
-        runtime.surface.present_retry_at = active.retry_at;
+        if active.plan.revision == runtime.surface.revision
+            && let Some(id) = active.surface
+            && runtime.inbox.admits_surface(id)
+            && runtime.surface.active.is_none_or(|cur| id.0 >= cur.0)
+        {
+            runtime.surface.active = Some(id);
+            runtime.surface.present_retry_at = active.retry_at;
+        }
         if let Some(last_vsync) = active.last_vsync {
             runtime.last_vsync = Some(last_vsync);
         }
@@ -797,6 +807,47 @@ mod tests {
             assert!(mode.prepare_content(raster_token.0));
             assert!(!runtime.scheduler.token_armed());
         }
+    }
+
+    #[test]
+    fn compositor_stop_does_not_restore_retired_or_discarded_surface() {
+        let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
+        let id1 = crate::SurfaceId::fresh();
+        runtime.surface.active = Some(id1);
+
+        let mut p1 = plan();
+        p1.revision = runtime.surface.revision;
+        p1.vsync = Some(Arc::clone(&runtime.vsync));
+        let token = runtime.compositor.mode.begin(
+            p1,
+            Some(id1),
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
+        );
+        runtime.compositor.generation = Some(token.0);
+
+        // Discard id1 and deliver did_retire(id1): compositor must stop and active surface must be None.
+        let _ = runtime.inbox.discard_surface(id1);
+        let epoch_before = runtime.compositor.epoch;
+        super::super::surface_cmds::did_retire(&mut runtime, id1, true);
+        assert_eq!(runtime.surface.active, None);
+        assert_eq!(runtime.compositor.generation, None);
+        assert_eq!(runtime.compositor.epoch, epoch_before.wrapping_add(1));
+
+        // Even if stop() runs directly after discard_surface(id1) without did_retire bumping revision,
+        // admits_surface(id1) rejects restoring id1.
+        let mut p2 = plan();
+        p2.revision = runtime.surface.revision;
+        p2.vsync = Some(Arc::clone(&runtime.vsync));
+        let token2 = runtime.compositor.mode.begin(
+            p2,
+            Some(id1),
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
+        );
+        runtime.compositor.generation = Some(token2.0);
+        assert!(super::stop(&mut runtime, None));
+        assert_eq!(runtime.surface.active, None);
     }
 
     #[test]

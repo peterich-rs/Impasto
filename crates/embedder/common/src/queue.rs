@@ -52,8 +52,9 @@ impl Inbox {
         }
     }
 
-    pub fn post(&self, command: Command) {
-        self.post_if(command, |_| true);
+    /// Returns `false` once the inbox is closed so producers (e.g. animated image decoders) stop immediately.
+    pub fn post(&self, command: Command) -> bool {
+        self.post_if(command, |_| true)
     }
 
     // The platform is already executing the only consumer. It drains the

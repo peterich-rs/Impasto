@@ -18,6 +18,18 @@ pub(crate) struct Busy {
     reported: AtomicBool,
 }
 
+/// RAII guard that marks a host thread busy until dropped, even across early returns or panics.
+#[must_use = "dropping BusyGuard immediately marks the thread idle"]
+pub(crate) struct BusyGuard<'a> {
+    busy: &'a Busy,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.busy.leave();
+    }
+}
+
 impl Busy {
     pub(crate) fn new() -> Self {
         Self {
@@ -39,12 +51,22 @@ impl Busy {
         );
     }
 
+    pub(crate) fn enter_guard(&self, tag: &'static str) -> BusyGuard<'_> {
+        self.enter(tag);
+        BusyGuard { busy: self }
+    }
+
     pub(crate) fn leave(&self) {
         self.since_ms.store(0, Ordering::Release);
     }
 
     pub(crate) fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.since_ms.load(Ordering::Acquire) != 0
     }
 }
 
@@ -113,5 +135,27 @@ mod tests {
         assert!(!stalled(true, 0, 10_000));
         assert!(!stalled(true, 1_000, 1_000 + STALL_MS - 1));
         assert!(stalled(true, 1_000, 1_000 + STALL_MS));
+    }
+
+    #[test]
+    fn busy_guard_leaves_on_normal_exit_and_panic() {
+        let busy = Busy::new();
+        assert!(!busy.is_busy());
+        {
+            let _guard = busy.enter_guard("surface_open");
+            assert!(busy.is_busy());
+        }
+        assert!(!busy.is_busy());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = busy.enter_guard("surface_retire");
+            assert!(busy.is_busy());
+            panic!("simulated panic inside guarded section");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !busy.is_busy(),
+            "BusyGuard must clear busy state when unwinding from a panic"
+        );
     }
 }

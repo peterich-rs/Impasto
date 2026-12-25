@@ -43,7 +43,7 @@ mod window_surface;
 use accessibility::{AccessibilityObserver, AccessibilitySubscription};
 use clipboard::write_pasteboard;
 use content_view::ContentView;
-use main_thread::{AppExit, LoopState, dispatch_main_after, stop_main, wake_main};
+use main_thread::{AppExit, LoopState, dispatch_main_after_cancellable, stop_main, wake_main};
 pub(crate) use main_thread::{dispatch_main, on_main};
 use settings::current_settings;
 use window_surface::{metal_layer, point_scale};
@@ -727,9 +727,9 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
                 objc2_foundation::NSSearchPathDirectory::DownloadsDirectory,
             )),
         },
-        platform_runner: Some(embedder::PlatformTaskRunner::new(
+        platform_runner: Some(embedder::PlatformTaskRunner::new_cancellable(
             Arc::new(dispatch_main),
-            dispatch_main_after,
+            dispatch_main_after_cancellable,
             || MainThreadMarker::new().is_some(),
         )),
         launch_url: Arc::clone(&launch_url),

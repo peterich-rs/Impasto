@@ -36,6 +36,11 @@ pub(super) fn on_frame(
     {
         schedule.trigger = FrameTrigger::Prefetch;
     }
+    if runtime.input.is_paused() {
+        flush_frozen_input_on_pause(runtime);
+        note_admission_failure(runtime, schedule, time.interval_ms, "paused");
+        return Ok(abort_prepared_frame(runtime, prefetch_generation));
+    }
     if prefetch_generation.is_none() && !runtime.frames.admit() {
         note_admission_failure(runtime, schedule, time.interval_ms, "queue_full");
         return Ok(end_frame(runtime, false, false));
@@ -579,6 +584,33 @@ fn frame_schedule(
             ..ScheduleTiming::default()
         }
     })
+}
+
+/// Forwards any `Input::take_frozen()` synthetic pointer cancels directly to `session`
+/// inside `session_call` WITHOUT invoking `session.frame(...)` or arming vsync.
+pub(super) fn flush_frozen_input_on_pause(runtime: &mut UiEngine) {
+    let Some(events) = runtime.input.take_frozen() else {
+        return;
+    };
+    let Some(session) = runtime.session.as_mut() else {
+        return;
+    };
+    for event in events {
+        match event {
+            FrameInput::Pointer(event) => {
+                session_call(|| session.pointer(event));
+            }
+            FrameInput::PointerMoves { event, history } => {
+                session_call(|| session.pointer_moves(event, history.as_slice()));
+            }
+            FrameInput::Session(event) => {
+                session_call(|| session.input(event));
+            }
+            FrameInput::DismissIme => {
+                session_call(|| session.ime_dismissed());
+            }
+        }
+    }
 }
 
 fn deliver_frame_input(runtime: &mut UiEngine, time: FrameTime) -> (bool, f64) {

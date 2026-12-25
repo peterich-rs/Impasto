@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, LazyLock, Mutex, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -18,19 +18,31 @@ use super::IMAGE_BODY_LIMIT;
 
 const BUDGET: u64 = 128 * 1024 * 1024;
 const MAX_METADATA: usize = 4096;
-const LOCKS: usize = 32;
+const TRIM_EVERY_WRITES: u64 = 16;
+
+#[derive(Default)]
+struct TrimState {
+    writes_since_trim: u64,
+}
 
 struct DirectoryLocks {
-    io: Mutex<()>,
-    fetch: [Arc<tokio::sync::Mutex<()>>; LOCKS],
+    /// Shared `read()` taken only around `File::open` and `clear_gen` + `persist`;
+    /// exclusive `write()` taken only during `clear()`.
+    barrier: RwLock<()>,
+    /// Exact per-key weak async mutex map: distinct URLs never block each other across
+    /// HTTP downloads, while identical URLs across windows coalesce.
+    in_flight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Non-blocking `try_lock()` background trim serializer.
+    trim_state: Mutex<TrimState>,
     clear_gen: AtomicU64,
 }
 
 impl DirectoryLocks {
     fn new() -> Self {
         Self {
-            io: Mutex::new(()),
-            fetch: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
+            barrier: RwLock::new(()),
+            in_flight: Mutex::new(HashMap::new()),
+            trim_state: Mutex::new(TrimState::default()),
             clear_gen: AtomicU64::new(0),
         }
     }
@@ -90,7 +102,6 @@ pub(crate) struct DiskImageCache {
 #[derive(Clone)]
 pub(super) struct CacheKey {
     name: String,
-    stripe: usize,
 }
 
 impl CacheKey {
@@ -115,12 +126,7 @@ impl CacheKey {
         let hash = blake3::hash(url.as_str().as_bytes());
         Some(Self {
             name: format!("{}.image", hash.to_hex()),
-            stripe: usize::from(hash.as_bytes()[0]) % LOCKS,
         })
-    }
-
-    fn stripe(&self) -> usize {
-        self.stripe
     }
 }
 
@@ -171,9 +177,22 @@ impl DiskImageCache {
     }
 
     pub(super) async fn fetch_guard(&self, key: &CacheKey) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.locks.fetch[key.stripe()])
-            .lock_owned()
-            .await
+        let mutex = {
+            let mut in_flight = self
+                .locks
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = in_flight.get(&key.name).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                in_flight.insert(key.name.clone(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        mutex.lock_owned().await
     }
 
     pub(crate) async fn clear(&self) -> Result<(), String> {
@@ -181,8 +200,8 @@ impl DiskImageCache {
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             let _guard = cache
                 .locks
-                .io
-                .lock()
+                .barrier
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.locks.clear_gen.fetch_add(1, Ordering::AcqRel);
             if !cache.directory.exists() {
@@ -205,16 +224,25 @@ impl DiskImageCache {
     pub(super) async fn lookup(&self, key: CacheKey) -> Option<CachedImage> {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = cache
-                .locks
-                .io
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let path = cache.directory.join(key.name);
-            match read(&path) {
+            let file = {
+                let _guard = cache
+                    .locks
+                    .barrier
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                File::open(&path)
+            };
+            let file = file.ok()?;
+            match read_open_file(file) {
                 Ok(entry) => Some(entry),
                 Err(error) => {
                     if error.kind() == io::ErrorKind::InvalidData {
+                        let _guard = cache
+                            .locks
+                            .barrier
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let _ = fs::remove_file(path);
                     }
                     None
@@ -239,19 +267,19 @@ impl DiskImageCache {
     ) {
         let cache = self.clone();
         let _ = tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let _guard = cache
-                .locks
-                .io
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if entry.is_some() && cache.locks.clear_gen.load(Ordering::Acquire) != expected_gen {
-                return Ok(());
-            }
             let path = cache.directory.join(key.name);
             let Some((metadata, bytes)) = entry else {
+                let _guard = cache
+                    .locks
+                    .barrier
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let _ = fs::remove_file(path);
                 return Ok(());
             };
+            if cache.locks.clear_gen.load(Ordering::Acquire) != expected_gen {
+                return Ok(());
+            }
             fs::create_dir_all(&cache.directory)?;
             let header = serde_json::to_vec(&metadata)?;
             if header.len() > MAX_METADATA {
@@ -263,8 +291,27 @@ impl DiskImageCache {
             file.write_all(&header)?;
             file.write_all(&bytes)?;
             file.as_file().sync_all()?;
-            file.persist(path)?;
-            trim(&cache.directory, BUDGET)
+            {
+                let _guard = cache
+                    .locks
+                    .barrier
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.locks.clear_gen.load(Ordering::Acquire) != expected_gen {
+                    return Ok(());
+                }
+                file.persist(path).map_err(|err| err.error)?;
+            }
+            if let Ok(mut trim_state) = cache.locks.trim_state.try_lock() {
+                trim_state.writes_since_trim += 1;
+                if trim_state.writes_since_trim >= TRIM_EVERY_WRITES
+                    || bytes.len() as u64 > BUDGET / 8
+                {
+                    trim_state.writes_since_trim = 0;
+                    let _ = trim(&cache.directory, BUDGET);
+                }
+            }
+            Ok(())
         })
         .await;
     }
@@ -280,8 +327,7 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid cached image")
 }
 
-fn read(path: &Path) -> io::Result<CachedImage> {
-    let mut file = File::open(path)?;
+fn read_open_file(mut file: File) -> io::Result<CachedImage> {
     let mut length = [0u8; 4];
     file.read_exact(&mut length).map_err(|_| invalid())?;
     let length = u32::from_le_bytes(length) as usize;
@@ -431,5 +477,49 @@ mod tests {
             acquired_b.is_ok(),
             "distinct cache directories must not serialize on each other's fetch stripes"
         );
+    }
+
+    #[tokio::test]
+    async fn distinct_urls_fetch_concurrently_while_identical_urls_coalesce_across_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DiskImageCache::new(dir.path());
+        let second = DiskImageCache::new(&dir.path().join("."));
+        assert!(Arc::ptr_eq(&first.locks, &second.locks));
+
+        // Acquire 64 distinct URLs simultaneously — previously 32 stripes would guarantee collisions.
+        let mut guards = Vec::new();
+        for i in 0..64 {
+            let url = url::Url::parse(&format!("https://example.test/img-{i}.png")).unwrap();
+            let key = CacheKey::new(&url).unwrap();
+            let guard = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                first.fetch_guard(&key),
+            )
+            .await
+            .expect("distinct URLs must not block each other");
+            guards.push(guard);
+        }
+        drop(guards);
+
+        // Identical URL across two cache instances targeting the same physical directory coalesces.
+        let same_url = url::Url::parse("https://example.test/coalesced.png").unwrap();
+        let key = CacheKey::new(&same_url).unwrap();
+        let guard1 = first.fetch_guard(&key).await;
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(40),
+            second.fetch_guard(&key),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "identical URL across sibling cache instances must coalesce on the same mutex"
+        );
+        drop(guard1);
+        let unblocked = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            second.fetch_guard(&key),
+        )
+        .await;
+        assert!(unblocked.is_ok());
     }
 }

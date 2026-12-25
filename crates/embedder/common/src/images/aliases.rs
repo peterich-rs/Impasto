@@ -31,6 +31,10 @@ impl AliasIndex {
         self.sources.get(target).into_iter().flatten()
     }
 
+    pub(crate) fn sources_snapshot(&self, target: &str) -> Vec<Arc<str>> {
+        self.sources(target).cloned().collect()
+    }
+
     pub(crate) fn target(&self, source: &str) -> Option<&str> {
         self.targets.get(source).map(AsRef::as_ref)
     }

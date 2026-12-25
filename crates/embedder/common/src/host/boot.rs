@@ -363,6 +363,7 @@ fn task_runners(
     let handoff = match (&boot.launch, &boot.platform_runner) {
         (Launch::Migrating(_), Some(platform)) => Some(PlatformHandoff {
             ui: Arc::new(SwitchableTaskRunner::new(Arc::clone(&ui_runner))),
+            source: Arc::clone(&background),
             platform: Arc::clone(platform),
             pending: Mutex::default(),
         }),
@@ -385,6 +386,7 @@ fn task_runners(
 
 pub(super) struct PlatformHandoff {
     pub(super) ui: Arc<SwitchableTaskRunner>,
+    pub(super) source: Arc<ThreadTaskRunner>,
     pub(super) platform: Arc<dyn TaskRunner>,
     pub(super) pending: Mutex<Option<MigratedUi>>,
 }
@@ -553,11 +555,75 @@ impl WindowRuntime {
         if let Some(payload) = pending {
             payload.install(self, handoff.platform.as_ref());
             handoff.ui.complete_migration(Arc::clone(&handoff.platform));
-            if let Some((boot, _)) = &self.owned_threads {
-                boot.close();
-            }
+            handoff.source.close();
             self.schedule();
         }
+    }
+
+    /// Ensures an in-flight `MigratedUi` (when shutdown races between `extract` on `ui-boot`
+    /// and `finish_pending_handoff` on `platform`) is always dropped on an eligible owner thread
+    /// (`platform` or `handoff.source` `ui-boot`) before `source.close()`, never on an arbitrary caller thread.
+    pub(super) fn retire_pending_handoff(self: &Arc<Self>) {
+        let Some(handoff) = &self.handoff else {
+            return;
+        };
+        let Some(payload) = lock(&handoff.pending).take() else {
+            return;
+        };
+        let drop_on_current = |payload: MigratedUi| {
+            let mut ui = payload.0;
+            if let Some(session) = ui.session.as_mut() {
+                session.finish_platform_handoff();
+            }
+            drop(ui);
+        };
+        if handoff.platform.runs_on_current_thread() {
+            handoff.ui.abort_migration(Arc::clone(&handoff.platform));
+            drop_on_current(payload);
+            self.finish(Ok(()));
+            return;
+        }
+        if handoff.source.runs_on_current_thread() {
+            handoff
+                .ui
+                .abort_migration(Arc::clone(&handoff.source) as Arc<dyn TaskRunner>);
+            drop_on_current(payload);
+            self.finish(Ok(()));
+            return;
+        }
+        let fallback = Arc::clone(&handoff.source) as Arc<dyn TaskRunner>;
+        handoff.ui.abort_migration(fallback);
+        let slot = Arc::new(Mutex::new(Some(payload)));
+        let shell = Arc::clone(self);
+        let (done_tx, done_rx) = mpsc::channel();
+        let source_slot = Arc::clone(&slot);
+        let posted = handoff.source.post(Box::new(move || {
+            if let Some(payload) = lock(&source_slot).take() {
+                let mut ui = payload.0;
+                if let Some(session) = ui.session.as_mut() {
+                    session.finish_platform_handoff();
+                }
+                drop(ui);
+            }
+            let _ = done_tx.send(());
+            shell.finish(Ok(()));
+        }));
+        if posted {
+            let _ = done_rx.recv();
+            return;
+        }
+        let shell = Arc::clone(self);
+        let platform_slot = Arc::clone(&slot);
+        let _ = handoff.platform.post(Box::new(move || {
+            if let Some(payload) = lock(&platform_slot).take() {
+                let mut ui = payload.0;
+                if let Some(session) = ui.session.as_mut() {
+                    session.finish_platform_handoff();
+                }
+                drop(ui);
+            }
+            shell.finish(Ok(()));
+        }));
     }
 
     // UIKit/Android can synchronously retire a window from within a platform

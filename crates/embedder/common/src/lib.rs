@@ -72,8 +72,8 @@ pub use rt::{RuntimeLimits, WeakWorkerPool, WorkerPool};
 pub use semantics::{ProjectedNode, content_extent, project, scroll_step};
 pub use surface::pixel_size;
 pub use task_runner::{
-    MainThreadPoster, ManualTaskRunner, PlatformTaskRunner, SwitchableTaskRunner, Task, TaskHandle,
-    TaskQueueId, TaskRunner, TaskRunners, ThreadTaskRunner,
+    CancelHook, MainThreadPoster, ManualTaskRunner, PlatformTaskRunner, SwitchableTaskRunner, Task,
+    TaskHandle, TaskQueueId, TaskRunner, TaskRunners, ThreadTaskRunner,
 };
 pub use timing::FrameTiming;
 pub use tracing_subscriber::filter::{LevelFilter, Targets};

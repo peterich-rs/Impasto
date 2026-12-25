@@ -6,7 +6,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use embedder::{PlatformTaskRunner, Task, TaskRunner};
+use embedder::{CancelHook, PlatformTaskRunner, Task, TaskRunner};
 use ndk::looper::{FdEvent, ThreadLooper};
 
 static RUNNER: OnceLock<Arc<PlatformTaskRunner>> = OnceLock::new();
@@ -58,7 +58,7 @@ pub(crate) fn main_runner() -> Result<Arc<dyn TaskRunner>, String> {
         .map_err(|error| error.to_string())?;
 
     let _ = OWNER.set(std::thread::current().id());
-    let runner = PlatformTaskRunner::new(
+    let runner = PlatformTaskRunner::new_cancellable(
         Arc::new({
             let queue = Arc::clone(&queue);
             move |task| queue.post(task)
@@ -93,16 +93,40 @@ impl MainQueue {
         self.signal();
     }
 
-    fn delay(&self, delay: Duration, task: Task) {
+    fn delay(self: &Arc<Self>, delay: Duration, task: Task) -> Option<CancelHook> {
         let now = Instant::now();
-        let Some(deadline) = now.checked_add(delay) else {
-            return;
+        let deadline = now.checked_add(delay)?;
+        let key = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let id = state.next;
+            state.next = id.wrapping_add(1);
+            let key = (deadline, id);
+            state.timers.insert(key, task);
+            self.arm(&state);
+            key
         };
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let id = state.next;
-        state.next = id.wrapping_add(1);
-        state.timers.insert((deadline, id), task);
-        self.arm(&state);
+        let queue = Arc::downgrade(self);
+        Some(Box::new(move || {
+            if let Some(queue) = queue.upgrade() {
+                queue.cancel_timer(key);
+            }
+        }))
+    }
+
+    fn cancel_timer(&self, key: (Instant, u64)) {
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let was_earliest = state
+                .timers
+                .first_key_value()
+                .is_some_and(|(k, _)| *k == key);
+            let removed = state.timers.remove(&key);
+            if removed.is_some() && was_earliest {
+                self.arm(&state);
+            }
+            removed
+        };
+        drop(removed);
     }
 
     fn drain(&self) {

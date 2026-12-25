@@ -167,6 +167,8 @@ impl RasterEngine {
     }
 
     pub(super) fn poll_retired_leases(&mut self) {
+        let busy = Arc::clone(&self.busy);
+        let _guard = busy.enter_guard("poll_retired_leases");
         let _ = self.raster.borrow_mut().poll_retired_leases();
     }
 
@@ -195,6 +197,8 @@ impl RasterEngine {
     }
 
     pub(super) fn retire_surface(&mut self, id: SurfaceId) -> bool {
+        let busy = Arc::clone(&self.busy);
+        let _guard = busy.enter_guard("surface_retire");
         self.surfaces.drop_pending(id);
         if self.surfaces.destroyed(id) == Destroyed::Dropped {
             self.installed = None;
@@ -219,6 +223,8 @@ impl RasterEngine {
         target: SurfaceTarget,
         attempts: u32,
     ) -> SurfaceOpenResult {
+        let busy = Arc::clone(&self.busy);
+        let _guard = busy.enter_guard("surface_open");
         let id = target.id;
         let kept = SurfaceTarget {
             id,
@@ -415,9 +421,11 @@ impl RasterEngine {
             self.external_gpu.insert(source, frame);
         } else {
             self.external_gpu.remove(&source);
-            self.raster.borrow_mut().forget_texture(&source);
-            for alias in lock(&self.aliases).sources(&source) {
-                self.raster.borrow_mut().forget_texture(alias);
+            let aliases = lock(&self.aliases).sources_snapshot(&source);
+            let mut raster = self.raster.borrow_mut();
+            raster.forget_texture(&source);
+            for alias in &aliases {
+                raster.forget_texture(alias);
             }
         }
         if used {
@@ -698,11 +706,13 @@ pub(super) fn raster_frame(
     {
         schedule.raster_start_ns = mono_ns();
     }
-    graphics.busy.enter("frame");
+    let busy = Arc::clone(&graphics.busy);
     let raster_started = Instant::now();
-    let output = render_layers(graphics, &mut submission, before_present);
+    let output = {
+        let _guard = busy.enter_guard("frame");
+        render_layers(graphics, &mut submission, before_present)
+    };
     let raster_work = raster_started.elapsed();
-    graphics.busy.leave();
     let output = output?;
     if output.shown
         && let Some(hint) = graphics.performance_hint.as_ref()
@@ -801,12 +811,24 @@ pub(super) fn install_scene(
         images::scale_bucket(scale),
     );
     {
+        let external_aliases: Vec<(String, Vec<Arc<str>>)> = {
+            let aliases = lock(&graphics.aliases);
+            graphics
+                .external_gpu
+                .iter()
+                .filter(|(_, frame)| frame.image.is_some())
+                .map(|(source, _)| (source.clone(), aliases.sources_snapshot(source)))
+                .collect()
+        };
         let mut raster = graphics.raster.borrow_mut();
-        let aliases = lock(&graphics.aliases);
-        for (source, frame) in &graphics.external_gpu {
-            if let Some(image) = &frame.image {
+        for (source, aliases) in &external_aliases {
+            if let Some(image) = graphics
+                .external_gpu
+                .get(source)
+                .and_then(|frame| frame.image.as_ref())
+            {
                 raster.install_uploaded(source, image);
-                for alias in aliases.sources(source) {
+                for alias in aliases {
                     raster.install_texture_alias(alias, image);
                 }
             }

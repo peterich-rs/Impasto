@@ -4,7 +4,8 @@
 //! `setThreads` on API 34+ and `sendHint` on API 35+) and binds the Android main/UI
 //! thread together with the Impasto raster thread into one frame-deadline session.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use embedder::FramePerformanceHint;
@@ -210,56 +211,68 @@ pub(crate) fn collect_thread_ids(main_tid: i32, raster_tid: Option<i32>) -> ([i3
     (tids, len)
 }
 
-struct SessionState {
-    #[cfg_attr(
-        not(target_os = "android"),
-        allow(
-            dead_code,
-            reason = "passed to APerformanceHint_createSession on Android"
-        )
-    )]
-    main_tid: i32,
-    raster_tid: Option<i32>,
-    active: bool,
-    target_ns: i64,
-    last_interaction_hint: Option<Instant>,
-    #[cfg(target_os = "android")]
-    session: Option<ffi::RawSession>,
+fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(Instant::now).elapsed().as_nanos();
+    u64::try_from(elapsed).unwrap_or(u64::MAX).max(1)
 }
 
-impl SessionState {
-    fn new(main_tid: i32) -> Self {
+struct CoalescedAdpfCmd {
+    active: bool,
+    raster_tid: Option<i32>,
+    latest_frame: Option<(i64, i64)>,
+    send_load_up: bool,
+    send_resume: bool,
+    closed: bool,
+}
+
+impl CoalescedAdpfCmd {
+    fn new() -> Self {
         Self {
-            main_tid,
-            raster_tid: None,
             active: true,
-            target_ns: 0,
-            last_interaction_hint: None,
-            #[cfg(target_os = "android")]
-            session: None,
+            raster_tid: None,
+            latest_frame: None,
+            send_load_up: false,
+            send_resume: false,
+            closed: false,
         }
     }
 
-    fn allow_interaction_hint(&mut self, now: Instant) -> bool {
-        if let Some(last) = self.last_interaction_hint
-            && now.saturating_duration_since(last) < INTERACTION_HINT_COOLDOWN
-        {
-            return false;
-        }
-        self.last_interaction_hint = Some(now);
-        true
+    fn has_work(&self, applied_active: bool, applied_raster_tid: Option<i32>) -> bool {
+        self.closed
+            || self.active != applied_active
+            || self.raster_tid != applied_raster_tid
+            || self.latest_frame.is_some()
+            || self.send_load_up
+            || self.send_resume
     }
 }
 
 /// Manages one Android ADPF `APerformanceHintSession` per host window.
+///
+/// UI, Raster, and Platform threads only touch lock-free atomics or write into a
+/// single coalesced slot; all Android Binder IPC runs asynchronously on a dedicated
+/// low-priority worker thread so render threads never block on system services.
 pub(crate) struct AdpfHint {
-    state: Mutex<SessionState>,
+    active: AtomicBool,
+    last_interaction_ns: AtomicU64,
+    mailbox: Arc<(Mutex<CoalescedAdpfCmd>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl AdpfHint {
     pub(crate) fn new(main_tid: i32) -> Arc<Self> {
+        let mailbox = Arc::new((Mutex::new(CoalescedAdpfCmd::new()), Condvar::new()));
+        let worker_mailbox = Arc::clone(&mailbox);
+        let worker = std::thread::Builder::new()
+            .name("impasto-adpf".to_owned())
+            .spawn(move || adpf_worker_loop(main_tid, worker_mailbox))
+            .ok();
         Arc::new(Self {
-            state: Mutex::new(SessionState::new(main_tid)),
+            active: AtomicBool::new(true),
+            last_interaction_ns: AtomicU64::new(0),
+            mailbox,
+            worker: Mutex::new(worker),
         })
     }
 
@@ -268,20 +281,140 @@ impl AdpfHint {
         if raster_tid <= 0 {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.raster_tid == Some(raster_tid) {
+        let mut cmd = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cmd.raster_tid == Some(raster_tid) {
             return;
         }
-        state.raster_tid = Some(raster_tid);
-        #[cfg(target_os = "android")]
-        if let (Some(api), Some(session)) = (ffi::AdpfApi::get(), state.session.as_ref()) {
-            let (tids, len) = collect_thread_ids(state.main_tid, state.raster_tid);
-            if !api.set_threads(session, &tids[..len]) {
-                // On API 31-33 (`setThreads` unavailable), close so the next frame reopens with both TIDs.
-                if let Some(old) = state.session.take() {
-                    api.close_session(old);
+        cmd.raster_tid = Some(raster_tid);
+        self.mailbox.1.notify_one();
+    }
+
+    fn try_claim_interaction_cooldown(&self, now_ns: u64) -> bool {
+        let cooldown_ns = u64::try_from(INTERACTION_HINT_COOLDOWN.as_nanos()).unwrap_or(u64::MAX);
+        let mut prev = self.last_interaction_ns.load(Ordering::Relaxed);
+        loop {
+            if prev != 0 && now_ns.saturating_sub(prev) < cooldown_ns {
+                return false;
+            }
+            match self.last_interaction_ns.compare_exchange_weak(
+                prev,
+                now_ns,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => prev = observed,
+            }
+        }
+    }
+}
+
+fn adpf_worker_loop(main_tid: i32, mailbox: Arc<(Mutex<CoalescedAdpfCmd>, Condvar)>) {
+    embedder::ThreadRole::Background.apply();
+    #[cfg(target_os = "android")]
+    let mut session: Option<ffi::RawSession> = None;
+    let mut target_ns: i64 = 0;
+    let mut applied_active = true;
+    let mut applied_raster_tid: Option<i32> = None;
+
+    loop {
+        let (closed, active, raster_tid, frame, load_up, resume) = {
+            let mut cmd = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !cmd.has_work(applied_active, applied_raster_tid) {
+                cmd = mailbox.1.wait(cmd).unwrap_or_else(|e| e.into_inner());
+            }
+            let closed = cmd.closed;
+            let active = cmd.active;
+            let raster_tid = cmd.raster_tid;
+            let frame = cmd.latest_frame.take();
+            let load_up = std::mem::take(&mut cmd.send_load_up);
+            let resume = std::mem::take(&mut cmd.send_resume);
+            (closed, active, raster_tid, frame, load_up, resume)
+        };
+
+        if closed {
+            #[cfg(target_os = "android")]
+            if let (Some(api), Some(old)) = (ffi::AdpfApi::get(), session.take()) {
+                api.close_session(old);
+            }
+            let _ = (main_tid, target_ns);
+            return;
+        }
+
+        if raster_tid != applied_raster_tid {
+            applied_raster_tid = raster_tid;
+            #[cfg(target_os = "android")]
+            if let (Some(api), Some(current)) = (ffi::AdpfApi::get(), session.as_ref()) {
+                let (tids, len) = collect_thread_ids(main_tid, applied_raster_tid);
+                if !api.set_threads(current, &tids[..len]) {
+                    if let Some(old) = session.take() {
+                        api.close_session(old);
+                    }
+                    target_ns = 0;
                 }
-                state.target_ns = 0;
+            }
+        }
+
+        if active != applied_active {
+            applied_active = active;
+            #[cfg(target_os = "android")]
+            if let Some(api) = ffi::AdpfApi::get() {
+                if !active {
+                    if let Some(old) = session.take() {
+                        api.close_session(old);
+                    }
+                    target_ns = 0;
+                } else if let Some(current) = session.as_ref() {
+                    let _ = api.send_hint(current, SESSION_HINT_CPU_LOAD_RESUME);
+                }
+            }
+        } else if resume && applied_active {
+            #[cfg(target_os = "android")]
+            if let (Some(api), Some(current)) = (ffi::AdpfApi::get(), session.as_ref()) {
+                let _ = api.send_hint(current, SESSION_HINT_CPU_LOAD_RESUME);
+            }
+        }
+
+        if applied_active && load_up {
+            #[cfg(target_os = "android")]
+            if let (Some(api), Some(current)) = (ffi::AdpfApi::get(), session.as_ref()) {
+                let _ = api.send_hint(current, SESSION_HINT_CPU_LOAD_UP);
+            }
+        }
+
+        if applied_active && let Some((next_target_ns, actual_ns)) = frame {
+            #[cfg(target_os = "android")]
+            if let Some(api) = ffi::AdpfApi::get() {
+                if session.is_none() {
+                    let (tids, len) = collect_thread_ids(main_tid, applied_raster_tid);
+                    if len > 0
+                        && let Some(created) = api.create_session(&tids[..len], next_target_ns)
+                    {
+                        tracing::debug!(
+                            target: "impasto::adpf",
+                            tids = ?&tids[..len],
+                            target_ns = next_target_ns,
+                            "opened Android ADPF performance hint session"
+                        );
+                        session = Some(created);
+                        target_ns = next_target_ns;
+                    }
+                } else if should_update_target(target_ns, next_target_ns)
+                    && let Some(current) = session.as_ref()
+                    && api.update_target(current, next_target_ns)
+                {
+                    target_ns = next_target_ns;
+                }
+                if let Some(current) = session.as_ref() {
+                    let _ = api.report_actual(current, actual_ns);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = actual_ns;
+                if target_ns == 0 || should_update_target(target_ns, next_target_ns) {
+                    target_ns = next_target_ns;
+                }
             }
         }
     }
@@ -289,92 +422,61 @@ impl AdpfHint {
 
 impl FramePerformanceHint for AdpfHint {
     fn report_frame(&self, target: Duration, actual_cpu: Duration) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
         let Some(target_ns) = target_duration_ns(target) else {
             return;
         };
         let actual_ns = clamp_actual_duration_ns(actual_cpu);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.active {
+        let mut cmd = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !cmd.active {
             return;
         }
-        #[cfg(target_os = "android")]
-        {
-            let Some(api) = ffi::AdpfApi::get() else {
-                return;
-            };
-            if state.session.is_none() {
-                let (tids, len) = collect_thread_ids(state.main_tid, state.raster_tid);
-                if len == 0 {
-                    return;
-                }
-                let Some(session) = api.create_session(&tids[..len], target_ns) else {
-                    return;
-                };
-                tracing::debug!(
-                    target: "impasto::adpf",
-                    tids = ?&tids[..len],
-                    target_ns,
-                    "opened Android ADPF performance hint session"
-                );
-                state.session = Some(session);
-                state.target_ns = target_ns;
-            } else if should_update_target(state.target_ns, target_ns)
-                && let Some(session) = state.session.as_ref()
-                && api.update_target(session, target_ns)
-            {
-                state.target_ns = target_ns;
-            }
-            if let Some(session) = state.session.as_ref() {
-                let _ = api.report_actual(session, actual_ns);
-            }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = actual_ns;
-            if state.target_ns == 0 || should_update_target(state.target_ns, target_ns) {
-                state.target_ns = target_ns;
-            }
-        }
+        cmd.latest_frame = Some((target_ns, actual_ns));
+        self.mailbox.1.notify_one();
     }
 
     fn notify_interaction(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active && state.allow_interaction_hint(Instant::now()) {
-            #[cfg(target_os = "android")]
-            if let (Some(api), Some(session)) = (ffi::AdpfApi::get(), state.session.as_ref()) {
-                let _ = api.send_hint(session, SESSION_HINT_CPU_LOAD_UP);
-            }
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.try_claim_interaction_cooldown(monotonic_ns()) {
+            return;
+        }
+        let mut cmd = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cmd.active {
+            cmd.send_load_up = true;
+            self.mailbox.1.notify_one();
         }
     }
 
     fn set_active(&self, active: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active == active {
+        if self.active.swap(active, Ordering::AcqRel) == active {
             return;
         }
-        state.active = active;
-        #[cfg(target_os = "android")]
-        if let Some(api) = ffi::AdpfApi::get() {
-            if !active {
-                if let Some(session) = state.session.take() {
-                    api.close_session(session);
-                }
-                state.target_ns = 0;
-            } else if let Some(session) = state.session.as_ref() {
-                let _ = api.send_hint(session, SESSION_HINT_CPU_LOAD_RESUME);
-            }
+        let mut cmd = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.active = active;
+        if active {
+            cmd.send_resume = true;
+        } else {
+            cmd.latest_frame = None;
+            cmd.send_load_up = false;
+            cmd.send_resume = false;
         }
+        self.mailbox.1.notify_one();
     }
 }
 
 impl Drop for AdpfHint {
     fn drop(&mut self) {
-        #[cfg(target_os = "android")]
         {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(api), Some(session)) = (ffi::AdpfApi::get(), state.session.take()) {
-                api.close_session(session);
-            }
+            let mut cmd = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+            cmd.closed = true;
+            self.mailbox.1.notify_one();
+        }
+        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = worker.join();
         }
     }
 }
@@ -424,22 +526,33 @@ mod tests {
         hint.register_raster_thread(200);
         hint.report_frame(Duration::from_millis(16), Duration::from_millis(5));
         {
-            let state = hint.state.lock().expect("state");
-            assert_eq!(state.raster_tid, Some(200));
-            assert!(state.target_ns > 0);
+            let cmd = hint.mailbox.0.lock().expect("mailbox");
+            assert_eq!(cmd.raster_tid, Some(200));
+            assert!(cmd.active);
         }
 
-        let t0 = Instant::now();
-        {
-            let mut state = hint.state.lock().expect("state");
-            assert!(state.allow_interaction_hint(t0));
-            assert!(!state.allow_interaction_hint(t0 + Duration::from_millis(20)));
-            assert!(state.allow_interaction_hint(t0 + INTERACTION_HINT_COOLDOWN));
-        }
+        let t0 = 1_000_000_000u64;
+        assert!(hint.try_claim_interaction_cooldown(t0));
+        let twenty_ms = u64::try_from(Duration::from_millis(20).as_nanos()).expect("ns");
+        let cooldown_ns = u64::try_from(INTERACTION_HINT_COOLDOWN.as_nanos()).expect("ns");
+        assert!(!hint.try_claim_interaction_cooldown(t0 + twenty_ms));
+        assert!(hint.try_claim_interaction_cooldown(t0 + cooldown_ns));
 
         hint.set_active(false);
-        assert!(!hint.state.lock().expect("state").active);
+        assert!(!hint.active.load(Ordering::Acquire));
+        // Inactive fast path ignores frames without mutating coalesced mailbox.
+        hint.report_frame(Duration::from_millis(16), Duration::from_millis(4));
+        assert!(
+            hint.mailbox
+                .0
+                .lock()
+                .expect("mailbox")
+                .latest_frame
+                .is_none()
+        );
+
         hint.set_active(true);
-        assert!(hint.state.lock().expect("state").active);
+        assert!(hint.active.load(Ordering::Acquire));
+        drop(hint);
     }
 }

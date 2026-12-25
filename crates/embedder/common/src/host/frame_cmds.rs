@@ -43,6 +43,9 @@ pub(super) fn deadline(
     let Some(present_retry) = runtime.wake.accept(ticket) else {
         return Some(Ok(false));
     };
+    if runtime.input.is_paused() {
+        return Some(Ok(false));
+    }
     if !present_retry
         && let Some(generation) = runtime.compositor.generation
         && runtime.compositor.mode.running()
