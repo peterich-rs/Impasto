@@ -15,6 +15,7 @@ import {
 } from "impasto";
 import { forwardNodeRef, Glass } from "./glass";
 import { createPressController } from "./internal/press";
+import { updateSizeSignal } from "./internal/size";
 import {
   GLASS_SPEC,
   GlassText,
@@ -140,7 +141,7 @@ function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
     <View
       ref={groupNode}
       role="group"
-      onLayout={(rect) => groupSize.set({ width: rect.width, height: rect.height })}
+      onSizeChange={(size) => updateSizeSignal(groupSize, size)}
       onHover={() => press.onHover()}
       onLeave={() => press.onLeave()}
       onPointerDown={(e: PointerEvent) => press.onPointerDown(e)}

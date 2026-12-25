@@ -70,6 +70,7 @@ const SEGMENTS_KEYS = [
   "style",
   "ref",
   "onKeyDown",
+  "onSizeChange",
 ] as const;
 
 /**
@@ -469,8 +470,9 @@ export function Segments(props: SegmentsProps) {
       recognizers={{ drag: "horizontal", tap: true }}
       {...rest}
       ref={(node) => forwardNodeRef(own.ref, node)}
-      onLayout={(rect) => {
-        barWidth.set(rect.width);
+      onSizeChange={(size) => {
+        if (barWidth() !== size.width) barWidth.set(size.width);
+        own.onSizeChange?.(size);
       }}
       onPress={() => {
         pointerMoved = false;
@@ -494,11 +496,12 @@ export function Segments(props: SegmentsProps) {
       onDragEnd={(vx) => {
         if (!dragging) return;
         dragging = false;
-        const projected = clampSlotX(dragStartX + vx * 0.045);
+        const vxPerSec = vx * 1000;
+        const projected = clampSlotX(dragStartX + vxPerSec * 0.045);
         const nextIdx = indexFromX(projected);
         xSpring.tune(...REST_X);
         liftDown();
-        xSpring.set(targetXForIndex(nextIdx), { velocity: vx });
+        xSpring.set(targetXForIndex(nextIdx), { velocity: vxPerSec });
         commitIndex(nextIdx);
         setTimeout(() => {
           pointerMoved = false;

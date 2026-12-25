@@ -15,6 +15,7 @@ import {
 import { forwardNodeRef } from "./glass";
 import { MenuCard, type MenuEntry } from "./internal/menu-rows";
 import { createMotionSpring } from "./internal/motion";
+import { updateSizeSignal } from "./internal/size";
 import { useGlisseTheme } from "./internal/tokens";
 
 export interface ContextMenuProps extends ViewProps {
@@ -126,7 +127,7 @@ export function ContextMenu(props: ContextMenuProps) {
         }}
       >
         <View
-          onLayout={(rect) => cardSize.set({ width: rect.width, height: rect.height })}
+          onSizeChange={(size) => updateSizeSignal(cardSize, size)}
           onPointerDown={(e: PointerEvent) => e.stopPropagation()}
           onClick={(e: GestureEvent) => e.stopPropagation()}
           style={{

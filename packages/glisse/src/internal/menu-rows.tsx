@@ -66,6 +66,7 @@ export function MenuCard(props: MenuCardProps) {
   const plateNode = signal<Node | null>(null);
 
   const rowRects = new Map<number, { y: number; height: number }>();
+  const rowNodes = new Map<number, Node>();
   const topSpring = createMotionSpring(0, ...PLATE_SPRING, reduceMotion);
   const heightSpring = createMotionSpring(ROW_HEIGHT, ...PLATE_SPRING, reduceMotion);
   const heightScale = divide(heightSpring.value, ROW_HEIGHT);
@@ -118,7 +119,13 @@ export function MenuCard(props: MenuCardProps) {
       opacitySpring.set(0);
       return;
     }
-    const r = rowRects.get(idx);
+    const cached = rowRects.get(idx);
+    const node = rowNodes.get(idx);
+    const r = cached
+      ? node
+        ? { y: node.rect().y, height: node.rect().height }
+        : cached
+      : undefined;
     if (!r) return;
     if (!hasShownPlate) {
       hasShownPlate = true;
@@ -354,6 +361,11 @@ export function MenuCard(props: MenuCardProps) {
                     }
                   >
                     <View
+                      ref={(node) => {
+                        const idx = rowIdx();
+                        if (node) rowNodes.set(idx, node);
+                        else rowNodes.delete(idx);
+                      }}
                       role={itemRole()}
                       focusable={!isDisabled()}
                       accessibilityLabel={labelText()}
@@ -361,12 +373,14 @@ export function MenuCard(props: MenuCardProps) {
                         selected: isSelected(),
                         disabled: isDisabled(),
                       }}
-                      onLayout={(rect) => {
+                      onSizeChange={(size) => {
                         const idx = rowIdx();
-                        rowRects.set(idx, { y: rect.y, height: rect.height });
+                        const node = rowNodes.get(idx);
+                        const y = node ? node.rect().y : (rowRects.get(idx)?.y ?? 0);
+                        rowRects.set(idx, { y, height: size.height });
                         if (activeIdx() === idx) {
-                          topSpring.set(rect.y, { instant: !hasShownPlate });
-                          heightSpring.set(rect.height, { instant: !hasShownPlate });
+                          topSpring.set(y, { instant: !hasShownPlate });
+                          heightSpring.set(size.height, { instant: !hasShownPlate });
                         }
                       }}
                       onHover={() => {

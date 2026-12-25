@@ -20,6 +20,7 @@ import { CheckIcon, ChevronUpDownIcon } from "./internal/icons";
 import { MenuCard, type MenuEntry } from "./internal/menu-rows";
 import { createMotionSpring } from "./internal/motion";
 import { createPressController } from "./internal/press";
+import { updateSizeSignal } from "./internal/size";
 import {
   CONTROL_SIZES,
   GlassText,
@@ -60,6 +61,7 @@ const SELECT_KEYS = [
   "style",
   "ref",
   "accessibilityLabel",
+  "onSizeChange",
 ] as const;
 
 /**
@@ -198,7 +200,10 @@ export function Select(props: SelectProps) {
         triggerNode.set(node);
         forwardNodeRef(own.ref, node);
       }}
-      onLayout={(rect) => layoutSize.set({ width: rect.width, height: rect.height })}
+      onSizeChange={(size) => {
+        updateSizeSignal(layoutSize, size);
+        own.onSizeChange?.(size);
+      }}
       onHover={() => press.onHover()}
       onLeave={() => press.onLeave()}
       onPointerDown={(e: PointerEvent) => press.onPointerDown(e)}

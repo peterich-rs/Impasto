@@ -22,6 +22,7 @@ import { Input } from "./input";
 import { useControllable } from "./internal/controllable";
 import { CheckIcon, ChevronDownIcon } from "./internal/icons";
 import { createMotionSpring } from "./internal/motion";
+import { updateSizeSignal } from "./internal/size";
 import {
   CONTROL_SIZES,
   RADIUS,
@@ -72,6 +73,7 @@ const COMBOBOX_KEYS = [
   "accessibilityLabel",
   "style",
   "ref",
+  "onSizeChange",
 ] as const;
 
 const labelOf = (item: ComboboxItem) => item.label ?? item.value;
@@ -220,7 +222,10 @@ export function Combobox(props: ComboboxProps) {
         rootNode.set(node);
         forwardNodeRef(own.ref, node);
       }}
-      onLayout={(rect) => fieldSize.set({ width: rect.width, height: rect.height })}
+      onSizeChange={(size) => {
+        updateSizeSignal(fieldSize, size);
+        own.onSizeChange?.(size);
+      }}
       style={[{ width: "100%", maxWidth: 380, position: "relative" }, own.style]}
     >
       <Input
