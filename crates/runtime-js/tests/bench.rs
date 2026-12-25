@@ -1074,3 +1074,161 @@ fn bench_layout_core() {
         );
     }
 }
+
+fn percentile_us(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let last = sorted.len() - 1;
+    let max_idx = f64::from(u32::try_from(last).unwrap_or(u32::MAX));
+    let scaled = (p.clamp(0.0, 1.0) * max_idx).round().clamp(0.0, max_idx);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "scaled index is finite and clamped within sorted.len()"
+    )]
+    let idx = (scaled as usize).min(last);
+    sorted[idx]
+}
+
+#[test]
+#[ignore]
+fn bench_list_scroll_with_semantics() {
+    let code = compile_inline(
+        r#"
+        import { List, View, Text, mount } from "impasto";
+        const items = Array.from({ length: 2000 }, (_, i) => ({
+            id: "row-" + i,
+            title: "Message #" + i,
+            sub: "Preview line for accessibility tree row " + i,
+        }));
+        mount(() => (
+            <List
+                style={{ width: 390, height: 844 }}
+                items={items}
+                key={(x) => x.id}
+                estimatedItemHeight={56}
+                renderItem={(item) => (
+                    <View
+                        role="button"
+                        accessibilityLabel={item().title}
+                        style={{ height: 56, padding: 8 }}
+                    >
+                        <Text>{item().title}</Text>
+                        <Text>{item().sub}</Text>
+                    </View>
+                )}
+            />
+        ));
+        "#,
+    );
+    let mut session = JsSession::open(
+        &code,
+        "bench-list-semantics.js",
+        MonoShaper::default(),
+        silent_log(),
+    )
+    .expect("open semantics list session");
+    session.metrics(&Metrics::new(390.0, 844.0, 2.0));
+    session.set_semantics_enabled(true);
+    let _ = pump_first(&mut session);
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 30;
+    let mut samples_us = Vec::with_capacity(SAMPLES);
+    for step in 0..(WARMUP + SAMPLES) {
+        let t = 400.0 + (step as f64) * 16.0;
+        let t0 = Instant::now();
+        session.pointer(PointerEvent::wheel(195.0, 420.0, t, 0.0, 96.0));
+        let out = session.frame(FrameTime::at(t));
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        black_box(out.semantics);
+        if step >= WARMUP {
+            samples_us.push(elapsed_us);
+        }
+    }
+    assert!(session.take_faults().is_empty());
+    samples_us.sort_by(f64::total_cmp);
+    println!(
+        "IMPASTO_BENCH_JSON {{\"suite\":\"runtime-js\",\"case\":\"bench_list_scroll_with_semantics\",\"samples\":{},\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3}}}",
+        samples_us.len(),
+        percentile_us(&samples_us, 0.50),
+        percentile_us(&samples_us, 0.95),
+        percentile_us(&samples_us, 0.99),
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_canvas_500_ops_redraw() {
+    let code = compile_inline(
+        r##"
+        import { Canvas, View, mount, signal } from "impasto";
+        const frame = signal(0);
+        mount(() => (
+            <View
+                style={{ width: 390, height: 844 }}
+                onPointerMove={() => frame.set(frame() + 1)}
+            >
+                <Canvas
+                    style={{ width: 360, height: 360 }}
+                    draw={(ctx) => {
+                        const f = frame();
+                        for (let i = 0; i < 50; i++) {
+                            const x = ((i * 7 + f) % 300);
+                            const y = ((i * 5) % 300);
+                            ctx.save();
+                            ctx.fillStyle = "#3b82f6";
+                            ctx.strokeStyle = "#1d4ed8";
+                            ctx.fillRect(x, y, 24, 16);
+                            ctx.strokeRect(x + 2, y + 2, 20, 12);
+                            ctx.beginPath();
+                            ctx.moveTo(x, y);
+                            ctx.lineTo(x + 24, y + 16);
+                            ctx.stroke();
+                            ctx.restore();
+                        }
+                    }}
+                />
+            </View>
+        ));
+        "##,
+    );
+    let mut session = JsSession::open(
+        &code,
+        "bench-canvas-500.js",
+        MonoShaper::default(),
+        silent_log(),
+    )
+    .expect("open canvas bench session");
+    session.metrics(&Metrics::new(390.0, 844.0, 2.0));
+    let _ = pump_first(&mut session);
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 30;
+    let mut samples_us = Vec::with_capacity(SAMPLES);
+    for step in 0..(WARMUP + SAMPLES) {
+        let t = 400.0 + (step as f64) * 16.0;
+        let t0 = Instant::now();
+        session.pointer(PointerEvent::new(
+            Phase::Move,
+            100.0 + ((step % 50) as f32),
+            100.0,
+            t,
+        ));
+        let out = session.frame(FrameTime::at(t));
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        black_box(out.layers);
+        if step >= WARMUP {
+            samples_us.push(elapsed_us);
+        }
+    }
+    assert!(session.take_faults().is_empty());
+    samples_us.sort_by(f64::total_cmp);
+    println!(
+        "IMPASTO_BENCH_JSON {{\"suite\":\"runtime-js\",\"case\":\"bench_canvas_500_ops_redraw\",\"samples\":{},\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3}}}",
+        samples_us.len(),
+        percentile_us(&samples_us, 0.50),
+        percentile_us(&samples_us, 0.95),
+        percentile_us(&samples_us, 0.99),
+    );
+}

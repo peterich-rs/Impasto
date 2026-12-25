@@ -1237,3 +1237,128 @@ fn bench_dynamic_shader_partial() {
         println!("IMPASTO_BENCH_JSON {payload}");
     }
 }
+
+#[test]
+#[ignore]
+fn bench_120hz_single_transform_track_sample() {
+    use engine::motion::{Easing, MotionCurve};
+    use engine::scene::{CompositorProp, CompositorTrack, CompositorTrackId, CompositorTransform};
+
+    // 10k-layer scene with a single animated transform track.
+    let mut layers = vec![
+        Layer {
+            kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+            parent: None,
+            first_child: Some(LayerId(1)),
+            next: None,
+        },
+        Layer {
+            kind: LayerKind::Transform {
+                translate_x: 0.0,
+                translate_y: 0.0,
+                rotate_rad: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            },
+            parent: Some(LayerId(0)),
+            first_child: Some(LayerId(2)),
+            next: None,
+        },
+        Layer {
+            kind: LayerKind::Picture {
+                picture: PictureId(1),
+            },
+            parent: Some(LayerId(1)),
+            first_child: None,
+            next: None,
+        },
+    ];
+    let mut prev = LayerId(1);
+    for i in 0..9_997u32 {
+        let id = LayerId(u32::try_from(layers.len()).unwrap_or(0));
+        layers[prev.0 as usize].next = Some(id);
+        prev = id;
+        layers.push(Layer {
+            kind: LayerKind::Fill {
+                bounds: [0.0, (i as f32) * 2.0, 320.0, 2.0],
+                radius: 0.0,
+                corners: None,
+                color: [0.1, 0.12, 0.18, 1.0],
+            },
+            parent: Some(LayerId(0)),
+            first_child: None,
+            next: None,
+        });
+    }
+
+    let picture = Arc::new(Picture::new(
+        PictureId(1),
+        1,
+        (0.0, 0.0),
+        vec![
+            RectPaint {
+                color: [220, 80, 60, 255],
+                ..Default::default()
+            }
+            .command([0.0, 0.0, 64.0, 64.0], 8.0, None),
+        ]
+        .into(),
+    ));
+    let track = CompositorTrack::new(
+        CompositorTrackId(1),
+        LayerId(1),
+        CompositorProp::TranslateX,
+        0.0,
+        MotionCurve::Tween {
+            from: 0.0,
+            to: 300.0,
+            duration_ms: 10_000.0,
+            easing: Easing::Linear,
+        },
+        None,
+        Some(CompositorTransform {
+            translate: [0.0, 0.0],
+            rotate_rad: 0.0,
+            scale: [1.0, 1.0],
+            pivot: Some([32.0, 32.0]),
+        }),
+    );
+
+    let mut tree = LayerTree::empty();
+    tree.epoch = 1;
+    tree.layers = layers;
+    tree.pictures = vec![picture];
+    tree.tracks = Arc::from([track]);
+
+    let mut raster = Rasterizer::headless(RasterOptions::default(), FontLibrary::new())
+        .expect("headless rasterizer");
+    raster
+        .submit_shared_layers(Arc::new(tree), 2.0, |_| None)
+        .expect("submit 10k scene");
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 40;
+    let mut samples_us = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t = (iter as f64 + 1.0) * 8.333_333;
+        let t0 = Instant::now();
+        let snap = raster
+            .sample_compositor_tracks(1, t)
+            .expect("120Hz track sample");
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        std::hint::black_box(snap);
+        if iter >= WARMUP {
+            samples_us.push(elapsed_us);
+        }
+    }
+    samples_us.sort_by(f64::total_cmp);
+    let payload = serde_json::json!({
+        "suite": "raster",
+        "case": "bench_120hz_single_transform_track_sample",
+        "samples": samples_us.len(),
+        "p50_us": percentile_f64(&samples_us, 0.50),
+        "p95_us": percentile_f64(&samples_us, 0.95),
+        "p99_us": percentile_f64(&samples_us, 0.99),
+    });
+    println!("IMPASTO_BENCH_JSON {payload}");
+}

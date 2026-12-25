@@ -134,6 +134,7 @@ motion-lab:
 
 bench-rust:
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --test bench -- --ignored --nocapture --test-threads=1
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --test bench -- --ignored --nocapture --test-threads=1
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --lib bench_list_rebuild_offsets -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-reactive bench_reactive_updates -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-style --test bench -- --ignored --nocapture
