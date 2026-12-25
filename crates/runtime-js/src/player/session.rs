@@ -770,33 +770,34 @@ impl Session for JsSession {
         self.script_halted();
     }
 
-    fn next_wake_ms(&mut self) -> Option<f64> {
-        if self.script_halted() {
+    fn next_script_deadline_ms(&mut self) -> Option<f64> {
+        if self.script_halted() || self.inner.paused.get() {
             return None;
         }
-        let inner = &self.inner;
-        if inner.paused.get() {
+        self.vm.host.next_deadline().map(|deadline| deadline as f64)
+    }
+
+    fn next_gesture_deadline_ms(&self) -> Option<f64> {
+        if self.script_halted() || self.inner.paused.get() {
             return None;
         }
-        let gesture = inner
+        self.inner
             .tree
             .borrow()
             .next_gesture_deadline_ms()
-            .map(|deadline| (deadline - self.gesture_clock_offset_ms).ceil());
-        let list_wake = inner
+            .map(|deadline| (deadline - self.gesture_clock_offset_ms).ceil())
+    }
+
+    fn next_list_wake_ms(&self) -> Option<f64> {
+        if self.script_halted() || self.inner.paused.get() {
+            return None;
+        }
+        self.inner
             .tree
             .borrow()
             .drivers
             .next_wake_ms()
-            .map(|deadline| (deadline - self.gesture_clock_offset_ms).ceil());
-        self.vm
-            .host
-            .next_deadline()
-            .map(|deadline| deadline as f64)
-            .into_iter()
-            .chain(gesture)
-            .chain(list_wake)
-            .min_by(f64::total_cmp)
+            .map(|deadline| (deadline - self.gesture_clock_offset_ms).ceil())
     }
 
     fn take_cursor(&mut self) -> Option<style::Cursor> {

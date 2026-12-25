@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -32,6 +33,30 @@ object StoragePlugin {
     private const val tierPasscode: Byte = 2
 
     private class StorageFailure(val code: String, override val message: String) : RuntimeException(message)
+
+    private data class MasterKeyLockKey(
+        val prefsName: String,
+        val service: String,
+        val id: String,
+    )
+
+    private val masterKeyLocks = ConcurrentHashMap<MasterKeyLockKey, Any>()
+    private val keystoreAliasLocks = ConcurrentHashMap<String, Any>()
+
+    private fun <T> withMasterKeyLock(
+        prefsName: String,
+        service: String,
+        id: String,
+        block: () -> T,
+    ): T {
+        val monitor = masterKeyLocks.computeIfAbsent(MasterKeyLockKey(prefsName, service, id)) { Any() }
+        return synchronized(monitor) { block() }
+    }
+
+    private fun <T> withAliasLock(alias: String, block: () -> T): T {
+        val monitor = keystoreAliasLocks.computeIfAbsent(alias) { Any() }
+        return synchronized(monitor) { block() }
+    }
 
     fun register(host: ImpastoHost) {
         val context = host.activity.applicationContext
@@ -100,7 +125,9 @@ object StoragePlugin {
                         "deleteMasterKey" -> {
                             val id = requireNonEmpty(payload.optionalString("id"), "id")
                             val service = resolveDirectService(payload.optionalString("service"), defaultService)
-                            prefs(context, prefsNameMasterKeys(service)).edit().remove(id).commit()
+                            if (!deleteMasterKey(context, service, id)) {
+                                throw StorageFailure("platform", "Failed to delete master key")
+                            }
                             request.resolve()
                         }
                         else -> request.fail("platform", "Unknown storage operation")
@@ -170,31 +197,47 @@ object StoragePlugin {
         }
     }
 
+    internal fun <K> getOrCreateKeyLocked(
+        alias: String,
+        lookup: () -> K?,
+        create: () -> K,
+    ): K {
+        lookup()?.let { return it }
+        return withAliasLock(alias) {
+            lookup() ?: create()
+        }
+    }
+
     private fun getOrCreateKey(context: Context, service: String, tier: Byte): SecretKey {
         val alias = keyAlias(service, tier)
-        val keyStore = KeyStore.getInstance(androidKeyStore).apply { load(null) }
-        val existing = keyStore.getKey(alias, null) as? SecretKey
-        if (existing != null) {
-            return existing
-        }
-        val keyguard = context.getSystemService(KeyguardManager::class.java)
-        val deviceSecure = keyguard?.isDeviceSecure == true
-        val specBuilder = KeyGenParameterSpec.Builder(
-            alias,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        return getOrCreateKeyLocked(
+            alias = alias,
+            lookup = {
+                val keyStore = KeyStore.getInstance(androidKeyStore).apply { load(null) }
+                (keyStore.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+                    ?: (keyStore.getKey(alias, null) as? SecretKey)
+            },
+            create = {
+                val keyguard = context.getSystemService(KeyguardManager::class.java)
+                val deviceSecure = keyguard?.isDeviceSecure == true
+                val specBuilder = KeyGenParameterSpec.Builder(
+                    alias,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .setRandomizedEncryptionRequired(true)
+
+                if (Build.VERSION.SDK_INT >= 28 && deviceSecure && (tier == tierUnlocked || tier == tierPasscode)) {
+                    specBuilder.setUnlockedDeviceRequired(true)
+                }
+
+                val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, androidKeyStore)
+                generator.init(specBuilder.build())
+                generator.generateKey()
+            },
         )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .setRandomizedEncryptionRequired(true)
-
-        if (Build.VERSION.SDK_INT >= 28 && deviceSecure && (tier == tierUnlocked || tier == tierPasscode)) {
-            specBuilder.setUnlockedDeviceRequired(true)
-        }
-
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, androidKeyStore)
-        generator.init(specBuilder.build())
-        return generator.generateKey()
     }
 
     private fun encrypt(context: Context, service: String, accessible: String, plaintext: ByteArray): String {
@@ -258,6 +301,43 @@ object StoragePlugin {
         }
     }
 
+    internal fun getOrCreateMasterKeyLocked(
+        prefsName: String,
+        service: String,
+        id: String,
+        byteLength: Int,
+        read: () -> String?,
+        write: (String) -> Unit,
+    ): String = withMasterKeyLock(prefsName, service, id) {
+        val expectedHexLength = byteLength * 2
+        val existing = read()
+        if (existing != null && existing.length == expectedHexLength) {
+            return@withMasterKeyLock existing
+        }
+        val raw = ByteArray(byteLength)
+        val hex = try {
+            SecureRandom().nextBytes(raw)
+            raw.joinToString("") { "%02x".format(it) }
+        } finally {
+            raw.fill(0)
+        }
+        write(hex)
+        val confirmed = read()
+        if (confirmed == null || confirmed.length != expectedHexLength) {
+            throw IllegalStateException("Failed to verify persisted master key")
+        }
+        confirmed
+    }
+
+    internal fun deleteMasterKeyLocked(
+        prefsName: String,
+        service: String,
+        id: String,
+        remove: () -> Boolean,
+    ): Boolean = withMasterKeyLock(prefsName, service, id) {
+        remove()
+    }
+
     private fun getOrCreateMasterKey(
         context: Context,
         service: String,
@@ -266,14 +346,23 @@ object StoragePlugin {
         byteLength: Int,
     ): String {
         val prefsName = prefsNameMasterKeys(service)
-        val existing = readValue(context, prefsName, service, id)
-        if (existing != null && existing.length == byteLength * 2) {
-            return existing
-        }
-        val raw = ByteArray(byteLength)
-        SecureRandom().nextBytes(raw)
-        val hex = raw.joinToString("") { "%02x".format(it) }
-        writeValue(context, prefsName, service, id, hex, accessible)
-        return hex
+        return getOrCreateMasterKeyLocked(
+            prefsName = prefsName,
+            service = service,
+            id = id,
+            byteLength = byteLength,
+            read = { readValue(context, prefsName, service, id) },
+            write = { hex -> writeValue(context, prefsName, service, id, hex, accessible) },
+        )
+    }
+
+    private fun deleteMasterKey(context: Context, service: String, id: String): Boolean {
+        val prefsName = prefsNameMasterKeys(service)
+        return deleteMasterKeyLocked(
+            prefsName = prefsName,
+            service = service,
+            id = id,
+            remove = { prefs(context, prefsName).edit().remove(id).commit() },
+        )
     }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use engine::session::Metrics;
 
 use super::raster_engine::{RasterEngine, SurfaceOpenResult};
-use super::{Acks, UiEngine, arm, note_scale};
+use super::{Acks, UiEngine, arm, note_scale, refresh_wake};
 use crate::command::{Command, SurfaceId, SurfaceTarget};
 use crate::diagnostics::telemetry::mono_ns;
 use crate::error::BootError;
@@ -168,6 +168,7 @@ fn apply(runtime: &mut UiEngine, result: OpenOutcome, acks: &Arc<Acks>) -> Resul
             }
             runtime.input.set_metrics(metrics);
             arm(runtime);
+            refresh_wake(runtime);
             tracing::info!(target: "impasto::render::surface", surface = id.0, "surface opened");
         }
         OpenOutcome::Retry {

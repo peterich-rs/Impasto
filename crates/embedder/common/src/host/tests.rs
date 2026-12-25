@@ -10,7 +10,8 @@ use super::raster_engine::{RasterEngine, RasterPort};
 use super::ui_frame::{fault_followup, on_frame};
 use super::{
     AccessibilityState, Acks, CompositorState, DiagnosticsState, DropWait, ExitGuard,
-    FramePipeline, ImageState, SurfaceState, UiEngine, WakeTimer, lock, on_command, start_async,
+    FramePipeline, ImageState, SurfaceState, UiEngine, WakeTimer, lock, on_command, refresh_wake,
+    start_async,
 };
 use crate::command::{Command, FrameToken, SurfaceId, SurfaceTarget};
 use crate::images::{ImageHandle, ImageReady};
@@ -132,6 +133,12 @@ struct SessionLog {
     clipboard: Option<String>,
     idle_gc_needed: bool,
     frame_rate_policy: Option<engine::session::FrameRatePolicy>,
+    script_deadline_ms: Option<f64>,
+    gesture_deadline_ms: Option<f64>,
+    list_wake_ms: Option<f64>,
+    script_advances: Vec<i64>,
+    script_invalidation: engine::session::ScriptInvalidation,
+    motion_advances: Vec<FrameTime>,
 }
 
 struct MockSession {
@@ -168,6 +175,35 @@ impl engine::session::Session for MockSession {
         output
     }
 
+    fn advance_script_deadline(&mut self, mono_ms: i64) -> engine::session::ScriptInvalidation {
+        let mut log = self.log.borrow_mut();
+        log.script_advances.push(mono_ms);
+        if log
+            .script_deadline_ms
+            .is_some_and(|deadline| deadline <= mono_ms as f64)
+        {
+            log.script_deadline_ms = None;
+        }
+        log.script_invalidation
+    }
+
+    fn advance_motion_deadline(&mut self, time: FrameTime) -> engine::session::MotionInvalidation {
+        self.log.borrow_mut().motion_advances.push(time);
+        engine::session::MotionInvalidation::Unchanged
+    }
+
+    fn next_script_deadline_ms(&mut self) -> Option<f64> {
+        self.log.borrow().script_deadline_ms
+    }
+
+    fn next_gesture_deadline_ms(&self) -> Option<f64> {
+        self.log.borrow().gesture_deadline_ms
+    }
+
+    fn next_list_wake_ms(&self) -> Option<f64> {
+        self.log.borrow().list_wake_ms
+    }
+
     fn wants_frame(&mut self) -> bool {
         self.log.borrow().wants
     }
@@ -197,6 +233,8 @@ struct TestHarness {
     acks: Arc<Acks>,
     vsync: Arc<RecVsync>,
     session: Rc<RefCell<SessionLog>>,
+    wake_runner: Arc<crate::ManualTaskRunner>,
+    wake_inbox: Arc<Inbox>,
 }
 
 impl TestHarness {
@@ -218,7 +256,15 @@ impl TestHarness {
             clipboard: None,
             idle_gc_needed: false,
             frame_rate_policy: None,
+            script_deadline_ms: None,
+            gesture_deadline_ms: None,
+            list_wake_ms: None,
+            script_advances: Vec::new(),
+            script_invalidation: engine::session::ScriptInvalidation::Unchanged,
+            motion_advances: Vec::new(),
         }));
+        let wake_runner = Arc::new(crate::ManualTaskRunner::default());
+        let wake_inbox = Arc::new(Inbox::new());
         let shaper = Rc::new(RefCell::new(raster::SkiaShaper::new(library)));
         let aliases = Arc::default();
         let runtime = UiEngine {
@@ -257,8 +303,8 @@ impl TestHarness {
             interaction: None,
             queue_placement: "shared",
             wake: WakeTimer::new(
-                Arc::new(crate::ManualTaskRunner::default()),
-                Arc::new(Inbox::new()),
+                Arc::clone(&wake_runner) as Arc<dyn crate::TaskRunner>,
+                Arc::clone(&wake_inbox),
             ),
             idle_gc: Default::default(),
             busy: Arc::new(crate::watchdog::Busy::new()),
@@ -275,6 +321,8 @@ impl TestHarness {
             acks: Arc::new(Acks::new()),
             vsync,
             session: log,
+            wake_runner,
+            wake_inbox,
         }
     }
 
@@ -1691,6 +1739,96 @@ fn startup_failure_unblocks_pending_drop_wait() {
         "startup failure must close Acks and unblock DropWait"
     );
     let _ = link.shutdown_and_join();
+}
+
+#[test]
+fn surfaceless_script_deadline_advances_once_and_marks_raster_dirty() {
+    let mut harness = TestHarness::new();
+    {
+        let mut log = harness.session.borrow_mut();
+        log.script_deadline_ms = Some(50.0);
+        log.script_invalidation = engine::session::ScriptInvalidation::Ui;
+    }
+    harness.runtime.surface.raster_dirty = false;
+    refresh_wake(&mut harness.runtime);
+
+    harness
+        .wake_runner
+        .advance(std::time::Duration::from_millis(50));
+    assert!(harness.wake_runner.run_next());
+    let cmd = harness
+        .wake_inbox
+        .pop()
+        .expect("script deadline must enqueue Command::Deadline");
+    assert!(!harness.command(cmd));
+
+    {
+        let log = harness.session.borrow();
+        assert_eq!(log.script_advances, vec![50]);
+        assert_eq!(log.motion_advances.len(), 1);
+        assert_eq!(log.frames.len(), 0);
+    }
+    assert!(harness.runtime.surface.raster_dirty);
+    assert!(
+        !harness.wake_runner.run_next(),
+        "consumed script deadline must not re-arm a 0ms spin loop"
+    );
+    assert!(harness.wake_inbox.pop().is_none());
+}
+
+#[test]
+fn surfaceless_excludes_gesture_and_list_deadlines_until_surface_restored() {
+    let mut harness = TestHarness::new();
+    {
+        let mut log = harness.session.borrow_mut();
+        log.gesture_deadline_ms = Some(10.0);
+        log.list_wake_ms = Some(20.0);
+    }
+    refresh_wake(&mut harness.runtime);
+    harness
+        .wake_runner
+        .advance(std::time::Duration::from_millis(100));
+    assert!(
+        !harness.wake_runner.run_next(),
+        "surfaceless refresh_wake must exclude gesture and list deadlines"
+    );
+    assert!(harness.wake_inbox.pop().is_none());
+
+    // A direct Wake while surfaceless must also not re-arm gesture/list deadlines.
+    assert!(!harness.command(Command::Wake));
+    assert!(!harness.wake_runner.run_next());
+    assert!(harness.wake_inbox.pop().is_none());
+
+    // Restoring a surface re-arms the excluded deadlines via refresh_wake.
+    let _surface = harness.open_dummy();
+    assert!(
+        harness.wake_runner.run_next(),
+        "surface open must schedule excluded gesture/list deadlines"
+    );
+    assert!(matches!(
+        harness.wake_inbox.pop(),
+        Some(Command::Deadline { .. })
+    ));
+
+    // Verify list_wake_ms alone also stays excluded when surfaceless and re-arms on surface open.
+    let mut list_only = TestHarness::new();
+    list_only.session.borrow_mut().list_wake_ms = Some(120.0);
+    refresh_wake(&mut list_only.runtime);
+    list_only
+        .wake_runner
+        .advance(std::time::Duration::from_millis(100));
+    assert!(!list_only.wake_runner.run_next());
+
+    let _surface2 = list_only.open_dummy();
+    assert!(!list_only.wake_runner.run_next());
+    list_only
+        .wake_runner
+        .advance(std::time::Duration::from_millis(20));
+    assert!(list_only.wake_runner.run_next());
+    assert!(matches!(
+        list_only.wake_inbox.pop(),
+        Some(Command::Deadline { .. })
+    ));
 }
 
 mod external_images;

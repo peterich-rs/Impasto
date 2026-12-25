@@ -127,11 +127,23 @@ fn wake(runtime: &mut UiEngine, acks: &Arc<Acks>) -> Result<bool, BootError> {
     }
     let now = runtime.wake.runner.monotonic_ms();
     if runtime.surface.active.is_none() && runtime.compositor.generation.is_none() {
-        // Window is occluded/surface-less while runtime remains active: settle elapsed
-        // finite motions directly without firing rAF, onFrame, layout, or GPU submission.
+        // Window is occluded/surface-less while runtime remains active: advance due script
+        // timers and settle elapsed finite motions directly without firing rAF, onFrame,
+        // layout, or GPU submission.
         let time = wake_time(now, runtime.last_vsync);
-        if let Some(session) = runtime.session.as_mut() {
-            let _ = session.advance_motion_deadline(time);
+        let mono_ms = crate::timing::ms_i64(now);
+        let invalidated = runtime.session.as_mut().and_then(|session| {
+            session_call_result(|| {
+                let script = session.advance_script_deadline(mono_ms);
+                let _ = session.advance_motion_deadline(time);
+                script
+            })
+        });
+        if matches!(
+            invalidated,
+            Some(ScriptInvalidation::Content | ScriptInvalidation::Ui)
+        ) {
+            runtime.surface.raster_dirty = true;
         }
         refresh_wake(runtime);
         return Ok(false);

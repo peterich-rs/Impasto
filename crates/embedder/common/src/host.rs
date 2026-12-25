@@ -803,7 +803,7 @@ pub(super) fn session_call(body: impl FnOnce()) {
     session_call_result(body);
 }
 
-fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
+pub(super) fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(value) => Some(value),
         Err(_) => {
@@ -992,10 +992,24 @@ fn end_frame(runtime: &mut UiEngine, again: bool, stop: bool) -> bool {
     false
 }
 
+fn session_wake_deadline_ms(
+    session: &mut dyn engine::session::Session,
+    has_surface_or_compositor: bool,
+) -> Option<i64> {
+    let deadline = if has_surface_or_compositor {
+        session.next_wake_ms()
+    } else {
+        session.next_script_deadline_ms()
+    };
+    deadline.map(crate::timing::ms_i64)
+}
+
 fn refresh_wake(runtime: &mut UiEngine) {
     /// Grace window before firing a background motion deadline when display frames stall.
     const OCCLUDED_MOTION_GRACE_MS: f64 = 50.0;
     let last_vsync = runtime.last_vsync;
+    let has_surface_or_compositor =
+        runtime.surface.active.is_some() || runtime.compositor.generation.is_some();
     let can_arm_motion_deadline = !runtime.input.is_paused()
         && !runtime.frames.waiting
         && !runtime.scheduler.token_armed()
@@ -1004,7 +1018,7 @@ fn refresh_wake(runtime: &mut UiEngine) {
         if runtime.input.is_paused() {
             None
         } else {
-            let script = session.next_wake_ms().map(crate::timing::ms_i64);
+            let script = session_wake_deadline_ms(session.as_mut(), has_surface_or_compositor);
             let motion = if can_arm_motion_deadline {
                 session.next_motion_deadline_ms().map(|deadline_target_ms| {
                     let mono_deadline = match last_vsync {
