@@ -35,7 +35,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine::scene::{CompositorProgramRunner, Layer, LayerId, LayerTree, PictureId};
+use engine::scene::{
+    CompositorProgramRunner, CompositorScrollProgramRunner, Layer, LayerId, LayerTree, PictureId,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) use submit::DeviceState;
@@ -259,6 +261,7 @@ pub(crate) struct Frame {
     pub(crate) compositor_overrides: HashMap<LayerId, Layer>,
     pub(crate) shader_uniform_overrides: HashMap<LayerId, Vec<(u8, f32)>>,
     pub(crate) program_runners: Vec<CompositorProgramRunner>,
+    pub(crate) scroll_program_runners: Vec<CompositorScrollProgramRunner>,
 }
 
 pub struct Rasterizer {

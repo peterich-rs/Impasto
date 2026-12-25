@@ -416,3 +416,173 @@ fn backdrop_runtime_shader_preserves_physical_pixels_at_1x_2x_3x() {
         }
     }
 }
+
+#[test]
+fn quick_reject_skips_offscreen_opacity_and_backdrop_shader_passes_on_full_redraw() {
+    use engine::scene::{BACKDROP_TEXTURE, BackdropMaterial, ShaderProgram, ShaderProgramId};
+
+    let identity_sksl = r#"
+        uniform shader iBackdrop;
+        half4 main(float2 coord) {
+            return iBackdrop.eval(coord);
+        }
+    "#;
+
+    let Some(mut surface) = skia_safe::surfaces::raster_n32_premul((128, 128)) else {
+        panic!("failed to create raster test surface");
+    };
+    let mut tree = LayerTree::empty();
+    tree.shader_programs = Arc::from([ShaderProgram {
+        id: ShaderProgramId(11),
+        source: Arc::from(identity_sksl),
+        animated: false,
+    }]);
+
+    let offscreen_shader_pic = PictureId(10);
+    tree.pictures.push(Arc::new(Picture::new(
+        offscreen_shader_pic,
+        1,
+        (0.0, 0.0),
+        Arc::from([Command::ShaderEffect {
+            bounds: [400.0, 20.0, 120.0, 80.0],
+            shader: ShaderProgramId(11),
+            uniforms: Arc::from([]),
+            textures: Arc::from([Arc::<str>::from(BACKDROP_TEXTURE)]),
+        }]),
+    )));
+    let material = Arc::new(BackdropMaterial {
+        sigma: 12.0,
+        saturation: 1.5,
+        brightness: 0.0,
+        tint: [1.0, 1.0, 1.0, 0.2],
+        taper: 0.0,
+    });
+    let offscreen_direct_pic = PictureId(11);
+    tree.pictures.push(Arc::new(Picture::new(
+        offscreen_direct_pic,
+        1,
+        (0.0, 0.0),
+        Arc::from([
+            Command::ShaderEffect {
+                bounds: [400.0, 140.0, 120.0, 80.0],
+                shader: ShaderProgramId(11),
+                uniforms: Arc::from([]),
+                textures: Arc::from([Arc::<str>::from(BACKDROP_TEXTURE)]),
+            },
+            Command::PushBackdropBlur {
+                x: 400.0,
+                y: 260.0,
+                w: 80.0,
+                h: 40.0,
+                sigma: 8.0,
+            },
+            Command::Pop,
+            Command::PushBackdropMaterial {
+                bounds: [400.0, 320.0, 80.0, 40.0],
+                corners: None,
+                material: Arc::clone(&material),
+            },
+            Command::Pop,
+        ]),
+    )));
+
+    let mut tails = Vec::new();
+    let root = push_layer(
+        &mut tree,
+        &mut tails,
+        None,
+        LayerKind::Offset { x: 0.0, y: 0.0 },
+    );
+    // Offscreen card wrapped in LayerKind::Opacity with nested iBackdrop ShaderEffect.
+    let opacity = push_layer(
+        &mut tree,
+        &mut tails,
+        Some(root),
+        LayerKind::Opacity {
+            x: 400.0,
+            y: 20.0,
+            w: 120.0,
+            h: 80.0,
+            alpha: 180,
+        },
+    );
+    push_layer(
+        &mut tree,
+        &mut tails,
+        Some(opacity),
+        LayerKind::Picture {
+            picture: offscreen_shader_pic,
+        },
+    );
+    // Direct offscreen backdrop shader & commands without Opacity wrapper.
+    push_layer(
+        &mut tree,
+        &mut tails,
+        Some(root),
+        LayerKind::Picture {
+            picture: offscreen_direct_pic,
+        },
+    );
+    // Offscreen BackdropBlur & BackdropMaterial layers.
+    push_layer(
+        &mut tree,
+        &mut tails,
+        Some(root),
+        LayerKind::BackdropBlur {
+            x: 400.0,
+            y: 400.0,
+            w: 80.0,
+            h: 40.0,
+            sigma: 10.0,
+        },
+    );
+    push_layer(
+        &mut tree,
+        &mut tails,
+        Some(root),
+        LayerKind::BackdropMaterial {
+            bounds: [400.0, 460.0, 80.0, 40.0],
+            corners: None,
+            material,
+        },
+    );
+
+    let fonts = FontLibrary::default();
+    let textures = FxHashMap::default();
+    let mut effects = RuntimeEffectCache::default();
+    let mut path_cache = crate::canvas2d::SkPathCache::default();
+    let mut text_cache = TextPlaybackCache::default();
+    let mut shadows = ShadowCache::default();
+    let overrides = HashMap::new();
+    let uniforms = HashMap::new();
+
+    // Full redraw (`damage_logical: None`, `layer_bounds: None`).
+    let out = render_tree(
+        &mut surface,
+        &tree,
+        None,
+        &fonts,
+        &textures,
+        &mut effects,
+        &mut path_cache,
+        &mut text_cache,
+        &mut shadows,
+        None,
+        &overrides,
+        &uniforms,
+        None,
+        None,
+        1.0,
+        PixelSize::new(128, 128),
+        0.0,
+    );
+    assert!(out.effect_failures.is_empty());
+    assert_eq!(
+        out.stats.offscreen_passes, 0,
+        "offscreen Opacity card must skip save_layer_alpha"
+    );
+    assert_eq!(
+        out.stats.backdrop_passes, 0,
+        "offscreen backdrop shaders/blurs/materials must skip backdrop passes"
+    );
+}

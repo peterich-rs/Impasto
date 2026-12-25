@@ -7,7 +7,7 @@ mod compositor_track;
 mod scroll;
 pub use scroll::{
     Extrapolate, PiecewiseColorMap, PiecewiseMap, ScrollBinding, ScrollCurve, ScrollSource,
-    ScrollTargetProp, ScrollThreshold, ScrollValue,
+    ScrollTargetProp, ScrollThreshold, ScrollValue, ScrollValueSource,
 };
 pub(crate) use scroll::{linear_color_bytes, srgb_bytes_to_linear};
 mod corners;
@@ -26,8 +26,9 @@ pub use canvas::{
 };
 pub use command::{Command, DrawList, RectPaint};
 pub use compositor_program::{
-    CompositorProgram, CompositorProgramRunner, CompositorProgramSample, ProgramBinding,
-    apply_compositor_programs,
+    CompositorProgram, CompositorProgramRunner, CompositorProgramSample, CompositorScrollProgram,
+    CompositorScrollProgramRunner, CompositorScrollProgramSample, ProgramBinding,
+    ScrollProgramInput, apply_compositor_programs, apply_compositor_scroll_programs,
 };
 pub use compositor_track::{
     CompositorBlockReason, CompositorEligibility, CompositorProp, CompositorSample,

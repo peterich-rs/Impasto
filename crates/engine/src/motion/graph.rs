@@ -407,6 +407,30 @@ impl MotionGraph {
             .map(GraphEntry::value)
     }
 
+    /// Returns `true` when `id` refers to a live mutable source slot (not a derived node).
+    pub fn is_source(&self, id: ValueId) -> bool {
+        matches!(
+            self.entries
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .map(|e| &e.node),
+            Some(GraphNode::Source { .. })
+        )
+    }
+
+    /// Reads the raw `base` component (excluding additive `offset`) of a mutable source slot.
+    pub fn base(&self, id: ValueId) -> Option<f32> {
+        match self
+            .entries
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .map(|e| &e.node)
+        {
+            Some(GraphNode::Source { base, .. }) => Some(*base),
+            _ => None,
+        }
+    }
+
     /// Reads the current instantaneous velocity in units/second (`0.0` for derived or missing nodes).
     pub fn velocity(&self, id: ValueId) -> f32 {
         match self

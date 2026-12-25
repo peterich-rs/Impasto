@@ -8,10 +8,48 @@ use crate::scene::{
     LayerKind, ScrollBinding, ScrollCurve, ScrollSource, ScrollTargetProp,
 };
 
+use super::constraints::GeometryImpact;
 use super::node::PaintFlags;
 use super::picture_id::child_picture_id;
 use super::scroll::{ActiveMotion, BindingSource};
 use super::{NodeId, Tree};
+
+pub(super) const fn anim_prop_geometry_impact(prop: AnimProp) -> GeometryImpact {
+    match prop {
+        AnimProp::Opacity
+        | AnimProp::ShaderUniform(_)
+        | AnimProp::BackgroundColor
+        | AnimProp::BorderColor
+        | AnimProp::Color
+        | AnimProp::BorderRadius => GeometryImpact::None,
+        AnimProp::TranslateX
+        | AnimProp::TranslateY
+        | AnimProp::Rotate
+        | AnimProp::Scale
+        | AnimProp::ScaleX
+        | AnimProp::ScaleY => GeometryImpact::SceneTransform,
+        AnimProp::ScrollX | AnimProp::ScrollY | AnimProp::OverscrollX | AnimProp::OverscrollY => {
+            GeometryImpact::ScrollOffset
+        }
+    }
+}
+
+const fn scroll_target_geometry_impact(prop: ScrollTargetProp) -> GeometryImpact {
+    match prop {
+        ScrollTargetProp::Opacity
+        | ScrollTargetProp::BlurSigma
+        | ScrollTargetProp::BackdropBlurSigma
+        | ScrollTargetProp::BackgroundColor
+        | ScrollTargetProp::ShaderUniform(_) => GeometryImpact::None,
+        ScrollTargetProp::TranslateX
+        | ScrollTargetProp::TranslateY
+        | ScrollTargetProp::ScaleX
+        | ScrollTargetProp::ScaleY
+        | ScrollTargetProp::Scale
+        | ScrollTargetProp::Rotate => GeometryImpact::SceneTransform,
+        ScrollTargetProp::ScrollX | ScrollTargetProp::ScrollY => GeometryImpact::ScrollOffset,
+    }
+}
 
 /// Links a motion's node to the actual outer/content layers emitted by recording.
 #[derive(Default)]
@@ -25,13 +63,22 @@ pub(super) struct MotionLayers {
     pub(super) backdrop: Option<LayerId>,
     pub(super) fill: Option<LayerId>,
     pub(super) paint: Option<LayerId>,
+    pub(super) clip: Option<LayerId>,
     pub(super) linked_effect: bool,
+    pub(super) linked_radius: bool,
 }
 
 impl MotionLayers {
     pub(super) fn forces_layer(&self) -> bool {
-        self.linked_transform || self.transition_opacity || self.linked_effect
+        self.linked_transform || self.transition_opacity || self.linked_effect || self.linked_radius
     }
+}
+
+pub(in crate::tree) fn resolve_radius_layers(
+    tree: &Tree,
+    node: NodeId,
+) -> Option<[Option<LayerId>; 2]> {
+    CompositorCtx::from_tree(tree).resolve_radius_layers(node)
 }
 
 /// Geometry exported by a settled list driver after verifying its mounted rows.
@@ -159,11 +206,16 @@ pub(in crate::tree) fn begin_compositor_record(tree: &mut Tree) {
         .platform_view_conflict()
         .is_none()
     {
+        let mut radius_nodes = Vec::new();
         for motion in &tree.motion.motions {
             let freeze = tree
                 .get(motion.node)
                 .is_some_and(|node| node.paint_flags().contains(PaintFlags::TRANSITION_SNAPSHOT));
             let layers = tree.scene.motion_layers.entry(motion.node).or_default();
+            if motion.prop == AnimProp::BorderRadius {
+                layers.linked_radius = true;
+                radius_nodes.push(motion.node);
+            }
             if freeze {
                 match motion.prop {
                     AnimProp::Opacity => layers.transition_opacity = true,
@@ -193,6 +245,14 @@ pub(in crate::tree) fn begin_compositor_record(tree: &mut Tree) {
                         .or_default()
                         .linked_transform = true;
                 }
+            }
+        }
+        for node in radius_nodes {
+            if tree
+                .get(node)
+                .is_some_and(|n| n.fill().is_some() || n.has_border())
+            {
+                super::record::arm_retained_rect_for_motion(tree, node);
             }
         }
     }
@@ -243,6 +303,17 @@ pub(in crate::tree) fn finish_compositor_record(tree: &mut Tree) {
             tree.scene.retained.tracked_layers.insert(binding.layer);
         }
     }
+    let (scroll_programs, scroll_block) =
+        match super::motion_graph::build_compositor_scroll_programs(tree, &tracks, &programs) {
+            Ok(sp) => (sp, None),
+            Err(block) => (Vec::new(), Some(block)),
+        };
+    tree.motion.graph_engine.scroll_program_block = scroll_block;
+    for sp in &scroll_programs {
+        for binding in sp.bindings.iter() {
+            tree.scene.retained.tracked_layers.insert(binding.layer);
+        }
+    }
     tree.motion.motions.mark_tracks_fresh();
     tree.scene.layers.tracks = if tracks.is_empty() {
         Arc::default()
@@ -253,6 +324,11 @@ pub(in crate::tree) fn finish_compositor_record(tree: &mut Tree) {
         Arc::default()
     } else {
         Arc::from(programs)
+    };
+    tree.scene.layers.scroll_programs = if scroll_programs.is_empty() {
+        Arc::default()
+    } else {
+        Arc::from(scroll_programs)
     };
 }
 
@@ -323,7 +399,15 @@ impl CompositorCtx<'_> {
                     None,
                 )
             }
-            AnimProp::BorderRadius | AnimProp::Color => return None,
+            AnimProp::BorderRadius => {
+                let [paint, clip] = self.resolve_radius_layers(motion.node)?;
+                let layer = match (paint, clip) {
+                    (Some(layer), None) | (None, Some(layer)) => layer,
+                    _ => return None,
+                };
+                (layer, CompositorProp::BorderRadius, None, None)
+            }
+            AnimProp::Color => return None,
             AnimProp::BackgroundColor => {
                 motion.color_endpoints?;
                 (layers.paint?, CompositorProp::BackgroundColor, None, None)
@@ -547,13 +631,14 @@ impl CompositorCtx<'_> {
         Some(track)
     }
 
-    fn motion_targets(&self, motion: &ActiveMotion) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+    fn motion_targets_with_impact(
+        &self,
+        motion: &ActiveMotion,
+    ) -> impl Iterator<Item = (NodeId, bool, GeometryImpact)> + '_ {
         let node = motion.node;
         let prop = motion.prop;
-        let scroll = matches!(
-            prop,
-            AnimProp::ScrollX | AnimProp::ScrollY | AnimProp::OverscrollX | AnimProp::OverscrollY
-        );
+        let impact = anim_prop_geometry_impact(prop);
+        let scroll = impact == GeometryImpact::ScrollOffset;
         let links = self
             .motion
             .list_compositor_windows
@@ -567,40 +652,58 @@ impl CompositorCtx<'_> {
                 _ => [None, None],
             })
             .flatten()
-            .map(|link| (link.node, false));
+            .map(|link| (link.node, false, GeometryImpact::SceneTransform));
         let bindings = self
             .motion
             .scroll_bindings
             .iter()
             .filter_map(move |(&target, rules)| {
-                let mut active = rules
-                    .values()
-                    .filter(|rule| {
-                        matches!(
-                            rule.source, BindingSource::Scroll { node: source, channel }
-                                if source == node && Some(channel.prop()) == scroll_scene_prop(prop)
-                        )
-                    })
-                    .peekable();
-                active.peek()?;
-                Some((
-                    target,
-                    active.all(|rule| rule.prop.scroll_channel().is_some()),
-                ))
+                let mut has_any = false;
+                let mut all_scroll = true;
+                let mut merged = GeometryImpact::None;
+                for rule in rules.values().filter(|rule| {
+                    matches!(
+                        rule.source,
+                        BindingSource::Scroll { node: source, channel }
+                            if source == node && Some(channel.prop()) == scroll_scene_prop(prop)
+                    )
+                }) {
+                    has_any = true;
+                    all_scroll &= rule.prop.scroll_channel().is_some();
+                    merged = merged.merge(scroll_target_geometry_impact(rule.prop));
+                }
+                has_any.then_some((target, all_scroll, merged))
             });
-        std::iter::once((node, scroll)).chain(list).chain(bindings)
+        std::iter::once((node, scroll, impact))
+            .chain(list)
+            .chain(bindings)
+    }
+
+    fn motion_targets(&self, motion: &ActiveMotion) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+        self.motion_targets_with_impact(motion)
+            .map(|(target, scroll, _)| (target, scroll))
     }
 
     pub(in crate::tree) fn observes_compositor_motion(&self, node: NodeId) -> bool {
         self.motion.motions.iter().any(|motion| {
             self.motion_targets(motion)
                 .any(|(target, _)| self.store.nodes.contains(target, node))
-        })
+        }) || self
+            .motion
+            .graph_engine
+            .scroll_binding_nodes()
+            .into_iter()
+            .any(|target| self.store.nodes.contains(target, node))
     }
 
     pub(in crate::tree) fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
         let root = self.store.root?;
-        let graph_targets = self.motion.graph_engine.active_binding_nodes();
+        let mut graph_targets = self.motion.graph_engine.active_binding_nodes();
+        for n in self.motion.graph_engine.scroll_binding_nodes() {
+            if !graph_targets.contains(&n) {
+                graph_targets.push(n);
+            }
+        }
         if self.store.platform_views.is_empty()
             || (self.motion.motions.is_empty() && graph_targets.is_empty())
         {
@@ -771,8 +874,11 @@ impl CompositorCtx<'_> {
         }
 
         for motion in &self.motion.motions {
-            for (target, _) in self.motion_targets(motion) {
-                if let Some(node) = self.constraints.geometry_observer_below(self.store, target) {
+            for (target, _, impact) in self.motion_targets_with_impact(motion) {
+                if let Some(node) = self
+                    .constraints
+                    .geometry_blocker_for(self.store, target, impact)
+                {
                     return Err(CompositorBlockReason::GeometryObserver {
                         node: node.to_raw(),
                     });
@@ -803,12 +909,26 @@ impl CompositorCtx<'_> {
                 }
             }
         }
-        for target in self.motion.graph_engine.active_binding_nodes() {
-            if let Some(node) = self.constraints.geometry_observer_below(self.store, target) {
+        for (target, impact) in self
+            .motion
+            .graph_engine
+            .active_binding_targets()
+            .into_iter()
+            .chain(self.motion.graph_engine.scroll_binding_targets())
+        {
+            if let Some(node) = self
+                .constraints
+                .geometry_blocker_for(self.store, target, impact)
+            {
                 return Err(CompositorBlockReason::GeometryObserver {
                     node: node.to_raw(),
                 });
             }
+        }
+        if let Some(block) = self.motion.graph_engine.scroll_program_block {
+            return Err(CompositorBlockReason::UnsupportedTrack {
+                node: block.scroll_node().to_raw(),
+            });
         }
         if let Some((view, motion)) = self.platform_view_conflict() {
             return Err(CompositorBlockReason::PlatformViewPresent {
@@ -865,6 +985,53 @@ impl CompositorCtx<'_> {
         Ok(())
     }
 
+    pub(in crate::tree) fn resolve_radius_layers(
+        &self,
+        node: NodeId,
+    ) -> Option<[Option<LayerId>; 2]> {
+        let n = self.get(node)?;
+        if !n.is_box() {
+            return None;
+        }
+        if n.gradient().is_some()
+            || n.shadow().is_some()
+            || !n.box_shadows().is_empty()
+            || n.backdrop_material().is_some()
+            || n.paint_props()
+                .is_some_and(|paint| paint.outline_width > 0.0 || paint.corner_radii.is_some())
+        {
+            return None;
+        }
+        if self.motion.scroll_bindings.contains_key(&node) {
+            return None;
+        }
+        let links = self.scene.motion_layers.get(&node)?;
+        let has_paint = n.fill().is_some() || n.has_border();
+        let paint_layer = if has_paint {
+            let borders = n.borders();
+            let slot_compatible = borders.is_empty() || borders.uniform().is_some();
+            if !slot_compatible || !self.scene.retained.paint_nodes.contains(&node) {
+                return None;
+            }
+            Some(links.paint?)
+        } else {
+            None
+        };
+        let has_clip = n.paint_flags().contains(PaintFlags::CLIP);
+        let clip_layer = if has_clip {
+            if n.clip_shape().is_some() || n.is_scroll() {
+                return None;
+            }
+            Some(links.clip?)
+        } else {
+            None
+        };
+        if paint_layer.is_none() && clip_layer.is_none() {
+            return None;
+        }
+        Some([paint_layer, clip_layer])
+    }
+
     pub(in crate::tree) fn scroll_shader_layer(&self, node: NodeId) -> Option<LayerId> {
         let picture = super::picture_id::self_picture_id(node);
         self.scene.shader_effects.get(&node)?;
@@ -919,6 +1086,7 @@ pub(in crate::tree) fn commit_compositor_state(tree: &mut Tree, snapshot: &Compo
         }
     }
     tree.sync_scroll_offsets();
+    super::motion_graph::commit_compositor_scroll_programs(tree, &snapshot.scroll_program_samples);
 }
 
 #[cfg(test)]
@@ -1074,6 +1242,7 @@ mod tests {
             target_ms,
             samples: vec![sample],
             program_samples: Vec::new(),
+            scroll_program_samples: Vec::new(),
         });
         assert_eq!(tree.scroll_offset(scroll)?, (0.0, sample.value));
         assert!(
@@ -1085,6 +1254,111 @@ mod tests {
         tree.tick_motions(100.0);
         assert_eq!(tree.take_motion_ends(), vec![(scroll, AnimProp::ScrollY)]);
         assert!(tree.take_motion_ends().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_value_paint_y_compiles_compositor_scroll_program_and_handles_conflicts()
+    -> Result<(), crate::Error> {
+        use crate::motion::{DerivedOp, Extrapolate};
+        use crate::scene::{CompositorScrollProgramRunner, ScrollValueSource};
+
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 120.0, 120.0)?;
+        let root = tree.column(0.0)?;
+        let hero = tree.sized(120.0, 80.0)?;
+        let header = tree.sized(120.0, 40.0)?;
+        let scroll = tree.scroll()?;
+        let body = tree.sized(120.0, 400.0)?;
+        tree.set_size(scroll, 120.0, 120.0)?;
+        tree.add_child(root, hero)?;
+        tree.add_child(root, header)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, body)?;
+        tree.layout()?;
+
+        let paint_y = tree.create_motion_value(0.0);
+        let hero_scale = tree
+            .create_derived_value(DerivedOp::Interpolate {
+                input: paint_y,
+                input_range: vec![-100.0, 0.0],
+                output_range: vec![1.5, 1.0],
+                extrapolate_left: Extrapolate::Extend,
+                extrapolate_right: Extrapolate::Clamp,
+            })
+            .expect("hero scale derived");
+        let nav_shift = tree
+            .create_derived_value(DerivedOp::DiffClamp {
+                input: paint_y,
+                min: 0.0,
+                max: 40.0,
+                state: 0.0,
+                last_input: None,
+            })
+            .expect("diff clamp derived");
+
+        // Non-scroll node and derived target must be rejected explicitly.
+        assert!(matches!(
+            tree.bind_scroll_value(hero, ScrollValueSource::PaintY, paint_y),
+            Err(crate::Error::WrongKind)
+        ));
+        assert!(matches!(
+            tree.bind_scroll_value(scroll, ScrollValueSource::PaintY, hero_scale),
+            Err(crate::Error::BadNumber)
+        ));
+
+        tree.bind_scroll_value(scroll, ScrollValueSource::PaintY, paint_y)?;
+        tree.bind_motion(hero_scale, hero, AnimProp::Scale)?;
+        tree.bind_motion(nav_shift, header, AnimProp::TranslateY)?;
+
+        // Arm a scroll fling and confirm off-thread CompositorScrollProgram compilation + eligibility.
+        tree.tick_motions(10.0);
+        tree.set_scroll_offset(scroll, 0.0, 50.0)?;
+        tree.arm_fling(scroll, 0.0, -1.2)?;
+        tree.record_layers()?;
+        tree.clear_paint();
+
+        let scene = tree.layer_tree();
+        assert_eq!(scene.tracks.len(), 1);
+        assert_eq!(scene.scroll_programs.len(), 1);
+        assert!(
+            tree.compositor_eligibility(&scene.tracks, |_| false)
+                .is_ok()
+        );
+
+        // Sample off-thread runner across two ticks and commit back with DiffClamp preserved.
+        let mut runner = CompositorScrollProgramRunner::new(&scene.scroll_programs[0]);
+        let t1 = 26.0;
+        let s1 = scene.tracks[0].sample(t1).expect("track sample 1");
+        let sp1 = runner.sample(&[s1]).expect("scroll program sample 1");
+        let t2 = 42.0;
+        let s2 = scene.tracks[0].sample(t2).expect("track sample 2");
+        let sp2 = runner.sample(&[s2]).expect("scroll program sample 2");
+        assert!(sp2.source_values[0].1 > sp1.source_values[0].1);
+
+        tree.commit_compositor_state(&CompositorSnapshot {
+            target_ms: t2,
+            samples: vec![s2],
+            program_samples: Vec::new(),
+            scroll_program_samples: vec![sp2.clone()],
+        });
+        assert!((tree.motion_value_get(paint_y).unwrap() - s2.value).abs() < 1e-3);
+        assert!((tree.motion_value_get(nav_shift).unwrap() - sp2.binding_values[1]).abs() < 1e-3);
+
+        // Non-compositable BorderRadius binding (bare node with no paint or clip layer) forces exact
+        // scroll-node fallback instead of silent drop.
+        let radius_binding = tree.bind_motion(nav_shift, header, AnimProp::BorderRadius)?;
+        tree.record_layers()?;
+        tree.clear_paint();
+        let blocked_scene = tree.layer_tree();
+        assert!(blocked_scene.scroll_programs.is_empty());
+        assert_eq!(
+            tree.compositor_eligibility(&blocked_scene.tracks, |_| false),
+            Err(crate::scene::CompositorBlockReason::UnsupportedTrack {
+                node: scroll.to_raw()
+            })
+        );
+        tree.unbind_motion(radius_binding);
         Ok(())
     }
 }
@@ -1474,6 +1748,549 @@ mod platform_conflicts {
         assert_eq!(tree.motion.motions.len(), 1);
         let _ = tree.detach(root, child)?;
         assert!(tree.motion.motions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn observation_mask_matrix_across_geometry_impacts_and_take_rect_changes() -> Result<(), Error>
+    {
+        use crate::motion::{Easing, StartPolicy, TimelineSpec};
+        use crate::scene::{ScrollCurve, ScrollSource, ScrollTargetProp};
+        use crate::tree::{BoundsLink, BoundsLinkMode, Constraint, ObservationMask};
+
+        let mut tree = Tree::new(MonoShaper::default());
+        tree.set_viewport(0.0, 0.0, 320.0, 480.0)?;
+        let root = tree.column(0.0)?;
+        let scroll = tree.scroll()?;
+        tree.set_size(scroll, 320.0, 200.0)?;
+        let inner = tree.column(0.0)?;
+        let child = tree.sized(120.0, 60.0)?;
+        let filler = tree.sized(320.0, 600.0)?;
+        let sibling = tree.sized(100.0, 50.0)?;
+        tree.add_child(root, scroll)?;
+        tree.add_child(scroll, inner)?;
+        tree.add_child(inner, child)?;
+        tree.add_child(inner, filler)?;
+        tree.add_child(root, sibling)?;
+        tree.layout()?;
+
+        // 1. Opacity (GeometryImpact::None) NEVER blocks even FULL_LAYOUT on self or descendants.
+        tree.set_transition_snapshot(scroll, true)?;
+        tree.set_rect_observation(child, ObservationMask::FULL_LAYOUT)?;
+        tree.set_rect_observation(scroll, ObservationMask::FULL_LAYOUT)?;
+        animate(&mut tree, scroll, AnimProp::Opacity, 128.0);
+        tree.record_layers()?;
+        tree.clear_paint();
+        let scene = tree.layer_tree();
+        assert_eq!(
+            tree.compositor_eligibility(&scene.tracks, |_| false),
+            Ok(())
+        );
+        tree.motion.motions.clear();
+        tree.set_transition_snapshot(scroll, false)?;
+
+        // MotionGraph Opacity timeline also never blocks FULL_LAYOUT.
+        let op_mv = tree.create_motion_value(1.0);
+        let op_bind = tree.bind_motion(op_mv, scroll, AnimProp::Opacity)?;
+        let op_tl = tree.play_timeline(
+            TimelineSpec::Timing {
+                target: op_mv,
+                from: Some(1.0),
+                to: 0.2,
+                duration_ms: 200.0,
+                easing: Easing::Linear,
+            },
+            StartPolicy::AbsoluteTime,
+            None,
+            vec![],
+            vec![],
+        );
+        tree.record_layers()?;
+        tree.clear_paint();
+        assert_eq!(
+            tree.compositor_eligibility(&tree.layer_tree().tracks, |_| false),
+            Ok(())
+        );
+        tree.stop_timeline(op_tl);
+        tree.unbind_motion(op_bind);
+
+        // 2. ScrollY / OverscrollY (GeometryImpact::ScrollOffset):
+        //    - FULL_LAYOUT / SCENE_RECT on the scroll container itself does NOT block!
+        //    - LAYOUT_SIZE / LOCAL_RECT / CONTENT_SIZE on strict descendants do NOT block!
+        //    - SCENE_RECT / FULL_LAYOUT on a strict descendant DOES block!
+        tree.unobserve_rect(child);
+        for scroll_prop in [AnimProp::ScrollY, AnimProp::OverscrollY] {
+            tree.set_rect_observation(scroll, ObservationMask::FULL_LAYOUT)?;
+            for non_scene_mask in [
+                ObservationMask::LAYOUT_SIZE,
+                ObservationMask::LOCAL_RECT,
+                ObservationMask::CONTENT_SIZE,
+                ObservationMask::LAYOUT_SIZE
+                    | ObservationMask::LOCAL_RECT
+                    | ObservationMask::CONTENT_SIZE,
+            ] {
+                tree.set_rect_observation(child, non_scene_mask)?;
+                tree.motion.motions.clear();
+                if scroll_prop == AnimProp::OverscrollY {
+                    tree.animate(
+                        scroll,
+                        scroll_prop,
+                        Box::new(crate::motion::Spring {
+                            x0: -20.0,
+                            v0: 0.0,
+                            target: 0.0,
+                            stiffness: 300.0,
+                            damping: 30.0,
+                            threshold: crate::motion::RestThreshold::SCROLL,
+                        }),
+                    );
+                } else {
+                    animate(&mut tree, scroll, scroll_prop, 120.0);
+                }
+                tree.record_layers()?;
+                tree.clear_paint();
+                let scene = tree.layer_tree();
+                assert_eq!(
+                    tree.compositor_eligibility(&scene.tracks, |_| false),
+                    Ok(()),
+                    "scroll_prop={scroll_prop:?} mask={non_scene_mask:?} must stay compositor-eligible"
+                );
+            }
+
+            // Adding SCENE_RECT on strict descendant MUST block with child's NodeId.
+            tree.set_rect_observation(child, ObservationMask::SCENE_RECT)?;
+            assert_eq!(
+                tree.compositor_eligibility(&tree.layer_tree().tracks, |_| false),
+                Err(CompositorBlockReason::GeometryObserver {
+                    node: child.to_raw(),
+                }),
+                "scroll_prop={scroll_prop:?} must block on descendant SCENE_RECT"
+            );
+            tree.unobserve_rect(child);
+        }
+        tree.motion.motions.clear();
+        tree.unobserve_rect(scroll);
+
+        // 3. TranslateX / Scale (GeometryImpact::SceneTransform):
+        //    - LAYOUT_SIZE / LOCAL_RECT / CONTENT_SIZE on self or descendant do NOT block!
+        //    - SCENE_RECT on self or descendant DOES block!
+        tree.set_transition_snapshot(sibling, true)?;
+        for transform_prop in [AnimProp::TranslateX, AnimProp::Scale] {
+            for non_scene_mask in [
+                ObservationMask::LAYOUT_SIZE,
+                ObservationMask::LOCAL_RECT,
+                ObservationMask::CONTENT_SIZE,
+            ] {
+                tree.set_rect_observation(sibling, non_scene_mask)?;
+                tree.motion.motions.clear();
+                animate(&mut tree, sibling, transform_prop, 1.5);
+                tree.record_layers()?;
+                tree.clear_paint();
+                assert_eq!(
+                    tree.compositor_eligibility(&tree.layer_tree().tracks, |_| false),
+                    Ok(()),
+                    "transform_prop={transform_prop:?} mask={non_scene_mask:?} must stay eligible"
+                );
+            }
+            tree.set_rect_observation(sibling, ObservationMask::SCENE_RECT)?;
+            assert_eq!(
+                tree.compositor_eligibility(&tree.layer_tree().tracks, |_| false),
+                Err(CompositorBlockReason::GeometryObserver {
+                    node: sibling.to_raw(),
+                }),
+            );
+            tree.unobserve_rect(sibling);
+        }
+        tree.motion.motions.clear();
+        tree.set_transition_snapshot(sibling, false)?;
+
+        // 4. Legacy scroll_binding with Opacity (GeometryImpact::None) does NOT block FULL_LAYOUT on target.
+        tree.add_scroll_binding(
+            scroll,
+            ScrollSource::Y,
+            sibling,
+            ScrollTargetProp::Opacity,
+            ScrollCurve::Linear {
+                factor: 0.01,
+                offset: 0.0,
+                maximum: Some(1.0),
+            },
+        )?;
+        tree.set_rect_observation(sibling, ObservationMask::FULL_LAYOUT)?;
+        animate(&mut tree, scroll, AnimProp::ScrollY, 120.0);
+        tree.record_layers()?;
+        tree.clear_paint();
+        assert_eq!(
+            tree.compositor_eligibility(&tree.layer_tree().tracks, |_| false),
+            Ok(())
+        );
+        tree.motion.motions.clear();
+        tree.unobserve_rect(sibling);
+
+        // 5. Rigid inner-scroll Constraint::Bounds does NOT block outer scroll or transform.
+        let inner_tab = tree.sized(40.0, 20.0)?;
+        let inner_marker = tree.sized(0.0, 0.0)?;
+        tree.set_position(inner_marker, true)?;
+        tree.add_child(inner, inner_tab)?;
+        tree.add_child(inner, inner_marker)?;
+        tree.set_constraint(
+            inner_marker,
+            Some(Constraint::Bounds(BoundsLink {
+                target: inner_tab,
+                space: inner,
+                mode: BoundsLinkMode::MatchRect,
+                animate: None,
+            })),
+        )?;
+        tree.layout()?;
+        animate(&mut tree, scroll, AnimProp::ScrollY, 100.0);
+        tree.record_layers()?;
+        tree.clear_paint();
+        assert_eq!(
+            tree.compositor_eligibility(&tree.layer_tree().tracks, |_| false),
+            Ok(())
+        );
+        tree.motion.motions.clear();
+        tree.set_constraint(inner_marker, None)?;
+
+        // 6. take_rect_changes fast path: LAYOUT_SIZE observer fires once on initial layout,
+        //    returns 0 notifications on pure scroll & transform frames, and fires again on resize.
+        tree.set_rect_observation(child, ObservationMask::LAYOUT_SIZE)?;
+        let initial = tree.take_rect_changes();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].0, child);
+        assert_eq!(initial[0].1, ObservationMask::LAYOUT_SIZE);
+        assert_eq!((initial[0].2.w, initial[0].2.h), (120.0, 60.0));
+        assert_eq!((initial[0].2.scene_x, initial[0].2.scene_y), (0.0, 0.0));
+
+        // Pure scroll and pure transform bump canvas_geometry_epoch, NOT layout_geometry_epoch.
+        tree.set_scroll_offset(scroll, 0.0, 80.0)?;
+        assert!(tree.take_rect_changes().is_empty());
+        tree.set_transform(child, 25.0, 10.0, 0.0, 1.0)?;
+        assert!(tree.take_rect_changes().is_empty());
+
+        // Upgrading mask to FULL_LAYOUT delivers only the newly subscribed bits without spuriously
+        // re-flagging LAYOUT_SIZE when size didn't change, and reports real scene coordinates.
+        tree.set_rect_observation(child, ObservationMask::FULL_LAYOUT)?;
+        let upgraded = tree.take_rect_changes();
+        assert_eq!(upgraded.len(), 1);
+        assert!(!upgraded[0].1.intersects(ObservationMask::LAYOUT_SIZE));
+        assert!(upgraded[0].1.intersects(ObservationMask::SCENE_RECT));
+        assert!((upgraded[0].2.scene_x - 25.0).abs() < 0.01);
+
+        // Downgrading back to LAYOUT_SIZE restores observed_scene_count == 0 -> scroll stays empty.
+        tree.set_rect_observation(child, ObservationMask::LAYOUT_SIZE)?;
+        tree.set_scroll_offset(scroll, 0.0, 140.0)?;
+        assert!(tree.take_rect_changes().is_empty());
+
+        // Resizing child triggers LAYOUT_SIZE notification.
+        tree.set_size(child, 150.0, 75.0)?;
+        tree.layout()?;
+        let resized = tree.take_rect_changes();
+        assert_eq!(resized.len(), 1);
+        assert_eq!(resized[0].1, ObservationMask::LAYOUT_SIZE);
+        assert_eq!((resized[0].2.w, resized[0].2.h), (150.0, 75.0));
+
+        // Retiring a SCENE_RECT observer cleanly decrements observed_scene_count.
+        let ephemeral = tree.sized(20.0, 20.0)?;
+        tree.add_child(root, ephemeral)?;
+        tree.layout()?;
+        tree.set_rect_observation(ephemeral, ObservationMask::SCENE_RECT)?;
+        assert_eq!(tree.take_rect_changes().len(), 1);
+        tree.remove(root, ephemeral)?;
+        let _ = tree.discard_detached();
+        tree.set_scroll_offset(scroll, 0.0, 180.0)?;
+        assert!(tree.take_rect_changes().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn compositor_border_radius_compiles_dual_clip_and_squircle_and_falls_back_safely()
+    -> Result<(), Error> {
+        use crate::motion::{Easing, StartPolicy, TimelineSpec};
+        use crate::scene::{
+            BoxShadow, ColorStop, CompositorProgramRunner, CompositorProp, Gradient, LayerKind,
+            apply_compositor_programs,
+        };
+        use std::collections::HashMap;
+
+        // (a) Filled + clipped node emits dual Paint + Clip ProgramBindings and matches UI.
+        let mut tree = Tree::new(MonoShaper::default());
+        let root = tree.column(0.0)?;
+        let card = tree.decorated([40, 80, 160, 255], 4.0)?;
+        tree.set_size(card, 120.0, 80.0)?;
+        tree.set_inline_style(
+            card,
+            Some(style::StylePatch::parse([(
+                "overflow",
+                style::StyleValue::Str("hidden"),
+            )])?),
+        )?;
+        let child = tree.decorated([220, 220, 220, 255], 0.0)?;
+        tree.set_size(child, 60.0, 40.0)?;
+        tree.add_child(root, card)?;
+        tree.add_child(card, child)?;
+        tree.layout()?;
+
+        let radius = tree.create_motion_value(4.0);
+        tree.bind_motion(radius, card, AnimProp::BorderRadius)?;
+        tree.tick_motions(0.0);
+        tree.play_timeline(
+            TimelineSpec::Timing {
+                target: radius,
+                from: Some(4.0),
+                to: 24.0,
+                duration_ms: 200.0,
+                easing: Easing::Linear,
+            },
+            StartPolicy::AbsoluteTime,
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        tree.record_layers()?;
+        tree.clear_paint();
+        let scene = tree.layer_tree();
+        assert_eq!(scene.programs.len(), 1);
+        assert_eq!(scene.programs[0].bindings.len(), 2);
+        assert!(
+            scene.programs[0]
+                .bindings
+                .iter()
+                .all(|b| b.prop == CompositorProp::BorderRadius)
+        );
+        assert_eq!(
+            tree.compositor_eligibility(&scene.tracks, |_| false),
+            Ok(())
+        );
+
+        let mut runner = CompositorProgramRunner::new(&scene.programs[0]);
+        let sample = runner.sample(100.0).expect("mid-flight radius sample");
+        assert!((sample.binding_values[0] - 14.0).abs() < 1e-3);
+        let mut overrides = HashMap::new();
+        let mut uniforms = HashMap::new();
+        assert!(apply_compositor_programs(
+            &scene.layers,
+            &scene.programs,
+            &[sample],
+            &mut overrides,
+            &mut uniforms,
+        ));
+        let mut saw_paint = false;
+        let mut saw_clip = false;
+        for layer in overrides.values() {
+            match layer.kind {
+                LayerKind::Paint(slot) => {
+                    assert!((slot.radius - 14.0).abs() < 1e-3);
+                    saw_paint = true;
+                }
+                LayerKind::Clip { corner_radius, .. } => {
+                    assert!((corner_radius - 14.0).abs() < 1e-3);
+                    saw_clip = true;
+                }
+                _ => panic!("unexpected layer kind: {:?}", layer.kind),
+            }
+        }
+        assert!(saw_paint && saw_clip, "must update both Paint and Clip");
+
+        // (b) Clip-only node (no fill/border) emits exactly one Clip binding and no Paint layer.
+        let mut clip_tree = Tree::new(MonoShaper::default());
+        let root = clip_tree.column(0.0)?;
+        let clip_only = clip_tree.sized(100.0, 60.0)?;
+        clip_tree.set_inline_style(
+            clip_only,
+            Some(style::StylePatch::parse([(
+                "overflow",
+                style::StyleValue::Str("hidden"),
+            )])?),
+        )?;
+        let inner = clip_tree.decorated([10, 200, 10, 255], 0.0)?;
+        clip_tree.set_size(inner, 80.0, 40.0)?;
+        clip_tree.add_child(root, clip_only)?;
+        clip_tree.add_child(clip_only, inner)?;
+        clip_tree.layout()?;
+        let r_clip = clip_tree.create_motion_value(0.0);
+        clip_tree.bind_motion(r_clip, clip_only, AnimProp::BorderRadius)?;
+        clip_tree.tick_motions(0.0);
+        clip_tree.play_timeline(
+            TimelineSpec::Timing {
+                target: r_clip,
+                from: Some(0.0),
+                to: 20.0,
+                duration_ms: 200.0,
+                easing: Easing::Linear,
+            },
+            StartPolicy::AbsoluteTime,
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        clip_tree.record_layers()?;
+        clip_tree.clear_paint();
+        let clip_scene = clip_tree.layer_tree();
+        assert_eq!(clip_scene.programs.len(), 1);
+        assert_eq!(clip_scene.programs[0].bindings.len(), 1);
+        assert!(matches!(
+            clip_scene.layers[clip_scene.programs[0].bindings[0].layer.0 as usize].kind,
+            LayerKind::Clip { .. }
+        ));
+        assert!(
+            !clip_scene
+                .layers
+                .iter()
+                .any(|l| matches!(l.kind, LayerKind::Paint(_))),
+            "clip-only node must not arm a spurious Paint layer"
+        );
+        assert_eq!(
+            clip_tree.compositor_eligibility(&clip_scene.tracks, |_| false),
+            Ok(())
+        );
+
+        // (c) Continuous squircle (CornerClip + Paint.corners) preserves curve and updates radii.
+        let mut sq_tree = Tree::new(MonoShaper::default());
+        let root = sq_tree.column(0.0)?;
+        let squircle = sq_tree.sized(120.0, 80.0)?;
+        sq_tree.set_inline_style(
+            squircle,
+            Some(style::StylePatch::parse([
+                ("backgroundColor", style::StyleValue::Str("#224488")),
+                ("overflow", style::StyleValue::Str("hidden")),
+                ("borderCurve", style::StyleValue::Str("continuous")),
+                ("borderRadius", style::StyleValue::Number(8.0)),
+            ])?),
+        )?;
+        let sq_child = sq_tree.sized(50.0, 50.0)?;
+        sq_tree.add_child(root, squircle)?;
+        sq_tree.add_child(squircle, sq_child)?;
+        sq_tree.layout()?;
+        let r_sq = sq_tree.create_motion_value(8.0);
+        sq_tree.bind_motion(r_sq, squircle, AnimProp::BorderRadius)?;
+        sq_tree.tick_motions(0.0);
+        sq_tree.play_timeline(
+            TimelineSpec::Timing {
+                target: r_sq,
+                from: Some(8.0),
+                to: 28.0,
+                duration_ms: 200.0,
+                easing: Easing::Linear,
+            },
+            StartPolicy::AbsoluteTime,
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        sq_tree.record_layers()?;
+        sq_tree.clear_paint();
+        let sq_scene = sq_tree.layer_tree();
+        assert_eq!(sq_scene.programs.len(), 1);
+        assert_eq!(sq_scene.programs[0].bindings.len(), 2);
+        let sq_sample = sq_scene.programs[0].sample(100.0).expect("squircle sample");
+        let mut sq_overrides = HashMap::new();
+        let mut sq_uniforms = HashMap::new();
+        assert!(apply_compositor_programs(
+            &sq_scene.layers,
+            &sq_scene.programs,
+            &[sq_sample],
+            &mut sq_overrides,
+            &mut sq_uniforms,
+        ));
+        let mut saw_sq_paint = false;
+        let mut saw_sq_clip = false;
+        for layer in sq_overrides.values() {
+            match layer.kind {
+                LayerKind::Paint(slot) => {
+                    assert!((slot.radius - 18.0).abs() < 1e-3);
+                    let c = slot.corners.expect("squircle paint corners");
+                    assert!((c.curve - 5.0).abs() < 1e-3);
+                    assert!(c.radii.iter().all(|&v| (v - 18.0).abs() < 1e-3));
+                    saw_sq_paint = true;
+                }
+                LayerKind::CornerClip { corners, .. } => {
+                    assert!((corners.curve - 5.0).abs() < 1e-3);
+                    assert!(corners.radii.iter().all(|&v| (v - 18.0).abs() < 1e-3));
+                    saw_sq_clip = true;
+                }
+                _ => panic!("unexpected squircle layer kind: {:?}", layer.kind),
+            }
+        }
+        assert!(saw_sq_paint && saw_sq_clip);
+
+        // (d) Safe fallback on nodes with gradient, box-shadow, or outline.
+        for kind in ["gradient", "shadow", "outline"] {
+            let mut fb = Tree::new(MonoShaper::default());
+            let root = fb.column(0.0)?;
+            let box_node = fb.decorated([50, 50, 50, 255], 4.0)?;
+            fb.set_size(box_node, 100.0, 60.0)?;
+            match kind {
+                "gradient" => {
+                    fb.set_gradient(
+                        box_node,
+                        Some(Gradient::Linear {
+                            start: [0.0, 0.0],
+                            end: [1.0, 1.0],
+                            stops: vec![
+                                ColorStop::srgb(0.0, [255, 0, 0, 255]),
+                                ColorStop::srgb(1.0, [0, 0, 255, 255]),
+                            ],
+                        }),
+                    )?;
+                }
+                "shadow" => {
+                    fb.set_box_shadows(
+                        box_node,
+                        vec![BoxShadow {
+                            offset: [0.0, 4.0],
+                            blur_sigma: 4.0,
+                            spread: 0.0,
+                            color: [0, 0, 0, 80],
+                            inset: false,
+                        }],
+                    )?;
+                }
+                "outline" => {
+                    fb.set_inline_style(
+                        box_node,
+                        Some(style::StylePatch::parse([
+                            ("outlineWidth", style::StyleValue::Number(2.0)),
+                            ("outlineColor", style::StyleValue::Str("#ffffff")),
+                        ])?),
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+            fb.add_child(root, box_node)?;
+            fb.layout()?;
+            let mv = fb.create_motion_value(4.0);
+            fb.bind_motion(mv, box_node, AnimProp::BorderRadius)?;
+            fb.tick_motions(0.0);
+            fb.play_timeline(
+                TimelineSpec::Timing {
+                    target: mv,
+                    from: Some(4.0),
+                    to: 20.0,
+                    duration_ms: 200.0,
+                    easing: Easing::Linear,
+                },
+                StartPolicy::AbsoluteTime,
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            fb.record_layers()?;
+            fb.clear_paint();
+            let fb_scene = fb.layer_tree();
+            assert!(
+                fb_scene.programs.is_empty(),
+                "{kind} node must fall back to UI thread"
+            );
+            assert!(
+                matches!(
+                    fb.compositor_eligibility(&fb_scene.tracks, |_| false),
+                    Err(CompositorBlockReason::UnsupportedTrack { .. })
+                ),
+                "{kind} node must report UnsupportedTrack"
+            );
+        }
         Ok(())
     }
 }

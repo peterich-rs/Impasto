@@ -1472,3 +1472,148 @@ pub(crate) fn compute_compositor_override_damage(
 
     propagate_backdrops_fixed_point(tree, new_overrides, new_bounds, damage)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::scene::{CornerShape, RetainedRect, StrokeLineStyle};
+
+    fn make_layer(kind: LayerKind, parent: Option<LayerId>, first_child: Option<LayerId>) -> Layer {
+        Layer {
+            kind,
+            parent,
+            first_child,
+            next: None,
+        }
+    }
+
+    #[test]
+    fn compositor_override_damage_dirties_paint_clip_and_corner_clip_radius_changes() {
+        let mut tree = LayerTree::empty();
+        // Layer 0: Clip wrapping Layer 1: Paint(RetainedRect)
+        // Layer 2: CornerClip wrapping Layer 3: Paint(RetainedRect)
+        let paint_slot = RetainedRect {
+            bounds: [10.0, 20.0, 100.0, 50.0],
+            radius: 4.0,
+            corners: None,
+            color: [255, 0, 0, 255],
+            stroke_width: 0.0,
+            stroke_color: [0; 4],
+            stroke_style: StrokeLineStyle::Solid,
+        };
+        let squircle_slot = RetainedRect {
+            bounds: [150.0, 20.0, 80.0, 40.0],
+            radius: 6.0,
+            corners: Some(CornerShape {
+                radii: [6.0; 4],
+                curve: 5.0,
+            }),
+            color: [0, 0, 255, 255],
+            stroke_width: 0.0,
+            stroke_color: [0; 4],
+            stroke_style: StrokeLineStyle::Solid,
+        };
+        tree.layers = vec![
+            Layer {
+                kind: LayerKind::Clip {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 100.0,
+                    h: 50.0,
+                    corner_radius: 4.0,
+                },
+                parent: None,
+                first_child: Some(LayerId(1)),
+                next: Some(LayerId(2)),
+            },
+            make_layer(LayerKind::Paint(paint_slot), Some(LayerId(0)), None),
+            make_layer(
+                LayerKind::CornerClip {
+                    bounds: [150.0, 20.0, 80.0, 40.0],
+                    corners: CornerShape {
+                        radii: [6.0; 4],
+                        curve: 5.0,
+                    },
+                },
+                None,
+                Some(LayerId(3)),
+            ),
+            make_layer(LayerKind::Paint(squircle_slot), Some(LayerId(2)), None),
+        ];
+
+        let pic_index = FxHashMap::default();
+        let empty = HashMap::new();
+        let empty_u = HashMap::new();
+        let base_bounds = compute_layer_bounds(&tree, &pic_index, &empty);
+
+        // 1. Paint radius override dirties paint bounds.
+        let mut paint_ov = HashMap::new();
+        let mut updated_paint = tree.layers[1].clone();
+        if let LayerKind::Paint(ref mut slot) = updated_paint.kind {
+            slot.radius = 20.0;
+        }
+        paint_ov.insert(LayerId(1), updated_paint);
+        let paint_bounds = compute_layer_bounds(&tree, &pic_index, &paint_ov);
+        let (dmg, _) = compute_compositor_override_damage(
+            &tree,
+            &base_bounds,
+            &empty,
+            &empty_u,
+            &paint_bounds,
+            &paint_ov,
+            &empty_u,
+        );
+        assert!(
+            matches!(dmg, LogicalDamage::Rect([x, y, w, h]) if x <= 10.0 && y <= 20.0 && x + w >= 110.0 && y + h >= 70.0)
+        );
+
+        // 2. Clip corner_radius override dirties clipped child bounds.
+        let mut clip_ov = HashMap::new();
+        let mut updated_clip = tree.layers[0].clone();
+        if let LayerKind::Clip {
+            ref mut corner_radius,
+            ..
+        } = updated_clip.kind
+        {
+            *corner_radius = 16.0;
+        }
+        clip_ov.insert(LayerId(0), updated_clip);
+        let clip_bounds = compute_layer_bounds(&tree, &pic_index, &clip_ov);
+        let (dmg, _) = compute_compositor_override_damage(
+            &tree,
+            &base_bounds,
+            &empty,
+            &empty_u,
+            &clip_bounds,
+            &clip_ov,
+            &empty_u,
+        );
+        assert!(
+            matches!(dmg, LogicalDamage::Rect([x, y, w, h]) if x <= 10.0 && y <= 20.0 && x + w >= 110.0 && y + h >= 70.0)
+        );
+
+        // 3. CornerClip radii override dirties squircle bounds.
+        let mut cc_ov = HashMap::new();
+        let mut updated_cc = tree.layers[2].clone();
+        if let LayerKind::CornerClip {
+            ref mut corners, ..
+        } = updated_cc.kind
+        {
+            corners.radii = [18.0; 4];
+        }
+        cc_ov.insert(LayerId(2), updated_cc);
+        let cc_bounds = compute_layer_bounds(&tree, &pic_index, &cc_ov);
+        let (dmg, _) = compute_compositor_override_damage(
+            &tree,
+            &base_bounds,
+            &empty,
+            &empty_u,
+            &cc_bounds,
+            &cc_ov,
+            &empty_u,
+        );
+        assert!(
+            matches!(dmg, LogicalDamage::Rect([x, y, w, h]) if x <= 150.0 && y <= 20.0 && x + w >= 230.0 && y + h >= 60.0)
+        );
+    }
+}

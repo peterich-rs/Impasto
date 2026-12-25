@@ -17,6 +17,7 @@ mod assets;
     reason = "Core Animation transactions and native compositor callbacks"
 )]
 mod compositor;
+mod input_replay;
 #[expect(unsafe_code, reason = "AppKit menu selectors")]
 mod menu;
 #[expect(unsafe_code, reason = "native plugin callbacks and borrowed C strings")]

@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
     AlphaType, Canvas, ClipOp, Color, FilterMode, Image, Matrix, MipmapMode, Paint, PaintStyle,
-    Rect, SamplingOptions, Surface, TileMode, image_filters,
+    QuickReject, Rect, SamplingOptions, Surface, TileMode, image_filters,
 };
 
 use crate::color::premul_linear_to_color4f;
@@ -288,6 +288,31 @@ pub(crate) fn render_tree_slice(
 }
 
 impl<'a> Playback<'a> {
+    #[inline]
+    pub(super) fn rejects_local_rect(&mut self, rect: Rect, pad: f32) -> bool {
+        if !rect.left.is_finite()
+            || !rect.top.is_finite()
+            || !rect.right.is_finite()
+            || !rect.bottom.is_finite()
+            || !pad.is_finite()
+        {
+            return false;
+        }
+        let padded = if pad > 0.0 {
+            rect.with_outset((pad, pad))
+        } else {
+            rect
+        };
+        if !padded.left.is_finite()
+            || !padded.top.is_finite()
+            || !padded.right.is_finite()
+            || !padded.bottom.is_finite()
+        {
+            return false;
+        }
+        self.surface.canvas().quick_reject(&padded)
+    }
+
     fn picture(&self, id: PictureId) -> Option<&'a Picture> {
         if let Some(index) = self.picture_index {
             index
@@ -436,6 +461,11 @@ impl<'a> Playback<'a> {
                     return;
                 }
                 let bounds = rect_from_array([*x, *y, *w, *h]);
+                if let Some(rect) = bounds
+                    && self.rejects_local_rect(rect, 0.0)
+                {
+                    return;
+                }
                 let saved = self
                     .surface
                     .canvas()
@@ -525,6 +555,14 @@ impl<'a> Playback<'a> {
                 let Some(rect) = rect_from_array([*x, *y, *w, *h]) else {
                     return;
                 };
+                let pad = if sigma.is_finite() && *sigma > 0.0 {
+                    *sigma * 3.0
+                } else {
+                    0.0
+                };
+                if self.rejects_local_rect(rect, pad) {
+                    return;
+                }
                 let saved = self.surface.canvas().save();
                 self.surface
                     .canvas()
@@ -547,6 +585,9 @@ impl<'a> Playback<'a> {
                 let Some(rect) = rect_from_array(*bounds) else {
                     return;
                 };
+                if self.rejects_local_rect(rect, 0.0) {
+                    return;
+                }
                 let saved = self.surface.canvas().save();
                 let shape = RectShape::from_corner_shape(rect, 0.0, *corners);
                 shape.clip(self.surface.canvas(), ClipOp::Intersect, true);

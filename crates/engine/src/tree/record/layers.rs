@@ -1011,6 +1011,9 @@ pub(super) fn push_content_layers(
     } else if effect.clip {
         let layer = super::pictures::push_layer(tree, node, clip_kind(bounds, radius, corners));
         tree.scene.retained.clips.insert(node, (layer, bounds));
+        if let Some(links) = tree.scene.motion_layers.get_mut(&node) {
+            links.clip = Some(layer);
+        }
         pushed += 1;
     }
     pushed

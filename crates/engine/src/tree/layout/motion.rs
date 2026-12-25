@@ -561,9 +561,18 @@ fn set_transform_channels(
     }
     tree.semantics_geometry_changed(Some(id));
     let is_identity = tree.node(id)?.transform().is_identity();
-    if was_identity == is_identity {
+    let persistent_layer = tree
+        .scene
+        .motion_layers
+        .get(&id)
+        .is_some_and(|layers| layers.linked_transform);
+    if was_identity == is_identity || persistent_layer {
         if !super::super::record::update_transform_slot(tree, id) {
-            tree.paint_layer_value();
+            if was_identity == is_identity {
+                tree.paint_layer_value();
+            } else {
+                tree.repaint_ancestors(id);
+            }
         }
     } else {
         tree.repaint_ancestors(id);

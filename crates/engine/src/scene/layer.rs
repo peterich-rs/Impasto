@@ -215,6 +215,7 @@ pub struct LayerTree {
     pub pictures: Vec<Arc<Picture>>,
     pub tracks: Arc<[super::CompositorTrack]>,
     pub programs: Arc<[super::CompositorProgram]>,
+    pub scroll_programs: Arc<[super::CompositorScrollProgram]>,
     pub shader_uniforms:
         HashMap<LayerId, [Option<f32>; super::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>()]>,
     pub root: LayerId,
@@ -241,6 +242,7 @@ impl LayerTree {
             pictures: Vec::new(),
             tracks: Arc::default(),
             programs: Arc::default(),
+            scroll_programs: Arc::default(),
             shader_uniforms: HashMap::new(),
             root: LayerId(0),
             epoch: 0,

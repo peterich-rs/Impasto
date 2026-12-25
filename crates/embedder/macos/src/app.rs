@@ -779,6 +779,9 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
         .map_err(startup_failure)?,
     );
     let _ = shutdown_slot.set(Arc::downgrade(&link));
+    if std::env::var("IMPASTO_INPUT_STDIN").as_deref() == Ok("1") {
+        crate::input_replay::spawn(link.poster());
+    }
 
     #[cfg(debug_assertions)]
     let _development = match development

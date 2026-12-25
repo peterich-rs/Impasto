@@ -375,6 +375,182 @@ fn motion_value_set_uses_retained_patch_when_disjoint_from_active_programs()
 }
 
 #[test]
+fn interactive_drag_on_bind_motion_uses_layer_values_fast_patch() -> Result<(), crate::Error> {
+    use crate::motion::AnimProp;
+
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(0.0)?;
+    let card = tree.decorated([30, 60, 120, 255], 0.0)?;
+    tree.set_size(card, 160.0, 120.0)?;
+    tree.set_inline_style(
+        card,
+        Some(style::StylePatch::parse([(
+            "overflow",
+            style::StyleValue::Str("hidden"),
+        )])?),
+    )?;
+    let inner = tree.decorated([200, 200, 200, 255], 0.0)?;
+    tree.set_size(inner, 80.0, 40.0)?;
+    tree.add_child(root, card)?;
+    tree.add_child(card, inner)?;
+
+    // Bind all four channels starting from identity / opaque / zero radius.
+    let mv_y = tree.create_motion_value(0.0);
+    let mv_scale = tree.create_motion_value(1.0);
+    let mv_opacity = tree.create_motion_value(1.0);
+    let mv_radius = tree.create_motion_value(0.0);
+    tree.bind_motion(mv_y, card, AnimProp::TranslateY)?;
+    tree.bind_motion(mv_scale, card, AnimProp::Scale)?;
+    tree.bind_motion(mv_opacity, card, AnimProp::Opacity)?;
+    tree.bind_motion(mv_radius, card, AnimProp::BorderRadius)?;
+
+    tree.layout()?;
+    tree.record_layers()?;
+    let before = tree.layer_tree();
+
+    // Interactive drag (no active motions or timelines) patches all four channels via LayerValues.
+    tree.motion_value_set(mv_y, 24.0);
+    tree.motion_value_set(mv_scale, 0.92);
+    tree.motion_value_set(mv_opacity, 0.75);
+    tree.motion_value_set(mv_radius, 18.0);
+    tree.record_layers()?;
+    let delta = tree
+        .take_scene_delta()
+        .expect("interactive drag fast patch delta");
+    assert_eq!(delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    assert_eq!(tree.picture_writes(), 0);
+    assert_eq!(delta.base_epoch, before.epoch);
+    tree.assert_full_scene_matches()?;
+
+    // Subsequent drag frame returning to identity/opaque also stays on LayerValues.
+    tree.motion_value_set(mv_y, 0.0);
+    tree.motion_value_set(mv_scale, 1.0);
+    tree.motion_value_set(mv_opacity, 1.0);
+    tree.motion_value_set(mv_radius, 0.0);
+    tree.record_layers()?;
+    let delta2 = tree.take_scene_delta().expect("return-to-rest fast patch");
+    assert_eq!(delta2.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
+fn scroll_program_constant_update_hot_swaps_preserving_diff_clamp_history()
+-> Result<(), crate::Error> {
+    use crate::motion::{AnimProp, DerivedOp, Extrapolate};
+    use crate::scene::{CompositorScrollProgramRunner, ScrollValueSource};
+
+    let mut tree = Tree::new(MonoShaper::new());
+    tree.set_viewport(0.0, 0.0, 200.0, 200.0)?;
+    let root = tree.column(0.0)?;
+    let card = tree.decorated([60, 120, 200, 255], 0.0)?;
+    tree.set_size(card, 160.0, 80.0)?;
+    let header = tree.decorated([40, 40, 40, 255], 0.0)?;
+    tree.set_size(header, 200.0, 40.0)?;
+    let scroll = tree.scroll()?;
+    tree.set_size(scroll, 200.0, 200.0)?;
+    let body = tree.column(0.0)?;
+    tree.set_size(body, 200.0, 800.0)?;
+    let inner_cell = tree.opacity(220)?;
+    tree.set_size(inner_cell, 200.0, 100.0)?;
+    tree.add_child(body, inner_cell)?;
+    tree.add_child(root, card)?;
+    tree.add_child(root, header)?;
+    tree.add_child(root, scroll)?;
+    tree.add_child(scroll, body)?;
+    tree.layout()?;
+
+    let paint_y = tree.create_motion_value(0.0);
+    let center = tree.create_motion_value(0.0);
+    let relative = tree
+        .create_derived_value(DerivedOp::Sub(paint_y, center))
+        .expect("relative");
+    let card_scale = tree
+        .create_derived_value(DerivedOp::Interpolate {
+            input: relative,
+            input_range: vec![-100.0, 0.0, 100.0],
+            output_range: vec![0.9, 1.0, 0.9],
+            extrapolate_left: Extrapolate::Clamp,
+            extrapolate_right: Extrapolate::Clamp,
+        })
+        .expect("card_scale");
+    let nav_shift = tree
+        .create_derived_value(DerivedOp::DiffClamp {
+            input: paint_y,
+            min: 0.0,
+            max: 40.0,
+            state: 0.0,
+            last_input: None,
+        })
+        .expect("nav_shift");
+
+    tree.bind_scroll_value(scroll, ScrollValueSource::PaintY, paint_y)?;
+    tree.bind_motion(card_scale, card, AnimProp::Scale)?;
+    tree.bind_motion(nav_shift, header, AnimProp::TranslateY)?;
+
+    // 1. During interactive drag (no fling), scroll + constant update uses LayerValues.
+    tree.record_layers()?;
+    tree.set_scroll_offset(scroll, 0.0, 20.0)?;
+    tree.motion_value_set(center, 20.0);
+    tree.record_layers()?;
+    let drag_delta = tree.take_scene_delta().expect("drag fast patch");
+    assert_eq!(drag_delta.changes, SceneChanges::LayerValues);
+    assert_eq!(tree.layer_record_visits(), 0);
+
+    // 2. During an active fling, updating constant `center` recompiles the scroll program
+    //    without bumping `topology_version` so Raster hot-swaps and preserves DiffClamp history.
+    tree.tick_motions(0.0);
+    tree.set_scroll_offset(scroll, 0.0, 40.0)?;
+    tree.arm_fling(scroll, 0.0, -1.5)?;
+    tree.record_layers()?;
+    let scene1 = tree.layer_tree();
+    assert_eq!(scene1.tracks.len(), 1);
+    assert_eq!(scene1.scroll_programs.len(), 1);
+    let sp1 = &scene1.scroll_programs[0];
+
+    let mut runner1 = CompositorScrollProgramRunner::new(sp1);
+    let s1 = scene1.tracks[0].sample(16.0).expect("sample 1");
+    let _ = runner1.sample(&[s1]).expect("sp sample 1");
+    let s2 = scene1.tracks[0].sample(32.0).expect("sample 2");
+    let out2 = runner1.sample(&[s2]).expect("sp sample 2");
+    let accumulated = out2.diff_clamp_states[0].1;
+    assert!(
+        accumulated > 0.0,
+        "DiffClamp should accumulate positive scroll delta: {accumulated}"
+    );
+
+    // Simulate recycled list cell updating its center constant while fling continues.
+    tree.motion_value_set(center, 200.0);
+    tree.record_layers()?;
+    let scene2 = tree.layer_tree();
+    assert_eq!(scene2.scroll_programs.len(), 1);
+    let sp2 = &scene2.scroll_programs[0];
+    assert_eq!(sp2.id, sp1.id);
+    assert_eq!(
+        sp2.topology_version, sp1.topology_version,
+        "scalar constant update must keep scroll topology_version stable for hot-swap"
+    );
+
+    let mut runner2 = runner1.transfer_history_to(sp2);
+    assert_eq!(
+        runner2.diff_clamp_states(),
+        runner1.diff_clamp_states(),
+        "transfer_history_to must preserve DiffClamp state across constant hot-swap"
+    );
+    let s3 = scene2.tracks[0].sample(48.0).expect("sample 3");
+    let out3 = runner2.sample(&[s3]).expect("sp sample 3");
+    assert!(out3.diff_clamp_states[0].1 >= accumulated);
+    // Relative to new center=200.0, s3 (~100) is ~-100 -> scale clamped near 0.9.
+    assert!(
+        out3.binding_values[0] < 0.96,
+        "updated center constant must take effect in hot-swapped program: {}",
+        out3.binding_values[0]
+    );
+    Ok(())
+}
+
+#[test]
 fn platform_view_allows_unrelated_fast_patch_but_blocks_ancestor_clip_or_transform()
 -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::new());

@@ -1174,6 +1174,97 @@ fn compositor_program_runner_persists_first_frame_spring_sequence_and_diff_clamp
 }
 
 #[test]
+fn compositor_scroll_program_samples_off_thread_and_transfers_diff_clamp_history() {
+    use engine::motion::{AnimProp, DerivedOp, Extrapolate};
+    use engine::scene::ScrollValueSource;
+    use engine::text::MonoShaper;
+    use engine::tree::Tree;
+
+    let mut tree = Tree::new(MonoShaper::default());
+    tree.set_viewport(0.0, 0.0, 200.0, 200.0).unwrap();
+    let root = tree.column(0.0).unwrap();
+    let header = tree.decorated([40, 120, 240, 255], 0.0).unwrap();
+    tree.set_size(header, 200.0, 48.0).unwrap();
+    let scroll = tree.scroll().unwrap();
+    tree.set_size(scroll, 200.0, 152.0).unwrap();
+    let content = tree.decorated([200, 210, 220, 255], 0.0).unwrap();
+    tree.set_size(content, 200.0, 800.0).unwrap();
+    tree.add_child(root, header).unwrap();
+    tree.add_child(root, scroll).unwrap();
+    tree.add_child(scroll, content).unwrap();
+    tree.layout().unwrap();
+
+    let paint_y = tree.create_motion_value(0.0);
+    let nav_y = tree
+        .create_derived_value(DerivedOp::DiffClamp {
+            input: paint_y,
+            min: 0.0,
+            max: 48.0,
+            state: 0.0,
+            last_input: None,
+        })
+        .unwrap();
+    let opacity = tree
+        .create_derived_value(DerivedOp::Interpolate {
+            input: paint_y,
+            input_range: vec![0.0, 200.0],
+            output_range: vec![1.0, 0.2],
+            extrapolate_left: Extrapolate::Clamp,
+            extrapolate_right: Extrapolate::Clamp,
+        })
+        .unwrap();
+    tree.bind_scroll_value(scroll, ScrollValueSource::PaintY, paint_y)
+        .unwrap();
+    tree.bind_motion(nav_y, header, AnimProp::TranslateY)
+        .unwrap();
+    tree.bind_motion(opacity, header, AnimProp::Opacity)
+        .unwrap();
+
+    tree.tick_motions(0.0);
+    tree.set_scroll_offset(scroll, 0.0, 40.0).unwrap();
+    tree.arm_fling(scroll, 0.0, -1.5).unwrap();
+    tree.record_layers().unwrap();
+    tree.clear_paint();
+
+    let scene = Arc::new(tree.layer_tree());
+    assert_eq!(scene.scroll_programs.len(), 1);
+    let mut raster = headless(FontLibrary::new());
+    raster
+        .submit_shared_layers(Arc::clone(&scene), 1.0, |_| None)
+        .unwrap();
+
+    let snap1 = raster
+        .sample_compositor_tracks(scene.epoch, 16.0)
+        .expect("sample 1");
+    let snap2 = raster
+        .sample_compositor_tracks(scene.epoch, 32.0)
+        .expect("sample 2");
+    assert_eq!(snap2.scroll_program_samples.len(), 1);
+    assert!(
+        snap2.scroll_program_samples[0].binding_values[0]
+            >= snap1.scroll_program_samples[0].binding_values[0]
+    );
+    assert!(
+        snap2.scroll_program_samples[0].binding_values[1]
+            <= snap1.scroll_program_samples[0].binding_values[1]
+    );
+
+    // Re-submitting a compatible scene preserves DiffClamp history instead of resetting to 0.
+    let saved_diff = snap2.scroll_program_samples[0].diff_clamp_states[0].1;
+    raster
+        .submit_shared_layers(Arc::clone(&scene), 1.0, |_| None)
+        .unwrap();
+    let snap3 = raster
+        .sample_compositor_tracks(scene.epoch, 48.0)
+        .expect("sample 3");
+    assert!(
+        snap3.scroll_program_samples[0].diff_clamp_states[0].1 >= saved_diff - 1e-3,
+        "DiffClamp state reset on compatible re-submit: before={saved_diff}, after={}",
+        snap3.scroll_program_samples[0].diff_clamp_states[0].1
+    );
+}
+
+#[test]
 fn reinstall_identical_uploaded_texture_preserves_partial_redraw() {
     let mut builder = SceneBuilder::new(1);
     let changed = builder.picture(

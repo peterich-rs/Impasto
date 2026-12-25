@@ -577,6 +577,10 @@ impl<'a> Playback<'a> {
             let saved = self.surface.canvas().save();
             self.surface.canvas().translate((rect.left, rect.top));
             let local_rect = Rect::from_wh(rect.width(), rect.height());
+            if self.rejects_local_rect(local_rect, crate::damage::SHADER_BACKDROP_MARGIN) {
+                self.surface.canvas().restore_to_count(saved);
+                return;
+            }
             self.surface
                 .canvas()
                 .clip_rect(local_rect, ClipOp::Intersect, true);

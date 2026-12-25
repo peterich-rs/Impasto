@@ -445,7 +445,7 @@ mod tests {
         let channel_b = host_b.channel().expect("host_b channel");
 
         let mut cx = Context::from_waker(Waker::noop());
-        let mut req_b = Box::pin(channel_b.request("ping", "{}"));
+        let mut req_b = std::pin::pin!(channel_b.request("ping", "{}"));
         assert!(req_b.as_mut().poll(&mut cx).is_pending());
 
         let id_b = (1..1000)

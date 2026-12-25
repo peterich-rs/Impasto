@@ -299,26 +299,39 @@ impl FpsReporter {
         let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let mono_ns = crate::diagnostics::telemetry::mono_ns();
         let ui_ms = timing.schedule.ui_ms();
         let raster_ms = timing.schedule.raster_ms();
         let encode_ms = timing.raster.encode.as_secs_f64() * 1000.0;
         let flush_ms = timing.raster.flush.as_secs_f64() * 1000.0;
         let present_ms = timing.present_ms;
         let draws = timing.raster.render.draws;
+        let passes = timing.raster.render.passes;
+        let backdrop_passes = timing.raster.render.backdrop_passes;
+        let shader_passes = timing.raster.render.shader_effect_passes;
         let partial = timing.raster.render.partial_redraw;
+        let compositor_only = timing.schedule.compositor_only;
         let over = timing.over_budget();
-        let write_res = match gap_ms {
-            Some(gap) => writeln!(
-                writer,
-                "{{\"frame\":{},\"wall_ms\":{wall_ms:.3},\"present_ns\":{},\"work_ms\":{work_ms:.3},\"gap_ms\":{gap:.3},\"ui_ms\":{ui_ms:.3},\"raster_ms\":{raster_ms:.3},\"encode_ms\":{encode_ms:.3},\"flush_ms\":{flush_ms:.3},\"present_ms\":{present_ms:.3},\"draws\":{draws},\"partial\":{partial},\"over\":{over},\"interval_ms\":{:.3}}}",
-                timing.number, timing.schedule.present_done_ns, timing.interval_ms,
-            ),
-            None => writeln!(
-                writer,
-                "{{\"frame\":{},\"wall_ms\":{wall_ms:.3},\"present_ns\":{},\"work_ms\":{work_ms:.3},\"gap_ms\":null,\"ui_ms\":{ui_ms:.3},\"raster_ms\":{raster_ms:.3},\"encode_ms\":{encode_ms:.3},\"flush_ms\":{flush_ms:.3},\"present_ms\":{present_ms:.3},\"draws\":{draws},\"partial\":{partial},\"over\":{over},\"interval_ms\":{:.3}}}",
-                timing.number, timing.schedule.present_done_ns, timing.interval_ms,
-            ),
-        };
+        let motion_digest = timing.schedule.motion_digest;
+        let vsync_field = timing
+            .schedule
+            .vsync_ns
+            .map_or_else(|| "null".to_owned(), |v| v.to_string());
+        let gap_field = gap_ms.map_or_else(|| "null".to_owned(), |gap| format!("{gap:.3}"));
+        let block_field = timing
+            .schedule
+            .compositor_block
+            .map_or_else(|| "null".to_owned(), |r| format!("\"{}\"", r.name()));
+        let block_node_field = timing
+            .schedule
+            .compositor_block
+            .and_then(|r| r.node())
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let write_res = writeln!(
+            writer,
+            "{{\"frame\":{},\"wall_ms\":{wall_ms:.3},\"mono_ns\":{mono_ns},\"vsync_ns\":{vsync_field},\"present_ns\":{},\"work_ms\":{work_ms:.3},\"gap_ms\":{gap_field},\"ui_ms\":{ui_ms:.3},\"raster_ms\":{raster_ms:.3},\"encode_ms\":{encode_ms:.3},\"flush_ms\":{flush_ms:.3},\"present_ms\":{present_ms:.3},\"draws\":{draws},\"passes\":{passes},\"backdrop_passes\":{backdrop_passes},\"shader_passes\":{shader_passes},\"partial\":{partial},\"compositor_only\":{compositor_only},\"compositor_block\":{block_field},\"compositor_block_node\":{block_node_field},\"motion_digest\":{motion_digest},\"over\":{over},\"interval_ms\":{:.3}}}",
+            timing.number, timing.schedule.present_done_ns, timing.interval_ms,
+        );
         if write_res.is_ok() {
             self.unflushed_rows = self.unflushed_rows.saturating_add(1);
             if self.unflushed_rows >= 8 {
@@ -807,6 +820,130 @@ pub(crate) fn mono_ms() -> f64 {
     crate::diagnostics::telemetry::mono_ns() as f64 / 1_000_000.0
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[inline]
+fn fnv_f32(hash: u64, value: f32) -> u64 {
+    let bits = if value == 0.0 { 0u32 } else { value.to_bits() };
+    fnv_bytes(hash, &bits.to_le_bytes())
+}
+
+#[inline]
+fn hash_layer_motion(mut hash: u64, layer: &engine::scene::Layer) -> u64 {
+    match &layer.kind {
+        engine::scene::LayerKind::Offset { x, y } => {
+            hash = fnv_f32(hash, *x);
+            hash = fnv_f32(hash, *y);
+        }
+        engine::scene::LayerKind::Transform {
+            translate_x,
+            translate_y,
+            rotate_rad,
+            scale_x,
+            scale_y,
+        } => {
+            for v in [*translate_x, *translate_y, *rotate_rad, *scale_x, *scale_y] {
+                hash = fnv_f32(hash, v);
+            }
+        }
+        engine::scene::LayerKind::Opacity { alpha, .. } => {
+            hash = fnv_bytes(hash, &[*alpha]);
+        }
+        engine::scene::LayerKind::Paint(slot) => {
+            hash = fnv_bytes(hash, &slot.color);
+            hash = fnv_bytes(hash, &slot.stroke_color);
+            hash = fnv_f32(hash, slot.radius);
+        }
+        engine::scene::LayerKind::Clip { corner_radius, .. } => {
+            hash = fnv_f32(hash, *corner_radius);
+        }
+        engine::scene::LayerKind::CornerClip { corners, .. } => {
+            for r in corners.radii {
+                hash = fnv_f32(hash, r);
+            }
+        }
+        _ => {}
+    }
+    hash
+}
+
+/// Computes a lightweight 64-bit FNV-1a digest over compositor snapshot samples
+/// (tracks + programs + scroll_programs). Returns `0` when no motion samples exist.
+pub(crate) fn snapshot_motion_digest(snapshot: &engine::scene::CompositorSnapshot) -> u64 {
+    if snapshot.samples.is_empty()
+        && snapshot.program_samples.is_empty()
+        && snapshot.scroll_program_samples.is_empty()
+    {
+        return 0;
+    }
+    let mut hash = FNV_OFFSET;
+    hash = fnv_bytes(hash, &[1]);
+    for sample in &snapshot.samples {
+        hash = fnv_bytes(hash, &sample.id.0.to_le_bytes());
+        hash = fnv_f32(hash, sample.value);
+    }
+    hash = fnv_bytes(hash, &[2]);
+    for ps in &snapshot.program_samples {
+        hash = fnv_bytes(hash, &ps.id.0.to_le_bytes());
+        for &value in &ps.binding_values {
+            hash = fnv_f32(hash, value);
+        }
+    }
+    hash = fnv_bytes(hash, &[3]);
+    for sps in &snapshot.scroll_program_samples {
+        hash = fnv_bytes(hash, &sps.id.to_le_bytes());
+        for &value in &sps.binding_values {
+            hash = fnv_f32(hash, value);
+        }
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+/// Computes a lightweight 64-bit FNV-1a digest over active motion layers in a UI `LayerTree`.
+/// Returns `0` when the tree has no active tracks, programs, or scroll programs.
+pub(crate) fn tree_motion_digest(tree: &engine::scene::LayerTree) -> u64 {
+    if tree.tracks.is_empty() && tree.programs.is_empty() && tree.scroll_programs.is_empty() {
+        return 0;
+    }
+    let mut hash = FNV_OFFSET;
+    hash = fnv_bytes(hash, &[1]);
+    for track in tree.tracks.iter() {
+        hash = fnv_bytes(hash, &track.id.0.to_le_bytes());
+        if let Some(layer) = tree.layers.get(track.layer.0 as usize) {
+            hash = hash_layer_motion(hash, layer);
+        }
+    }
+    hash = fnv_bytes(hash, &[2]);
+    for program in tree.programs.iter() {
+        hash = fnv_bytes(hash, &program.id.0.to_le_bytes());
+        for binding in program.bindings.iter() {
+            if let Some(layer) = tree.layers.get(binding.layer.0 as usize) {
+                hash = hash_layer_motion(hash, layer);
+            }
+        }
+    }
+    hash = fnv_bytes(hash, &[3]);
+    for program in tree.scroll_programs.iter() {
+        hash = fnv_bytes(hash, &program.id.to_le_bytes());
+        for binding in program.bindings.iter() {
+            if let Some(layer) = tree.layers.get(binding.layer.0 as usize) {
+                hash = hash_layer_motion(hash, layer);
+            }
+        }
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FrameTiming, write_inspect};
@@ -966,8 +1103,15 @@ mod tests {
                     present_ms: 0.4,
                     ..FrameTiming::default()
                 };
+                sample.schedule.vsync_ns = (idx > 0).then_some(idx * 16_666_667);
                 sample.schedule.present_done_ns = (idx + 1) * 16_666_667;
+                sample.schedule.compositor_block = (idx == 1)
+                    .then_some(engine::scene::CompositorBlockReason::ScrollCallback { node: 42 });
+                sample.schedule.motion_digest = if idx == 2 { 0x1234_5678 } else { 0 };
                 sample.raster.render.draws = 7;
+                sample.raster.render.passes = 3;
+                sample.raster.render.backdrop_passes = 1;
+                sample.raster.render.shader_effect_passes = 2;
                 sample.raster.render.partial_redraw = idx > 0;
                 let _ = reporter.observe_at(&sample, t0 + Duration::from_millis(idx * 16));
             }
@@ -978,10 +1122,59 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("\"frame\":1"));
+        assert!(lines[0].contains("\"mono_ns\":"));
+        assert!(lines[0].contains("\"vsync_ns\":null"));
         assert!(lines[0].contains("\"gap_ms\":null"));
+        assert!(lines[0].contains("\"passes\":3"));
+        assert!(lines[0].contains("\"backdrop_passes\":1"));
+        assert!(lines[0].contains("\"shader_passes\":2"));
+        assert!(lines[0].contains("\"compositor_block\":null"));
+        assert!(lines[0].contains("\"compositor_block_node\":null"));
+        assert!(lines[0].contains("\"motion_digest\":0"));
         assert!(lines[1].contains("\"frame\":2"));
+        assert!(lines[1].contains("\"vsync_ns\":16666667"));
         assert!(lines[1].contains("\"partial\":true"));
+        assert!(lines[1].contains("\"compositor_block\":\"scroll_callback\""));
+        assert!(lines[1].contains("\"compositor_block_node\":42"));
         assert!(lines[2].contains("\"draws\":7"));
+        assert!(lines[2].contains("\"motion_digest\":305419896"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_motion_digest_distinguishes_empty_and_advancing_samples() {
+        use engine::scene::{CompositorSample, CompositorSnapshot, CompositorTrackId};
+
+        let empty = CompositorSnapshot {
+            target_ms: 16.0,
+            samples: Vec::new(),
+            program_samples: Vec::new(),
+            scroll_program_samples: Vec::new(),
+        };
+        assert_eq!(super::snapshot_motion_digest(&empty), 0);
+
+        let snap_a = CompositorSnapshot {
+            target_ms: 16.0,
+            samples: vec![CompositorSample {
+                id: CompositorTrackId(1),
+                value: -42.5,
+            }],
+            program_samples: Vec::new(),
+            scroll_program_samples: Vec::new(),
+        };
+        let snap_b = CompositorSnapshot {
+            target_ms: 24.0,
+            samples: vec![CompositorSample {
+                id: CompositorTrackId(1),
+                value: -38.0,
+            }],
+            program_samples: Vec::new(),
+            scroll_program_samples: Vec::new(),
+        };
+        let da = super::snapshot_motion_digest(&snap_a);
+        let db = super::snapshot_motion_digest(&snap_b);
+        assert_ne!(da, 0);
+        assert_ne!(db, 0);
+        assert_ne!(da, db);
     }
 }

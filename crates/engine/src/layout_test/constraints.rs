@@ -396,7 +396,7 @@ fn anchor_match_width_commits_wrapped_padded_panel_and_positioned_child() -> Res
     tree.solve_post_layout_constraints()?;
     let moved = tree.take_rect_changes();
     assert_eq!(moved.len(), 1);
-    assert_eq!(moved[0].1.scene_y, 35.);
+    assert_eq!(moved[0].2.scene_y, 35.);
     Ok(())
 }
 

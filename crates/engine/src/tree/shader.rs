@@ -417,6 +417,7 @@ mod tests {
             target_ms: 150.0,
             samples: vec![mid],
             program_samples: Vec::new(),
+            scroll_program_samples: Vec::new(),
         });
         assert_eq!(
             tree.scene.shader_effects[&node].uniforms.as_ref(),

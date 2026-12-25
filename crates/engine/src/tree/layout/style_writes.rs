@@ -400,9 +400,18 @@ pub(in crate::tree) fn write_alpha(tree: &mut Tree, id: NodeId, alpha: u8) -> Re
         }
     }
     let next = alpha_bucket(tree.node(id)?.alpha());
-    if previous == next {
+    let persistent_layer = tree
+        .scene
+        .motion_layers
+        .get(&id)
+        .is_some_and(|layers| layers.transition_opacity);
+    if previous == next || persistent_layer {
         if !crate::tree::record::update_opacity_slot(tree, id, alpha) {
-            tree.paint_layer_value();
+            if previous == next {
+                tree.paint_layer_value();
+            } else {
+                tree.repaint_ancestors(id);
+            }
         }
     } else {
         tree.repaint_ancestors(id);

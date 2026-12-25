@@ -16,7 +16,7 @@ pub(super) const MAX_FROZEN_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_CANVAS_ENTRIES: usize = 1024;
 pub(super) const MAX_CACHEABLE_TEXT: usize = 4096;
 pub(super) const CANVAS_MAX_TEXT: usize = 2048;
-pub(super) const MAX_PENDING_PARAGRAPHS: usize = 32;
+pub(super) const MAX_PENDING_PARAGRAPHS: usize = 256;
 const LRU_NONE: usize = usize::MAX;
 
 struct LruNode<V> {

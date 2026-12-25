@@ -91,6 +91,7 @@ pub(super) struct ContentIvars {
     drag_regions: RefCell<Option<Vec<WindowDragRegion>>>,
     default_titlebar_rect: Cell<Rect>,
     primary_mouse_consumed: Cell<bool>,
+    stdin_replay_active: bool,
 }
 
 define_class!(
@@ -314,6 +315,9 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if self.ivars().stdin_replay_active {
+                eprintln!("@@jank external-input-interference {{\"kind\":\"mouse\"}}");
+            }
             self.ivars().primary_mouse_consumed.set(false);
             if let Some(window) = self.window() {
                 if self.is_in_drag_region(event) {
@@ -348,6 +352,9 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
+            if self.ivars().stdin_replay_active {
+                eprintln!("@@jank external-input-interference {{\"kind\":\"mouse\"}}");
+            }
             self.enqueue(Phase::Down, event, Button::Secondary);
         }
 
@@ -363,15 +370,39 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
+            if self.ivars().stdin_replay_active {
+                return;
+            }
             self.enqueue(Phase::Move, event, Button::None);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            if self.ivars().stdin_replay_active {
+                return;
+            }
+            // SAFETY: forwarding NSResponder's mouseEntered: to super on the main thread.
+            unsafe { msg_send![super(self), mouseEntered: event] }
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, event: &NSEvent) {
+            if self.ivars().stdin_replay_active {
+                return;
+            }
             if NSEvent::pressedMouseButtons() == 0 {
                 NSCursor::arrowCursor().set();
             }
             self.post_outside(event);
+        }
+
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, event: &NSEvent) {
+            if self.ivars().stdin_replay_active {
+                return;
+            }
+            // SAFETY: forwarding NSResponder's cursorUpdate: to super on the main thread.
+            unsafe { msg_send![super(self), cursorUpdate: event] }
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -383,6 +414,9 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
+            if self.ivars().stdin_replay_active {
+                eprintln!("@@jank external-input-interference {{\"kind\":\"wheel\"}}");
+            }
             let modifiers = event.modifierFlags();
             if modifiers.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
                 let dy = wheel_delta(event.scrollingDeltaY(), event.hasPreciseScrollingDeltas());
@@ -406,6 +440,7 @@ impl ContentView {
             drag_regions: RefCell::new(None),
             default_titlebar_rect: Cell::new(Rect::ZERO),
             primary_mouse_consumed: Cell::new(false),
+            stdin_replay_active: std::env::var("IMPASTO_INPUT_STDIN").as_deref() == Ok("1"),
         });
         // SAFETY: initWithFrame: is NSView's designated initializer and the ivars are already installed.
         unsafe { msg_send![super(this), initWithFrame: frame] }

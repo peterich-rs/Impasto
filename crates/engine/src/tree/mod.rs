@@ -4,7 +4,7 @@ mod compositor_motion;
 mod constraints;
 pub use constraints::{
     AnchorAlign, AnchorBoundary, AnchorConstraint, AnchorTarget, BoundsLink, BoundsLinkMode,
-    Constraint, NodeRectChange, Side,
+    Constraint, NodeRectChange, ObservationMask, Side,
 };
 mod debug;
 #[cfg(debug_assertions)]
@@ -61,6 +61,7 @@ bitflags::bitflags! {
         const BUSY = ::style::tailwind::state::BUSY;
     }
 }
+pub use crate::scene::ScrollValueSource;
 pub use debug::{DebugAxis, LayoutIssue};
 #[cfg(debug_assertions)]
 pub use dev_error::{DevErrorCategory, DevErrorOverlay};
@@ -68,7 +69,7 @@ pub use dev_error::{DevErrorCategory, DevErrorOverlay};
 pub(crate) use hit::Affine;
 pub use layout::{LayoutCause, LayoutTrace, RootLayoutTrigger, TextProbeTrace};
 pub use layout_arena::{LayoutSpec, MAX_MASONRY_COLUMNS};
-pub use motion_graph::{MotionBindingId, TimelineEndEvent};
+pub use motion_graph::{MotionBindingId, ScrollProgramBlock, TimelineEndEvent};
 pub use node::{
     Alignment, AxisSize, BoxEdge, Discarded, DragClaim, Edges, FocusDirection, Gesture, GridLine,
     Inset, Justify, PanelAlign, RowCrossAlign, ScrollChainMode, ScrollEdge, SubtreeSpace,
