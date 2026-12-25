@@ -167,6 +167,9 @@ pub unsafe trait Backend: Copy + 'static {
     /// Notifies the backend whenever a computation enters or leaves the suspended state.
     #[inline]
     fn on_suspend_change(self, _id: u32, _generation: u32, _suspended: bool) {}
+    /// Invoked outside any graph borrow after node `(id, generation)` finishes disposal.
+    #[inline]
+    fn on_node_disposed(self, _id: u32, _generation: u32) {}
     /// Whether `a` and `b` are the same under [`Equals::Default`] (runs no
     /// user code).
     fn same(self, a: &Self::Value, b: &Self::Value) -> bool;

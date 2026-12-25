@@ -910,7 +910,13 @@ unsafe extern "C" fn stop(
     unsafe {
         if !qjs::JS_IsUndefined(signal) {
             if abort_signal(cx, signal).is_err() {
-                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
+                let exc = qjs::JS_GetException(cx);
+                if qjs::JS_IsUncatchableError(exc) || reactive::should_abort(cx) {
+                    let _ = qjs::JS_Throw(cx, exc);
+                    reactive::route_current_exception(cx);
+                } else {
+                    crate::runtime::quickjs::ffi_counters::free_value(cx, exc);
+                }
             }
             crate::runtime::quickjs::ffi_counters::free_value(cx, signal);
         }

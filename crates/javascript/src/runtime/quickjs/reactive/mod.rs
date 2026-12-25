@@ -105,14 +105,70 @@ pub(crate) struct JsData {
     suspended_sentinel: JsValue,
     /// Stored rejection values for failed async memos, keyed by `(id, generation)`.
     async_errors: rustc_hash::FxHashMap<(u32, u32), JsValue>,
-    /// True while re-throwing a stored async rejection so intermediate memos can forward it.
-    propagating_async_error: bool,
+    /// Owned async rejection value currently being re-thrown so intermediate memos only
+    /// forward the exact exception value rather than an unrelated sync throw.
+    propagating_async_error: Option<JsValue>,
     /// Exceptions error boundaries caught, with the boundary's signal
     /// (owned): delivered once no computation runs ([`finish`]), as a
     /// boundary shows its fallback by running again.
     caught: Vec<(JsValue, JsValue)>,
     /// How many computations run now (nested).
     running: u32,
+}
+
+struct PropagatingAsyncGuard {
+    cx: *mut JsContext,
+    saved_outer: Option<JsValue>,
+}
+
+impl PropagatingAsyncGuard {
+    #[expect(
+        unsafe_code,
+        reason = "short borrow of the installed graph to save outer async error state"
+    )]
+    fn enter(cx: *mut JsContext) -> Self {
+        // SAFETY: short borrow of the installed graph on `cx`.
+        let saved_outer = unsafe { graph(cx) }.data.propagating_async_error.take();
+        Self { cx, saved_outer }
+    }
+
+    /// Takes `propagating_async_error`, compares via `JS_IsStrictEqual(self.cx, exception, propagated)`,
+    /// frees `propagated`, and returns `true` ONLY when `exception === propagated`.
+    #[expect(
+        unsafe_code,
+        reason = "compares live exception against owned propagated error without invoking JS"
+    )]
+    fn matches_and_clear(&self, exception: JsValue) -> bool {
+        // SAFETY: short borrow of the installed graph on `self.cx`.
+        let propagated = unsafe { graph(self.cx) }.data.propagating_async_error.take();
+        match propagated {
+            Some(propagated) => {
+                // SAFETY: `JS_IsStrictEqual` compares two live values without invoking JS.
+                let matched = unsafe { qjs::JS_IsStrictEqual(self.cx, exception, propagated) };
+                // SAFETY: `propagated` was owned by `propagating_async_error`.
+                unsafe { crate::runtime::quickjs::ffi_counters::free_value(self.cx, propagated) };
+                matched
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for PropagatingAsyncGuard {
+    #[expect(
+        unsafe_code,
+        reason = "restores outer async error state and frees any unconsumed propagated error"
+    )]
+    fn drop(&mut self) {
+        let saved = self.saved_outer.take();
+        // SAFETY: short borrow of the installed graph on `self.cx`.
+        let leftover =
+            unsafe { std::mem::replace(&mut graph(self.cx).data.propagating_async_error, saved) };
+        if let Some(leftover) = leftover {
+            // SAFETY: `leftover` was owned by `propagating_async_error`.
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value(self.cx, leftover) };
+        }
+    }
 }
 
 /// A context value set by a provider.
@@ -253,6 +309,7 @@ unsafe impl r::Backend for JsBackend {
             self.free(prev);
             return r::CallOutcome::Failed;
         }
+        let async_guard = PropagatingAsyncGuard::enter(cx);
         if let JsFunc::SelectorDriver(weak) = f {
             self.free(prev);
             // SAFETY: short borrow to increment running counter before driver call.
@@ -292,8 +349,7 @@ unsafe impl r::Backend for JsBackend {
         unsafe {
             if qjs::JS_IsException(result) {
                 let exception = qjs::JS_GetException(cx);
-                let from_async =
-                    std::mem::replace(&mut graph(cx).data.propagating_async_error, false);
+                let from_async = async_guard.matches_and_clear(exception);
                 let sentinel = graph(cx).data.suspended_sentinel;
                 if qjs::JS_IsStrictEqual(cx, exception, sentinel) {
                     crate::runtime::quickjs::ffi_counters::free_value(cx, exception);
@@ -357,6 +413,23 @@ unsafe impl r::Backend for JsBackend {
 
     fn on_suspend_change(self, id: u32, generation: u32, suspended: bool) {
         loading::notify_suspend(self.0, id, generation, suspended);
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "short borrow of the installed graph to remove and free any stored async error"
+    )]
+    fn on_node_disposed(self, id: u32, generation: u32) {
+        let cx = self.0;
+        // SAFETY: short borrow of the installed graph on `cx`.
+        let err = unsafe { graph(cx) }
+            .data
+            .async_errors
+            .remove(&(id, generation));
+        if let Some(err) = err {
+            // SAFETY: `err` was owned by `async_errors` on `cx`.
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, err) };
+        }
     }
 
     #[inline]
@@ -472,7 +545,7 @@ use renderer::*;
 pub(super) use natives::{EXPORTS, api_object, native_value, new_graph, owned_value};
 pub(crate) use natives::{Native, arg, effect, free_all, lookup, new_function};
 pub(super) use objects::{finish, release_held, should_abort};
-pub(crate) use objects::{graph, owner_handle};
+pub(crate) use objects::{context_should_abort, graph, owner_handle};
 pub(crate) use renderer::{
     add_cleanup, bind_safe, dispose_owner, finish_value, flush_now, flush_with, memo, memo_pinned,
     new_signal, peek_number, provide, render_effect, resource_class, set_flush_mode, set_signal,
@@ -480,7 +553,7 @@ pub(crate) use renderer::{
 };
 pub(super) use renderer::{
     has_pending_round_error, loading_boundary_of, loading_class, read_children,
-    route_current_exception, selector_class, start_resource, write_signal,
+    route_current_exception, run_render_effect, selector_class, start_resource, write_signal,
 };
 
 #[cfg(test)]
@@ -614,6 +687,300 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "inspects internal async_errors map on the live test VM"
+    )]
+    fn disposing_10k_roots_with_rejected_async_memos_leaves_no_stale_async_errors()
+    -> rquickjs::Result<()> {
+        let mut runtime = Runtime::builder()
+            .build_unstarted()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            let cx = ctx.as_raw().as_ptr();
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            ctx.eval::<(), _>(
+                r#"
+                for (let i = 0; i < 10_000; i++) {
+                    let dispose;
+                    R.root((stop) => {
+                        dispose = stop;
+                        const asyncMemo = R.computed(() => Promise.reject(new Error("boom-" + i)));
+                        const reader = R.computed(() => {
+                            try { return asyncMemo(); } catch (e) { return "caught"; }
+                        });
+                        reader();
+                    });
+                    dispose();
+                }
+                "#,
+            )?;
+            let remaining = unsafe { graph(cx) }.data.async_errors.len();
+            assert_eq!(
+                remaining, 0,
+                "disposed async memos must not leave stale async_errors"
+            );
+            Ok::<_, rquickjs::Error>(())
+        })?;
+        let _ = runtime.run_gc();
+        runtime.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn catching_async_error_and_throwing_sync_error_routes_sync_error_properly()
+    -> rquickjs::Result<()> {
+        let mut runtime = Runtime::builder()
+            .build_unstarted()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            let caught: String = ctx.eval(
+                r#"
+                let captured = [];
+                let outerView;
+                R.root(() => {
+                    const asyncMemo = R.computed(() => Promise.reject(new Error("async-fail")));
+                    // Outer reader observes asyncMemo so asyncMemo stores the error in async_errors.
+                    const observer = R.computed(() => asyncMemo());
+                    outerView = R.ErrorBoundary({
+                        fallback: (err) => {
+                            captured.push(err.message);
+                            return "BOUNDARY:" + err.message;
+                        },
+                        children: () => {
+                            const middle = R.computed(() => {
+                                try {
+                                    return observer();
+                                } catch (_) {
+                                    throw new Error("sync-after-catch");
+                                }
+                            });
+                            return middle();
+                        },
+                    });
+                });
+                let v = outerView();
+                while (typeof v === "function") v = v();
+                v + "|" + captured.join(",");
+                "#,
+            )?;
+            assert_eq!(caught, "BOUNDARY:sync-after-catch|sync-after-catch");
+            Ok::<_, rquickjs::Error>(())
+        })?;
+        runtime.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "checks uncatchable error and interrupted flag on abort listener"
+    )]
+    fn abort_listener_uncatchable_error_not_swallowed_in_events_or_resource_stop()
+    -> rquickjs::Result<()> {
+        let mut runtime = Runtime::builder()
+            .build()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            let cx = ctx.as_raw().as_ptr();
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            // SAFETY: creates an uncatchable abort error on `cx`.
+            let uncatchable = unsafe {
+                let err = abort_error(cx, c"abort-listener-boom");
+                Value::from_raw(ctx.clone(), err)
+            };
+            ctx.globals().set("__uncatchable", uncatchable)?;
+            // 1. Direct AbortController.abort() with a listener throwing an uncatchable error.
+            let direct: rquickjs::Result<()> = ctx.eval(
+                r#"
+                const ac = new AbortController();
+                ac.signal.addEventListener("abort", () => { throw globalThis.__uncatchable; });
+                ac.abort();
+                "#,
+            );
+            assert!(
+                direct.is_err(),
+                "AbortSignal listener uncatchable error must propagate"
+            );
+            let caught = ctx.catch();
+            assert!(unsafe { qjs::JS_IsUncatchableError(caught.as_raw()) });
+
+            // 2. Resource stop() triggering abort on disposal with a listener throwing uncatchable error.
+            let uncatchable2 = unsafe {
+                let err = abort_error(cx, c"resource-stop-boom");
+                Value::from_raw(ctx.clone(), err)
+            };
+            ctx.globals().set("__uncatchable2", uncatchable2)?;
+            let res: rquickjs::Result<()> = ctx.eval(
+                r#"
+                let stopRoot;
+                R.root((dispose) => {
+                    stopRoot = dispose;
+                    const s = R.signal(1);
+                    R.resource(s, (_v, { signal }) => {
+                        signal.addEventListener("abort", () => { throw globalThis.__uncatchable2; });
+                        return new Promise(() => {});
+                    });
+                });
+                stopRoot();
+                "#,
+            );
+            assert!(
+                res.is_err(),
+                "resource stop abort listener uncatchable error must not be swallowed"
+            );
+            let interrupted = unsafe { &(*opaque::of_context(cx)).execution }
+                .interrupted
+                .get();
+            assert!(interrupted, "resource stop must mark VM interrupted");
+            let caught2 = ctx.catch();
+            assert!(unsafe { qjs::JS_IsUncatchableError(caught2.as_raw()) });
+            unsafe { &(*opaque::of_context(cx)).execution }
+                .interrupted
+                .set(false);
+            Ok::<_, rquickjs::Error>(())
+        })?;
+        runtime.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn selector_under_disposed_owner_leaves_zero_subscriptions_and_slots() -> rquickjs::Result<()> {
+        let mut runtime = Runtime::builder()
+            .build_unstarted()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            let (before_live, before_total) = crate::runtime::quickjs::reactive_api::slots(&ctx)?;
+            let matched: bool = ctx.eval(
+                r#"
+                let res = false;
+                let disposeOuter;
+                R.root((stopOuter) => {
+                    disposeOuter = stopOuter;
+                    const sel = R.signal(42);
+                    const isSelected = R.selector(sel);
+                    let disposeInner;
+                    R.root((stopInner) => {
+                        disposeInner = stopInner;
+                        R.effect(() => {
+                            // Dispose our own owner before reading the selector.
+                            disposeInner();
+                            res = isSelected(42);
+                        });
+                    });
+                });
+                disposeOuter();
+                res;
+                "#,
+            )?;
+            assert!(matched);
+            crate::runtime::quickjs::reactive_api::collect_and_compact(&ctx)?;
+            let (after_live, _) = crate::runtime::quickjs::reactive_api::slots(&ctx)?;
+            assert_eq!(
+                after_live, before_live,
+                "selector under DISPOSED owner must not leak reactive slots (before_total={before_total})"
+            );
+            Ok::<_, rquickjs::Error>(())
+        })?;
+        runtime.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn loading_under_disposed_owner_does_not_mount_children() -> rquickjs::Result<()> {
+        let mut runtime = Runtime::builder()
+            .build_unstarted()
+            .map_err(|_| rquickjs::Error::Unknown)?;
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx)?)?;
+            let mounted: bool = ctx.eval(
+                r#"
+                let childMounted = false;
+                R.root((dispose) => {
+                    dispose();
+                    R.Loading({
+                        fallback: () => "loading",
+                        children: () => {
+                            childMounted = true;
+                            return "ok";
+                        },
+                    });
+                });
+                childMounted;
+                "#,
+            )?;
+            assert!(
+                !mounted,
+                "<Loading> under a DISPOSED owner must not mount children"
+            );
+            Ok::<_, rquickjs::Error>(())
+        })?;
+        runtime.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "sweeps QuickJS memory limit right around store::register to test OOM rollback"
+    )]
+    fn store_register_heap_limit_sweep_rolls_back_cleanly() -> rquickjs::Result<()> {
+        let mut succeeded = false;
+        let mut failures = 0usize;
+        for headroom in (0usize..=65_536).step_by(256) {
+            let mut runtime = Runtime::builder()
+                .build_unstarted()
+                .map_err(|_| rquickjs::Error::Unknown)?;
+            let outcome = runtime.extension().with(|ctx| {
+                ctx.globals().set("R", api_object(&ctx)?)?;
+                let store_fn: rquickjs::Function =
+                    ctx.globals().get::<_, Object>("R")?.get("store")?;
+                let init = Object::new(ctx.clone())?;
+                init.set("count", 1)?;
+                let cx = ctx.as_raw().as_ptr();
+                // SAFETY: live QuickJS runtime on its owning thread.
+                let rt = unsafe { qjs::JS_GetRuntime(cx) };
+                let mut usage = std::mem::MaybeUninit::<qjs::JSMemoryUsage>::zeroed();
+                // SAFETY: `rt` is live and `usage` is a valid out-pointer.
+                let used = unsafe {
+                    qjs::JS_ComputeMemoryUsage(rt, usage.as_mut_ptr());
+                    usage.assume_init().memory_used_size
+                };
+                let limit = qjs::size_t::try_from(used)
+                    .unwrap_or(0)
+                    .saturating_add(headroom as qjs::size_t);
+                // SAFETY: tightens memory limit for the first `store(...)` call.
+                unsafe { qjs::JS_SetMemoryLimit(rt, limit) };
+                let res: rquickjs::Result<Value> = store_fn.call((init,));
+                // SAFETY: restore unlimited memory so cleanup/teardown can verify zero leaks.
+                unsafe { qjs::JS_SetMemoryLimit(rt, qjs::size_t::MAX) };
+                if res.is_err() && ctx.has_exception() {
+                    drop(ctx.catch());
+                }
+                Ok::<_, rquickjs::Error>(res.is_ok())
+            });
+            runtime.shutdown();
+            match outcome {
+                Ok(true) => {
+                    succeeded = true;
+                    break;
+                }
+                _ => {
+                    failures += 1;
+                }
+            }
+        }
+        assert!(succeeded, "store() must eventually succeed as headroom grows");
+        assert!(
+            failures >= 4,
+            "sweep must exercise multiple OOM rollback points inside store::register (saw {failures})"
+        );
+        Ok(())
     }
 
     #[test]

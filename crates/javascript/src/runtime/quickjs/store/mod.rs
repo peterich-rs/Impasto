@@ -226,6 +226,82 @@ static STORE_OBJECT_EXOTIC: qjs::JSClassExoticMethods = qjs::JSClassExoticMethod
     set_property: Some(exotic_set_property),
 };
 
+struct PartialStoreClasses {
+    cx: *mut JsContext,
+    values: [Option<JsValue>; 3],
+    atoms: [Option<qjs::JSAtom>; 6],
+}
+
+impl PartialStoreClasses {
+    fn new(cx: *mut JsContext) -> Self {
+        Self {
+            cx,
+            values: [None; 3],
+            atoms: [None; 6],
+        }
+    }
+
+    #[expect(unsafe_code, reason = "checks exception tag on newly created JSValue")]
+    unsafe fn track_value(&mut self, slot: usize, val: JsValue) -> rquickjs::Result<JsValue> {
+        // SAFETY: `val` is a live result returned by QuickJS on `self.cx`.
+        if unsafe { qjs::JS_IsException(val) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        self.values[slot] = Some(val);
+        Ok(val)
+    }
+
+    fn track_atom(&mut self, slot: usize, atom: qjs::JSAtom) -> rquickjs::Result<qjs::JSAtom> {
+        if atom == qjs::JS_ATOM_NULL {
+            return Err(rquickjs::Error::Exception);
+        }
+        self.atoms[slot] = Some(atom);
+        Ok(atom)
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "converts a newly created symbol JSValue to an owned JSAtom and frees the symbol"
+    )]
+    unsafe fn symbol_to_atom(&mut self, slot: usize, val: JsValue) -> rquickjs::Result<qjs::JSAtom> {
+        // SAFETY: `val` was returned by QuickJS on `self.cx`.
+        if unsafe { qjs::JS_IsException(val) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        // SAFETY: `val` is an owned non-exception JSValue on `self.cx`.
+        let atom = unsafe { crate::runtime::quickjs::ffi_counters::value_to_atom(self.cx, val) };
+        // SAFETY: `val` is owned and no longer needed after conversion.
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(self.cx, val) };
+        self.track_atom(slot, atom)
+    }
+
+    fn disarm(&mut self) {
+        self.values = [None; 3];
+        self.atoms = [None; 6];
+    }
+}
+
+impl Drop for PartialStoreClasses {
+    #[expect(
+        unsafe_code,
+        reason = "frees only initialized QuickJS values and atoms on rollback"
+    )]
+    fn drop(&mut self) {
+        for slot in &mut self.values {
+            if let Some(val) = slot.take() {
+                // SAFETY: `val` is owned by `self.cx`.
+                unsafe { crate::runtime::quickjs::ffi_counters::free_value(self.cx, val) };
+            }
+        }
+        for slot in &mut self.atoms {
+            if let Some(atom) = slot.take() {
+                // SAFETY: `atom` is owned by `self.cx`.
+                unsafe { crate::runtime::quickjs::ffi_counters::free_atom(self.cx, atom) };
+            }
+        }
+    }
+}
+
 /// Registers all store native classes, handler prototypes, and private symbols.
 #[expect(
     unsafe_code,
@@ -235,17 +311,16 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
     // SAFETY: `cx` is the live primary context being initialized.
     unsafe {
         let rt = qjs::JS_GetRuntime(cx);
+        let mut guard = PartialStoreClasses::new(cx);
 
         let sample = qjs::JS_NewObject(cx);
         if qjs::JS_IsException(sample) {
             return Err(rquickjs::Error::Exception);
         }
         let plain_object_class_id = qjs::JS_GetClassID(sample);
-        let object_proto = qjs::JS_GetPrototype(cx, sample);
+        let raw_object_proto = qjs::JS_GetPrototype(cx, sample);
         crate::runtime::quickjs::ffi_counters::free_value(cx, sample);
-        if qjs::JS_IsException(object_proto) {
-            return Err(rquickjs::Error::Exception);
-        }
+        let object_proto = guard.track_value(0, raw_object_proto)?;
 
         let reg_class = |name: &'static std::ffi::CStr,
                          finalizer: qjs::JSClassFinalizer,
@@ -278,17 +353,20 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             crate::runtime::quickjs::ffi_counters::dup_value(cx, object_proto),
         )?;
 
-        let array_handler_proto = build_handler_proto(
-            cx,
-            &[
-                (c"get", array_trap_get, 3),
-                (c"has", array_trap_has, 2),
-                (c"ownKeys", array_trap_own_keys, 1),
-                (c"getOwnPropertyDescriptor", array_trap_get_own_prop_desc, 2),
-                (c"set", trap_readonly_false, 4),
-                (c"defineProperty", trap_readonly_false, 3),
-                (c"deleteProperty", trap_readonly_false, 2),
-            ],
+        let array_handler_proto = guard.track_value(
+            1,
+            build_handler_proto(
+                cx,
+                &[
+                    (c"get", array_trap_get, 3),
+                    (c"has", array_trap_has, 2),
+                    (c"ownKeys", array_trap_own_keys, 1),
+                    (c"getOwnPropertyDescriptor", array_trap_get_own_prop_desc, 2),
+                    (c"set", trap_readonly_false, 4),
+                    (c"defineProperty", trap_readonly_false, 3),
+                    (c"deleteProperty", trap_readonly_false, 2),
+                ],
+            )?,
         )?;
         let array_handler = reg_class(
             c"StoreArrayHandler",
@@ -298,17 +376,20 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             crate::runtime::quickjs::ffi_counters::dup_value(cx, array_handler_proto),
         )?;
 
-        let draft_handler_proto = build_handler_proto(
-            cx,
-            &[
-                (c"get", draft_trap_get, 3),
-                (c"set", draft_trap_set, 4),
-                (c"deleteProperty", draft_trap_delete, 2),
-                (c"defineProperty", draft_trap_define_property, 3),
-                (c"has", draft_trap_has, 2),
-                (c"ownKeys", draft_trap_own_keys, 1),
-                (c"getOwnPropertyDescriptor", draft_trap_get_own_prop_desc, 2),
-            ],
+        let draft_handler_proto = guard.track_value(
+            2,
+            build_handler_proto(
+                cx,
+                &[
+                    (c"get", draft_trap_get, 3),
+                    (c"set", draft_trap_set, 4),
+                    (c"deleteProperty", draft_trap_delete, 2),
+                    (c"defineProperty", draft_trap_define_property, 3),
+                    (c"has", draft_trap_has, 2),
+                    (c"ownKeys", draft_trap_own_keys, 1),
+                    (c"getOwnPropertyDescriptor", draft_trap_get_own_prop_desc, 2),
+                ],
+            )?,
         )?;
         let draft_handler = reg_class(
             c"StoreDraftHandler",
@@ -326,27 +407,31 @@ pub(super) fn register(cx: *mut JsContext) -> rquickjs::Result<StoreClasses> {
             crate::runtime::quickjs::ffi_counters::dup_value(cx, object_proto),
         )?;
 
-        let raw_sym_val = qjs::JS_NewSymbol(cx, c"impasto.store.raw".as_ptr(), false);
-        let raw_symbol = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, raw_sym_val);
-        crate::runtime::quickjs::ffi_counters::free_value(cx, raw_sym_val);
+        let raw_symbol =
+            guard.symbol_to_atom(0, qjs::JS_NewSymbol(cx, c"impasto.store.raw".as_ptr(), false))?;
+        let handler_symbol = guard.symbol_to_atom(
+            1,
+            qjs::JS_NewSymbol(cx, c"impasto.store.handler".as_ptr(), false),
+        )?;
 
-        let handler_sym_val = qjs::JS_NewSymbol(cx, c"impasto.store.handler".as_ptr(), false);
-        let handler_symbol =
-            crate::runtime::quickjs::ffi_counters::value_to_atom(cx, handler_sym_val);
-        crate::runtime::quickjs::ffi_counters::free_value(cx, handler_sym_val);
-
-        let length_atom = qjs::JS_NewAtom(cx, c"length".as_ptr());
-        let id_atom = qjs::JS_NewAtom(cx, c"id".as_ptr());
-        let proto_atom = qjs::JS_NewAtom(cx, c"__proto__".as_ptr());
+        let length_atom = guard.track_atom(2, qjs::JS_NewAtom(cx, c"length".as_ptr()))?;
+        let id_atom = guard.track_atom(3, qjs::JS_NewAtom(cx, c"id".as_ptr()))?;
+        let proto_atom = guard.track_atom(4, qjs::JS_NewAtom(cx, c"__proto__".as_ptr()))?;
 
         let global = qjs::JS_GetGlobalObject(cx);
+        if qjs::JS_IsException(global) {
+            return Err(rquickjs::Error::Exception);
+        }
         let sym_ctor = qjs::JS_GetPropertyStr(cx, global, c"Symbol".as_ptr());
-        let iter_sym = qjs::JS_GetPropertyStr(cx, sym_ctor, c"iterator".as_ptr());
-        let iterator_atom = crate::runtime::quickjs::ffi_counters::value_to_atom(cx, iter_sym);
-        crate::runtime::quickjs::ffi_counters::free_value(cx, iter_sym);
-        crate::runtime::quickjs::ffi_counters::free_value(cx, sym_ctor);
         crate::runtime::quickjs::ffi_counters::free_value(cx, global);
+        if qjs::JS_IsException(sym_ctor) {
+            return Err(rquickjs::Error::Exception);
+        }
+        let iter_sym = qjs::JS_GetPropertyStr(cx, sym_ctor, c"iterator".as_ptr());
+        crate::runtime::quickjs::ffi_counters::free_value(cx, sym_ctor);
+        let iterator_atom = guard.symbol_to_atom(5, iter_sym)?;
 
+        guard.disarm();
         Ok(StoreClasses {
             object,
             array_handler,
@@ -408,8 +493,14 @@ fn ensure_classes(cx: *mut JsContext) -> Result<StoreClasses, JsValue> {
         return Ok(sc);
     }
     let sc = register(cx).map_err(|_| {
-        // SAFETY: throws on live `cx` when lazy initialization fails.
-        unsafe { qjs::JS_ThrowInternalError(cx, c"store initialization failed".as_ptr()) }
+        // SAFETY: preserve any existing pending exception (such as OOM) on `cx`.
+        unsafe {
+            if qjs::JS_HasException(cx) {
+                qjs::JS_EXCEPTION
+            } else {
+                qjs::JS_ThrowInternalError(cx, c"store initialization failed".as_ptr())
+            }
+        }
     })?;
     // SAFETY: short borrow to cache initialized `StoreClasses` on the installed graph.
     unsafe { graph(cx) }.data.store = Some(sc);

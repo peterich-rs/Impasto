@@ -117,20 +117,28 @@ pub fn dispose<H: Backend>(h: H, id: u32) {
 }
 
 pub(super) fn finish_disposal<H: Backend>(h: H, id: u32) {
-    let graph = g(h);
-    graph.unlink_observers(id);
-    let node = &mut graph.nodes[id as usize];
-    node.set_disposing(false);
-    if node.has_handle() {
-        let func = node.func.take();
-        let context = node.context.take();
-        if let Some(func) = func {
-            h.free_func(func);
+    let (generation, func, context, released) = {
+        let graph = g(h);
+        let generation = graph.generation(id);
+        graph.unlink_observers(id);
+        let node = &mut graph.nodes[id as usize];
+        node.set_disposing(false);
+        if node.has_handle() {
+            let func = node.func.take();
+            let context = node.context.take();
+            (generation, func, context, None)
+        } else {
+            (generation, None, None, Some(graph.release(id)))
         }
-        drop(context);
-    } else {
-        graph.release(id).free(h);
+    };
+    if let Some(func) = func {
+        h.free_func(func);
     }
+    drop(context);
+    if let Some(released) = released {
+        released.free(h);
+    }
+    h.on_node_disposed(id, generation);
 }
 
 /// Disposes a just-created computation and removes it from its parent's owned list.

@@ -6,12 +6,11 @@
 
 use std::{cell::RefCell, ffi::c_int, ptr, rc::Rc};
 
-use ::reactive::{self as r, Kind};
 use rquickjs::qjs;
 use rustc_hash::FxHashSet;
 
 use super::reactive::{
-    self, JsBackend, finish, graph, memo_pinned, new_signal, provide, read_children, set_signal,
+    self, finish, graph, memo_pinned, new_signal, provide, read_children, set_signal,
 };
 
 type JsValue = qjs::JSValue;
@@ -204,12 +203,10 @@ unsafe extern "C" fn loading_provide_scope(
         let (handle, mount_children) = (*data, *data.add(1));
         let key = graph(cx).data.loading_key;
         provide(cx, key, handle);
-        let id = graph(cx).computation(
-            Kind::Effect,
-            crate::runtime::quickjs::ffi_counters::dup_value(cx, mount_children).into(),
-            UNDEFINED,
+        let _ = reactive::run_render_effect(
+            cx,
+            crate::runtime::quickjs::ffi_counters::dup_value(cx, mount_children),
         );
-        r::update_computation(JsBackend(cx), id);
         UNDEFINED
     }
 }

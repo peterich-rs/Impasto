@@ -590,9 +590,20 @@ fn dispatch_listeners<'js>(
     Ok(())
 }
 
+fn is_abort_exception(ctx: &Ctx<'_>, value: &Value<'_>) -> bool {
+    crate::runtime::quickjs::is_uncatchable_error(value)
+        || crate::runtime::quickjs::reactive::context_should_abort(ctx)
+}
+
 fn report_listener_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> Result<()> {
     let error = match error {
-        rquickjs::Error::Exception => ctx.catch(),
+        rquickjs::Error::Exception => {
+            let caught = ctx.catch();
+            if is_abort_exception(ctx, &caught) {
+                return Err(ctx.throw(caught));
+            }
+            caught
+        }
         rquickjs::Error::FromJs { .. } => named_error(ctx, "TypeError", &error.to_string())?,
         other => return Err(other),
     };
@@ -602,7 +613,11 @@ fn report_listener_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> Result<()> {
         report.call::<_, ()>((This(console), error))
     })();
     if reported.is_err() && ctx.has_exception() {
-        drop(ctx.catch());
+        let caught = ctx.catch();
+        if is_abort_exception(ctx, &caught) {
+            return Err(ctx.throw(caught));
+        }
+        drop(caught);
     }
     Ok(())
 }

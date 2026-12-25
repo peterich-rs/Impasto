@@ -85,6 +85,17 @@ pub(in crate::runtime::quickjs) fn should_abort(cx: *mut JsContext) -> bool {
 
 #[expect(
     unsafe_code,
+    reason = "checks abort flag through owned_context on the live VM thread"
+)]
+pub(crate) fn context_should_abort(ctx: &Ctx<'_>) -> bool {
+    opaque::owned_context(ctx).is_some_and(|vm| {
+        // SAFETY: `owned_context` validated `vm` as the live primary context state.
+        unsafe { (*vm).execution.should_abort() }
+    })
+}
+
+#[expect(
+    unsafe_code,
     reason = "the VM owns the exception and the execution state on this thread"
 )]
 pub(super) fn keep_abort(cx: *mut JsContext, exception: JsValue) {
@@ -385,13 +396,23 @@ pub(super) unsafe extern "C" fn signal_call(
             if let Some(err) = stored_err {
                 // Still track dependency so upstream writes wake the reader to recover,
                 // without re-triggering the failed async fetcher.
-                // SAFETY: short borrow of graph followed by throwing owned `err` on `cx`.
-                unsafe {
+                // SAFETY: short borrow of graph; any displaced value is freed after the borrow ends.
+                let old = unsafe {
                     let g = graph(cx);
                     g.track_node(id);
-                    g.data.propagating_async_error = true;
-                    return qjs::JS_Throw(cx, err);
+                    if g.data.running > 0 {
+                        let dup = crate::runtime::quickjs::ffi_counters::dup_value(cx, err);
+                        g.data.propagating_async_error.replace(dup)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = old {
+                    // SAFETY: `old` was owned by `propagating_async_error` on `cx`.
+                    unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, old) };
                 }
+                // SAFETY: `err` is an owned value on `cx`.
+                return unsafe { qjs::JS_Throw(cx, err) };
             }
             match r::read_outcome(JsBackend(cx), id) {
                 r::ReadOutcome::Value(value) => finish(cx, value),

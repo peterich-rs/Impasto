@@ -27,7 +27,10 @@ pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
     unsafe_code,
     reason = "the graph is installed and we end its borrow before executing JS"
 )]
-pub(super) fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) {
+pub(in crate::runtime::quickjs) fn run_render_effect(
+    cx: *mut JsContext,
+    run: JsValue,
+) -> (u32, u32) {
     // SAFETY: the graph is installed and we end its borrow before executing JS.
     let g = unsafe { graph(cx) };
     let gone = g.owner() == r::DISPOSED;

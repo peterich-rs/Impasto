@@ -517,10 +517,13 @@ unsafe extern "C" fn selector_call(
         return finish(cx, UNDEFINED);
     }
 
-    // SAFETY: short borrow to check whether a reactive listener is active.
-    let listener = unsafe { graph(cx) }.listener();
-    let has_listener = listener != r::NONE && listener != r::UNOWNED;
-    if !has_listener || data.borrow().disposed {
+    // SAFETY: short borrow to check whether a live, undisposed reactive listener with an owner is active.
+    let can_subscribe = unsafe {
+        let g = graph(cx);
+        let listener = g.listener();
+        listener < r::DISPOSED && !g.disposed(listener) && g.has_owner()
+    };
+    if !can_subscribe || data.borrow().disposed {
         let (prev_val, eq) = {
             let state = data.borrow();
             // SAFETY: duplicates live values owned by `state`.
@@ -600,6 +603,10 @@ unsafe extern "C" fn selector_call(
             }
         }
         let mut state = data.borrow_mut();
+        if state.disposed {
+            free_atom(cx, opt_atom);
+            return finish(cx, if matched { qjs::JS_TRUE } else { qjs::JS_FALSE });
+        }
         if let Some(entry) = state.subs.get_mut(&skey) {
             entry.refcount = entry.refcount.saturating_add(1);
             free_atom(cx, opt_atom);
@@ -638,10 +645,15 @@ unsafe extern "C" fn selector_call(
 
     let weak = Rc::downgrade(&data);
     // SAFETY: short borrow of graph to attach zero-allocation unsubscribe cleanup.
-    let _ = unsafe { graph(cx) }.on_cleanup(JsCleanup::SelectorUnsub {
+    let cleanup_res = unsafe { graph(cx) }.on_cleanup(JsCleanup::SelectorUnsub {
         selector: weak,
         key: skey,
     });
+    if let Err(JsCleanup::SelectorUnsub { selector, key }) = cleanup_res {
+        let value = r::untracked(host, || r::read(host, sig_id));
+        run_unsub(cx, selector, key);
+        return finish(cx, value);
+    }
 
     let value = r::read(host, sig_id);
     finish(cx, value)
