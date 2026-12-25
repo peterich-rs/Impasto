@@ -61,7 +61,9 @@ export interface StorageHandle {
   multiRemove(keys: Array<string>): Promise<void>;
   getAllKeysAsync(): Promise<Array<string>>;
   clearAllAsync(): Promise<void>;
+  trimAsync(): Promise<void>;
   syncAsync(): Promise<void>;
+  reKeyAsync(encryptionKey?: (Uint8Array | ArrayBuffer) | null, aes256?: boolean | null): Promise<boolean>;
 }
 
 const UNAVAILABLE = "[storage:closed] Impasto native storage is unavailable";

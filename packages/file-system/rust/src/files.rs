@@ -1,5 +1,5 @@
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -7,6 +7,8 @@ use impasto::Bytes;
 use tempfile::NamedTempFile;
 
 use crate::{DirEntry, FileError, FileKind, FileStat};
+
+pub const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn relative_path(path: &str) -> Result<&str, FileError> {
     if path
@@ -61,11 +63,41 @@ pub(super) fn metadata_kind(meta: &Metadata) -> Result<FileKind, FileError> {
     }
 }
 
-pub(super) fn open_file(path: &Path) -> Result<File, FileError> {
-    if !fs::metadata(path)?.is_file() {
+/// Opens `File` first, then inspects `file.metadata()` on the opened descriptor
+/// to eliminate path-level TOCTOU between metadata check and open.
+pub(super) fn open_regular_file(path: &Path) -> Result<(File, Metadata), FileError> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(FileError::new("not-a-file", "expected a regular file"));
     }
-    Ok(File::open(path)?)
+    Ok((file, meta))
+}
+
+pub(super) fn open_file(path: &Path) -> Result<File, FileError> {
+    open_regular_file(path).map(|(file, _)| file)
+}
+
+/// Reads at most `max_bytes` from a regular file using an opened descriptor and `Read::take`,
+/// returning `FileError("too-large", ...)` when the file exceeds `max_bytes`.
+pub(super) fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, FileError> {
+    let (file, meta) = open_regular_file(path)?;
+    if meta.len() > max_bytes {
+        return Err(FileError::new(
+            "too-large",
+            format!("file exceeds maximum readable size of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(FileError::new(
+            "too-large",
+            format!("file exceeds maximum readable size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(super) fn stat(path: &Path) -> Result<FileStat, FileError> {

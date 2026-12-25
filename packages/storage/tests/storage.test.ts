@@ -103,7 +103,11 @@ test("async MMKV store supports getItem, setItem, bytes, JSON, and batch ops", a
     await store.removeItem("token");
     assert.equal(await store.getItem("token"), null);
     assert.equal((await store.getAllKeys()).includes("bin"), true);
+    await store.trim();
     await store.sync();
+    assert.equal(await store.reKey(new Uint8Array(32).fill(7), { aes256: true }), true);
+    assert.equal(await store.reKey(null), true);
+    assert.deepEqual(await store.getJson("prefs"), { theme: "dark", zoom: 1.5 });
     await store.clear();
     assert.deepEqual(await store.getAllKeys(), []);
   } finally {

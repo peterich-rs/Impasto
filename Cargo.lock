@@ -2913,8 +2913,10 @@ dependencies = [
  "cc",
  "cxx",
  "cxx-build",
+ "impasto",
  "link-cplusplus",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -3027,6 +3029,7 @@ dependencies = [
  "impasto-mmkv-sys",
  "serde",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

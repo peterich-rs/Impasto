@@ -125,7 +125,10 @@ pub(crate) fn normalize_store_id(id: Option<&str>) -> Result<String, StorageErro
     Ok(raw.to_owned())
 }
 
-pub(crate) fn decode_hex_key(hex: &str, expected_bytes: usize) -> Result<Vec<u8>, StorageError> {
+pub(crate) fn decode_hex_key(
+    hex: &str,
+    expected_bytes: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
     let expected_len = expected_bytes
         .checked_mul(2)
         .ok_or_else(|| StorageError::new("crypt", "requested key length overflows"))?;
@@ -139,7 +142,7 @@ pub(crate) fn decode_hex_key(hex: &str, expected_bytes: usize) -> Result<Vec<u8>
             ),
         ));
     }
-    let mut out = Vec::with_capacity(expected_bytes);
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(expected_bytes));
     for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
@@ -183,7 +186,7 @@ pub(crate) async fn get_or_create_master_key(
     platform: &NativePlugin,
     id: &str,
     options: &OpenSecureStorageOptions,
-) -> Result<Vec<u8>, StorageError> {
+) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
     let service = normalize_optional(options.service.as_deref(), "service")?;
     let access_group = normalize_optional(options.access_group.as_deref(), "accessGroup")?;
     let byte_length = u32::try_from(MASTER_KEY_BYTES)
@@ -202,7 +205,8 @@ pub(crate) async fn get_or_create_master_key(
             },
         )
         .await?;
-    decode_hex_key(&hex, MASTER_KEY_BYTES)
+    let hex = zeroize::Zeroizing::new(hex);
+    decode_hex_key(hex.as_str(), MASTER_KEY_BYTES)
 }
 
 pub(crate) async fn delete_master_key(

@@ -1,13 +1,13 @@
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Write as _};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
 use cookie_store::CookieStore;
-use impasto::{ImpastoType, PluginContext};
+use impasto::{CanonicalPathRegistry, ImpastoType, Lifecycle, PluginContext, Subscription};
 use impasto_file_system::{Scope, resolve_path};
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -44,8 +44,65 @@ pub(crate) struct CookieEntry {
     secure: bool,
 }
 
-type JarRegistry = Mutex<BTreeMap<PathBuf, Weak<CookieJar>>>;
-static JARS: OnceLock<JarRegistry> = OnceLock::new();
+static JARS: OnceLock<CanonicalPathRegistry<Weak<CookieJar>>> = OnceLock::new();
+static FLUSHER: OnceLock<CookieFlusher> = OnceLock::new();
+
+struct CookieFlusher {
+    queue: Arc<(Mutex<Vec<Weak<CookieJar>>>, Condvar)>,
+}
+
+impl CookieFlusher {
+    fn global() -> &'static Self {
+        FLUSHER.get_or_init(|| {
+            let queue = Arc::new((Mutex::new(Vec::<Weak<CookieJar>>::new()), Condvar::new()));
+            let worker_queue = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name("impasto-http-cookies".into())
+                .spawn(move || {
+                    impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Background);
+                    loop {
+                        let batch = {
+                            let mut pending = worker_queue
+                                .0
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while pending.is_empty() {
+                                pending = worker_queue
+                                    .1
+                                    .wait(pending)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            drop(pending);
+                            std::thread::sleep(Duration::from_millis(250));
+                            let mut pending = worker_queue
+                                .0
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            std::mem::take(&mut *pending)
+                        };
+                        for weak in batch {
+                            if let Some(jar) = weak.upgrade() {
+                                jar.flush_sync();
+                            }
+                        }
+                    }
+                });
+            Self { queue }
+        })
+    }
+
+    fn schedule(&self, jar: Weak<CookieJar>) {
+        let mut pending = self
+            .queue
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending.iter().any(|existing| existing.ptr_eq(&jar)) {
+            pending.push(jar);
+            self.queue.1.notify_one();
+        }
+    }
+}
 
 pub(crate) struct CookieJar {
     store: Mutex<CookieStore>,
@@ -53,17 +110,42 @@ pub(crate) struct CookieJar {
 }
 
 struct Persistence {
-    pending: mpsc::SyncSender<Arc<CookieJar>>,
+    path: PathBuf,
+    dirty: AtomicBool,
+    flush_lock: Mutex<()>,
     owner: Weak<CookieJar>,
 }
 
+fn canonical_cookie_key(path: &Path) -> Result<PathBuf, HttpError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("io", "Cookie Jar directory is unavailable"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| error("io", "Cookie Jar filename is invalid"))?;
+    let canonical_parent = impasto::canonicalize_target(parent)
+        .map_err(|_| error("io", "Cookie Jar directory is unavailable"))?;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let leaf = file_name.to_lowercase();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let leaf = file_name;
+    Ok(canonical_parent.join(leaf))
+}
+
 impl CookieJar {
-    pub(crate) fn new(ctx: &PluginContext, options: CookieOptions) -> Result<Arc<Self>, HttpError> {
+    pub(crate) fn new(
+        ctx: &PluginContext,
+        options: CookieOptions,
+    ) -> Result<(Arc<Self>, Option<Subscription>), HttpError> {
         if options.mode == "memory" {
-            return Ok(Arc::new(Self {
-                store: Mutex::default(),
-                persistence: None,
-            }));
+            return Ok((
+                Arc::new(Self {
+                    store: Mutex::default(),
+                    persistence: None,
+                }),
+                None,
+            ));
         }
         if options.mode != "persistent" {
             return Err(invalid("Invalid Cookie Jar mode"));
@@ -83,55 +165,78 @@ impl CookieJar {
             &format!("impasto-http/cookies/{name}.json"),
         )
         .map_err(|_| error("outside-scope", "Cookie Jar path is outside its scope"))?;
-        Self::persistent(path)
+        let jar = Self::persistent(path)?;
+        let weak_jar = Arc::downgrade(&jar);
+        let subscription = ctx.on_lifecycle(move |lifecycle| {
+            if matches!(
+                lifecycle,
+                Lifecycle::Hidden | Lifecycle::Paused | Lifecycle::Detached
+            ) && let Some(jar) = weak_jar.upgrade()
+            {
+                jar.flush_sync();
+            }
+        });
+        Ok((jar, Some(subscription)))
     }
 
     fn persistent(path: PathBuf) -> Result<Arc<Self>, HttpError> {
-        let mut jars = JARS
-            .get_or_init(Mutex::default)
-            .lock()
-            .map_err(|_| error("io", "Cookie Jar registry is unavailable"))?;
-        if let Some(existing) = jars.get(&path).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        jars.retain(|_, jar| jar.strong_count() > 0);
         let root = path
             .parent()
             .ok_or_else(|| error("io", "Cookie Jar directory is unavailable"))?;
         fs::create_dir_all(root).map_err(|_| error("io", "Cookie Jar directory is unavailable"))?;
+        let key = canonical_cookie_key(&path)?;
+        let mut jars = JARS
+            .get_or_init(CanonicalPathRegistry::new)
+            .lock()
+            .map_err(|_| error("io", "Cookie Jar registry is unavailable"))?;
+        if let Some(existing) = jars.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        jars.retain(|_, jar| jar.strong_count() > 0);
         let store = File::open(&path)
             .ok()
             .and_then(|file| cookie_store::serde::json::load(BufReader::new(file)).ok())
             .unwrap_or_default();
-        let (pending, writes) = mpsc::sync_channel::<Arc<Self>>(1);
-        let output = path.clone();
-        std::thread::Builder::new()
-            .name("impasto-http-cookies".into())
-            .spawn(move || {
-                impasto::thread::apply_thread_role(impasto::thread::ThreadRole::Background);
-                while let Ok(jar) = writes.recv() {
-                    std::thread::sleep(Duration::from_millis(250));
-                    while writes.try_recv().is_ok() {}
-                    if let Some(snapshot) = jar.snapshot()
-                        && let Some(directory) = output.parent()
-                        && let Ok(mut file) = tempfile::NamedTempFile::new_in(directory)
-                        && file.write_all(&snapshot).is_ok()
-                        && file.as_file().sync_all().is_ok()
-                    {
-                        let _ = file.persist(&output);
-                    }
-                }
-            })
-            .map_err(|_| error("io", "Could not start Cookie Jar persistence"))?;
         let jar = Arc::new_cyclic(|owner| Self {
             store: Mutex::new(store),
             persistence: Some(Persistence {
-                pending,
+                path,
+                dirty: AtomicBool::new(false),
+                flush_lock: Mutex::new(()),
                 owner: Weak::clone(owner),
             }),
         });
-        jars.insert(path, Arc::downgrade(&jar));
+        jars.insert(key, Arc::downgrade(&jar));
         Ok(jar)
+    }
+
+    pub(crate) fn flush_sync(&self) {
+        let Some(persistence) = &self.persistence else {
+            return;
+        };
+        let _flush_guard = persistence
+            .flush_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !persistence.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Some(snapshot) = self.snapshot() else {
+            persistence.dirty.store(true, Ordering::Release);
+            return;
+        };
+        let wrote = persistence.path.parent().is_some_and(|directory| {
+            tempfile::NamedTempFile::new_in(directory)
+                .ok()
+                .is_some_and(|mut file| {
+                    file.write_all(&snapshot).is_ok()
+                        && file.as_file().sync_all().is_ok()
+                        && file.persist(&persistence.path).is_ok()
+                })
+        });
+        if !wrote {
+            persistence.dirty.store(true, Ordering::Release);
+        }
     }
 
     fn snapshot(&self) -> Option<Vec<u8>> {
@@ -204,11 +309,16 @@ impl CookieJar {
             .collect())
     }
     fn dirty(&self) {
-        if let Some(persistence) = &self.persistence
-            && let Some(jar) = persistence.owner.upgrade()
-        {
-            let _ = persistence.pending.try_send(jar);
+        if let Some(persistence) = &self.persistence {
+            persistence.dirty.store(true, Ordering::Release);
+            CookieFlusher::global().schedule(Weak::clone(&persistence.owner));
         }
+    }
+}
+
+impl Drop for CookieJar {
+    fn drop(&mut self) {
+        self.flush_sync();
     }
 }
 
@@ -307,9 +417,33 @@ mod tests {
         second.set(url, "second=2; Path=/; Max-Age=300")?;
         drop(first);
         drop(second);
-        let reopened = CookieJar::persistent(path)?;
+        let reopened = CookieJar::persistent(path.clone())?;
         assert_eq!(reopened.get(url)?.len(), 2);
         assert_eq!(reopened.get("http://example.test/notes")?.len(), 1);
+        assert!(
+            path.exists(),
+            "Drop must flush dirty cookies to disk synchronously"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rapid_write_and_flush_sync_persists_immediately() -> Result<(), HttpError> {
+        let directory =
+            tempfile::tempdir().map_err(|_| error("io", "Could not create test directory"))?;
+        let path = directory.path().join("pause.json");
+        let jar = CookieJar::persistent(path.clone())?;
+        let url = "https://example.test/session";
+        jar.set(url, "sid=abc123; Path=/; Max-Age=600; Secure")?;
+        // Simulate Hidden/Paused lifecycle flush without waiting for debounce timer.
+        jar.flush_sync();
+        assert!(path.exists());
+        let contents = fs::read_to_string(&path).map_err(|_| error("io", "read failed"))?;
+        assert!(contents.contains("sid") && contents.contains("abc123"));
+        drop(jar);
+
+        let reopened = CookieJar::persistent(path)?;
+        assert_eq!(reopened.get(url)?.len(), 1);
         Ok(())
     }
 }

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 mod files;
 mod image;
-pub use files::FileWriter;
+pub use files::{FileWriter, MAX_READ_BYTES};
 
 /// Directories that can be used by a relative file path.
 #[derive(Clone, Copy, Debug, Default, ImpastoType, Deserialize, Eq, PartialEq)]
@@ -328,16 +328,14 @@ impl FileSystemPlugin {
 
     #[impasto::method(blocking)]
     pub fn read(&self, path: String, scope: Option<Scope>) -> Result<Bytes, FileError> {
-        let mut bytes = Vec::new();
-        files::open_file(&self.resolve(scope, &path)?)?.read_to_end(&mut bytes)?;
+        let bytes = files::read_file_bounded(&self.resolve(scope, &path)?, MAX_READ_BYTES)?;
         Ok(Bytes(bytes))
     }
 
     #[impasto::method(blocking)]
     pub fn read_text(&self, path: String, scope: Option<Scope>) -> Result<String, FileError> {
-        let mut text = String::new();
-        files::open_file(&self.resolve(scope, &path)?)?.read_to_string(&mut text)?;
-        Ok(text)
+        let bytes = files::read_file_bounded(&self.resolve(scope, &path)?, MAX_READ_BYTES)?;
+        String::from_utf8(bytes).map_err(|err| FileError::io(err.utf8_error()))
     }
 
     #[impasto::method(blocking)]
@@ -458,24 +456,37 @@ impl FileSystemPlugin {
             return Err(FileError::new("io", "chunk size must be positive"));
         }
         let scope = root(&self.paths, options.scope.unwrap_or_default())?.to_owned();
-        let mut file = self
-            .io(move || files::open_file(&files::resolve(&scope, &path)?))
-            .await?;
-        while !cancel.is_cancelled() {
-            let (next, bytes) = self
-                .io(move || {
-                    let mut buffer = vec![0; chunk_size];
+        let sink_cancel = sink.cancellation();
+        self.runtime
+            .spawn_blocking_linked(cancel, move |task_cancel| -> Result<(), FileError> {
+                let resolved = files::resolve(&scope, &path)?;
+                let (mut file, _) = files::open_regular_file(&resolved)?;
+                let mut buffer = vec![0u8; chunk_size];
+                while !task_cancel.is_cancelled() && !sink_cancel.is_cancelled() {
                     let length = file.read(&mut buffer)?;
-                    buffer.truncate(length);
-                    Ok((file, buffer))
-                })
-                .await?;
-            file = next;
-            if bytes.is_empty() || sink.send(Bytes(bytes)).await.is_err() {
-                break;
-            }
-        }
-        Ok(())
+                    if length == 0 {
+                        break;
+                    }
+                    let mut chunk = Some(Bytes(buffer[..length].to_vec()));
+                    while !task_cancel.is_cancelled() && !sink_cancel.is_cancelled() {
+                        let Some(bytes) = chunk.take() else {
+                            break;
+                        };
+                        match sink.send_blocking(bytes, std::time::Duration::from_millis(50)) {
+                            Ok(()) => break,
+                            Err(impasto::TypedSendError::Transport(
+                                impasto::abi::StreamSendError::Backpressure,
+                            )) => {
+                                chunk = Some(Bytes(buffer[..length].to_vec()));
+                            }
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| FileError::new("io", error.to_string()))?
     }
 
     #[impasto::method(resource)]
@@ -663,6 +674,23 @@ mod import_tests {
             ))
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn open_regular_file_rejects_directories_and_read_file_bounded_enforces_cap()
+    -> Result<(), FileError> {
+        let root = tempfile::tempdir()?;
+        let subdir = root.path().join("folder");
+        fs::create_dir(&subdir)?;
+        let dir_err = files::open_regular_file(&subdir).unwrap_err();
+        assert_eq!(dir_err.code, "not-a-file");
+
+        let file_path = root.path().join("bounded.bin");
+        fs::write(&file_path, vec![0xAB; 128])?;
+        assert_eq!(files::read_file_bounded(&file_path, 128)?.len(), 128);
+        let cap_err = files::read_file_bounded(&file_path, 127).unwrap_err();
+        assert_eq!(cap_err.code, "too-large");
         Ok(())
     }
 }

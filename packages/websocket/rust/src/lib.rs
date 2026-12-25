@@ -12,6 +12,8 @@ use impasto::{
 #[cfg(target_os = "ios")]
 #[expect(unsafe_code, reason = "Foundation WebSocket delegate callbacks")]
 mod ios;
+#[cfg(any(target_os = "ios", test))]
+mod ios_channels;
 mod socket;
 mod trace;
 
@@ -248,7 +250,7 @@ impl WebSocketPlugin {
         &self,
         id: u64,
         sink: TypedSink<NativeWebSocketEvent>,
-        _cancel: CancelToken,
+        cancel: CancelToken,
     ) -> Result<(), SocketError> {
         let session = self
             .registry
@@ -257,7 +259,10 @@ impl WebSocketPlugin {
             .get(&id)
             .cloned()
             .ok_or_else(|| SocketError("unknown or closed WebSocket handle".into()))?;
-        session.start_stream(sink).await.map_err(SocketError)
+        session
+            .start_stream(sink, cancel)
+            .await
+            .map_err(SocketError)
     }
 }
 

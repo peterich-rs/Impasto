@@ -10,7 +10,9 @@ description = "Internal MMKV C++ bindings for impasto-storage."
 
 [dependencies]
 cxx = "1.0"
+impasto.workspace = true
 link-cplusplus = { version = "1.0", features = ["nothing"] }
+zeroize = "1"
 
 [build-dependencies]
 cc = "1.0"

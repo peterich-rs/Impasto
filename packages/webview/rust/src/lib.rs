@@ -67,7 +67,16 @@ pub struct WebViewEvent {
     pub can_go_forward: Option<bool>,
 }
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "webview", codes("host-unavailable", "unsupported", "closed"))]
+#[impasto(
+    scope = "webview",
+    codes(
+        "host-unavailable",
+        "unsupported",
+        "closed",
+        "invalid-argument",
+        "busy"
+    )
+)]
 pub struct WebViewError(NativePluginError);
 
 #[derive(Deserialize)]

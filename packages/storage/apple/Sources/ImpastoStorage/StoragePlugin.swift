@@ -392,8 +392,12 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
             return existing
         }
 
-        var raw = [UInt8](repeating: 0, count: byteLength)
-        let randomStatus = SecRandomCopyBytes(kSecRandomDefault, byteLength, &raw)
+        var raw = Data(count: byteLength)
+        defer { raw.resetBytes(in: 0..<raw.count) }
+        let randomStatus = raw.withUnsafeMutableBytes { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, byteLength, base)
+        }
         guard randomStatus == errSecSuccess else {
             throw KeychainFailure.osStatus(randomStatus)
         }

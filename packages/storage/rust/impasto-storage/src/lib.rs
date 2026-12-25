@@ -6,8 +6,8 @@ mod secure;
 use std::path::{Path, PathBuf};
 
 use impasto::os::NativePlugin;
-use impasto::{Bytes, PluginContext, PluginInitError, PluginRegistrar};
-use mmkv_sys::MmkvStore;
+use impasto::{Bytes, PluginContext, PluginInitError, PluginRegistrar, Runtime};
+use mmkv_sys::{MmkvStore, StoreConfig};
 
 pub use kv::{OpenStorageOptions, StorageError, StorageHandle};
 pub use secure::{OpenSecureStorageOptions, SecureAccessible, SecureOptions, SecureWriteOptions};
@@ -21,6 +21,7 @@ struct StoragePlugin {
     root: Option<PathBuf>,
     secure_root: Option<PathBuf>,
     platform: NativePlugin,
+    runtime: Runtime,
 }
 
 impl StoragePlugin {
@@ -30,6 +31,7 @@ impl StoragePlugin {
             root: data_dir.as_deref().map(|dir| dir.join("mmkv")),
             secure_root: data_dir.as_deref().map(|dir| dir.join("mmkv-secure")),
             platform: NativePlugin::new(ctx, "@impasto/storage"),
+            runtime: ctx.runtime().clone(),
         })
     }
 
@@ -65,14 +67,15 @@ impl StoragePlugin {
         let id = secure::normalize_store_id(options.id.as_deref())?;
         let secure_root = self.secure_root()?.to_path_buf();
         let key = secure::get_or_create_master_key(&self.platform, &id, &options).await?;
-        StorageHandle::open_in(
-            &secure_root,
-            Some(OpenStorageOptions {
-                id: Some(id),
-                encryption_key: Some(Bytes(key)),
-                aes256: Some(true),
-            }),
-        )
+        let config = StoreConfig {
+            id: Some(id),
+            encryption_key: Some(key),
+            aes256: true,
+        };
+        self.runtime
+            .spawn_blocking(move || StorageHandle::open_with_config(&secure_root, config))
+            .await
+            .map_err(|err| StorageError::new("platform", err.to_string()))?
     }
 
     #[impasto::method(resource)]

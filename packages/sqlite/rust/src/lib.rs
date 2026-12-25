@@ -23,6 +23,9 @@ use rusqlite::{
 use wire::{Cell, Column, IntMode, Params};
 use worker::Worker;
 
+pub const MAX_QUERY_ROWS: usize = 100_000;
+pub const MAX_QUERY_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, ImpastoError)]
 #[impasto(scope = "sqlite")]
 struct SqlError(&'static str, &'static str);
@@ -41,6 +44,9 @@ impl SqlError {
     }
     fn scope() -> Self {
         Self("outside-scope", "Database path is outside its scope")
+    }
+    fn too_large() -> Self {
+        Self("too-large", "Query result exceeds row or byte limit")
     }
     fn migration() -> Self {
         Self(
@@ -179,6 +185,8 @@ fn query(
     params: Params,
     mode: IntMode,
     reader: bool,
+    max_rows: usize,
+    max_bytes: usize,
 ) -> Result<Option<Rows>, SqlError> {
     user_sql(conn, |conn| {
         let mut stmt = conn.prepare(sql)?;
@@ -193,14 +201,22 @@ fn query(
         params.bind(&mut stmt)?;
         let mut iter = stmt.raw_query();
         let mut result = Vec::new();
+        let mut total_bytes = 0usize;
         while let Some(row) = iter.next()? {
-            let cells = names
-                .iter()
-                .enumerate()
-                .map(|(index, name)| {
-                    Ok((name.clone(), Column::from_sql(row.get_ref(index)?, mode)?))
-                })
-                .collect::<Result<_, SqlError>>()?;
+            if result.len() >= max_rows {
+                return Err(SqlError::too_large());
+            }
+            let mut cells = Vec::with_capacity(names.len());
+            for (index, name) in names.iter().enumerate() {
+                let col = Column::from_sql(row.get_ref(index)?, mode)?;
+                total_bytes = total_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(col.approx_bytes());
+                if total_bytes > max_bytes {
+                    return Err(SqlError::too_large());
+                }
+                cells.push((name.clone(), col));
+            }
             result.push(cells);
         }
         Ok(Some(result))
@@ -567,14 +583,30 @@ impl Database {
         let read_sql = sql.clone();
         let read_params = params.clone();
         let result = worker.read(move |conn| {
-            query(conn, &read_sql, read_params.unwrap_or_default(), mode, true)
+            query(
+                conn,
+                &read_sql,
+                read_params.unwrap_or_default(),
+                mode,
+                true,
+                MAX_QUERY_ROWS,
+                MAX_QUERY_BYTES,
+            )
         })?;
         if let Some(result) = result {
             return Ok(result);
         }
         worker.write(None, move |conn| {
-            query(conn, &sql, params.unwrap_or_default(), mode, false)
-                .map(Option::unwrap_or_default)
+            query(
+                conn,
+                &sql,
+                params.unwrap_or_default(),
+                mode,
+                false,
+                MAX_QUERY_ROWS,
+                MAX_QUERY_BYTES,
+            )
+            .map(Option::unwrap_or_default)
         })
     }
     #[impasto::method(blocking)]
@@ -689,8 +721,16 @@ impl SqlTransaction {
     pub fn query(&self, sql: String, params: Option<Params>) -> Result<Rows, SqlError> {
         let mode = self.mode;
         self.active_worker()?.write(Some(self.lease), move |conn| {
-            query(conn, &sql, params.unwrap_or_default(), mode, false)
-                .map(Option::unwrap_or_default)
+            query(
+                conn,
+                &sql,
+                params.unwrap_or_default(),
+                mode,
+                false,
+                MAX_QUERY_ROWS,
+                MAX_QUERY_BYTES,
+            )
+            .map(Option::unwrap_or_default)
         })
     }
     #[impasto::method(blocking)]
@@ -1042,6 +1082,51 @@ mod tests {
 
         db_b.dispose()?;
         sqlite_a.delete_database("shared-pool.sqlite".into(), None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn query_enforces_row_and_byte_caps() -> Result<(), SqlError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO t (body) VALUES ('aaaa'), ('bbbb'), ('cccc'), ('dddd');",
+        )?;
+
+        // Row cap enforcement
+        let ok = query(
+            &conn,
+            "SELECT id, body FROM t",
+            Params::default(),
+            IntMode::Number,
+            false,
+            4,
+            4096,
+        )?
+        .unwrap_or_default();
+        assert_eq!(ok.len(), 4);
+        let too_many_rows = query(
+            &conn,
+            "SELECT id, body FROM t",
+            Params::default(),
+            IntMode::Number,
+            false,
+            3,
+            4096,
+        );
+        assert_eq!(too_many_rows.err().map(|e| e.code()), Some("too-large"));
+
+        // Byte cap enforcement
+        let too_many_bytes = query(
+            &conn,
+            "SELECT id, body FROM t",
+            Params::default(),
+            IntMode::Number,
+            false,
+            100,
+            32,
+        );
+        assert_eq!(too_many_bytes.err().map(|e| e.code()), Some("too-large"));
         Ok(())
     }
 }
