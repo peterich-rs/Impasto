@@ -29,11 +29,12 @@ pub use compositor_program::{
     CompositorProgram, CompositorProgramRunner, CompositorProgramSample, CompositorScrollProgram,
     CompositorScrollProgramRunner, CompositorScrollProgramSample, ProgramBinding,
     ScrollProgramInput, apply_compositor_programs, apply_compositor_scroll_programs,
+    apply_program_bindings_into, flush_program_transforms_into,
 };
 pub use compositor_track::{
     CompositorBlockReason, CompositorEligibility, CompositorProp, CompositorSample,
     CompositorSnapshot, CompositorTrack, CompositorTrackId, CompositorTransform,
-    apply_compositor_samples, compositor_layer_samples,
+    apply_compositor_samples, compositor_layer_samples, compositor_layer_samples_into,
 };
 pub(crate) use compositor_track::{compositor_alpha, list_scroll_prediction};
 pub use corners::CornerShape;

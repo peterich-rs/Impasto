@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use engine::scene::{
-    Command, CompositorProgramRunner, CompositorScrollProgramRunner, CompositorSnapshot, LayerId,
-    LayerTree, PictureId, SceneChanges, SceneDelta, apply_compositor_programs,
-    apply_compositor_scroll_programs, compositor_layer_samples,
+    Command, CompositorProgramRunner, CompositorSample, CompositorScrollProgramRunner,
+    CompositorSnapshot, LayerId, LayerTree, PaintBounds, PictureId, SceneChanges, SceneDelta,
+    apply_program_bindings_into, compositor_layer_samples_into, flush_program_transforms_into,
     image::{GPU_VIEW_TEXTURE_PREFIX, OFFSCREEN_TEXTURE_PREFIX, is_inline_source},
 };
 use rustc_hash::FxHashMap;
@@ -19,9 +19,10 @@ use rustc_hash::FxHashSet;
 
 use crate::pipeline_cache::PipelineCacheStats;
 use crate::{
-    DamageRect, Frame, FullRedrawReason, GpuImage, ImagePixels, ImageUploadStats, PixelSize,
-    Rasterizer, RenderStats, Status, SubmitInfo, SubmitStats, TextureMutation, canvas2d, damage,
-    inline_image, picture_cache, playback, retire, textures,
+    CompositorScratch, DamageRect, Frame, FullRedrawReason, GpuImage, ImagePixels,
+    ImageUploadStats, PixelSize, Rasterizer, RenderStats, Status, SubmitInfo, SubmitStats,
+    TextureMutation, canvas2d, damage, damage_incremental, inline_image, picture_cache, playback,
+    retire, textures,
 };
 
 pub(crate) static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
@@ -409,8 +410,10 @@ impl Rasterizer {
         });
         let views: Arc<[u64]> = Arc::from(views);
         let picture_index = build_picture_index(&tree);
-        let empty_overrides = HashMap::new();
+        let empty_overrides = FxHashMap::default();
         let new_bounds = damage::compute_layer_bounds(&tree, &picture_index, &empty_overrides);
+        let static_meta =
+            damage_incremental::StaticSceneMeta::build(&tree, &picture_index, &new_bounds);
         let (animated_shader_damage, animated_shader_reason) =
             damage::compute_animated_shader_damage(&tree, &empty_overrides, &new_bounds);
 
@@ -499,6 +502,7 @@ impl Rasterizer {
         self.frame = Some(Frame {
             tree,
             picture_index,
+            static_meta,
             bounds: new_bounds,
             scale: point_scale,
             views: Arc::clone(&views),
@@ -513,9 +517,10 @@ impl Rasterizer {
             damage: damage_rect,
             full_redraw_reason,
             compositor_overrides: empty_overrides,
-            shader_uniform_overrides: HashMap::default(),
+            shader_uniform_overrides: FxHashMap::default(),
             program_runners,
             scroll_program_runners,
+            compositor_scratch: CompositorScratch::default(),
         });
         self.stats = stats;
         Ok(SubmitInfo {
@@ -559,8 +564,10 @@ impl Rasterizer {
         let picture_total = u32::try_from(tree.pictures.len()).unwrap_or(u32::MAX);
         let next_rev = self.next_revision();
         let picture_index = build_picture_index(tree);
-        let empty_overrides = HashMap::new();
+        let empty_overrides = FxHashMap::default();
         let new_bounds = damage::compute_layer_bounds(tree, &picture_index, &empty_overrides);
+        let static_meta =
+            damage_incremental::StaticSceneMeta::build(tree, &picture_index, &new_bounds);
         let (animated_shader_damage, animated_shader_reason) =
             damage::compute_animated_shader_damage(tree, &empty_overrides, &new_bounds);
 
@@ -585,12 +592,16 @@ impl Rasterizer {
         }
         frame.tree = Arc::clone(tree);
         frame.picture_index = picture_index;
+        frame.static_meta = static_meta;
         frame.bounds = new_bounds;
         frame.scale = scale;
         frame.animated_shader_damage = animated_shader_damage;
         frame.animated_shader_reason = animated_shader_reason;
         frame.compositor_overrides.clear();
         frame.shader_uniform_overrides.clear();
+        frame.compositor_scratch.prev_overrides.clear();
+        frame.compositor_scratch.prev_uniforms.clear();
+        frame.compositor_scratch.samples.clear();
         frame.program_runners = tree
             .programs
             .iter()
@@ -636,13 +647,10 @@ impl Rasterizer {
         }))
     }
 
-    pub fn sample_compositor_window(
-        &mut self,
-        epoch: u64,
-        target_ms: f64,
-    ) -> Option<CompositorSnapshot> {
+    /// Zero-allocation per-vsync compositor tick for a newly swapped list window.
+    pub fn tick_compositor_window(&mut self, epoch: u64, target_ms: f64) -> Option<u64> {
         let previous = self.frame.as_ref()?.previous_revision;
-        let snapshot = self.sample_compositor_tracks(epoch, target_ms)?;
+        let digest = self.tick_compositor_tracks(epoch, target_ms)?;
         if let Some(frame) = self.frame.as_mut() {
             frame.previous_revision = previous;
             frame.logical_damage = damage::LogicalDamage::Full;
@@ -650,7 +658,332 @@ impl Rasterizer {
             frame.full_redraw_reason = FullRedrawReason::RevisionMismatch;
             self.stats.damage = frame.damage;
         }
-        Some(snapshot)
+        Some(digest)
+    }
+
+    /// Zero-allocation per-vsync compositor tick: steps all tracks, timeline programs, and
+    /// scroll programs in place, refreshes only dirty layer subtrees in `LayerBoundsCache`,
+    /// and returns `Some(motion_digest)` while all tracks/programs remain within bounds.
+    pub fn tick_compositor_tracks(&mut self, epoch: u64, target_ms: f64) -> Option<u64> {
+        let next_rev = self.revision_counter.wrapping_add(1).max(1);
+        let frame = self
+            .frame
+            .as_mut()
+            .filter(|frame| frame.tree.epoch == epoch)?;
+
+        let scratch = &mut frame.compositor_scratch;
+        scratch.samples.clear();
+        for track in frame.tree.tracks.iter() {
+            scratch.samples.push(track.sample(target_ms)?);
+        }
+        for runner in &mut frame.program_runners {
+            runner.step(target_ms)?;
+        }
+        for runner in &mut frame.scroll_program_runners {
+            runner.step(&scratch.samples)?;
+        }
+        scratch.last_target_ms = target_ms;
+
+        let digest = compute_compositor_motion_digest(
+            &scratch.samples,
+            &frame.program_runners,
+            &frame.scroll_program_runners,
+        );
+
+        let has_work = !scratch.samples.is_empty()
+            || !frame.program_runners.is_empty()
+            || !frame.scroll_program_runners.is_empty();
+        if has_work {
+            std::mem::swap(&mut scratch.prev_overrides, &mut frame.compositor_overrides);
+            frame.compositor_overrides.clear();
+            if !scratch.samples.is_empty()
+                && !compositor_layer_samples_into(
+                    &frame.tree.layers,
+                    &frame.tree.tracks,
+                    &scratch.samples,
+                    &mut frame.compositor_overrides,
+                    &mut scratch.transforms,
+                )
+            {
+                frame
+                    .compositor_overrides
+                    .clone_from(&scratch.prev_overrides);
+            }
+
+            std::mem::swap(
+                &mut scratch.prev_uniforms,
+                &mut frame.shader_uniform_overrides,
+            );
+            for values in frame.shader_uniform_overrides.values_mut() {
+                values.clear();
+            }
+            for (track, sample) in frame.tree.tracks.iter().zip(&scratch.samples) {
+                if let engine::scene::CompositorProp::ShaderUniform(slot) = track.prop {
+                    frame
+                        .shader_uniform_overrides
+                        .entry(track.layer)
+                        .or_default()
+                        .push((slot, sample.value));
+                }
+            }
+
+            if !frame.program_runners.is_empty() {
+                scratch.transforms.clear();
+                for runner in &frame.program_runners {
+                    if !apply_program_bindings_into(
+                        &frame.tree.layers,
+                        runner.bindings(),
+                        runner.binding_values(),
+                        &mut frame.compositor_overrides,
+                        &mut frame.shader_uniform_overrides,
+                        &mut scratch.transforms,
+                    ) {
+                        std::mem::swap(
+                            &mut scratch.prev_overrides,
+                            &mut frame.compositor_overrides,
+                        );
+                        std::mem::swap(
+                            &mut scratch.prev_uniforms,
+                            &mut frame.shader_uniform_overrides,
+                        );
+                        return None;
+                    }
+                }
+                if !flush_program_transforms_into(
+                    &frame.tree.layers,
+                    &mut frame.compositor_overrides,
+                    &mut scratch.transforms,
+                ) {
+                    std::mem::swap(&mut scratch.prev_overrides, &mut frame.compositor_overrides);
+                    std::mem::swap(
+                        &mut scratch.prev_uniforms,
+                        &mut frame.shader_uniform_overrides,
+                    );
+                    return None;
+                }
+            }
+
+            if !frame.scroll_program_runners.is_empty() {
+                scratch.transforms.clear();
+                for runner in &frame.scroll_program_runners {
+                    if !apply_program_bindings_into(
+                        &frame.tree.layers,
+                        runner.bindings(),
+                        runner.binding_values(),
+                        &mut frame.compositor_overrides,
+                        &mut frame.shader_uniform_overrides,
+                        &mut scratch.transforms,
+                    ) {
+                        std::mem::swap(
+                            &mut scratch.prev_overrides,
+                            &mut frame.compositor_overrides,
+                        );
+                        std::mem::swap(
+                            &mut scratch.prev_uniforms,
+                            &mut frame.shader_uniform_overrides,
+                        );
+                        return None;
+                    }
+                }
+                if !flush_program_transforms_into(
+                    &frame.tree.layers,
+                    &mut frame.compositor_overrides,
+                    &mut scratch.transforms,
+                ) {
+                    std::mem::swap(&mut scratch.prev_overrides, &mut frame.compositor_overrides);
+                    std::mem::swap(
+                        &mut scratch.prev_uniforms,
+                        &mut frame.shader_uniform_overrides,
+                    );
+                    return None;
+                }
+            }
+
+            // Collect changed override and shader-uniform roots without allocating.
+            scratch.dirty_roots.clear();
+            for (&id, old_layer) in &scratch.prev_overrides {
+                if frame.compositor_overrides.get(&id) != Some(old_layer) {
+                    scratch.dirty_roots.push(id);
+                }
+            }
+            for &id in frame.compositor_overrides.keys() {
+                if !scratch.prev_overrides.contains_key(&id) {
+                    scratch.dirty_roots.push(id);
+                }
+            }
+            scratch.dirty_uniforms.clear();
+            for (&id, old_u) in &scratch.prev_uniforms {
+                let new_u = frame
+                    .shader_uniform_overrides
+                    .get(&id)
+                    .map_or(&[][..], Vec::as_slice);
+                if old_u.as_slice() != new_u {
+                    scratch.dirty_uniforms.push(id);
+                }
+            }
+            for (&id, new_u) in &frame.shader_uniform_overrides {
+                if !new_u.is_empty() && !scratch.prev_uniforms.contains_key(&id) {
+                    scratch.dirty_uniforms.push(id);
+                }
+            }
+
+            // Step 1: accumulate old bounds damage BEFORE updating `frame.bounds` in place.
+            let mut dmg = PaintBounds::Empty;
+            for &id in &scratch.dirty_roots {
+                dmg = dmg.union(damage::propagate_through_ancestors(
+                    &frame.tree,
+                    &scratch.prev_overrides,
+                    &frame.bounds,
+                    id,
+                    frame.bounds.layer_bounds(id),
+                ));
+            }
+            for &id in &scratch.dirty_uniforms {
+                if scratch
+                    .prev_uniforms
+                    .get(&id)
+                    .is_some_and(|u| !u.is_empty())
+                {
+                    dmg = dmg.union(damage::propagate_through_ancestors(
+                        &frame.tree,
+                        &scratch.prev_overrides,
+                        &frame.bounds,
+                        id,
+                        frame.bounds.layer_bounds(id),
+                    ));
+                }
+            }
+
+            // Step 2: update `frame.bounds` incrementally (falling back to in-place full pass
+            // only if a dirty root contains dynamic/backdrop subtrees).
+            let updated_incrementally = damage_incremental::update_layer_bounds_incremental(
+                &frame.tree,
+                &frame.picture_index,
+                &frame.static_meta,
+                &frame.compositor_overrides,
+                &scratch.dirty_roots,
+                &mut frame.bounds,
+            );
+            if !updated_incrementally {
+                damage::compute_layer_bounds_into(
+                    &frame.tree,
+                    &frame.picture_index,
+                    &frame.compositor_overrides,
+                    &frame.static_meta.shader_reads_backdrop,
+                    &frame.static_meta.animated_shader_ids,
+                    &mut frame.bounds,
+                );
+                let (animated_shader_damage, animated_shader_reason) =
+                    damage::compute_animated_shader_damage(
+                        &frame.tree,
+                        &frame.compositor_overrides,
+                        &frame.bounds,
+                    );
+                frame.animated_shader_damage = animated_shader_damage;
+                frame.animated_shader_reason = animated_shader_reason;
+            }
+
+            // Step 3: accumulate new bounds damage AFTER updating `frame.bounds`.
+            for &id in &scratch.dirty_roots {
+                dmg = dmg.union(damage::propagate_through_ancestors(
+                    &frame.tree,
+                    &frame.compositor_overrides,
+                    &frame.bounds,
+                    id,
+                    frame.bounds.layer_bounds(id),
+                ));
+            }
+            for &id in &scratch.dirty_uniforms {
+                dmg = dmg.union(damage::propagate_through_ancestors(
+                    &frame.tree,
+                    &frame.compositor_overrides,
+                    &frame.bounds,
+                    id,
+                    frame.bounds.layer_bounds(id),
+                ));
+            }
+
+            let (logical_damage, full_redraw_reason) =
+                damage::propagate_backdrops_fixed_point_scratch(
+                    &frame.tree,
+                    &frame.compositor_overrides,
+                    &frame.bounds,
+                    dmg,
+                    &mut scratch.backdrop_visited,
+                );
+            frame.logical_damage = logical_damage;
+            frame.damage = logical_damage.to_unclamped_physical(frame.scale);
+            frame.full_redraw_reason = full_redraw_reason;
+            frame.previous_revision = frame.revision;
+            frame.revision = next_rev;
+            let final_damage = frame.damage;
+            self.revision_counter = next_rev;
+            self.stats.damage = final_damage;
+        }
+        Some(digest)
+    }
+
+    /// Exports the most recently ticked compositor state into a reusable [`CompositorSnapshot`]
+    /// buffer (zero heap allocations after frame 1 when track/program counts are unchanged).
+    pub fn export_shown_compositor_state_into(&self, out: &mut CompositorSnapshot) {
+        let Some(frame) = self.frame.as_ref() else {
+            out.samples.clear();
+            out.program_samples.clear();
+            out.scroll_program_samples.clear();
+            return;
+        };
+        out.target_ms = frame.compositor_scratch.last_target_ms;
+        out.samples.clear();
+        out.samples
+            .extend_from_slice(&frame.compositor_scratch.samples);
+
+        if out.program_samples.len() == frame.program_runners.len() {
+            for (dst, runner) in out.program_samples.iter_mut().zip(&frame.program_runners) {
+                runner.export_handoff_into(dst);
+            }
+        } else {
+            out.program_samples.clear();
+            out.program_samples.extend(
+                frame
+                    .program_runners
+                    .iter()
+                    .map(CompositorProgramRunner::export_handoff),
+            );
+        }
+
+        if out.scroll_program_samples.len() == frame.scroll_program_runners.len() {
+            for (dst, runner) in out
+                .scroll_program_samples
+                .iter_mut()
+                .zip(&frame.scroll_program_runners)
+            {
+                runner.export_handoff_into(dst);
+            }
+        } else {
+            out.scroll_program_samples.clear();
+            out.scroll_program_samples.extend(
+                frame
+                    .scroll_program_runners
+                    .iter()
+                    .map(CompositorScrollProgramRunner::export_handoff),
+            );
+        }
+    }
+
+    pub fn sample_compositor_window(
+        &mut self,
+        epoch: u64,
+        target_ms: f64,
+    ) -> Option<CompositorSnapshot> {
+        let _ = self.tick_compositor_window(epoch, target_ms)?;
+        let mut out = CompositorSnapshot {
+            target_ms,
+            samples: Vec::new(),
+            program_samples: Vec::new(),
+            scroll_program_samples: Vec::new(),
+        };
+        self.export_shown_compositor_state_into(&mut out);
+        Some(out)
     }
 
     pub fn sample_compositor_tracks(
@@ -658,97 +991,15 @@ impl Rasterizer {
         epoch: u64,
         target_ms: f64,
     ) -> Option<CompositorSnapshot> {
-        let frame = self
-            .frame
-            .as_mut()
-            .filter(|frame| frame.tree.epoch == epoch)?;
-        let mut samples = Vec::with_capacity(frame.tree.tracks.len());
-        for track in frame.tree.tracks.iter() {
-            samples.push(track.sample(target_ms)?);
-        }
-        let mut program_samples = Vec::with_capacity(frame.program_runners.len());
-        for runner in &mut frame.program_runners {
-            program_samples.push(runner.sample(target_ms)?);
-        }
-        let mut scroll_program_samples = Vec::with_capacity(frame.scroll_program_runners.len());
-        for runner in &mut frame.scroll_program_runners {
-            scroll_program_samples.push(runner.sample(&samples)?);
-        }
-        if !samples.is_empty() || !program_samples.is_empty() || !scroll_program_samples.is_empty()
-        {
-            let next_rev = self.next_revision();
-            let frame = self
-                .frame
-                .as_mut()
-                .filter(|frame| frame.tree.epoch == epoch)?;
-            let mut new_overrides = if samples.is_empty() {
-                HashMap::default()
-            } else {
-                compositor_layer_samples(&frame.tree.layers, &frame.tree.tracks, &samples)
-                    .unwrap_or_else(|| frame.compositor_overrides.clone())
-            };
-            let mut new_uniforms: HashMap<LayerId, Vec<(u8, f32)>> = HashMap::default();
-            for (track, sample) in frame.tree.tracks.iter().zip(&samples) {
-                if let engine::scene::CompositorProp::ShaderUniform(slot) = track.prop {
-                    new_uniforms
-                        .entry(track.layer)
-                        .or_default()
-                        .push((slot, sample.value));
-                }
-            }
-            if !program_samples.is_empty()
-                && !apply_compositor_programs(
-                    &frame.tree.layers,
-                    &frame.tree.programs,
-                    &program_samples,
-                    &mut new_overrides,
-                    &mut new_uniforms,
-                )
-            {
-                return None;
-            }
-            if !scroll_program_samples.is_empty()
-                && !apply_compositor_scroll_programs(
-                    &frame.tree.layers,
-                    &frame.tree.scroll_programs,
-                    &scroll_program_samples,
-                    &mut new_overrides,
-                    &mut new_uniforms,
-                )
-            {
-                return None;
-            }
-            let new_bounds =
-                damage::compute_layer_bounds(&frame.tree, &frame.picture_index, &new_overrides);
-            let (animated_shader_damage, animated_shader_reason) =
-                damage::compute_animated_shader_damage(&frame.tree, &new_overrides, &new_bounds);
-            let (logical_damage, full_redraw_reason) = damage::compute_compositor_override_damage(
-                &frame.tree,
-                &frame.bounds,
-                &frame.compositor_overrides,
-                &frame.shader_uniform_overrides,
-                &new_bounds,
-                &new_overrides,
-                &new_uniforms,
-            );
-            frame.bounds = new_bounds;
-            frame.animated_shader_damage = animated_shader_damage;
-            frame.animated_shader_reason = animated_shader_reason;
-            frame.compositor_overrides = new_overrides;
-            frame.shader_uniform_overrides = new_uniforms;
-            frame.logical_damage = logical_damage;
-            frame.damage = logical_damage.to_unclamped_physical(frame.scale);
-            frame.full_redraw_reason = full_redraw_reason;
-            frame.previous_revision = frame.revision;
-            frame.revision = next_rev;
-            self.stats.damage = frame.damage;
-        }
-        Some(CompositorSnapshot {
+        let _ = self.tick_compositor_tracks(epoch, target_ms)?;
+        let mut out = CompositorSnapshot {
             target_ms,
-            samples,
-            program_samples,
-            scroll_program_samples,
-        })
+            samples: Vec::new(),
+            program_samples: Vec::new(),
+            scroll_program_samples: Vec::new(),
+        };
+        self.export_shown_compositor_state_into(&mut out);
+        Some(out)
     }
 
     pub(crate) fn render_gpu_views_for_frame(&mut self, viewport: PixelSize) {
@@ -903,4 +1154,51 @@ impl Rasterizer {
             }
         }
     }
+}
+
+fn compute_compositor_motion_digest(
+    samples: &[CompositorSample],
+    programs: &[CompositorProgramRunner],
+    scroll_programs: &[CompositorScrollProgramRunner],
+) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    #[inline]
+    fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    }
+    #[inline]
+    fn fnv_f32(hash: u64, value: f32) -> u64 {
+        let bits = if value == 0.0 { 0u32 } else { value.to_bits() };
+        fnv_bytes(hash, &bits.to_le_bytes())
+    }
+
+    if samples.is_empty() && programs.is_empty() && scroll_programs.is_empty() {
+        return 0;
+    }
+    let mut hash = FNV_OFFSET;
+    hash = fnv_bytes(hash, &[1]);
+    for sample in samples {
+        hash = fnv_bytes(hash, &sample.id.0.to_le_bytes());
+        hash = fnv_f32(hash, sample.value);
+    }
+    hash = fnv_bytes(hash, &[2]);
+    for runner in programs {
+        hash = fnv_bytes(hash, &runner.id().0.to_le_bytes());
+        for &value in runner.binding_values() {
+            hash = fnv_f32(hash, value);
+        }
+    }
+    hash = fnv_bytes(hash, &[3]);
+    for runner in scroll_programs {
+        hash = fnv_bytes(hash, &runner.id().to_le_bytes());
+        for &value in runner.binding_values() {
+            hash = fnv_f32(hash, value);
+        }
+    }
+    if hash == 0 { 1 } else { hash }
 }

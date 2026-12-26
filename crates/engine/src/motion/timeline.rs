@@ -358,6 +358,77 @@ impl ActiveNode {
         }
     }
 
+    /// Resets per-iteration runtime state in place so `Loop` wraparounds reuse existing
+    /// child `Box`/`Vec` allocations with zero heap allocations.
+    fn reset_for_loop(&mut self) {
+        match self {
+            Self::Timing { started, .. } => {
+                *started = None;
+            }
+            Self::Spring {
+                started,
+                completed_end_ms,
+                ..
+            } => {
+                *started = None;
+                *completed_end_ms = None;
+            }
+            Self::Decay {
+                started,
+                completed_end_ms,
+                ..
+            } => {
+                *started = None;
+                *completed_end_ms = None;
+            }
+            Self::Keyframes { started_ms, .. } | Self::Delay { started_ms, .. } => {
+                *started_ms = None;
+            }
+            Self::Sequence {
+                steps,
+                current,
+                next_start_ms,
+            } => {
+                *current = 0;
+                *next_start_ms = None;
+                for step in steps {
+                    step.reset_for_loop();
+                }
+            }
+            Self::Parallel {
+                children,
+                completed_end_ms,
+            } => {
+                completed_end_ms.fill(None);
+                for child in children {
+                    child.reset_for_loop();
+                }
+            }
+            Self::Stagger {
+                children,
+                completed_end_ms,
+                started_ms,
+                ..
+            } => {
+                *started_ms = None;
+                completed_end_ms.fill(None);
+                for child in children {
+                    child.reset_for_loop();
+                }
+            }
+            Self::Loop {
+                completed_iters,
+                current,
+                iter_start_ms,
+                ..
+            } => {
+                *completed_iters = 0;
+                *iter_start_ms = None;
+                current.reset_for_loop();
+            }
+        }
+    }
+
     fn shift_start(&mut self, delta_ms: f64) {
         match self {
             Self::Timing { started, .. } => {
@@ -716,7 +787,8 @@ impl ActiveNode {
                             let advanced = end_ms > cursor_start;
                             cursor_start = end_ms;
                             *iter_start_ms = Some(cursor_start);
-                            **current = Self::from_spec(template);
+                            let _ = template;
+                            current.reset_for_loop();
                             spins += 1;
                             if !advanced || spins >= MAX_SPINS_PER_FRAME {
                                 // Yield until the next frame to prevent single-frame infinite spin.

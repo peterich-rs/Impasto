@@ -1342,11 +1342,11 @@ fn bench_120hz_single_transform_track_sample() {
     for iter in 0..(WARMUP + SAMPLES) {
         let t = (iter as f64 + 1.0) * 8.333_333;
         let t0 = Instant::now();
-        let snap = raster
-            .sample_compositor_tracks(1, t)
-            .expect("120Hz track sample");
+        let digest = raster
+            .tick_compositor_tracks(1, t)
+            .expect("120Hz track tick");
         let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
-        std::hint::black_box(snap);
+        std::hint::black_box(digest);
         if iter >= WARMUP {
             samples_us.push(elapsed_us);
         }

@@ -879,6 +879,7 @@ fn hash_layer_motion(mut hash: u64, layer: &engine::scene::Layer) -> u64 {
 
 /// Computes a lightweight 64-bit FNV-1a digest over compositor snapshot samples
 /// (tracks + programs + scroll_programs). Returns `0` when no motion samples exist.
+#[cfg(test)]
 pub(crate) fn snapshot_motion_digest(snapshot: &engine::scene::CompositorSnapshot) -> u64 {
     if snapshot.samples.is_empty()
         && snapshot.program_samples.is_empty()

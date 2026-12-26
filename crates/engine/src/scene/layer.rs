@@ -217,7 +217,7 @@ pub struct LayerTree {
     pub programs: Arc<[super::CompositorProgram]>,
     pub scroll_programs: Arc<[super::CompositorScrollProgram]>,
     pub shader_uniforms:
-        HashMap<LayerId, [Option<f32>; super::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>()]>,
+        FxHashMap<LayerId, [Option<f32>; super::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>()]>,
     pub root: LayerId,
     pub epoch: u64,
     /// Programs in the session that recorded this tree.
@@ -243,7 +243,7 @@ impl LayerTree {
             tracks: Arc::default(),
             programs: Arc::default(),
             scroll_programs: Arc::default(),
-            shader_uniforms: HashMap::new(),
+            shader_uniforms: FxHashMap::default(),
             root: LayerId(0),
             epoch: 0,
             shader_programs: Arc::from([]),
@@ -290,7 +290,7 @@ impl LayerTree {
     }
 
     /// Returns an `O(1)` lookup table mapping [`PictureId`] to its index in `self.pictures`.
-    pub fn picture_index(&self) -> HashMap<PictureId, usize> {
+    pub fn picture_index(&self) -> FxHashMap<PictureId, usize> {
         self.pictures
             .iter()
             .enumerate()

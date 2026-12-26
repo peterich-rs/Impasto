@@ -124,8 +124,8 @@ fn gaussian_shadow_cache_reuses_blurred_image_and_tracks_passes() {
     let mut path_cache = crate::canvas2d::SkPathCache::default();
     let mut text_cache = TextPlaybackCache::default();
     let mut shadows = ShadowCache::default();
-    let overrides = HashMap::new();
-    let uniforms = HashMap::new();
+    let overrides = FxHashMap::default();
+    let uniforms = FxHashMap::default();
 
     let make_tree = |x: f32, y: f32| {
         let mut tree = LayerTree::empty();
@@ -365,8 +365,8 @@ fn backdrop_runtime_shader_preserves_physical_pixels_at_1x_2x_3x() {
         let mut path_cache = crate::canvas2d::SkPathCache::default();
         let mut text_cache = TextPlaybackCache::default();
         let mut shadows = ShadowCache::default();
-        let overrides = HashMap::new();
-        let uniforms = HashMap::new();
+        let overrides = FxHashMap::default();
+        let uniforms = FxHashMap::default();
 
         let out = render_tree(
             &mut surface,
@@ -553,8 +553,8 @@ fn quick_reject_skips_offscreen_opacity_and_backdrop_shader_passes_on_full_redra
     let mut path_cache = crate::canvas2d::SkPathCache::default();
     let mut text_cache = TextPlaybackCache::default();
     let mut shadows = ShadowCache::default();
-    let overrides = HashMap::new();
-    let uniforms = HashMap::new();
+    let overrides = FxHashMap::default();
+    let uniforms = FxHashMap::default();
 
     // Full redraw (`damage_logical: None`, `layer_bounds: None`).
     let out = render_tree(
@@ -724,7 +724,7 @@ fn four_way_push_pop_agreement_with_skipped_noop_blur_and_blend() {
     );
     let mut picture_index = FxHashMap::default();
     picture_index.insert(pic_id, 0);
-    let overrides = HashMap::new();
+    let overrides = FxHashMap::default();
     let layer_bounds = crate::damage::compute_layer_bounds(&tree, &picture_index, &overrides);
     assert_eq!(
         layer_bounds.world_bounds[pic_layer.0 as usize],
@@ -742,7 +742,7 @@ fn four_way_push_pop_agreement_with_skipped_noop_blur_and_blend() {
     let mut path_cache = crate::canvas2d::SkPathCache::default();
     let mut text_cache = TextPlaybackCache::default();
     let mut shadows = ShadowCache::default();
-    let uniforms = HashMap::new();
+    let uniforms = FxHashMap::default();
 
     let out = render_tree(
         &mut surface,

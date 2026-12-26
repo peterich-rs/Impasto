@@ -286,13 +286,13 @@ impl CompositorMode {
         }
         let raster_started = Instant::now();
         let installed_window = self.install_window(graphics, token, generation, time)?;
-        let snapshot = if let Some(window) = installed_window {
+        let motion_digest = if let Some(window) = installed_window {
             plan = window;
-            graphics.sample_compositor_window(plan.tree.epoch, time.target_ms)
+            graphics.tick_compositor_window(plan.tree.epoch, time.target_ms)
         } else {
-            graphics.sample_compositor_tracks(plan.tree.epoch, time.target_ms)
+            graphics.tick_compositor_tracks(plan.tree.epoch, time.target_ms)
         };
-        let Some(snapshot) = snapshot else {
+        let Some(motion_digest) = motion_digest else {
             if plan
                 .tree
                 .tracks
@@ -323,7 +323,6 @@ impl CompositorMode {
             #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
             let _ = hub;
         }
-        let motion_digest = crate::timing::snapshot_motion_digest(&snapshot);
         let submission = plan.submission(time, posted_at, raster_started, motion_digest);
         let span = tracing::info_span!(target: "impasto::compositor", "compositor_frame",
             frame_id = submission.number, queue = "raster", active_tracks = plan.tree.tracks.len(),
@@ -354,8 +353,19 @@ impl CompositorMode {
                     policy,
                     compositor_rate(policy, &run.plan.tree.tracks, time.target_ms),
                 );
-                if !snapshot.samples.is_empty() {
-                    run.latest = Some(Arc::new(snapshot));
+                if !run.plan.tree.tracks.is_empty()
+                    || !run.plan.tree.programs.is_empty()
+                    || !run.plan.tree.scroll_programs.is_empty()
+                {
+                    let latest = run.latest.get_or_insert_with(|| {
+                        Arc::new(CompositorSnapshot {
+                            target_ms: time.target_ms,
+                            samples: Vec::new(),
+                            program_samples: Vec::new(),
+                            scroll_program_samples: Vec::new(),
+                        })
+                    });
+                    graphics.export_shown_compositor_state_into(Arc::make_mut(latest));
                 }
             }
         }

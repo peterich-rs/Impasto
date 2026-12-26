@@ -1,6 +1,5 @@
 //! Conservative frame-to-frame damage in logical points and physical pixels.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::scene::{
@@ -36,7 +35,7 @@ pub(crate) enum LogicalDamage {
 pub const PARTIAL_REDRAW_MAX_FRACTION: f64 = 0.55;
 
 /// Extra safety margin (scene points) added to filter kernels and clips for AA coverage.
-const FILTER_AA_PAD: f32 = 2.0;
+pub(crate) const FILTER_AA_PAD: f32 = 2.0;
 
 /// Conservative refraction sampling margin (scene points) for `iBackdrop` runtime shaders.
 pub(crate) const SHADER_BACKDROP_MARGIN: f32 = 32.0;
@@ -261,15 +260,15 @@ impl LayerBoundsCache {
 
 /// 2D affine matrix `[a, b, c, d, tx, ty]` mapping `(x, y) -> (a*x + c*y + tx, b*x + d*y + ty)`.
 #[derive(Clone, Copy, Debug)]
-enum Affine2D {
+pub(crate) enum Affine2D {
     Finite([f32; 6]),
     Complex,
 }
 
 impl Affine2D {
-    const IDENTITY: Self = Self::Finite([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    pub(crate) const IDENTITY: Self = Self::Finite([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
-    fn translate(self, dx: f32, dy: f32) -> Self {
+    pub(crate) fn translate(self, dx: f32, dy: f32) -> Self {
         if !dx.is_finite() || !dy.is_finite() {
             return Self::Complex;
         }
@@ -281,7 +280,7 @@ impl Affine2D {
         }
     }
 
-    fn concat(self, other: Self) -> Self {
+    pub(crate) fn concat(self, other: Self) -> Self {
         match (self, other) {
             (
                 Self::Finite([a1, b1, c1, d1, tx1, ty1]),
@@ -305,7 +304,7 @@ impl Affine2D {
         }
     }
 
-    fn from_transform(tx: f32, ty: f32, rotate_rad: f32, sx: f32, sy: f32) -> Self {
+    pub(crate) fn from_transform(tx: f32, ty: f32, rotate_rad: f32, sx: f32, sy: f32) -> Self {
         if ![tx, ty, rotate_rad, sx, sy].iter().all(|v| v.is_finite()) {
             return Self::Complex;
         }
@@ -314,7 +313,7 @@ impl Affine2D {
         Self::Finite([cos * sx, sin * sx, -sin * sy, cos * sy, tx, ty])
     }
 
-    fn from_m44(m: &[f32; 16]) -> Self {
+    pub(crate) fn from_m44(m: &[f32; 16]) -> Self {
         if !m.iter().all(|v| v.is_finite()) {
             return Self::Complex;
         }
@@ -329,7 +328,7 @@ impl Affine2D {
         Self::Finite([m[0], m[1], m[4], m[5], m[12], m[13]])
     }
 
-    fn map_bounds(self, bounds: PaintBounds) -> PaintBounds {
+    pub(crate) fn map_bounds(self, bounds: PaintBounds) -> PaintBounds {
         match (self, bounds) {
             (_, PaintBounds::Empty) => PaintBounds::Empty,
             (_, PaintBounds::Unbounded) | (Self::Complex, _) => PaintBounds::Unbounded,
@@ -370,9 +369,9 @@ impl Affine2D {
     }
 }
 
-fn layer_ref<'a>(
+pub(crate) fn layer_ref<'a>(
     tree: &'a LayerTree,
-    overrides: &'a HashMap<LayerId, Layer>,
+    overrides: &'a FxHashMap<LayerId, Layer>,
     id: LayerId,
 ) -> Option<&'a Layer> {
     overrides
@@ -380,7 +379,7 @@ fn layer_ref<'a>(
         .or_else(|| tree.layers.get(id.0 as usize))
 }
 
-fn picture_ref<'a>(
+pub(crate) fn picture_ref<'a>(
     tree: &'a LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
     id: PictureId,
@@ -395,21 +394,9 @@ fn picture_ref<'a>(
 pub(crate) fn compute_layer_bounds(
     tree: &LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
 ) -> LayerBoundsCache {
-    let mut cache = LayerBoundsCache {
-        world_bounds: vec![PaintBounds::Empty; tree.layers.len()],
-        occluded_clips: vec![0; tree.layers.len()],
-        backdrops: Vec::new(),
-        has_unbounded_backdrop: false,
-        animated_shaders: Vec::new(),
-        texture_consumers: FxHashMap::default(),
-        has_unbounded_dynamic: false,
-    };
-    if tree.layers.is_empty() {
-        return cache;
-    }
-
+    let mut cache = LayerBoundsCache::default();
     let shader_reads_backdrop: FxHashMap<ShaderProgramId, bool> = tree
         .shader_programs
         .iter()
@@ -421,6 +408,40 @@ pub(crate) fn compute_layer_bounds(
         .filter(|s| s.animated || s.source.contains("iTime"))
         .map(|s| s.id)
         .collect();
+    compute_layer_bounds_into(
+        tree,
+        picture_index,
+        overrides,
+        &shader_reads_backdrop,
+        &animated_shader_ids,
+        &mut cache,
+    );
+    cache
+}
+
+/// Recomputes world-space subtree bounds in place into `cache`, reusing existing vector capacities.
+pub(crate) fn compute_layer_bounds_into(
+    tree: &LayerTree,
+    picture_index: &FxHashMap<PictureId, usize>,
+    overrides: &FxHashMap<LayerId, Layer>,
+    shader_reads_backdrop: &FxHashMap<ShaderProgramId, bool>,
+    animated_shader_ids: &FxHashSet<ShaderProgramId>,
+    cache: &mut LayerBoundsCache,
+) {
+    cache.world_bounds.clear();
+    cache
+        .world_bounds
+        .resize(tree.layers.len(), PaintBounds::Empty);
+    cache.occluded_clips.clear();
+    cache.occluded_clips.resize(tree.layers.len(), 0);
+    cache.backdrops.clear();
+    cache.has_unbounded_backdrop = false;
+    cache.animated_shaders.clear();
+    cache.texture_consumers.clear();
+    cache.has_unbounded_dynamic = false;
+    if tree.layers.is_empty() {
+        return;
+    }
 
     let mut current = Some(tree.root);
     let mut visited = 0usize;
@@ -433,17 +454,16 @@ pub(crate) fn compute_layer_bounds(
             tree,
             picture_index,
             overrides,
-            &shader_reads_backdrop,
-            &animated_shader_ids,
+            shader_reads_backdrop,
+            animated_shader_ids,
             id,
             Affine2D::IDENTITY,
             PaintBounds::Unbounded,
-            &mut cache,
+            cache,
             0,
         );
         current = layer_ref(tree, overrides, id).and_then(|l| l.next);
     }
-    cache
 }
 
 #[expect(
@@ -453,7 +473,7 @@ pub(crate) fn compute_layer_bounds(
 fn compute_subtree_bounds(
     tree: &LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     shader_reads_backdrop: &FxHashMap<ShaderProgramId, bool>,
     animated_shader_ids: &FxHashSet<ShaderProgramId>,
     id: LayerId,
@@ -709,7 +729,7 @@ fn compute_subtree_bounds(
 /// Clips whose rectangle is empty. Playback counts each one as an occluded sibling
 /// and does not visit its children. Non-finite clips stay unbounded and are counted
 /// when the clip layer itself is visited.
-fn clip_rect_is_empty(kind: &LayerKind) -> bool {
+pub(crate) fn clip_rect_is_empty(kind: &LayerKind) -> bool {
     match kind {
         LayerKind::Clip { x, y, w, h, .. } => {
             matches!(PaintBounds::from_rect([*x, *y, *w, *h]), PaintBounds::Empty)
@@ -721,9 +741,9 @@ fn clip_rect_is_empty(kind: &LayerKind) -> bool {
     }
 }
 
-fn occluded_clips_in_subtree(
+pub(crate) fn occluded_clips_in_subtree(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     layer: &Layer,
     cache: &LayerBoundsCache,
 ) -> u32 {
@@ -750,7 +770,11 @@ fn occluded_clips_in_subtree(
     sum
 }
 
-fn expand_world_bounds_by_blur(bounds: PaintBounds, sigma: f32, ctm: Affine2D) -> PaintBounds {
+pub(crate) fn expand_world_bounds_by_blur(
+    bounds: PaintBounds,
+    sigma: f32,
+    ctm: Affine2D,
+) -> PaintBounds {
     if matches!(bounds, PaintBounds::Empty) {
         return PaintBounds::Empty;
     }
@@ -764,7 +788,7 @@ fn expand_world_bounds_by_blur(bounds: PaintBounds, sigma: f32, ctm: Affine2D) -
     bounds.expand(margin)
 }
 
-fn expand_world_bounds_by_drop_shadows(
+pub(crate) fn expand_world_bounds_by_drop_shadows(
     bounds: PaintBounds,
     shadows: &[DropShadow],
     ctm: Affine2D,
@@ -1056,9 +1080,9 @@ fn collect_picture_effects_and_dynamic(
 
 /// Propagates a layer's world-space damage upward through any ancestor `Blur`, `DropShadow`,
 /// `ColorFilter`, or clip layers so filter halos and clipped bounds are respected.
-fn propagate_through_ancestors(
+pub(crate) fn propagate_through_ancestors(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds_cache: &LayerBoundsCache,
     start: LayerId,
     mut damage: PaintBounds,
@@ -1118,11 +1142,12 @@ fn bounds_intersect(a: PaintBounds, b: PaintBounds) -> bool {
 /// Propagates damage across all backdrop-reading layers in `new_bounds` until a fixed point,
 /// ensuring any backdrop whose `input_sample_bounds` intersects damage is fully rebuilt along
 /// with its underlying input region (and any ancestor filters above that backdrop).
-fn propagate_backdrops_fixed_point(
+pub(crate) fn propagate_backdrops_fixed_point_scratch(
     new_tree: &LayerTree,
-    new_overrides: &HashMap<LayerId, Layer>,
+    new_overrides: &FxHashMap<LayerId, Layer>,
     new_bounds: &LayerBoundsCache,
     mut damage: PaintBounds,
+    visited: &mut Vec<bool>,
 ) -> (LogicalDamage, FullRedrawReason) {
     if matches!(damage, PaintBounds::Empty) {
         return (LogicalDamage::Empty, FullRedrawReason::None);
@@ -1135,7 +1160,8 @@ fn propagate_backdrops_fixed_point(
     }
 
     if !new_bounds.backdrops.is_empty() {
-        let mut visited = vec![false; new_bounds.backdrops.len()];
+        visited.clear();
+        visited.resize(new_bounds.backdrops.len(), false);
         loop {
             let mut grew = false;
             for (idx, bd) in new_bounds.backdrops.iter().enumerate() {
@@ -1181,10 +1207,26 @@ fn propagate_backdrops_fixed_point(
     }
 }
 
+fn propagate_backdrops_fixed_point(
+    new_tree: &LayerTree,
+    new_overrides: &FxHashMap<LayerId, Layer>,
+    new_bounds: &LayerBoundsCache,
+    damage: PaintBounds,
+) -> (LogicalDamage, FullRedrawReason) {
+    let mut visited = Vec::new();
+    propagate_backdrops_fixed_point_scratch(
+        new_tree,
+        new_overrides,
+        new_bounds,
+        damage,
+        &mut visited,
+    )
+}
+
 /// Computes conservative logical-space damage for all animated shaders in `bounds`.
 pub(crate) fn compute_animated_shader_damage(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds: &LayerBoundsCache,
 ) -> (LogicalDamage, FullRedrawReason) {
     if bounds.animated_shaders.is_empty() {
@@ -1205,7 +1247,7 @@ pub(crate) fn compute_animated_shader_damage(
 /// Computes conservative logical-space damage for all consumers of `sources`.
 pub(crate) fn compute_texture_damage_bounds(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds: &LayerBoundsCache,
     sources: &FxHashSet<Arc<str>>,
 ) -> PaintBounds {
@@ -1233,7 +1275,7 @@ pub(crate) fn compute_texture_damage_bounds(
 )]
 pub(crate) fn merge_and_propagate_logical_damage(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds: &LayerBoundsCache,
     a: LogicalDamage,
     a_reason: FullRedrawReason,
@@ -1278,11 +1320,11 @@ pub(crate) fn merge_and_propagate_logical_damage(
 pub(crate) fn compute_scene_damage(
     old_tree: &LayerTree,
     old_bounds: &LayerBoundsCache,
-    old_overrides: &HashMap<LayerId, Layer>,
-    old_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
+    old_overrides: &FxHashMap<LayerId, Layer>,
+    old_uniform_overrides: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     new_tree: &LayerTree,
     new_bounds: &LayerBoundsCache,
-    new_overrides: &HashMap<LayerId, Layer>,
+    new_overrides: &FxHashMap<LayerId, Layer>,
     delta: &SceneDelta,
 ) -> (LogicalDamage, FullRedrawReason) {
     if delta.base_epoch != old_tree.epoch {
@@ -1393,14 +1435,15 @@ pub(crate) fn compute_scene_damage(
 }
 
 /// Computes conservative logical-space damage when compositor track overrides change on the same tree.
+#[cfg(test)]
 pub(crate) fn compute_compositor_override_damage(
     tree: &LayerTree,
     old_bounds: &LayerBoundsCache,
-    old_overrides: &HashMap<LayerId, Layer>,
-    old_uniforms: &HashMap<LayerId, Vec<(u8, f32)>>,
+    old_overrides: &FxHashMap<LayerId, Layer>,
+    old_uniforms: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     new_bounds: &LayerBoundsCache,
-    new_overrides: &HashMap<LayerId, Layer>,
-    new_uniforms: &HashMap<LayerId, Vec<(u8, f32)>>,
+    new_overrides: &FxHashMap<LayerId, Layer>,
+    new_uniforms: &FxHashMap<LayerId, Vec<(u8, f32)>>,
 ) -> (LogicalDamage, FullRedrawReason) {
     let mut damage = PaintBounds::Empty;
 
@@ -1542,12 +1585,12 @@ mod tests {
         ];
 
         let pic_index = FxHashMap::default();
-        let empty = HashMap::new();
-        let empty_u = HashMap::new();
+        let empty = FxHashMap::default();
+        let empty_u = FxHashMap::default();
         let base_bounds = compute_layer_bounds(&tree, &pic_index, &empty);
 
         // 1. Paint radius override dirties paint bounds.
-        let mut paint_ov = HashMap::new();
+        let mut paint_ov = FxHashMap::default();
         let mut updated_paint = tree.layers[1].clone();
         if let LayerKind::Paint(ref mut slot) = updated_paint.kind {
             slot.radius = 20.0;
@@ -1568,7 +1611,7 @@ mod tests {
         );
 
         // 2. Clip corner_radius override dirties clipped child bounds.
-        let mut clip_ov = HashMap::new();
+        let mut clip_ov = FxHashMap::default();
         let mut updated_clip = tree.layers[0].clone();
         if let LayerKind::Clip {
             ref mut corner_radius,
@@ -1593,7 +1636,7 @@ mod tests {
         );
 
         // 3. CornerClip radii override dirties squircle bounds.
-        let mut cc_ov = HashMap::new();
+        let mut cc_ov = FxHashMap::default();
         let mut updated_cc = tree.layers[2].clone();
         if let LayerKind::CornerClip {
             ref mut corners, ..

@@ -3,7 +3,9 @@
 use crate::motion::MotionCurve;
 
 use super::{Layer, LayerId, LayerKind, ScrollBinding, ScrollValue};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 /// Why an active motion must be updated by the UI queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,57 +336,79 @@ pub fn apply_compositor_samples(
     true
 }
 
-/// Copies and samples only layers addressed by the tracks and their scroll bindings.
-pub fn compositor_layer_samples(
+/// Copies and samples only layers addressed by the tracks and their scroll bindings into
+/// reusable caller scratch maps (zero allocations once capacities warm up).
+pub fn compositor_layer_samples_into(
     layers: &[Layer],
     tracks: &[CompositorTrack],
     samples: &[CompositorSample],
-) -> Option<HashMap<LayerId, Layer>> {
+    overrides: &mut FxHashMap<LayerId, Layer>,
+    transforms: &mut FxHashMap<LayerId, CompositorTransform>,
+) -> bool {
     fn touched<'a>(
-        overrides: &'a mut HashMap<LayerId, Layer>,
+        overrides: &'a mut FxHashMap<LayerId, Layer>,
         layers: &[Layer],
         id: LayerId,
     ) -> Option<&'a mut Layer> {
         let layer = layers.get(id.0 as usize)?;
         Some(overrides.entry(id).or_insert_with(|| layer.clone()))
     }
+    overrides.clear();
+    transforms.clear();
     if tracks.len() != samples.len()
         || tracks
             .iter()
             .zip(samples)
             .any(|(track, sample)| track.id != sample.id)
     {
-        return None;
+        return false;
     }
-    let mut overrides = HashMap::new();
     let mut start = 0;
     for group in tracks.chunk_by(|left, right| left.layer == right.layer) {
-        let layer = touched(&mut overrides, layers, group[0].layer)?;
+        let Some(layer) = touched(overrides, layers, group[0].layer) else {
+            return false;
+        };
         let end = start + group.len();
         if !apply_layer(&mut layer.kind, group, &samples[start..end]) {
-            return None;
+            return false;
         }
         start = end;
     }
-    let mut transforms = HashMap::new();
     for (track, sample) in tracks.iter().zip(samples) {
         for binding in track.scroll_bindings.iter() {
             let value = binding.prop.evaluate(&binding.curve, sample.value);
-            let layer = touched(&mut overrides, layers, binding.layer)?;
+            let Some(layer) = touched(overrides, layers, binding.layer) else {
+                return false;
+            };
             if let (Some(base), ScrollValue::Scalar(value)) = (binding.transform, value) {
                 let transform = transforms.entry(binding.layer).or_insert(base);
                 binding.prop.apply_transform(transform, value);
             } else if !binding.apply(&mut layer.kind, value) {
-                return None;
+                return false;
             }
         }
     }
-    for (id, transform) in transforms {
-        if !write_transform(&mut overrides.get_mut(&id)?.kind, transform) {
-            return None;
+    for (&id, &transform) in transforms.iter() {
+        let Some(layer) = overrides.get_mut(&id) else {
+            return false;
+        };
+        if !write_transform(&mut layer.kind, transform) {
+            return false;
         }
     }
-    Some(overrides)
+    true
+}
+
+/// Copies and samples only layers addressed by the tracks and their scroll bindings.
+pub fn compositor_layer_samples(
+    layers: &[Layer],
+    tracks: &[CompositorTrack],
+    samples: &[CompositorSample],
+) -> Option<FxHashMap<LayerId, Layer>> {
+    let mut overrides = FxHashMap::default();
+    let mut transforms = FxHashMap::default();
+    compositor_layer_samples_into(layers, tracks, samples, &mut overrides, &mut transforms)
+        .then_some(overrides)
 }
 
 fn write_transform(kind: &mut LayerKind, transform: CompositorTransform) -> bool {

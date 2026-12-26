@@ -252,8 +252,8 @@ impl MotionGraph {
     }
 
     /// Snapshots `(ValueId, state, last_input)` for every live `DiffClamp` node.
-    pub fn diff_clamp_states(&self) -> Vec<(ValueId, f32, Option<f32>)> {
-        let mut out = Vec::new();
+    pub fn diff_clamp_states_into(&self, out: &mut Vec<(ValueId, f32, Option<f32>)>) {
+        out.clear();
         for (idx, entry) in self.entries.iter().enumerate() {
             if let Some(GraphEntry {
                 node:
@@ -274,6 +274,11 @@ impl MotionGraph {
                 ));
             }
         }
+    }
+
+    pub fn diff_clamp_states(&self) -> Vec<(ValueId, f32, Option<f32>)> {
+        let mut out = Vec::new();
+        self.diff_clamp_states_into(&mut out);
         out
     }
 
@@ -528,6 +533,60 @@ impl MotionGraph {
         *offset += *base;
         *base = 0.0;
         true
+    }
+
+    /// Evaluates dirty derived nodes in topological order without allocating a return list.
+    pub fn evaluate_dirty_quiet(&mut self) {
+        if !self.any_dirty {
+            return;
+        }
+        self.any_dirty = false;
+        let len = self.entries.len();
+        let mut dirty_mask = std::mem::take(&mut self.dirty_buf.0);
+        dirty_mask.clear();
+        dirty_mask.resize(len, false);
+        for idx in 0..len {
+            let Some(entry) = self.entries[idx].as_ref() else {
+                continue;
+            };
+            match &entry.node {
+                GraphNode::Source { .. } => {
+                    if entry.dirty {
+                        dirty_mask[idx] = true;
+                        if let Some(entry_mut) = self.entries[idx].as_mut() {
+                            entry_mut.dirty = false;
+                        }
+                    }
+                }
+                GraphNode::Derived { op, .. } => {
+                    let input_dirty =
+                        op.inputs().into_iter().flatten().any(|input| {
+                            dirty_mask.get(input.0 as usize).copied().unwrap_or(false)
+                        });
+                    if !entry.dirty && !input_dirty {
+                        continue;
+                    }
+                    let Some(mut extracted) = self.entries[idx].take() else {
+                        continue;
+                    };
+                    if let GraphNode::Derived {
+                        ref mut op,
+                        ref mut cached,
+                    } = extracted.node
+                    {
+                        let next = self.eval_op(op);
+                        let moved = (*cached - next).abs() > f32::EPSILON || extracted.dirty;
+                        *cached = next;
+                        extracted.dirty = false;
+                        if moved {
+                            dirty_mask[idx] = true;
+                        }
+                    }
+                    self.entries[idx] = Some(extracted);
+                }
+            }
+        }
+        self.dirty_buf.0 = dirty_mask;
     }
 
     /// Propagates dirty flags in topological order and returns every [`ValueId`] touched this pass.

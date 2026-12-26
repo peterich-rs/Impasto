@@ -1126,7 +1126,6 @@ fn parallel_timeline_shared_derived_matches_ui_and_raster() -> Result<(), crate:
 fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), crate::Error> {
     use crate::motion::{AnimProp, RestThreshold, StartPolicy, TimelineSpec};
     use crate::scene::{CompositorProgramRunner, LayerKind, apply_compositor_programs};
-    use std::collections::HashMap;
 
     let mut tree = Tree::new(MonoShaper::new());
     tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
@@ -1208,8 +1207,8 @@ fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), cr
             .iter_mut()
             .map(|r| r.sample(t).expect("runner sample"))
             .collect();
-        let mut overrides = HashMap::new();
-        let mut shader_uniforms = HashMap::new();
+        let mut overrides = rustc_hash::FxHashMap::default();
+        let mut shader_uniforms = rustc_hash::FxHashMap::default();
         assert!(apply_compositor_programs(
             &scene.layers,
             &scene.programs,

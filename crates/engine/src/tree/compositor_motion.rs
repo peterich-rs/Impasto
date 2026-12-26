@@ -2036,7 +2036,6 @@ mod platform_conflicts {
             BoxShadow, ColorStop, CompositorProgramRunner, CompositorProp, Gradient, LayerKind,
             apply_compositor_programs,
         };
-        use std::collections::HashMap;
 
         // (a) Filled + clipped node emits dual Paint + Clip ProgramBindings and matches UI.
         let mut tree = Tree::new(MonoShaper::default());
@@ -2091,8 +2090,8 @@ mod platform_conflicts {
         let mut runner = CompositorProgramRunner::new(&scene.programs[0]);
         let sample = runner.sample(100.0).expect("mid-flight radius sample");
         assert!((sample.binding_values[0] - 14.0).abs() < 1e-3);
-        let mut overrides = HashMap::new();
-        let mut uniforms = HashMap::new();
+        let mut overrides = rustc_hash::FxHashMap::default();
+        let mut uniforms = rustc_hash::FxHashMap::default();
         assert!(apply_compositor_programs(
             &scene.layers,
             &scene.programs,
@@ -2209,8 +2208,8 @@ mod platform_conflicts {
         assert_eq!(sq_scene.programs.len(), 1);
         assert_eq!(sq_scene.programs[0].bindings.len(), 2);
         let sq_sample = sq_scene.programs[0].sample(100.0).expect("squircle sample");
-        let mut sq_overrides = HashMap::new();
-        let mut sq_uniforms = HashMap::new();
+        let mut sq_overrides = rustc_hash::FxHashMap::default();
+        let mut sq_uniforms = rustc_hash::FxHashMap::default();
         assert!(apply_compositor_programs(
             &sq_scene.layers,
             &sq_scene.programs,

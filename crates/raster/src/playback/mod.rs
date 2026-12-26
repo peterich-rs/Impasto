@@ -8,7 +8,6 @@ mod shadow_cache;
 mod tests;
 mod text;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::scene::{
@@ -51,8 +50,8 @@ struct Playback<'a> {
     text_cache: &'a mut TextPlaybackCache,
     shadows: &'a mut ShadowCache,
     picture_cache: Option<&'a mut PictureCache>,
-    overrides: &'a HashMap<LayerId, Layer>,
-    shader_uniform_overrides: &'a HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &'a FxHashMap<LayerId, Layer>,
+    shader_uniform_overrides: &'a FxHashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&'a FxHashSet<LayerId>>,
     damage_logical: Option<Rect>,
     layer_bounds: Option<&'a LayerBoundsCache>,
@@ -168,8 +167,8 @@ pub(crate) fn render_tree(
     text_cache: &mut TextPlaybackCache,
     shadows: &mut ShadowCache,
     picture_cache: Option<&mut PictureCache>,
-    overrides: &HashMap<LayerId, Layer>,
-    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &FxHashMap<LayerId, Layer>,
+    shader_uniform_overrides: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     damage_logical: Option<Rect>,
     layer_bounds: Option<&LayerBoundsCache>,
     point_scale: f32,
@@ -214,8 +213,8 @@ pub(crate) fn render_tree_slice(
     text_cache: &mut TextPlaybackCache,
     shadows: &mut ShadowCache,
     picture_cache: Option<&mut PictureCache>,
-    overrides: &HashMap<LayerId, Layer>,
-    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &FxHashMap<LayerId, Layer>,
+    shader_uniform_overrides: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&FxHashSet<LayerId>>,
     damage_logical: Option<Rect>,
     layer_bounds: Option<&LayerBoundsCache>,

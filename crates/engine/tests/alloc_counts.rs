@@ -131,10 +131,8 @@ fn steady_compositor_program_runner_sample_and_loop_wrap() {
 
     // Warm up through one full loop period (80ms).
     for i in 0..12 {
-        let sample = runner
-            .sample(f64::from(i) * 8.0)
-            .expect("infinite loop sample");
-        assert!(sample.binding_values[0].is_finite());
+        let values = runner.step(f64::from(i) * 8.0).expect("infinite loop step");
+        assert!(values[0].is_finite());
     }
 
     // Measure 30 steady 120Hz steps (250ms, crossing 3 loop wraps).
@@ -142,8 +140,8 @@ fn steady_compositor_program_runner_sample_and_loop_wrap() {
     let before = AllocSnapshot::capture();
     for i in 0..ROUNDS {
         let t = 96.0 + (i as f64) * 8.333_333;
-        let sample = runner.sample(t).expect("steady loop sample");
-        std::hint::black_box(sample);
+        let values = runner.step(t).expect("steady loop step");
+        std::hint::black_box(values);
     }
     let after = AllocSnapshot::capture();
     let allocs = after.alloc_delta(before);
@@ -151,10 +149,9 @@ fn steady_compositor_program_runner_sample_and_loop_wrap() {
     println!(
         "ALLOC_BASELINE name=steady_compositor_program_runner_sample_and_loop_wrap rounds={ROUNDS} allocs={allocs} bytes={bytes}"
     );
-    // Tightened to == 0 in T6.4 (`CompositorProgramRunner::step` + in-place Loop reset).
-    assert!(
-        allocs <= 500,
-        "unexpectedly high baseline allocations: {allocs} ({bytes} bytes)"
+    assert_eq!(
+        allocs, 0,
+        "steady CompositorProgramRunner::step + Loop wrap must allocate 0 times (got {allocs}, {bytes} bytes)"
     );
 }
 
@@ -194,8 +191,8 @@ fn steady_compositor_scroll_program_runner_sample() {
             id: track_id,
             value: f32::from(i) * 10.0,
         }];
-        let out = runner.sample(&samples).expect("warmup scroll sample");
-        assert!(out.binding_values[0].is_finite());
+        let out = runner.step(&samples).expect("warmup scroll step");
+        assert!(out[0].is_finite());
     }
 
     const ROUNDS: u64 = 30;
@@ -205,7 +202,7 @@ fn steady_compositor_scroll_program_runner_sample() {
             id: track_id,
             value: 40.0 + (i as f32) * 4.0,
         }];
-        let out = runner.sample(&samples).expect("steady scroll sample");
+        let out = runner.step(&samples).expect("steady scroll step");
         std::hint::black_box(out);
     }
     let after = AllocSnapshot::capture();
@@ -214,10 +211,9 @@ fn steady_compositor_scroll_program_runner_sample() {
     println!(
         "ALLOC_BASELINE name=steady_compositor_scroll_program_runner_sample rounds={ROUNDS} allocs={allocs} bytes={bytes}"
     );
-    // Tightened to == 0 in T6.4 (`CompositorScrollProgramRunner::step`).
-    assert!(
-        allocs <= 500,
-        "unexpectedly high baseline allocations: {allocs} ({bytes} bytes)"
+    assert_eq!(
+        allocs, 0,
+        "steady CompositorScrollProgramRunner::step must allocate 0 times (got {allocs}, {bytes} bytes)"
     );
 }
 

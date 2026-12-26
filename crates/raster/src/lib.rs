@@ -7,6 +7,7 @@ mod android_vulkan;
 mod canvas2d;
 mod color;
 mod damage;
+mod damage_incremental;
 mod fonts;
 mod geometry;
 mod gpu_view;
@@ -29,14 +30,15 @@ mod textures;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::scene::{
-    CompositorProgramRunner, CompositorScrollProgramRunner, Layer, LayerId, LayerTree, PictureId,
+    CompositorProgramRunner, CompositorSample, CompositorScrollProgramRunner, CompositorTransform,
+    Layer, LayerId, LayerTree, PictureId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -242,9 +244,23 @@ pub(crate) enum TextureDamage {
     Unknown,
 }
 
+/// Reusable scratch buffers for zero-allocation 120Hz compositor track & program ticks.
+#[derive(Default)]
+pub(crate) struct CompositorScratch {
+    pub(crate) last_target_ms: f64,
+    pub(crate) samples: Vec<CompositorSample>,
+    pub(crate) transforms: FxHashMap<LayerId, CompositorTransform>,
+    pub(crate) prev_overrides: FxHashMap<LayerId, Layer>,
+    pub(crate) prev_uniforms: FxHashMap<LayerId, Vec<(u8, f32)>>,
+    pub(crate) dirty_roots: Vec<LayerId>,
+    pub(crate) dirty_uniforms: Vec<LayerId>,
+    pub(crate) backdrop_visited: Vec<bool>,
+}
+
 pub(crate) struct Frame {
     pub(crate) tree: Arc<LayerTree>,
     pub(crate) picture_index: FxHashMap<PictureId, usize>,
+    pub(crate) static_meta: damage_incremental::StaticSceneMeta,
     pub(crate) bounds: damage::LayerBoundsCache,
     pub(crate) scale: f32,
     pub(crate) views: Arc<[u64]>,
@@ -258,10 +274,11 @@ pub(crate) struct Frame {
     pub(crate) logical_damage: damage::LogicalDamage,
     pub(crate) damage: DamageRect,
     pub(crate) full_redraw_reason: FullRedrawReason,
-    pub(crate) compositor_overrides: HashMap<LayerId, Layer>,
-    pub(crate) shader_uniform_overrides: HashMap<LayerId, Vec<(u8, f32)>>,
+    pub(crate) compositor_overrides: FxHashMap<LayerId, Layer>,
+    pub(crate) shader_uniform_overrides: FxHashMap<LayerId, Vec<(u8, f32)>>,
     pub(crate) program_runners: Vec<CompositorProgramRunner>,
     pub(crate) scroll_program_runners: Vec<CompositorScrollProgramRunner>,
+    pub(crate) compositor_scratch: CompositorScratch,
 }
 
 pub struct Rasterizer {

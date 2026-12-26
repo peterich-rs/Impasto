@@ -517,8 +517,8 @@ fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
     let mut text_cache = playback::TextPlaybackCache::default();
     let mut shadows = playback::ShadowCache::default();
     let mut pic_cache = crate::picture_cache::PictureCache::default();
-    let empty_overrides = std::collections::HashMap::new();
-    let empty_uniforms = std::collections::HashMap::new();
+    let empty_overrides = rustc_hash::FxHashMap::default();
+    let empty_uniforms = rustc_hash::FxHashMap::default();
 
     let tree_a = build_scene(1, [40, 210, 130, 255]);
     let idx_a = crate::build_picture_index(&tree_a);

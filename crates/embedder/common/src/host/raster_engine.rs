@@ -176,24 +176,23 @@ impl RasterEngine {
         self.raster.borrow_mut().note_external_rejection();
     }
 
-    pub(super) fn sample_compositor_window(
-        &self,
-        epoch: u64,
-        target_ms: f64,
-    ) -> Option<engine::scene::CompositorSnapshot> {
+    pub(super) fn tick_compositor_window(&self, epoch: u64, target_ms: f64) -> Option<u64> {
         self.raster
             .borrow_mut()
-            .sample_compositor_window(epoch, target_ms)
+            .tick_compositor_window(epoch, target_ms)
     }
 
-    pub(super) fn sample_compositor_tracks(
-        &self,
-        epoch: u64,
-        target_ms: f64,
-    ) -> Option<engine::scene::CompositorSnapshot> {
+    pub(super) fn tick_compositor_tracks(&self, epoch: u64, target_ms: f64) -> Option<u64> {
         self.raster
             .borrow_mut()
-            .sample_compositor_tracks(epoch, target_ms)
+            .tick_compositor_tracks(epoch, target_ms)
+    }
+
+    pub(super) fn export_shown_compositor_state_into(
+        &self,
+        out: &mut engine::scene::CompositorSnapshot,
+    ) {
+        self.raster.borrow().export_shown_compositor_state_into(out);
     }
 
     pub(super) fn retire_surface(&mut self, id: SurfaceId) -> bool {

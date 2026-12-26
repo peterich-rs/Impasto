@@ -176,20 +176,20 @@ fn steady_raster_sample_compositor_tracks_120hz() {
 
     // Warm up 6 ticks.
     for i in 1..=6u32 {
-        let snap = raster
-            .sample_compositor_tracks(1, f64::from(i) * 8.333_333)
-            .expect("warmup compositor sample");
-        std::hint::black_box(snap);
+        let digest = raster
+            .tick_compositor_tracks(1, f64::from(i) * 8.333_333)
+            .expect("warmup compositor tick");
+        std::hint::black_box(digest);
     }
 
     const ROUNDS: u64 = 30;
     let before = AllocSnapshot::capture();
     for i in 0..ROUNDS {
         let t = 60.0 + (i as f64) * 8.333_333;
-        let snap = raster
-            .sample_compositor_tracks(1, t)
-            .expect("steady 120Hz sample");
-        std::hint::black_box(snap);
+        let digest = raster
+            .tick_compositor_tracks(1, t)
+            .expect("steady 120Hz tick");
+        std::hint::black_box(digest);
     }
     let after = AllocSnapshot::capture();
     let allocs = after.alloc_delta(before);
@@ -197,9 +197,8 @@ fn steady_raster_sample_compositor_tracks_120hz() {
     println!(
         "ALLOC_BASELINE name=steady_raster_sample_compositor_tracks_120hz rounds={ROUNDS} allocs={allocs} bytes={bytes}"
     );
-    // Tightened to == 0 in T6.4 (`tick_compositor_tracks` incremental bounds + scratch reuse).
-    assert!(
-        allocs <= 5_000,
-        "unexpectedly high baseline allocations: {allocs} ({bytes} bytes)"
+    assert_eq!(
+        allocs, 0,
+        "steady Rasterizer::tick_compositor_tracks must allocate 0 times (got {allocs}, {bytes} bytes)"
     );
 }
