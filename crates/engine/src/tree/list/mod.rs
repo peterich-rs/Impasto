@@ -15,6 +15,9 @@ pub use driver::{
     ListLayoutMode, ListNodes, ListRangeUpdate, ListSeparator, ListSlotBind, ListTypePatch,
     ListViewabilityConfig, ListViewabilityUpdate,
 };
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use prefix::PrefixHeights;
 #[doc(hidden)]
 pub use set::DriverIds;
 pub use set::{DriverEvent, DriverId, DriverSet, ListBindBatch};

@@ -614,6 +614,125 @@ class RepoInvariantChecksTest(unittest.TestCase):
                 )
             self.assertIn("1501", str(ctx.exception))
 
+    def test_function_line_budgets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prod_rel = "crates/demo/src/lib.rs"
+            prod = root / prod_rel
+            prod.parent.mkdir(parents=True)
+            long_fn = "pub fn long_worker() {\n" + "    let _ = 1;\n" * 160 + "}\n"
+            prod.write_text(long_fn)
+
+            test_rel = "crates/demo/tests/suite.rs"
+            test_path = root / test_rel
+            test_path.parent.mkdir(parents=True)
+            test_path.write_text("fn t() {}\n" * 100)
+
+            # Long production function returns a warning without raising SystemExit.
+            warnings = boundaries.check_function_line_budgets(
+                root,
+                [prod_rel, test_rel],
+                prod_fn_warn_ceiling=150,
+                test_file_ceiling=2000,
+                test_file_ratchet={},
+            )
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(warnings[0][1], prod_rel)
+            self.assertEqual(warnings[0][2], "long_worker")
+            self.assertGreater(warnings[0][0], 150)
+
+            # Oversized test file fails unless covered by frozen ratchet.
+            test_path.write_text("fn t() {}\n" * 2001)
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_function_line_budgets(
+                    root,
+                    [prod_rel, test_rel],
+                    prod_fn_warn_ceiling=150,
+                    test_file_ceiling=2000,
+                    test_file_ratchet={},
+                )
+            self.assertIn("2001", str(ctx.exception))
+
+            # Frozen ratchet passes at exact count and fails on +1 growth.
+            boundaries.check_function_line_budgets(
+                root,
+                [prod_rel, test_rel],
+                prod_fn_warn_ceiling=150,
+                test_file_ceiling=2000,
+                test_file_ratchet={test_rel: 2001},
+            )
+            test_path.write_text("fn t() {}\n" * 2002)
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_function_line_budgets(
+                    root,
+                    [prod_rel, test_rel],
+                    prod_fn_warn_ceiling=150,
+                    test_file_ceiling=2000,
+                    test_file_ratchet={test_rel: 2001},
+                )
+            self.assertIn("frozen test ratchet", str(ctx.exception))
+
+    def test_no_new_thread_locals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed_rel = "crates/demo/src/allowed.rs"
+            allowed = root / allowed_rel
+            allowed.parent.mkdir(parents=True)
+            allowed.write_text(
+                "thread_local! { static X: usize = 0; }\n"
+                "#[cfg(test)]\n"
+                "thread_local! { static TEST_ONLY: usize = 1; }\n"
+            )
+            # Exact allowlist passes (test-only thread_local! is stripped).
+            boundaries.check_no_new_thread_locals(
+                root, [allowed_rel], allowlist={allowed_rel: 1}
+            )
+
+            # Adding a new production thread_local! in an unallowlisted file fails.
+            bad_rel = "crates/demo/src/new_tls.rs"
+            (root / bad_rel).write_text("thread_local! { static Y: usize = 0; }\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_new_thread_locals(
+                    root, [allowed_rel, bad_rel], allowlist={allowed_rel: 1}
+                )
+            self.assertIn(bad_rel, str(ctx.exception))
+
+            # Stale allowlist entry fails when a thread_local! has been removed.
+            allowed.write_text("pub fn clean() {}\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_new_thread_locals(
+                    root, [allowed_rel], allowlist={allowed_rel: 1}
+                )
+            self.assertIn("stale THREAD_LOCAL_BASELINE_ALLOWLIST", str(ctx.exception))
+
+    def test_no_ad_hoc_package_path_registries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ok_rel = "packages/demo/rust/src/lib.rs"
+            ok_path = root / ok_rel
+            ok_path.parent.mkdir(parents=True)
+            ok_path.write_text(
+                "static PATHS: OnceLock<CanonicalPathRegistry<()>> = OnceLock::new();\n"
+                "#[cfg(test)]\n"
+                "mod tests { static T: OnceLock<HashMap<PathBuf, ()>> = OnceLock::new(); }\n"
+            )
+            boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel])
+
+            bad_rel = "packages/demo/rust/src/bad.rs"
+            (root / bad_rel).write_text(
+                "static REG: LazyLock<Mutex<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);\n"
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
+            self.assertIn("CanonicalPathRegistry", str(ctx.exception))
+
+            (root / bad_rel).write_text(
+                "static REG: OnceLock<Mutex<BTreeMap<std::path::PathBuf, u32>>> = OnceLock::new();\n"
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
+            self.assertIn("CanonicalPathRegistry", str(ctx.exception))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(RepoInvariantChecksTest)

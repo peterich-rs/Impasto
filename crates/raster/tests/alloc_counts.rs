@@ -10,8 +10,8 @@
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use engine::motion::{Easing, MotionCurve};
 use engine::scene::{
@@ -25,6 +25,60 @@ struct CountingAlloc;
 static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_THREAD: AtomicUsize = AtomicUsize::new(0);
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
+#[expect(
+    unsafe_code,
+    reason = "reads OS thread token without allocating inside GlobalAlloc"
+)]
+#[inline]
+fn current_thread_token() -> usize {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn pthread_self() -> usize;
+        }
+        // SAFETY: `pthread_self` is async-signal-safe, allocation-free, and always non-zero.
+        unsafe { pthread_self() }
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        // SAFETY: `GetCurrentThreadId` is allocation-free and always non-zero.
+        unsafe { GetCurrentThreadId() as usize }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        1
+    }
+}
+
+#[inline]
+fn is_measured_thread() -> bool {
+    let target = ACTIVE_THREAD.load(Ordering::Relaxed);
+    target != 0 && target == current_thread_token()
+}
+
+struct MeasureGuard<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> MeasureGuard<'a> {
+    fn enter() -> Self {
+        let lock = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ACTIVE_THREAD.store(current_thread_token(), Ordering::Release);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for MeasureGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_THREAD.store(0, Ordering::Release);
+    }
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -36,22 +90,28 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 // SAFETY: delegates every allocation call directly to `std::alloc::System` with identical layout invariants.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        if is_measured_thread() {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        }
         // SAFETY: delegates directly to the system allocator.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        if is_measured_thread() {
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: delegates directly to the system allocator.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+        if is_measured_thread() {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+        }
         // SAFETY: delegates directly to the system allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -82,6 +142,7 @@ impl AllocSnapshot {
 
 #[test]
 fn steady_raster_sample_compositor_tracks_120hz() {
+    let _guard = MeasureGuard::enter();
     let mut layers = vec![
         Layer {
             kind: LayerKind::Offset { x: 0.0, y: 0.0 },

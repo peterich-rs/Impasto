@@ -425,3 +425,20 @@ flowchart LR
 | `EMB` | Embedder（common / macOS / iOS / Android） | `crates/embedder/` |
 | `TC` | CLI / bundler / style / protocols / tools | `crates/cli/`、`crates/bundler/`、`crates/style/`、`crates/dev-protocol/`、`crates/devtools-protocol/`、`crates/devtools-symbols/`、`tools/` |
 | `PKG` | Native plugins 与 TS UI/VFX 库 | `packages/`（含 `glisse`、`sakuga`） |
+
+---
+
+## 8. 治理落地完成状态（Phases 1–7）
+
+本治理方案的全部七个阶段已于分支 `refactor/architecture-governance-phases-1-7` 完成实施与验证，涵盖原 §5 全部主线任务以及 §4.2 登记的 8 项 P1 补齐任务（`T2.12–T2.13`、`T4.25–T4.30`）：
+
+| 阶段 | 完成内容摘要 | 门禁验证 |
+|---|---|---|
+| **Phase 1** (`T1.1`, `T1.2`) | Android `StoragePlugin` 进程级密钥协调；无 Surface 时的三类截止时间拆分与推进契约 | `just check`, `just vsync-check` |
+| **Phase 2** (`T2.1–T2.13`) | `CanonicalPathRegistry` 原子多键租约与 HTTP 断点续传锁定；`check-javascript-boundaries.py` 修复与 `pyflakes`；QuickJS Store descriptor 泄漏修复；WebSocket `tokio::sync::mpsc` 转发；`configure_android` 校验；`file_lock` 归一化；`PrefixHeights::set` 与非有限值清洗；`apply_layer_patches` 受检回退；`pipeline_cache` 32 位与零 `unwrap` C++ 桥接；DevTools `{pid}-{port}.json` 多窗口隔离；SDK 先锁后检与流式 `--archive`/`--sha256`；补齐 **T2.12 (`RAS-02`)** Android EGL 离屏 `make_current`/pbuffer 与 **T2.13 (`TC-06/18`)** `plugins.lock` 锁及 SHA-256 输入摘要 | `just check`, `just devtools-desktop`, `just raster-golden` |
+| **Phase 3** (`T3.1–T3.4`) | 四方 push/pop 协议对齐；QuickJS Store 逃逸子草稿 GC UAF 修复；`VsyncOwnership.tla` Android `primedByTouch` 建模与竞态修复、同步 `sync_commit` | `just check`, `just vsync-check`, `just raster-golden` |
+| **Phase 4** (`T4.1–T4.30`) | `<List>`/DOM/Observer/Store/Timer 生命周期与异常传播治理；Embedder/Image/Video/Audio/HTTP 并发与取消边界收敛；补齐 **T4.25 (`EMB-06`)** `TaskHandle` 取消钩子、**T4.26 (`EMB-07`)** ADPF 无锁合并槽异步线程、**T4.27 (`EMB-08`)** `DiskImageCache` 读写分离锁、**T4.28 (`PKG-07`)** 主密钥 `Zeroizing` 与阻塞异步入口、**T4.29 (`PKG-08`)** `file-system` 去 TOCTOU/流式读取/上限与 `sqlite` 查询上限、**T4.30 (`PKG-10`)** `@impasto/sakuga` 剥离内联资源与 `OffscreenLruCache` | `just check`, `just vsync-check` |
+| **Phase 5** (`T5.1–T5.3`) | `alloc_counts` 稳态分配断言、`bench_rust` 复杂度基准与 `tools/bench-regression.py` 交错 Release A/B 驱动 | `just bench-alloc` |
+| **Phase 6** (`T6.1–T6.14`) | `EulerSpan` O(1) 冲突判定、热路径零分配与缓存悬崖消除（`IndexedLru`、`CompiledClipPath` 移除 TLS、`TwoGenMap`）、`LayoutArena`/`StyleNodes` 真 SoA、`RoutedEventData` 与 Canvas 惰性 `GcRoot`、Tailwind 真实主题与 `WatchLinker` 增量保留、Android `StoragePlugin` GCM v2 AAD | `just check`, `just raster-golden`, `just bench-alloc` |
+| **Phase 7.1** (`7.1.1–7.1.9`) | `Command::classify_scope` 四方共享；`AnimChannel`/`TransformField`/`TransformAccumulator`/`MotionGraph` freelist 与 `CompiledSubgraph`；`impasto-shader` 契约单一化；共享目录协调收敛至 `CanonicalPathRegistry`；`NativePlugin::subscribe_latest_with_params`、`#[impasto(transparent)]` 枚举委托、强类型 `Notifications`、结构化 `SocketError`、`PLUGIN_ABI_VERSION`；`apple_compositor` 与 `host_helpers` 共享及 macOS 显式 `host_id` C ABI（删除 `ACTIVE`/`APPKIT_CALLBACKS`/`WINDOWS.last()`）；`DiagnosticsStore` 五子 store 与 `UiEngine` (`FrameLoopState`/`SessionHost`) 分组；`define_props!` 与 Canvas 宏；测试与 Golden 外迁及 `test-support` feature 隔离 | `just check`, `just vsync-check`, `just raster-golden`, `just devtools-desktop`, `aarch64-apple-ios` check |
+| **Phase 7.2** | 五项 CI 护栏全部上线：`check_function_line_budgets`（生产 150 行软告警 + 测试文件 2000 行硬棘轮）、`check_no_new_thread_locals`（精确白名单棘轮）、`check_no_ad_hoc_package_path_registries`、确定性种子属性测试（`crates/{raster,engine}/tests/proptest_invariants.rs`）、`CountingAlloc` 线程隔离与 `just bench-alloc`、`just boundaries` 接入 `tools/vsync-ownership/check.sh --check-sync-commit --check-drift` | `just check`, `just vsync-check`, `just bench-alloc` |

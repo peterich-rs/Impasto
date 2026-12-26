@@ -25,6 +25,7 @@ boundaries:
     @if command -v pyflakes >/dev/null 2>&1; then pyflakes "{{root}}/tools"; elif python3 -c "import pyflakes" >/dev/null 2>&1; then python3 -m pyflakes "{{root}}/tools"; else python3 -m py_compile "{{root}}"/tools/*.py "{{root}}/tools/control-impasto"; fi
     python3 "{{root}}/tools/check-javascript-boundaries.py"
     python3 "{{root}}/tools/test-repo-invariants.py"
+    "{{root}}/tools/vsync-ownership/check.sh" --check-sync-commit --check-drift
 
 vsync-check:
     "{{root}}/tools/vsync-ownership/check.sh"
@@ -131,6 +132,11 @@ bench-test:
 motion-lab:
     "{{cli}}" --project "{{root}}/examples/bench" pack src/stall.tsx dist/stall.js
     cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Motion Lab" --width 760 --height 560 --js "{{root}}/examples/bench/dist/stall.js"
+
+bench-alloc:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --test alloc_counts -- --nocapture
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test alloc_counts -- --nocapture
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --features ffi-counters --test steady_alloc_counts -- --nocapture
 
 bench-rust:
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --test bench -- --ignored --nocapture --test-threads=1

@@ -22,6 +22,10 @@ pub(super) fn row(tree: &mut Tree, gap: f32) -> Result<NodeId, Error> {
 }
 
 pub(super) fn column(tree: &mut Tree, gap: f32) -> Result<NodeId, Error> {
+    finite_number(gap)?;
+    if gap < 0.0 {
+        return Err(Error::BadNumber);
+    }
     tree.container(Kind::View, flex_style(FlexDirection::Column, gap))
 }
 

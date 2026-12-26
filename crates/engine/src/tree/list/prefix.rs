@@ -30,6 +30,11 @@ impl PrefixHeights {
         self.len
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn height_at(&self, index: usize) -> f32 {
         if index < self.len && self.values.is_empty() {
             return if index + 1 == self.len {
@@ -41,7 +46,7 @@ impl PrefixHeights {
         self.values.get(index).copied().unwrap_or(0.0)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rebuild(&mut self, heights: &[f32]) {
         self.rebuild_from(heights.iter().copied());
     }
@@ -58,7 +63,17 @@ impl PrefixHeights {
         self.reset_estimate_with_gap(count, estimate, 0.0);
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn reset_estimate_with_gap(&mut self, count: usize, estimate: f32, gap: f32) {
+        self.reset_estimate_with_gap_inner(count, estimate, gap);
+    }
+
+    #[cfg(not(feature = "test-support"))]
     pub(super) fn reset_estimate_with_gap(&mut self, count: usize, estimate: f32, gap: f32) {
+        self.reset_estimate_with_gap_inner(count, estimate, gap);
+    }
+
+    fn reset_estimate_with_gap_inner(&mut self, count: usize, estimate: f32, gap: f32) {
         let estimate = sanitize_non_negative(estimate);
         let gap = sanitize_non_negative(gap).min(estimate);
         self.len = count;
@@ -68,7 +83,27 @@ impl PrefixHeights {
         self.tree.clear();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn rebuild_estimated(
+        &mut self,
+        count: usize,
+        estimate: f32,
+        measured: impl Iterator<Item = (usize, f32)>,
+    ) {
+        self.rebuild_estimated_inner(count, estimate, measured);
+    }
+
+    #[cfg(not(feature = "test-support"))]
     pub(super) fn rebuild_estimated(
+        &mut self,
+        count: usize,
+        estimate: f32,
+        measured: impl Iterator<Item = (usize, f32)>,
+    ) {
+        self.rebuild_estimated_inner(count, estimate, measured);
+    }
+
+    fn rebuild_estimated_inner(
         &mut self,
         count: usize,
         estimate: f32,
@@ -76,17 +111,20 @@ impl PrefixHeights {
     ) {
         let estimate = sanitize_non_negative(estimate);
         self.reset_estimate(count, estimate);
-        let mut deviations = measured
-            .filter_map(|(index, extent)| {
-                let sanitized = sanitize_non_negative(extent);
-                (index < count && sanitized != estimate).then_some((index, sanitized))
-            })
-            .peekable();
-        if deviations.peek().is_some() {
-            self.values.resize(count, estimate);
-            for (index, extent) in deviations {
-                self.values[index] = extent;
+        for (index, extent) in measured {
+            if index >= count {
+                continue;
             }
+            let sanitized = sanitize_non_negative(extent);
+            if self.values.is_empty() {
+                if sanitized == estimate {
+                    continue;
+                }
+                self.values.resize(count, estimate);
+            }
+            self.values[index] = sanitized;
+        }
+        if !self.values.is_empty() {
             self.reindex();
         }
     }
@@ -164,7 +202,7 @@ impl PrefixHeights {
     /// Compatibility delta wrapper: rejects `!delta.is_finite()`, otherwise delegates to
     /// `self.set(index, (self.height_at(index) + delta).max(0.0))`.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-support")),
         expect(
             dead_code,
             reason = "compatibility delta wrapper retained alongside PrefixHeights::set"
