@@ -1050,12 +1050,7 @@ impl embedder::ImageDecoder for PngDecoder {
         source: &str,
         scale_bucket: u8,
     ) -> Option<Result<Arc<[u8]>, embedder::ImageError>> {
-        let path = crate::assets::resolve_asset_path(&self.directory, source, scale_bucket)?;
-        Some(
-            std::fs::read(&path)
-                .map(Arc::from)
-                .map_err(|error| embedder::ImageError::Failed(error.to_string())),
-        )
+        embedder::load_packaged_asset_bytes(&self.directory, source, scale_bucket)
     }
 }
 

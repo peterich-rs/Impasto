@@ -1,10 +1,12 @@
 //! Owns drawable leases between Raster submission and the AppKit transaction.
-use std::cell::RefCell;
+
 use std::ffi::{CString, c_char, c_void};
 use std::ptr::with_exposed_provenance_mut;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use embedder::{Command, Poster};
+use embedder::{
+    AppleCompositor, Command, MAX_OVERLAYS, Poster, RetainedLayer, acquire_drawable, ffi_guard,
+};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLTexture;
@@ -15,161 +17,103 @@ type LayersCallback = extern "C" fn(*mut c_void, usize) -> bool;
 type FrameCallback = extern "C" fn(*mut c_void, *const c_char) -> bool;
 type Drawable = ProtocolObject<dyn CAMetalDrawable>;
 
-/// Owns one ObjC retain, released on the AppKit queue.
-pub(super) struct Layer(usize);
-impl Drop for Layer {
-    fn drop(&mut self) {
-        let address = self.0;
-        crate::app::dispatch_main(Box::new(move || {
-            // SAFETY: this balances the retain obtained while the host lent the layer.
-            drop(unsafe {
-                Retained::<CAMetalLayer>::from_raw(with_exposed_provenance_mut(address))
-            });
-        }));
-    }
-}
-impl Layer {
-    /// # Safety
-    /// The caller must keep the layer live until the retain completes.
-    pub(super) unsafe fn retain(layer: *mut CAMetalLayer) -> Option<Self> {
-        // SAFETY: the caller guarantees a live CAMetalLayer.
-        unsafe { Retained::retain(layer) }
-            .map(|layer| Self(Retained::into_raw(layer).expose_provenance()))
-    }
+const MACOS_SURFACE_ID: u64 = 1;
 
-    pub(super) fn ptr(&self) -> *mut CAMetalLayer {
-        with_exposed_provenance_mut(self.0)
-    }
+fn release_layer_on_main(address: usize) {
+    crate::app::dispatch_main(Box::new(move || {
+        // SAFETY: balances the retain obtained while the host lent the layer.
+        drop(unsafe { Retained::<CAMetalLayer>::from_raw(with_exposed_provenance_mut(address)) });
+    }));
 }
 
-thread_local! {
-    static ACTIVE: RefCell<Weak<Compositor>> = const { RefCell::new(Weak::new()) };
+fn release_drawables_on_main(addresses: Vec<usize>) {
+    crate::app::on_main(Box::new(move || {
+        for address in addresses {
+            // SAFETY: publication transferred one retain of each CAMetalDrawable.
+            drop(unsafe { Retained::<Drawable>::from_raw(with_exposed_provenance_mut(address)) });
+        }
+    }));
 }
 
-struct Frame {
-    serial: u64,
-    resets: bool,
-    addresses: Vec<usize>,
+/// Retains one `CAMetalLayer` pointer whose release is dispatched onto the AppKit main queue.
+///
+/// # Safety
+/// The caller must keep `layer` live until this retain completes.
+pub(super) unsafe fn retain_layer(layer: *mut CAMetalLayer) -> Option<RetainedLayer> {
+    // SAFETY: the caller guarantees a live CAMetalLayer.
+    let retained = unsafe { Retained::retain(layer) }?;
+    let address = Retained::into_raw(retained).expose_provenance();
+    // SAFETY: `release_layer_on_main` balances the single retain stored in `address`.
+    Some(unsafe { RetainedLayer::from_raw(address, release_layer_on_main) })
 }
 
-impl Drop for Frame {
-    fn drop(&mut self) {
-        let addresses = std::mem::take(&mut self.addresses);
-        crate::app::on_main(Box::new(move || {
-            for address in addresses {
-                // SAFETY: publication transferred one retain of each CAMetalDrawable.
-                drop(unsafe {
-                    Retained::<Drawable>::from_raw(with_exposed_provenance_mut(address))
-                });
-            }
-        }));
-    }
-}
-
-#[derive(Default)]
-struct State {
-    layers: Vec<Arc<Layer>>,
-    requested: Option<usize>,
-    configured: bool,
-    serial: u64,
-    pending: Option<Arc<Frame>>,
-    poster: Option<Poster>,
-    closed: bool,
-}
 pub(super) struct Compositor {
     context: usize,
     layers: LayersCallback,
     commit: FrameCallback,
-    state: Mutex<State>,
+    inner: Arc<AppleCompositor>,
+    poster: Mutex<Option<Poster>>,
 }
 
 impl Compositor {
     pub(super) fn new(context: usize, layers: LayersCallback, commit: FrameCallback) -> Arc<Self> {
+        let inner = AppleCompositor::new(release_drawables_on_main);
+        inner.reset(MACOS_SURFACE_ID);
         Arc::new(Self {
             context,
             layers,
             commit,
-            state: Mutex::default(),
+            inner,
+            poster: Mutex::default(),
         })
     }
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state
+
+    fn poster(&self) -> MutexGuard<'_, Option<Poster>> {
+        self.poster
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    pub(super) fn attach(self: &Arc<Self>, poster: Poster) {
-        ACTIVE.with_borrow_mut(|active| *active = Arc::downgrade(self));
-        let previous = self.state().poster.replace(poster);
+
+    pub(super) fn attach(&self, poster: Poster) {
+        let previous = self.poster().replace(poster);
         drop(previous);
     }
+
     pub(super) fn close(&self) {
-        let (pending, poster, layers) = {
-            let mut state = self.state();
-            state.closed = true;
-            let pending = state.pending.take();
-            let poster = state.poster.take();
-            let layers = std::mem::take(&mut state.layers);
-            (pending, poster, layers)
-        };
-        ACTIVE.with_borrow_mut(|active| *active = Weak::new());
-        drop(pending);
-        drop(poster);
-        drop(layers);
+        self.inner.close();
+        let previous = self.poster().take();
+        drop(previous);
     }
+
     pub(super) fn recover(&self) {
-        let (layers, pending) = {
-            let mut state = self.state();
-            state.requested = None;
-            (std::mem::take(&mut state.layers), state.pending.take())
-        };
-        drop(layers);
-        drop(pending);
+        self.inner.refresh_layers(MACOS_SURFACE_ID);
     }
+
     pub(super) fn targets(
         self: &Arc<Self>,
         count: usize,
-    ) -> Result<Option<Vec<Arc<Layer>>>, Status> {
-        let mut state = self.state();
-        if state.closed || state.pending.is_some() {
-            return Err(Status::AcquireMiss);
-        }
-        if count == 0 {
-            return Ok(state.configured.then(Vec::new));
-        }
-        if count > 12 {
-            return Err(Status::BadScene);
-        }
-        if state.layers.len() >= count {
-            return Ok(Some(state.layers[..count].to_vec()));
-        }
-        if state.requested != Some(count) {
-            state.requested = Some(count);
-            drop(state);
-            let this = Arc::clone(self);
-            crate::app::dispatch_main(Box::new(move || {
-                {
-                    let state = this.state();
-                    if state.closed || state.requested != Some(count) {
+    ) -> Result<Option<Vec<Arc<RetainedLayer>>>, Status> {
+        let this = Arc::clone(self);
+        self.inner
+            .targets(MACOS_SURFACE_ID, count, move |requested_count| {
+                crate::app::dispatch_main(Box::new(move || {
+                    if !this
+                        .inner
+                        .is_request_current(MACOS_SURFACE_ID, requested_count)
+                    {
                         return;
                     }
-                }
-                if !(this.layers)(with_exposed_provenance_mut(this.context), count) {
-                    let poster = {
-                        let mut state = this.state();
-                        if state.requested == Some(count) {
-                            state.requested = None;
-                            state.poster.clone()
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(poster) = poster {
+                    if !(this.layers)(with_exposed_provenance_mut(this.context), requested_count)
+                        && this
+                            .inner
+                            .clear_requested_if(MACOS_SURFACE_ID, requested_count)
+                        && let Some(poster) = this.poster().clone()
+                    {
                         poster.post(Command::Invalidate);
                     }
-                }
-            }));
-        }
-        Err(Status::AcquireMiss)
+                }));
+            })
+            .map(|opt| opt.map(|targets| targets.layers))
     }
 
     pub(super) fn publish(
@@ -178,123 +122,98 @@ impl Compositor {
         views: &[engine::scene::PlatformViewPlacement],
     ) -> Result<(), Status> {
         let resets = views.is_empty();
-        let mut state = self.state();
-        if state.closed || state.pending.is_some() {
-            return Err(Status::AcquireMiss);
-        }
-        state.serial = state.serial.checked_add(1).ok_or(Status::BadScene)?;
-        let serial = state.serial;
-        let frame = Arc::new(Frame {
-            serial,
-            resets,
-            addresses: drawables
-                .into_iter()
-                .map(|drawable| Retained::into_raw(drawable).expose_provenance())
-                .collect(),
-        });
-        let json = CString::new(serde_json::json!({
-            "serial":serial, "drawables":frame.addresses, "views": embedder::platform_views_value(views), "resets":resets,
-        }).to_string()).map_err(|_| Status::BadScene)?;
-        state.pending = Some(Arc::clone(&frame));
-        drop(state);
+        let addresses = drawables
+            .into_iter()
+            .map(|drawable| Retained::into_raw(drawable).expose_provenance())
+            .collect();
         let this = Arc::clone(self);
-        crate::app::dispatch_main(Box::new(move || {
-            {
-                let state = this.state();
-                if state.closed
-                    || state
-                        .pending
-                        .as_ref()
-                        .is_none_or(|pending| !Arc::ptr_eq(pending, &frame))
-                {
-                    return;
-                }
-            }
-            if !(this.commit)(with_exposed_provenance_mut(this.context), json.as_ptr()) {
-                this.ack(serial, false);
-            }
-        }));
-        Ok(())
+        self.inner.publish(
+            MACOS_SURFACE_ID,
+            addresses,
+            resets,
+            views,
+            move |serial, json| {
+                let Ok(cstring) = CString::new(json) else {
+                    return false;
+                };
+                crate::app::dispatch_main(Box::new(move || {
+                    if !this.inner.is_frame_pending(MACOS_SURFACE_ID, serial) {
+                        return;
+                    }
+                    if !(this.commit)(with_exposed_provenance_mut(this.context), cstring.as_ptr()) {
+                        this.ack(serial, false);
+                    }
+                }));
+                true
+            },
+        )
     }
-    fn ack(&self, serial: u64, ok: bool) {
-        let (frame, layers, poster) = {
-            let mut state = self.state();
-            if state
-                .pending
-                .as_ref()
-                .is_none_or(|frame| frame.serial != serial)
-            {
-                return;
-            }
-            let frame = state.pending.take();
-            let layers = if frame.as_ref().is_some_and(|frame| frame.resets) && ok {
-                state.configured = false;
-                std::mem::take(&mut state.layers)
-            } else {
-                Vec::new()
-            };
-            let poster = (!ok).then(|| state.poster.clone()).flatten();
-            (frame, layers, poster)
-        };
-        drop(frame);
-        drop(layers);
-        if let Some(poster) = poster {
+
+    pub(super) fn install_layers(&self, layers: *const *mut c_void, count: usize) -> bool {
+        if !(1..=MAX_OVERLAYS).contains(&count) || layers.is_null() {
+            return false;
+        }
+        let installed = self.inner.install_layers(MACOS_SURFACE_ID, count, || {
+            // SAFETY: the Swift host lends the layer array for this main-thread call.
+            let pointers = unsafe { std::slice::from_raw_parts(layers, count) };
+            pointers
+                .iter()
+                .map(|p| {
+                    // SAFETY: each pointer names a live CAMetalLayer retained by the Swift registry.
+                    unsafe { retain_layer(p.cast::<CAMetalLayer>()) }.map(Arc::new)
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        if installed && let Some(poster) = self.poster().clone() {
+            poster.post(Command::Invalidate);
+        }
+        installed
+    }
+
+    pub(super) fn ack(&self, serial: u64, ok: bool) {
+        if let Some(ack) = self.inner.finish_frame(MACOS_SURFACE_ID, serial, ok)
+            && !ack.submitted
+            && let Some(poster) = self.poster().clone()
+        {
             poster.post(Command::Invalidate);
         }
     }
-}
 
-fn ffi_guard<T: Default>(work: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default()
+    #[cfg(test)]
+    pub(super) fn is_configured(&self) -> bool {
+        self.inner.configured(MACOS_SURFACE_ID)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_frame_pending(&self, serial: u64) -> bool {
+        self.inner.is_frame_pending(MACOS_SURFACE_ID, serial)
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_test_frame(&self, resets: bool) -> Result<(), Status> {
+        self.inner
+            .publish(MACOS_SURFACE_ID, Vec::new(), resets, &[], |_, _| true)
+    }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn impasto_macos_compositor_layers(
+    host_id: u64,
     layers: *const *mut c_void,
     count: usize,
 ) -> bool {
     ffi_guard(|| {
-        let Some(host) = ACTIVE.with_borrow(Weak::upgrade) else {
+        let Some(host) = crate::native::compositor_for_host(host_id) else {
             return false;
         };
-        let (old_layers, poster) = {
-            let mut state = host.state();
-            if state.closed
-                || state.requested != Some(count)
-                || !(1..=12).contains(&count)
-                || layers.is_null()
-            {
-                return false;
-            }
-            // SAFETY: the Swift host lends the layer array for this main-thread call.
-            let pointers = unsafe { std::slice::from_raw_parts(layers, count) };
-            let retained = pointers
-                .iter()
-                .map(|p| {
-                    // SAFETY: each pointer names a live CAMetalLayer retained by the Swift registry.
-                    unsafe { Layer::retain(p.cast::<CAMetalLayer>()) }.map(Arc::new)
-                })
-                .collect::<Option<Vec<_>>>();
-            let Some(new_layers) = retained else {
-                return false;
-            };
-            let old_layers = std::mem::replace(&mut state.layers, new_layers);
-            state.configured = true;
-            state.requested = None;
-            (old_layers, state.poster.clone())
-        };
-        drop(old_layers);
-        if let Some(poster) = poster {
-            poster.post(Command::Invalidate);
-        }
-        true
+        host.install_layers(layers, count)
     })
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn impasto_macos_compositor_ack(serial: u64, ok: bool) {
+pub(crate) extern "C" fn impasto_macos_compositor_ack(host_id: u64, serial: u64, ok: bool) {
     ffi_guard(|| {
-        if let Some(host) = ACTIVE.with_borrow(Weak::upgrade) {
+        if let Some(host) = crate::native::compositor_for_host(host_id) {
             host.ack(serial, ok);
         }
     });
@@ -305,15 +224,16 @@ pub(super) unsafe fn acquire(
     layer: *mut CAMetalLayer,
     pixels: PixelSize,
 ) -> Result<Retained<Drawable>, Status> {
-    // SAFETY: the caller holds either the surface lease or the overlay layer Arc.
-    let layer = unsafe { &*layer };
-    layer.setAllowsNextDrawableTimeout(true);
-    let drawable = layer.nextDrawable().ok_or(Status::AcquireMiss)?;
-    let texture = drawable.texture();
-    if texture.width() != pixels.width as usize || texture.height() != pixels.height as usize {
-        return Err(Status::AcquireMiss);
-    }
-    Ok(drawable)
+    acquire_drawable(pixels, || {
+        // SAFETY: the caller holds either the surface lease or the overlay layer Arc.
+        let layer = unsafe { &*layer };
+        layer.setAllowsNextDrawableTimeout(true);
+        let drawable = layer.nextDrawable()?;
+        let texture = drawable.texture();
+        let width = texture.width();
+        let height = texture.height();
+        Some((drawable, width, height))
+    })
 }
 
 #[cfg(test)]
@@ -330,42 +250,32 @@ mod tests {
     #[test]
     fn only_a_matching_successful_reset_ack_retires_layers() {
         let host = Compositor::new(0, no_layers, no_commit);
-        let reset = |serial| {
-            Arc::new(Frame {
-                serial,
-                resets: true,
-                addresses: vec![],
-            })
-        };
-        {
-            let mut state = host.state();
-            state.configured = true;
-            state.pending = Some(reset(8));
-        }
-        host.ack(7, true);
-        assert_eq!(
-            host.state().pending.as_ref().map(|frame| frame.serial),
-            Some(8)
-        );
-        host.ack(8, false);
-        assert!(host.state().configured);
-        host.state().pending = Some(reset(9));
-        host.ack(9, true);
-        assert!(host.state().pending.is_none());
-        assert!(!host.state().configured);
+        let _ = host.inner.targets(MACOS_SURFACE_ID, 1, |_| {});
+        assert!(host.inner.install_layers(MACOS_SURFACE_ID, 1, || {
+            fn noop(_: usize) {}
+            // SAFETY: synthetic test handle with noop releaser.
+            Some(vec![Arc::new(unsafe { RetainedLayer::from_raw(1, noop) })])
+        }));
+        assert!(host.is_configured());
+        host.publish_test_frame(true).expect("publish reset 1");
+        host.ack(99, true);
+        assert!(host.is_frame_pending(1));
+        host.ack(1, false);
+        assert!(host.is_configured());
+        host.publish_test_frame(true).expect("publish reset 2");
+        host.ack(2, true);
+        assert!(!host.is_frame_pending(2));
+        assert!(!host.is_configured());
     }
 
     #[test]
     fn close_and_recover_release_lock_before_dropping_state() {
         let host = Compositor::new(0, no_layers, no_commit);
-        host.state().pending = Some(Arc::new(Frame {
-            serial: 1,
-            resets: false,
-            addresses: vec![],
-        }));
+        host.publish_test_frame(false).expect("publish");
+        assert!(host.is_frame_pending(1));
         host.recover();
-        assert!(host.state().pending.is_none());
+        assert!(!host.is_frame_pending(1));
         host.close();
-        assert!(host.state().closed);
+        assert!(host.publish_test_frame(false).is_err());
     }
 }

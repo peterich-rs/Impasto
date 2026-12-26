@@ -218,11 +218,11 @@ final class ExternalTextureRegistry {
     private var active = false
 
     #if os(macOS)
-    init() {
-        publish = { name, frame in name.withCString { impasto_macos_texture_publish($0, frame) } }
-        remove = { name in name.withCString { impasto_macos_texture_unregister($0) } }
-        geometry = { name, bits, aspect in name.withCString { impasto_macos_texture_geometry($0, bits, aspect) } }
-        reject = { impasto_macos_texture_rejected() }
+    init(host: @escaping @MainActor () -> UInt64) {
+        publish = { name, frame in name.withCString { impasto_macos_texture_publish(host(), $0, frame) } }
+        remove = { name in name.withCString { impasto_macos_texture_unregister(host(), $0) } }
+        geometry = { name, bits, aspect in name.withCString { impasto_macos_texture_geometry(host(), $0, bits, aspect) } }
+        reject = { impasto_macos_texture_rejected(host()) }
     }
     #else
     init(host: @escaping @MainActor () -> OpaquePointer?) {

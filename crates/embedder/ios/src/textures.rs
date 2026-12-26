@@ -30,13 +30,6 @@ impl Drop for TextureOwner {
     }
 }
 
-pub(crate) fn external_source(name: &str) -> Option<String> {
-    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-        return None;
-    }
-    Some(format!("external:{name}"))
-}
-
 pub(crate) fn metal_texture_import(
     texture: usize,
     width: u32,

@@ -1,17 +1,27 @@
-//! Native plugin callbacks scoped to the AppKit host invocation.
+//! Native plugin callbacks scoped to explicit per-host IDs (`HOSTS` registry).
 
-use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ffi::{CString, c_char, c_void};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use embedder::{c_str_to_string, external_texture_source, ffi_guard};
 use impasto::os::{NativeChannel, NativeEventChannel};
 
-static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
-static CHANNELS: Mutex<Vec<(u64, Weak<NativeChannel>)>> = Mutex::new(Vec::new());
-static EVENTS: Mutex<Vec<(u64, NativeEventChannel)>> = Mutex::new(Vec::new());
-static WINDOWS: Mutex<Vec<(u64, embedder::Poster)>> = Mutex::new(Vec::new());
+type AccessibilityLookup = extern "C" fn(*mut c_void, u64) -> *mut c_void;
+
+struct HostEntry {
+    channel: Option<Weak<NativeChannel>>,
+    events: Option<NativeEventChannel>,
+    poster: Option<embedder::Poster>,
+    compositor: Option<Weak<crate::compositor::Compositor>>,
+    accessibility: Option<(usize, AccessibilityLookup)>,
+}
+
+static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
+static HOSTS: Mutex<BTreeMap<u64, HostEntry>> = Mutex::new(BTreeMap::new());
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -20,29 +30,55 @@ pub struct Callbacks {
     open_url: Option<extern "C" fn(*mut c_void, *const c_char) -> bool>,
     service_request: Option<extern "C" fn(*mut c_void, u64, *const c_char, *const c_char)>,
     closed: Option<extern "C" fn(*mut c_void)>,
-    window_ready: Option<extern "C" fn(*mut c_void, *mut c_void)>,
+    window_ready: Option<extern "C" fn(*mut c_void, u64, *mut c_void)>,
     compositor_layers: Option<extern "C" fn(*mut c_void, usize) -> bool>,
     composed_frame: Option<extern "C" fn(*mut c_void, *const c_char) -> bool>,
     drawable_resized: Option<extern "C" fn(*mut c_void)>,
-    accessibility_view: Option<extern "C" fn(*mut c_void, u64) -> *mut c_void>,
+    accessibility_view: Option<AccessibilityLookup>,
 }
-
-thread_local! { static APPKIT_CALLBACKS: RefCell<Vec<(u64, Callbacks)>> = const { RefCell::new(Vec::new()) }; }
 
 pub(crate) fn accessibility_view(
     id: u64,
 ) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
-    let callbacks = APPKIT_CALLBACKS.with(|entries| entries.borrow().clone());
-    for (_, entry) in callbacks.into_iter().rev() {
-        if let Some(lookup) = entry.accessibility_view {
-            let view = lookup(entry.context, id);
-            if !view.is_null() {
-                // SAFETY: the host lends a live NSView on the AppKit thread.
-                return unsafe { objc2::rc::Retained::retain(view.cast()) };
-            }
+    let lookups: Vec<(usize, AccessibilityLookup)> = HOSTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .filter_map(|entry| entry.accessibility)
+        .collect();
+    for (context, lookup) in lookups.into_iter().rev() {
+        let view = lookup(std::ptr::with_exposed_provenance_mut(context), id);
+        if !view.is_null() {
+            // SAFETY: the host lends a live NSView on the AppKit thread.
+            return unsafe { objc2::rc::Retained::retain(view.cast()) };
         }
     }
     None
+}
+
+pub(crate) fn compositor_for_host(host_id: u64) -> Option<Arc<crate::compositor::Compositor>> {
+    HOSTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&host_id)
+        .and_then(|entry| entry.compositor.as_ref())
+        .and_then(Weak::upgrade)
+}
+
+fn poster_for_host(host_id: u64) -> Option<embedder::Poster> {
+    HOSTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&host_id)
+        .and_then(|entry| entry.poster.clone())
+}
+
+fn events_for_host(host_id: u64) -> Option<NativeEventChannel> {
+    HOSTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&host_id)
+        .and_then(|entry| entry.events.clone())
 }
 
 pub(crate) struct NativeConnection {
@@ -56,10 +92,7 @@ pub(crate) struct NativeConnection {
 
 impl NativeConnection {
     pub(crate) fn new(legacy_open: Option<crate::OpenUrl>, callbacks: Option<Callbacks>) -> Self {
-        let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        if let Some(callbacks) = callbacks {
-            APPKIT_CALLBACKS.with(|entries| entries.borrow_mut().push((connection_id, callbacks)));
-        }
+        let host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
         let channel = callbacks.and_then(|callbacks| {
             let request = callbacks.service_request?;
             let context = callbacks.context.expose_provenance();
@@ -87,22 +120,30 @@ impl NativeConnection {
                     true
                 })
             });
-            let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
-            channels.retain(|(_, weak)| weak.strong_count() > 0);
-            channels.push((connection_id, Arc::downgrade(&channel)));
             Some(channel)
         });
         let events = channel
             .as_deref()
             .map(|native| NativeEventChannel::new(native.clone()));
-        if let Some(events) = events.clone() {
-            EVENTS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push((connection_id, events));
-        }
+        let accessibility = callbacks.and_then(|cb| {
+            cb.accessibility_view
+                .map(|lookup| (cb.context.expose_provenance(), lookup))
+        });
+        HOSTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                host_id,
+                HostEntry {
+                    channel: channel.as_ref().map(Arc::downgrade),
+                    events: events.clone(),
+                    poster: None,
+                    compositor: None,
+                    accessibility,
+                },
+            );
         Self {
-            id: connection_id,
+            id: host_id,
             legacy_open,
             closed: Rc::default(),
             callbacks,
@@ -111,17 +152,26 @@ impl NativeConnection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn attach_window(&self, poster: embedder::Poster) {
-        let mut windows = WINDOWS.lock().unwrap_or_else(|error| error.into_inner());
-        windows.retain(|(id, _)| *id != self.id);
-        windows.push((self.id, poster));
+        if let Some(entry) = HOSTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(&self.id)
+        {
+            entry.poster = Some(poster);
+        }
     }
 
     pub(crate) fn window_ready(&self, view: *mut c_void) {
         if let Some(callbacks) = self.callbacks
             && let Some(ready) = callbacks.window_ready
         {
-            ready(callbacks.context, view);
+            ready(callbacks.context, self.id, view);
         }
     }
 
@@ -135,11 +185,19 @@ impl NativeConnection {
 
     pub(crate) fn compositor(&self) -> Option<Arc<crate::compositor::Compositor>> {
         let callbacks = self.callbacks?;
-        Some(crate::compositor::Compositor::new(
+        let compositor = crate::compositor::Compositor::new(
             callbacks.context.expose_provenance(),
             callbacks.compositor_layers?,
             callbacks.composed_frame?,
-        ))
+        );
+        if let Some(entry) = HOSTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(&self.id)
+        {
+            entry.compositor = Some(Arc::downgrade(&compositor));
+        }
+        Some(compositor)
     }
 
     pub(crate) fn channel(&self) -> Option<NativeChannel> {
@@ -174,63 +232,37 @@ impl NativeConnection {
         if self.closed.replace(true) {
             return;
         }
-        let connection_id = self.id;
         if let Some(channel) = self.channel.take() {
             channel.close();
-            CHANNELS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .retain(|(id, weak)| *id != connection_id && weak.strong_count() > 0);
         }
         if let Some(events) = self.events.take() {
             events.close();
-            EVENTS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .retain(|(id, _)| *id != connection_id);
         }
-        APPKIT_CALLBACKS
-            .with(|entries| entries.borrow_mut().retain(|(id, _)| *id != connection_id));
-        WINDOWS
+        let removed = HOSTS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|(id, _)| *id != connection_id);
+            .remove(&self.id);
+        drop(removed);
     }
-}
-
-fn ffi_guard<T: Default>(work: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn impasto_macos_service_event(
+    host_id: u64,
     topic: *const c_char,
     payload: *const c_char,
 ) -> bool {
     ffi_guard(|| {
-        if topic.is_null() || payload.is_null() {
-            return false;
-        }
         // SAFETY: the host lends both NUL-terminated strings for this call only.
-        let (Ok(topic), Ok(payload)) = (unsafe {
-            (
-                CStr::from_ptr(topic).to_str(),
-                CStr::from_ptr(payload).to_str(),
-            )
-        }) else {
+        let (Some(topic), Some(payload)) =
+            (unsafe { (c_str_to_string(topic), c_str_to_string(payload)) })
+        else {
             return false;
         };
-        let events: Vec<NativeEventChannel> = EVENTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .map(|(_, events)| events.clone())
-            .collect();
-        let mut delivered = false;
-        for channel in events {
-            delivered |= channel.emit(topic, payload);
-        }
-        delivered
+        let Some(channel) = events_for_host(host_id) else {
+            return false;
+        };
+        channel.emit(&topic, &payload)
     })
 }
 
@@ -245,24 +277,14 @@ impl Drop for NativeConnection {
     }
 }
 
-fn live_channels() -> Vec<Arc<NativeChannel>> {
-    let mut channels = CHANNELS.lock().unwrap_or_else(|error| error.into_inner());
-    let mut live = Vec::with_capacity(channels.len());
-    channels.retain(|(_, weak)| {
-        if let Some(channel) = weak.upgrade() {
-            live.push(channel);
-            true
-        } else {
-            false
-        }
-    });
-    live
-}
-
 fn channel_for_request(id: u64) -> Option<Arc<NativeChannel>> {
-    live_channels()
-        .into_iter()
-        .find(|channel| channel.contains(id))
+    let channels: Vec<Arc<NativeChannel>> = HOSTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .filter_map(|entry| entry.channel.as_ref().and_then(Weak::upgrade))
+        .collect();
+    channels.into_iter().find(|channel| channel.contains(id))
 }
 
 #[unsafe(no_mangle)]
@@ -283,11 +305,11 @@ unsafe extern "C" fn impasto_macos_service_result(
         let payload = if payload.is_null() {
             None
         } else {
-            // SAFETY: the host guarantees a valid NUL-terminated string for the duration of this call.
-            let Ok(text) = (unsafe { CStr::from_ptr(payload) }).to_str() else {
+            // SAFETY: the host guarantees a valid NUL-terminated string for this call.
+            let Some(text) = (unsafe { c_str_to_string(payload) }) else {
                 return false;
             };
-            Some(text.to_owned())
+            Some(text)
         };
         let result = if status == 0 {
             Ok(payload)
@@ -301,81 +323,55 @@ unsafe extern "C" fn impasto_macos_service_result(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn impasto_macos_invalidate() {
+extern "C" fn impasto_macos_invalidate(host_id: u64) {
     ffi_guard(|| {
-        fan_out_windows(|| embedder::Command::Invalidate);
+        if let Some(poster) = poster_for_host(host_id) {
+            poster.post(embedder::Command::Invalidate);
+        }
     });
 }
 
-fn live_windows() -> Vec<embedder::Poster> {
-    WINDOWS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .iter()
-        .map(|(_, poster)| poster.clone())
-        .collect()
-}
-
-fn post_window(command: embedder::Command) -> bool {
-    let poster = WINDOWS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .last()
-        .map(|(_, poster)| poster.clone());
-    poster.is_some_and(|poster| {
-        poster.post(command);
-        true
-    })
-}
-
-fn fan_out_windows(mut make: impl FnMut() -> embedder::Command) -> bool {
-    let posters = live_windows();
-    let any = !posters.is_empty();
-    for poster in posters {
-        poster.post(make());
-    }
-    any
-}
-
 unsafe fn texture_source(name: *const c_char) -> Option<String> {
-    if name.is_null() {
-        return None;
-    }
     // SAFETY: the caller supplies a NUL-terminated name for this call.
-    let name = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
-    (!name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))
-        .then(|| format!("external:{name}"))
+    let name = unsafe { c_str_to_string(name) }?;
+    external_texture_source(&name)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn impasto_macos_texture_publish(
+    host_id: u64,
     name: *const c_char,
     frame: embedder::NativeMetalFrame,
 ) -> bool {
     ffi_guard(|| {
         // SAFETY: Swift transfers one retain covering all Core Video resources.
         let Some(import) = (unsafe { frame.into_import() }) else {
-            impasto_macos_texture_rejected();
+            impasto_macos_texture_rejected(host_id);
             return false;
         };
         // SAFETY: Swift lends the name for this call.
         let Some(source) = (unsafe { texture_source(name) }) else {
             return false;
         };
-        post_window(embedder::Command::ExternalGpuTexture {
+        let Some(poster) = poster_for_host(host_id) else {
+            return false;
+        };
+        poster.post(embedder::Command::ExternalGpuTexture {
             source,
             frame: Some(import),
-        })
+        });
+        true
     })
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn impasto_macos_texture_unregister(name: *const c_char) {
+unsafe extern "C" fn impasto_macos_texture_unregister(host_id: u64, name: *const c_char) {
     ffi_guard(|| {
         // SAFETY: Swift lends the name for this call.
-        if let Some(source) = unsafe { texture_source(name) } {
-            fan_out_windows(|| embedder::Command::ExternalGpuTexture {
-                source: source.clone(),
+        let source = unsafe { texture_source(name) };
+        if let (Some(source), Some(poster)) = (source, poster_for_host(host_id)) {
+            poster.post(embedder::Command::ExternalGpuTexture {
+                source,
                 frame: None,
             });
         }
@@ -383,15 +379,22 @@ unsafe extern "C" fn impasto_macos_texture_unregister(name: *const c_char) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn impasto_macos_texture_geometry(name: *const c_char, bits: u32, aspect: f32) {
+unsafe extern "C" fn impasto_macos_texture_geometry(
+    host_id: u64,
+    name: *const c_char,
+    bits: u32,
+    aspect: f32,
+) {
     ffi_guard(|| {
         // SAFETY: Swift lends the name for this call.
         let source = unsafe { texture_source(name) };
-        if let (Some(source), Some(transform)) =
-            (source, impasto::SurfaceTransform::from_bits(bits))
-        {
-            fan_out_windows(|| embedder::Command::ExternalTextureGeometry {
-                source: source.clone(),
+        if let (Some(source), Some(transform), Some(poster)) = (
+            source,
+            impasto::SurfaceTransform::from_bits(bits),
+            poster_for_host(host_id),
+        ) {
+            poster.post(embedder::Command::ExternalTextureGeometry {
+                source,
                 geometry: impasto::FrameGeometry {
                     transform,
                     pixel_aspect_ratio: aspect,
@@ -402,9 +405,11 @@ unsafe extern "C" fn impasto_macos_texture_geometry(name: *const c_char, bits: u
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn impasto_macos_texture_rejected() {
+extern "C" fn impasto_macos_texture_rejected(host_id: u64) {
     ffi_guard(|| {
-        fan_out_windows(|| embedder::Command::ExternalTextureRejected);
+        if let Some(poster) = poster_for_host(host_id) {
+            poster.post(embedder::Command::ExternalTextureRejected);
+        }
     });
 }
 
@@ -420,6 +425,14 @@ mod tests {
     ) {
     }
 
+    extern "C" fn noop_layers(_context: *mut c_void, _count: usize) -> bool {
+        true
+    }
+
+    extern "C" fn noop_frame(_context: *mut c_void, _frame: *const c_char) -> bool {
+        true
+    }
+
     fn test_callbacks() -> Callbacks {
         Callbacks {
             context: std::ptr::null_mut(),
@@ -427,8 +440,8 @@ mod tests {
             service_request: Some(noop_service_request),
             closed: None,
             window_ready: None,
-            compositor_layers: None,
-            composed_frame: None,
+            compositor_layers: Some(noop_layers),
+            composed_frame: Some(noop_frame),
             drawable_resized: None,
             accessibility_view: None,
         }
@@ -465,5 +478,53 @@ mod tests {
 
         host_b.close_channels();
         assert!(!impasto_macos_service_pending(id_b));
+    }
+
+    #[test]
+    fn two_simultaneous_hosts_route_compositor_and_service_events_independently() {
+        let mut host_a = NativeConnection::new(None, Some(test_callbacks()));
+        let mut host_b = NativeConnection::new(None, Some(test_callbacks()));
+        let comp_a = host_a.compositor().expect("comp_a");
+        let comp_b = host_b.compositor().expect("comp_b");
+
+        comp_a.publish_test_frame(false).expect("publish a");
+        comp_b.publish_test_frame(false).expect("publish b");
+        assert!(comp_a.is_frame_pending(1));
+        assert!(comp_b.is_frame_pending(1));
+
+        // Acking host_a serial 1 must NOT touch host_b serial 1.
+        crate::compositor::impasto_macos_compositor_ack(host_a.id(), 1, true);
+        assert!(!comp_a.is_frame_pending(1));
+        assert!(comp_b.is_frame_pending(1));
+
+        // Acking an unknown host_id must be a no-op.
+        crate::compositor::impasto_macos_compositor_ack(u64::MAX, 1, true);
+        assert!(comp_b.is_frame_pending(1));
+
+        // Acking host_b serial 1 finishes host_b cleanly.
+        crate::compositor::impasto_macos_compositor_ack(host_b.id(), 1, true);
+        assert!(!comp_b.is_frame_pending(1));
+
+        // Unknown host_id for invalidate / texture / service events must not panic or cross-route.
+        let topic = CString::new("demo/topic").expect("topic");
+        let payload = CString::new("{}").expect("payload");
+        // SAFETY: valid CStrings for this call.
+        assert!(!unsafe {
+            impasto_macos_service_event(u64::MAX, topic.as_ptr(), payload.as_ptr())
+        });
+        impasto_macos_invalidate(host_a.id());
+        impasto_macos_texture_rejected(host_b.id());
+        let tex = CString::new("cam0").expect("tex");
+        // SAFETY: valid CString for this call.
+        unsafe {
+            impasto_macos_texture_geometry(host_b.id(), tex.as_ptr(), 0, 1.0);
+            impasto_macos_texture_unregister(host_a.id(), tex.as_ptr());
+        }
+
+        host_a.close_channels();
+        assert!(compositor_for_host(host_a.id()).is_none());
+        assert!(compositor_for_host(host_b.id()).is_some());
+        host_b.close_channels();
+        assert!(compositor_for_host(host_b.id()).is_none());
     }
 }
