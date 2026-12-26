@@ -228,12 +228,12 @@ impl<'a> Playback<'a> {
         skip_depth: &mut usize,
         command: &Command,
     ) {
-        match command {
-            cmd if cmd.pushes_scope() => {
+        match command.classify_scope() {
+            engine::scene::CommandAction::Push(_) => {
                 *skip_depth += 1;
                 stack.push(PushEntry::Skipped);
             }
-            Command::Pop => {
+            engine::scene::CommandAction::Pop => {
                 if let Some(entry) = stack.pop() {
                     match entry {
                         PushEntry::Skipped => {
@@ -264,7 +264,7 @@ impl<'a> Playback<'a> {
                     }
                 }
             }
-            _ => {}
+            engine::scene::CommandAction::NoopPush | engine::scene::CommandAction::Draw(_) => {}
         }
     }
 
@@ -295,368 +295,10 @@ impl<'a> Playback<'a> {
         command: &Command,
         layer_uniforms: Option<&[(u8, f32)]>,
     ) {
-        match command {
-            Command::Fill { color } => {
-                if color[3] > 0
-                    && let Some(rect) = rect_from_array([
-                        0.0,
-                        0.0,
-                        self.pixels.width as f32 / self.point_scale,
-                        self.pixels.height as f32 / self.point_scale,
-                    ])
-                {
-                    let mut paint = Paint::default();
-                    paint.set_color(srgb_u8_to_color(*color));
-                    self.surface.canvas().draw_rect(rect, &paint);
-                    self.stats.draws = self.stats.draws.saturating_add(1);
-                }
-            }
-            Command::Rect {
-                x,
-                y,
-                w,
-                h,
-                corner_radius,
-                color,
-                stroke_width,
-                stroke_color,
-                stroke_style,
-                gradient,
-                shadow,
-                box_shadows,
-            } => {
-                self.draw_rect_full(
-                    [*x, *y, *w, *h],
-                    *corner_radius,
-                    None,
-                    *color,
-                    *stroke_width,
-                    *stroke_color,
-                    *stroke_style,
-                    gradient.as_ref(),
-                    shadow.as_ref(),
-                    box_shadows,
-                );
-            }
-            Command::ShapedRect {
-                bounds,
-                corners,
-                paint,
-            } => {
-                self.draw_rect_full(
-                    *bounds,
-                    0.0,
-                    Some(*corners),
-                    paint.color,
-                    paint.stroke_width,
-                    paint.stroke_color,
-                    paint.stroke_style,
-                    paint.gradient.as_ref(),
-                    paint.shadow.as_ref(),
-                    &paint.box_shadows,
-                );
-            }
-            Command::BorderRect {
-                bounds,
-                radius,
-                corners,
-                borders,
-            } => {
-                self.draw_border_rect(*bounds, *radius, *corners, *borders);
-            }
-            Command::Text {
-                x,
-                y,
-                shaped,
-                color,
-                span_paints,
-                shadow,
-            } => {
-                if let Some(shaped) = shaped.as_deref() {
-                    draw_shaped_paragraph(
-                        self.surface.canvas(),
-                        *x,
-                        *y,
-                        shaped,
-                        self.fonts,
-                        self.text_cache,
-                        *color,
-                        span_paints,
-                        *shadow,
-                        &mut self.stats,
-                        self.point_scale,
-                    );
-                }
-            }
-            Command::Image {
-                x,
-                y,
-                w,
-                h,
-                source,
-                mode,
-                natural_size,
-                tint,
-                required: _,
-            } => {
-                self.draw_image([*x, *y, *w, *h], source, *mode, *natural_size, *tint);
-            }
-            Command::PushClip {
-                x,
-                y,
-                w,
-                h,
-                corner_radius,
-            } => {
-                if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
-                    let saved = self.surface.canvas().save();
-                    let shape = RectShape::from_corner_shape(rect, *corner_radius, None);
-                    shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                } else {
-                    *skip_depth = 1;
-                    stack.push(PushEntry::Skipped);
-                }
-            }
-            Command::PushCornerClip { bounds, corners }
-            | Command::PushClipPath { bounds, corners } => {
-                if let Some(rect) = rect_from_array(*bounds) {
-                    let saved = self.surface.canvas().save();
-                    let shape = RectShape::from_corner_shape(rect, 0.0, Some(*corners));
-                    shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                } else {
-                    *skip_depth = 1;
-                    stack.push(PushEntry::Skipped);
-                }
-            }
-            Command::PushPathClip { origin, path } => {
-                let saved = self.surface.canvas().save();
-                let sk_path = self.path_cache.get_or_build(path);
-                self.surface.canvas().translate((origin[0], origin[1]));
-                self.surface
-                    .canvas()
-                    .clip_path(&sk_path, ClipOp::Intersect, true);
-                self.surface.canvas().translate((-origin[0], -origin[1]));
-                stack.push(PushEntry::Restored {
-                    saved,
-                    offscreen: false,
-                });
-            }
-            Command::PushTransformMatrix {
-                matrix,
-                backface_hidden,
-            } => {
-                let saved = self.surface.canvas().save();
-                self.surface
-                    .canvas()
-                    .concat_44(&skia_safe::M44::col_major(matrix));
-                if *backface_hidden && is_backface_culled(self.surface.canvas()) {
-                    self.surface.canvas().restore_to_count(saved);
-                    *skip_depth = 1;
-                    stack.push(PushEntry::Skipped);
-                } else {
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                }
-            }
-            Command::PushMask { bounds, gradients } => {
-                if gradients.is_empty() {
-                    let saved = self.surface.canvas().save();
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                } else if let Some(rect) = rect_from_array(*bounds) {
-                    let rec = SaveLayerRec::default().bounds(&rect);
-                    let saved = self.surface.canvas().save_layer(&rec);
-                    self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
-                    self.stats.passes = self.stats.passes.saturating_add(1);
-                    self.layer_depth += 1;
-                    stack.push(PushEntry::Mask {
-                        saved,
-                        rect,
-                        gradients: Arc::clone(gradients),
-                    });
-                } else {
-                    *skip_depth = 1;
-                    stack.push(PushEntry::Skipped);
-                }
-            }
-            Command::PushOpacity { x, y, w, h, alpha } => {
-                if *alpha == 0 {
-                    *skip_depth = 1;
-                    stack.push(PushEntry::Skipped);
-                } else if *alpha == 255 {
-                    let saved = self.surface.canvas().save();
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                } else {
-                    let bounds = rect_from_array([*x, *y, *w, *h]);
-                    if let Some(rect) = bounds
-                        && self.rejects_local_rect(rect, 0.0)
-                    {
-                        *skip_depth = 1;
-                        stack.push(PushEntry::Skipped);
-                    } else {
-                        let saved = self
-                            .surface
-                            .canvas()
-                            .save_layer_alpha(bounds, u32::from(*alpha));
-                        self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
-                        self.stats.passes = self.stats.passes.saturating_add(1);
-                        self.layer_depth += 1;
-                        stack.push(PushEntry::Restored {
-                            saved,
-                            offscreen: true,
-                        });
-                    }
-                }
-            }
-            Command::PushTransform {
-                translate_x,
-                translate_y,
-                rotate_rad,
-                scale_x,
-                scale_y,
-            } => {
-                let saved = self.surface.canvas().save();
-                self.surface
-                    .canvas()
-                    .translate((*translate_x, *translate_y));
-                if *rotate_rad != 0.0 {
-                    self.surface.canvas().rotate(rotate_rad.to_degrees(), None);
-                }
-                if *scale_x != 1.0 || *scale_y != 1.0 {
-                    self.surface.canvas().scale((*scale_x, *scale_y));
-                }
-                stack.push(PushEntry::Restored {
-                    saved,
-                    offscreen: false,
-                });
-            }
-            Command::PushBlur { x, y, w, h, sigma } => {
-                if !command.pushes_scope() {
-                    return;
-                }
-                let margin = *sigma * 3.0;
-                let bounds = rect_from_array([
-                    *x - margin,
-                    *y - margin,
-                    *w + margin * 2.0,
-                    *h + margin * 2.0,
-                ]);
-                let mut paint = Paint::default();
-                if let Some(filter) =
-                    image_filters::blur((*sigma, *sigma), TileMode::Decal, None, None)
-                {
-                    paint.set_image_filter(filter);
-                }
-                self.push_offscreen_layer(stack, bounds, &paint);
-            }
-            Command::PushColorFilter { bounds, matrix } => {
-                let mut paint = Paint::default();
-                paint.set_color_filter(linear_color_matrix_filter(matrix));
-                let layer_bounds = if matrix[3][4].abs() <= 1e-6 {
-                    bounds.and_then(rect_from_array)
-                } else {
-                    None
-                };
-                self.push_offscreen_layer(stack, layer_bounds, &paint);
-            }
-            Command::PushDropShadow {
-                x,
-                y,
-                w,
-                h,
-                shadows,
-            } => {
-                if shadows.is_empty() {
-                    let saved = self.surface.canvas().save();
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                    return;
-                }
-                let mut paint = Paint::default();
-                if let Some(filter) = build_drop_shadow_filter(shadows) {
-                    paint.set_image_filter(filter);
-                }
-                let layer_bounds = rect_from_array([*x, *y, *w, *h])
-                    .and_then(|r| drop_shadow_layer_bounds(r, shadows));
-                self.push_offscreen_layer(stack, layer_bounds, &paint);
-            }
-            Command::PushBackdropBlur { x, y, w, h, sigma } => {
-                if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {
-                    let pad = if sigma.is_finite() && *sigma > 0.0 {
-                        *sigma * 3.0
-                    } else {
-                        0.0
-                    };
-                    let rejected = self.rejects_local_rect(rect, pad);
-                    let saved = self.surface.canvas().save();
-                    self.surface
-                        .canvas()
-                        .clip_rect(rect, ClipOp::Intersect, true);
-                    if !rejected && sigma.is_finite() && *sigma > 0.0 {
-                        apply_backdrop_blur(self.surface.canvas(), rect, None, *sigma);
-                        self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
-                        self.stats.passes = self.stats.passes.saturating_add(1);
-                    }
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                } else {
-                    *skip_depth = 1;
-                    stack.push(PushEntry::Skipped);
-                }
-            }
-            Command::PushBackdropMaterial {
-                bounds,
-                corners,
-                material,
-            } => {
-                if let Some(rect) = rect_from_array(*bounds) {
-                    let rejected = self.rejects_local_rect(rect, 0.0);
-                    let saved = self.surface.canvas().save();
-                    let shape = RectShape::from_corner_shape(rect, 0.0, *corners);
-                    shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
-                    if !rejected && material.is_valid() {
-                        apply_backdrop_material(self.surface.canvas(), rect, material);
-                        self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
-                        self.stats.passes = self.stats.passes.saturating_add(1);
-                    }
-                    stack.push(PushEntry::Restored {
-                        saved,
-                        offscreen: false,
-                    });
-                } else {
-                    *skip_depth = 1;
-                    stack.push(PushEntry::Skipped);
-                }
-            }
-            Command::PushBlend { x, y, w, h, mode } => {
-                if !command.pushes_scope() {
-                    return;
-                }
-                let mut paint = Paint::default();
-                paint.set_blend_mode(blend_mode_to_sk(*mode));
-                let bounds = rect_from_array([*x, *y, *w, *h]);
-                self.push_offscreen_layer(stack, bounds, &paint);
-            }
-            Command::Pop => match stack.pop() {
+        use engine::scene::{CommandAction, CommandScope};
+        match command.classify_scope() {
+            CommandAction::NoopPush => {}
+            CommandAction::Pop => match stack.pop() {
                 Some(PushEntry::Restored { saved, offscreen }) => {
                     if offscreen {
                         self.layer_depth = self.layer_depth.saturating_sub(1);
@@ -674,37 +316,391 @@ impl<'a> Playback<'a> {
                 }
                 Some(PushEntry::Skipped) | None => {}
             },
-            Command::Canvas {
-                x,
-                y,
-                width,
-                height,
-                list,
-            } => {
-                crate::canvas2d::draw_canvas(
-                    self.surface.canvas(),
-                    *x,
-                    *y,
-                    *width,
-                    *height,
-                    list.ops(),
-                    list.isolation(),
-                    self.fonts,
-                    self.textures,
-                    self.path_cache,
-                    self.text_cache,
-                    &mut self.stats,
-                    self.point_scale,
-                );
-            }
-            Command::ShaderEffect {
-                bounds,
-                shader,
-                uniforms,
-                textures,
-            } => {
-                self.draw_shader_effect(*bounds, *shader, uniforms, textures, layer_uniforms);
-            }
+            CommandAction::Push(scope) => match scope {
+                CommandScope::Clip {
+                    bounds,
+                    radius,
+                    corners,
+                } => {
+                    if let Some(rect) = rect_from_array(bounds) {
+                        let saved = self.surface.canvas().save();
+                        let shape = RectShape::from_corner_shape(rect, radius, corners);
+                        shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                    } else {
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    }
+                }
+                CommandScope::ClipPath { bounds, corners } => {
+                    if let Some(rect) = rect_from_array(bounds) {
+                        let saved = self.surface.canvas().save();
+                        let shape = RectShape::from_corner_shape(rect, 0.0, Some(corners));
+                        shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                    } else {
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    }
+                }
+                CommandScope::PathClip { origin, path } => {
+                    let saved = self.surface.canvas().save();
+                    let sk_path = self.path_cache.get_or_build(path);
+                    self.surface.canvas().translate((origin[0], origin[1]));
+                    self.surface
+                        .canvas()
+                        .clip_path(&sk_path, ClipOp::Intersect, true);
+                    self.surface.canvas().translate((-origin[0], -origin[1]));
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
+                }
+                CommandScope::TransformMatrix {
+                    matrix,
+                    backface_hidden,
+                } => {
+                    let saved = self.surface.canvas().save();
+                    self.surface
+                        .canvas()
+                        .concat_44(&skia_safe::M44::col_major(matrix));
+                    if backface_hidden && is_backface_culled(self.surface.canvas()) {
+                        self.surface.canvas().restore_to_count(saved);
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    } else {
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                    }
+                }
+                CommandScope::Mask { bounds, gradients } => {
+                    if gradients.is_empty() {
+                        let saved = self.surface.canvas().save();
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                    } else if let Some(rect) = rect_from_array(bounds) {
+                        let rec = SaveLayerRec::default().bounds(&rect);
+                        let saved = self.surface.canvas().save_layer(&rec);
+                        self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
+                        self.stats.passes = self.stats.passes.saturating_add(1);
+                        self.layer_depth += 1;
+                        stack.push(PushEntry::Mask {
+                            saved,
+                            rect,
+                            gradients: Arc::clone(gradients),
+                        });
+                    } else {
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    }
+                }
+                CommandScope::Opacity { bounds, alpha } => {
+                    if alpha == 0 {
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    } else if alpha == 255 {
+                        let saved = self.surface.canvas().save();
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                    } else {
+                        let bounds = rect_from_array(bounds);
+                        if let Some(rect) = bounds
+                            && self.rejects_local_rect(rect, 0.0)
+                        {
+                            *skip_depth = 1;
+                            stack.push(PushEntry::Skipped);
+                        } else {
+                            let saved = self
+                                .surface
+                                .canvas()
+                                .save_layer_alpha(bounds, u32::from(alpha));
+                            self.stats.offscreen_passes =
+                                self.stats.offscreen_passes.saturating_add(1);
+                            self.stats.passes = self.stats.passes.saturating_add(1);
+                            self.layer_depth += 1;
+                            stack.push(PushEntry::Restored {
+                                saved,
+                                offscreen: true,
+                            });
+                        }
+                    }
+                }
+                CommandScope::Transform {
+                    translate_x,
+                    translate_y,
+                    rotate_rad,
+                    scale_x,
+                    scale_y,
+                } => {
+                    let saved = self.surface.canvas().save();
+                    self.surface.canvas().translate((translate_x, translate_y));
+                    if rotate_rad != 0.0 {
+                        self.surface.canvas().rotate(rotate_rad.to_degrees(), None);
+                    }
+                    if scale_x != 1.0 || scale_y != 1.0 {
+                        self.surface.canvas().scale((scale_x, scale_y));
+                    }
+                    stack.push(PushEntry::Restored {
+                        saved,
+                        offscreen: false,
+                    });
+                }
+                CommandScope::Blur {
+                    bounds: [x, y, w, h],
+                    sigma,
+                } => {
+                    let margin = sigma * 3.0;
+                    let bounds = rect_from_array([
+                        x - margin,
+                        y - margin,
+                        w + margin * 2.0,
+                        h + margin * 2.0,
+                    ]);
+                    let mut paint = Paint::default();
+                    if let Some(filter) =
+                        image_filters::blur((sigma, sigma), TileMode::Decal, None, None)
+                    {
+                        paint.set_image_filter(filter);
+                    }
+                    self.push_offscreen_layer(stack, bounds, &paint);
+                }
+                CommandScope::ColorFilter { bounds, matrix } => {
+                    let mut paint = Paint::default();
+                    paint.set_color_filter(linear_color_matrix_filter(matrix));
+                    let layer_bounds = if matrix[3][4].abs() <= 1e-6 {
+                        bounds.and_then(rect_from_array)
+                    } else {
+                        None
+                    };
+                    self.push_offscreen_layer(stack, layer_bounds, &paint);
+                }
+                CommandScope::DropShadow { bounds, shadows } => {
+                    if shadows.is_empty() {
+                        let saved = self.surface.canvas().save();
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                        return;
+                    }
+                    let mut paint = Paint::default();
+                    if let Some(filter) = build_drop_shadow_filter(shadows) {
+                        paint.set_image_filter(filter);
+                    }
+                    let layer_bounds =
+                        rect_from_array(bounds).and_then(|r| drop_shadow_layer_bounds(r, shadows));
+                    self.push_offscreen_layer(stack, layer_bounds, &paint);
+                }
+                CommandScope::BackdropBlur { bounds, sigma } => {
+                    if let Some(rect) = rect_from_array(bounds) {
+                        let pad = if sigma.is_finite() && sigma > 0.0 {
+                            sigma * 3.0
+                        } else {
+                            0.0
+                        };
+                        let rejected = self.rejects_local_rect(rect, pad);
+                        let saved = self.surface.canvas().save();
+                        self.surface
+                            .canvas()
+                            .clip_rect(rect, ClipOp::Intersect, true);
+                        if !rejected && sigma.is_finite() && sigma > 0.0 {
+                            apply_backdrop_blur(self.surface.canvas(), rect, None, sigma);
+                            self.stats.backdrop_passes =
+                                self.stats.backdrop_passes.saturating_add(1);
+                            self.stats.passes = self.stats.passes.saturating_add(1);
+                        }
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                    } else {
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    }
+                }
+                CommandScope::BackdropMaterial {
+                    bounds,
+                    corners,
+                    material,
+                } => {
+                    if let Some(rect) = rect_from_array(bounds) {
+                        let rejected = self.rejects_local_rect(rect, 0.0);
+                        let saved = self.surface.canvas().save();
+                        let shape = RectShape::from_corner_shape(rect, 0.0, corners);
+                        shape.clip(self.surface.canvas(), ClipOp::Intersect, true);
+                        if !rejected && material.is_valid() {
+                            apply_backdrop_material(self.surface.canvas(), rect, material);
+                            self.stats.backdrop_passes =
+                                self.stats.backdrop_passes.saturating_add(1);
+                            self.stats.passes = self.stats.passes.saturating_add(1);
+                        }
+                        stack.push(PushEntry::Restored {
+                            saved,
+                            offscreen: false,
+                        });
+                    } else {
+                        *skip_depth = 1;
+                        stack.push(PushEntry::Skipped);
+                    }
+                }
+                CommandScope::Blend { bounds, mode } => {
+                    let mut paint = Paint::default();
+                    paint.set_blend_mode(blend_mode_to_sk(mode));
+                    let bounds = rect_from_array(bounds);
+                    self.push_offscreen_layer(stack, bounds, &paint);
+                }
+            },
+            CommandAction::Draw(draw) => match draw {
+                Command::Fill { color } => {
+                    if color[3] > 0
+                        && let Some(rect) = rect_from_array([
+                            0.0,
+                            0.0,
+                            self.pixels.width as f32 / self.point_scale,
+                            self.pixels.height as f32 / self.point_scale,
+                        ])
+                    {
+                        let mut paint = Paint::default();
+                        paint.set_color(srgb_u8_to_color(*color));
+                        self.surface.canvas().draw_rect(rect, &paint);
+                        self.stats.draws = self.stats.draws.saturating_add(1);
+                    }
+                }
+                Command::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    corner_radius,
+                    color,
+                    stroke_width,
+                    stroke_color,
+                    stroke_style,
+                    gradient,
+                    shadow,
+                    box_shadows,
+                } => {
+                    self.draw_rect_full(
+                        [*x, *y, *w, *h],
+                        *corner_radius,
+                        None,
+                        *color,
+                        *stroke_width,
+                        *stroke_color,
+                        *stroke_style,
+                        gradient.as_ref(),
+                        shadow.as_ref(),
+                        box_shadows,
+                    );
+                }
+                Command::ShapedRect {
+                    bounds,
+                    corners,
+                    paint,
+                } => {
+                    self.draw_rect_full(
+                        *bounds,
+                        0.0,
+                        Some(*corners),
+                        paint.color,
+                        paint.stroke_width,
+                        paint.stroke_color,
+                        paint.stroke_style,
+                        paint.gradient.as_ref(),
+                        paint.shadow.as_ref(),
+                        &paint.box_shadows,
+                    );
+                }
+                Command::BorderRect {
+                    bounds,
+                    radius,
+                    corners,
+                    borders,
+                } => {
+                    self.draw_border_rect(*bounds, *radius, *corners, *borders);
+                }
+                Command::Text {
+                    x,
+                    y,
+                    shaped,
+                    color,
+                    span_paints,
+                    shadow,
+                } => {
+                    if let Some(shaped) = shaped.as_deref() {
+                        draw_shaped_paragraph(
+                            self.surface.canvas(),
+                            *x,
+                            *y,
+                            shaped,
+                            self.fonts,
+                            self.text_cache,
+                            *color,
+                            span_paints,
+                            *shadow,
+                            &mut self.stats,
+                            self.point_scale,
+                        );
+                    }
+                }
+                Command::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    source,
+                    mode,
+                    natural_size,
+                    tint,
+                    required: _,
+                } => {
+                    self.draw_image([*x, *y, *w, *h], source, *mode, *natural_size, *tint);
+                }
+                Command::Canvas {
+                    x,
+                    y,
+                    width,
+                    height,
+                    list,
+                } => {
+                    crate::canvas2d::draw_canvas(
+                        self.surface.canvas(),
+                        *x,
+                        *y,
+                        *width,
+                        *height,
+                        list.ops(),
+                        list.isolation(),
+                        self.fonts,
+                        self.textures,
+                        self.path_cache,
+                        self.text_cache,
+                        &mut self.stats,
+                        self.point_scale,
+                    );
+                }
+                Command::ShaderEffect {
+                    bounds,
+                    shader,
+                    uniforms,
+                    textures,
+                } => {
+                    self.draw_shader_effect(*bounds, *shader, uniforms, textures, layer_uniforms);
+                }
+                _ => {}
+            },
         }
     }
 }

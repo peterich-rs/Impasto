@@ -875,182 +875,61 @@ fn collect_picture_effects_and_dynamic(
 
     for cmd in pic.commands().iter() {
         let cur = *ctm_stack.last().unwrap_or(&pic_ctm);
-        match cmd {
-            Command::PushTransform {
-                translate_x,
-                translate_y,
-                rotate_rad,
-                scale_x,
-                scale_y,
-            } => {
-                ctm_stack.push(cur.concat(Affine2D::from_transform(
-                    *translate_x,
-                    *translate_y,
-                    *rotate_rad,
-                    *scale_x,
-                    *scale_y,
-                )));
-                filter_stack.push(false);
-            }
-            Command::PushTransformMatrix { matrix, .. } => {
-                ctm_stack.push(cur.concat(Affine2D::from_m44(matrix)));
-                filter_stack.push(false);
-            }
-            Command::PushClip { .. }
-            | Command::PushCornerClip { .. }
-            | Command::PushClipPath { .. }
-            | Command::PushPathClip { .. }
-            | Command::PushOpacity { .. }
-            | Command::PushMask { .. } => {
-                ctm_stack.push(cur);
-                filter_stack.push(false);
-            }
-            Command::PushColorFilter { matrix, .. } => {
-                let is_filter = matrix[3][4].abs() > 1e-6;
-                ctm_stack.push(cur);
-                filter_stack.push(is_filter);
-                if is_filter {
-                    filter_depth = filter_depth.saturating_add(1);
+        match cmd.classify_scope() {
+            engine::scene::CommandAction::NoopPush => {}
+            engine::scene::CommandAction::Push(scope) => match scope {
+                engine::scene::CommandScope::Transform {
+                    translate_x,
+                    translate_y,
+                    rotate_rad,
+                    scale_x,
+                    scale_y,
+                } => {
+                    ctm_stack.push(cur.concat(Affine2D::from_transform(
+                        translate_x,
+                        translate_y,
+                        rotate_rad,
+                        scale_x,
+                        scale_y,
+                    )));
+                    filter_stack.push(false);
                 }
-            }
-            Command::PushDropShadow { shadows, .. } => {
-                let is_filter = !shadows.is_empty();
-                ctm_stack.push(cur);
-                filter_stack.push(is_filter);
-                if is_filter {
-                    filter_depth = filter_depth.saturating_add(1);
+                engine::scene::CommandScope::TransformMatrix { matrix, .. } => {
+                    ctm_stack.push(cur.concat(Affine2D::from_m44(matrix)));
+                    filter_stack.push(false);
                 }
-            }
-            Command::PushBlur { .. } => {
-                if cmd.pushes_scope() {
+                engine::scene::CommandScope::Clip { .. }
+                | engine::scene::CommandScope::ClipPath { .. }
+                | engine::scene::CommandScope::PathClip { .. }
+                | engine::scene::CommandScope::Opacity { .. }
+                | engine::scene::CommandScope::Mask { .. }
+                | engine::scene::CommandScope::Blend { .. } => {
+                    ctm_stack.push(cur);
+                    filter_stack.push(false);
+                }
+                engine::scene::CommandScope::ColorFilter { matrix, .. } => {
+                    let is_filter = matrix[3][4].abs() > 1e-6;
+                    ctm_stack.push(cur);
+                    filter_stack.push(is_filter);
+                    if is_filter {
+                        filter_depth = filter_depth.saturating_add(1);
+                    }
+                }
+                engine::scene::CommandScope::DropShadow { shadows, .. } => {
+                    let is_filter = !shadows.is_empty();
+                    ctm_stack.push(cur);
+                    filter_stack.push(is_filter);
+                    if is_filter {
+                        filter_depth = filter_depth.saturating_add(1);
+                    }
+                }
+                engine::scene::CommandScope::Blur { .. } => {
                     ctm_stack.push(cur);
                     filter_stack.push(true);
                     filter_depth = filter_depth.saturating_add(1);
                 }
-            }
-            Command::PushBlend { .. } => {
-                if cmd.pushes_scope() {
-                    ctm_stack.push(cur);
-                    filter_stack.push(false);
-                }
-            }
-            Command::PushBackdropBlur { x, y, w, h, sigma } => {
-                let local = PaintBounds::from_rect([*x, *y, *w, *h]);
-                let output = if filter_depth > 0 {
-                    pic_world_bounds
-                } else {
-                    cur.map_bounds(local)
-                        .expand(FILTER_AA_PAD)
-                        .intersect(active_clip_world)
-                };
-                if sigma.is_finite() && *sigma > 0.0 && !matches!(output, PaintBounds::Empty) {
-                    let margin = (*sigma * 3.0).ceil() + FILTER_AA_PAD;
-                    let input = cur.map_bounds(local.expand(margin));
-                    if matches!(output, PaintBounds::Unbounded)
-                        || matches!(input, PaintBounds::Unbounded)
-                    {
-                        cache.has_unbounded_backdrop = true;
-                    } else {
-                        cache.backdrops.push(BackdropRegion {
-                            layer: layer_id,
-                            output_bounds: output,
-                            input_sample_bounds: input,
-                        });
-                    }
-                }
-                ctm_stack.push(cur);
-                filter_stack.push(false);
-            }
-            Command::PushBackdropMaterial {
-                bounds, material, ..
-            } => {
-                let local = PaintBounds::from_rect(*bounds);
-                let output = if filter_depth > 0 {
-                    pic_world_bounds
-                } else {
-                    cur.map_bounds(local)
-                        .expand(FILTER_AA_PAD)
-                        .intersect(active_clip_world)
-                };
-                if material.is_valid() && !matches!(output, PaintBounds::Empty) {
-                    let margin = if material.sigma > 0.0 {
-                        (material.sigma * 3.0).ceil() + FILTER_AA_PAD
-                    } else {
-                        FILTER_AA_PAD
-                    };
-                    let input = cur.map_bounds(local.expand(margin));
-                    if matches!(output, PaintBounds::Unbounded)
-                        || matches!(input, PaintBounds::Unbounded)
-                    {
-                        cache.has_unbounded_backdrop = true;
-                    } else {
-                        cache.backdrops.push(BackdropRegion {
-                            layer: layer_id,
-                            output_bounds: output,
-                            input_sample_bounds: input,
-                        });
-                    }
-                }
-                ctm_stack.push(cur);
-                filter_stack.push(false);
-            }
-            Command::Pop => {
-                if ctm_stack.len() > 1 {
-                    let _ = ctm_stack.pop();
-                    if filter_stack.pop().unwrap_or(false) {
-                        filter_depth = filter_depth.saturating_sub(1);
-                    }
-                }
-            }
-            Command::Image {
-                x, y, w, h, source, ..
-            } => {
-                let region_bounds = command_dynamic_bounds(
-                    [*x, *y, *w, *h],
-                    cur,
-                    active_clip_world,
-                    filter_depth,
-                    pic_world_bounds,
-                );
-                register_texture_consumer(cache, Arc::clone(source), layer_id, region_bounds);
-            }
-            Command::Canvas { list, .. } => {
-                for image_ref in list.images() {
-                    register_texture_consumer(
-                        cache,
-                        Arc::clone(&image_ref.source),
-                        layer_id,
-                        pic_world_bounds,
-                    );
-                }
-            }
-            Command::ShaderEffect {
-                bounds,
-                shader,
-                textures,
-                ..
-            } => {
-                let region_bounds = command_dynamic_bounds(
-                    *bounds,
-                    cur,
-                    active_clip_world,
-                    filter_depth,
-                    pic_world_bounds,
-                );
-                let mut reads_backdrop =
-                    shader_reads_backdrop.get(shader).copied().unwrap_or(false);
-                for tex in textures.iter() {
-                    if tex.as_ref() == engine::scene::BACKDROP_TEXTURE {
-                        reads_backdrop = true;
-                    } else {
-                        register_texture_consumer(cache, Arc::clone(tex), layer_id, region_bounds);
-                    }
-                }
-                if animated_shader_ids.contains(shader) {
-                    register_animated_shader(cache, layer_id, region_bounds);
-                }
-                if reads_backdrop {
-                    let local = PaintBounds::from_rect(*bounds);
+                engine::scene::CommandScope::BackdropBlur { bounds, sigma } => {
+                    let local = PaintBounds::from_rect(bounds);
                     let output = if filter_depth > 0 {
                         pic_world_bounds
                     } else {
@@ -1058,22 +937,145 @@ fn collect_picture_effects_and_dynamic(
                             .expand(FILTER_AA_PAD)
                             .intersect(active_clip_world)
                     };
-                    let input =
-                        cur.map_bounds(local.expand(SHADER_BACKDROP_MARGIN + FILTER_AA_PAD));
-                    if matches!(output, PaintBounds::Unbounded)
-                        || matches!(input, PaintBounds::Unbounded)
-                    {
-                        cache.has_unbounded_backdrop = true;
-                    } else if !matches!(output, PaintBounds::Empty) {
-                        cache.backdrops.push(BackdropRegion {
-                            layer: layer_id,
-                            output_bounds: output,
-                            input_sample_bounds: input.union(output),
-                        });
+                    if sigma.is_finite() && sigma > 0.0 && !matches!(output, PaintBounds::Empty) {
+                        let margin = (sigma * 3.0).ceil() + FILTER_AA_PAD;
+                        let input = cur.map_bounds(local.expand(margin));
+                        if matches!(output, PaintBounds::Unbounded)
+                            || matches!(input, PaintBounds::Unbounded)
+                        {
+                            cache.has_unbounded_backdrop = true;
+                        } else {
+                            cache.backdrops.push(BackdropRegion {
+                                layer: layer_id,
+                                output_bounds: output,
+                                input_sample_bounds: input,
+                            });
+                        }
+                    }
+                    ctm_stack.push(cur);
+                    filter_stack.push(false);
+                }
+                engine::scene::CommandScope::BackdropMaterial {
+                    bounds, material, ..
+                } => {
+                    let local = PaintBounds::from_rect(bounds);
+                    let output = if filter_depth > 0 {
+                        pic_world_bounds
+                    } else {
+                        cur.map_bounds(local)
+                            .expand(FILTER_AA_PAD)
+                            .intersect(active_clip_world)
+                    };
+                    if material.is_valid() && !matches!(output, PaintBounds::Empty) {
+                        let margin = if material.sigma > 0.0 {
+                            (material.sigma * 3.0).ceil() + FILTER_AA_PAD
+                        } else {
+                            FILTER_AA_PAD
+                        };
+                        let input = cur.map_bounds(local.expand(margin));
+                        if matches!(output, PaintBounds::Unbounded)
+                            || matches!(input, PaintBounds::Unbounded)
+                        {
+                            cache.has_unbounded_backdrop = true;
+                        } else {
+                            cache.backdrops.push(BackdropRegion {
+                                layer: layer_id,
+                                output_bounds: output,
+                                input_sample_bounds: input,
+                            });
+                        }
+                    }
+                    ctm_stack.push(cur);
+                    filter_stack.push(false);
+                }
+            },
+            engine::scene::CommandAction::Pop => {
+                if ctm_stack.len() > 1 {
+                    let _ = ctm_stack.pop();
+                    if filter_stack.pop().unwrap_or(false) {
+                        filter_depth = filter_depth.saturating_sub(1);
                     }
                 }
             }
-            _ => {}
+            engine::scene::CommandAction::Draw(draw) => match draw {
+                Command::Image {
+                    x, y, w, h, source, ..
+                } => {
+                    let region_bounds = command_dynamic_bounds(
+                        [*x, *y, *w, *h],
+                        cur,
+                        active_clip_world,
+                        filter_depth,
+                        pic_world_bounds,
+                    );
+                    register_texture_consumer(cache, Arc::clone(source), layer_id, region_bounds);
+                }
+                Command::Canvas { list, .. } => {
+                    for image_ref in list.images() {
+                        register_texture_consumer(
+                            cache,
+                            Arc::clone(&image_ref.source),
+                            layer_id,
+                            pic_world_bounds,
+                        );
+                    }
+                }
+                Command::ShaderEffect {
+                    bounds,
+                    shader,
+                    textures,
+                    ..
+                } => {
+                    let region_bounds = command_dynamic_bounds(
+                        *bounds,
+                        cur,
+                        active_clip_world,
+                        filter_depth,
+                        pic_world_bounds,
+                    );
+                    let mut reads_backdrop =
+                        shader_reads_backdrop.get(shader).copied().unwrap_or(false);
+                    for tex in textures.iter() {
+                        if tex.as_ref() == engine::scene::BACKDROP_TEXTURE {
+                            reads_backdrop = true;
+                        } else {
+                            register_texture_consumer(
+                                cache,
+                                Arc::clone(tex),
+                                layer_id,
+                                region_bounds,
+                            );
+                        }
+                    }
+                    if animated_shader_ids.contains(shader) {
+                        register_animated_shader(cache, layer_id, region_bounds);
+                    }
+                    if reads_backdrop {
+                        let local = PaintBounds::from_rect(*bounds);
+                        let output = if filter_depth > 0 {
+                            pic_world_bounds
+                        } else {
+                            cur.map_bounds(local)
+                                .expand(FILTER_AA_PAD)
+                                .intersect(active_clip_world)
+                        };
+                        let input =
+                            cur.map_bounds(local.expand(SHADER_BACKDROP_MARGIN + FILTER_AA_PAD));
+                        if matches!(output, PaintBounds::Unbounded)
+                            || matches!(input, PaintBounds::Unbounded)
+                        {
+                            cache.has_unbounded_backdrop = true;
+                        } else if !matches!(output, PaintBounds::Empty) {
+                            cache.backdrops.push(BackdropRegion {
+                                layer: layer_id,
+                                output_bounds: output,
+                                input_sample_bounds: input.union(output),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
         }
     }
 }

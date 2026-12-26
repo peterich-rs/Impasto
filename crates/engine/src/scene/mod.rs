@@ -24,7 +24,7 @@ pub use canvas::{
     CanvasList, CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, DashPattern, FillRule, LineCap,
     LineJoin, OffscreenCanvasSpec, PathVerb, PatternRepeat, TextStrokeStyle,
 };
-pub use command::{Command, DrawList, RectPaint};
+pub use command::{Command, CommandAction, CommandScope, DrawList, RectPaint};
 pub use compositor_program::{
     CompositorProgram, CompositorProgramRunner, CompositorProgramSample, CompositorScrollProgram,
     CompositorScrollProgramRunner, CompositorScrollProgramSample, ProgramBinding,
