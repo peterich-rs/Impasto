@@ -8,7 +8,7 @@ use impasto_javascript::runtime::{RuntimeBuilder, RuntimeLimits};
 use rquickjs::CatchResultExt;
 
 const WARMUP_ITERS: usize = 64;
-const MEASURED_ROUNDS: usize = 9;
+const MEASURED_ROUNDS: usize = 100;
 
 const BENCH_JS: &str = r#"
 function benchArith(iters) {
@@ -163,12 +163,21 @@ fn expected_json(passes: u32) -> f64 {
     one_pass * f64::from(passes)
 }
 
-fn summarize(samples: &mut [Duration]) -> (u128, u128, u128) {
+fn percentile_ns(sorted: &[Duration], p_num: usize) -> u128 {
+    let last = sorted.len().saturating_sub(1);
+    let idx = (last * p_num + 50) / 100;
+    sorted[idx.min(last)].as_nanos()
+}
+
+fn summarize(samples: &mut [Duration]) -> (u128, u128, u128, u128, u128, u128) {
     samples.sort_unstable();
     let min = samples[0].as_nanos();
+    let p50 = percentile_ns(samples, 50);
     let med = samples[samples.len() / 2].as_nanos();
+    let p95 = percentile_ns(samples, 95);
+    let p99 = percentile_ns(samples, 99);
     let max = samples[samples.len() - 1].as_nanos();
-    (min, med, max)
+    (min, p50, med, p95, p99, max)
 }
 
 #[test]
@@ -231,7 +240,7 @@ fn bench_js_compute() {
                     samples.push(elapsed);
                 }
             });
-            let (min_ns, med_ns, max_ns) = summarize(&mut samples);
+            let (min_ns, p50_ns, med_ns, p95_ns, p99_ns, max_ns) = summarize(&mut samples);
             println!(
                 "IMPASTO_BENCH_JSON {}",
                 serde_json::json!({
@@ -240,7 +249,10 @@ fn bench_js_compute() {
                     "rounds": MEASURED_ROUNDS,
                     "warmup": WARMUP_ITERS,
                     "min_ns": min_ns,
+                    "p50_ns": p50_ns,
                     "median_ns": med_ns,
+                    "p95_ns": p95_ns,
+                    "p99_ns": p99_ns,
                     "max_ns": max_ns,
                 })
             );

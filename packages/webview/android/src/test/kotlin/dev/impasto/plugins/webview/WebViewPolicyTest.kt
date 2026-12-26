@@ -63,29 +63,76 @@ class WebViewPolicyTest {
     }
 
     @Test
-    fun multiProfileAllowsClearWhileFallbackGuardsMultiWindow() {
-        assertFalse(
-            WebViewPolicy.shouldBlockSharedClear(
+    fun ordinarySessionsSharePersistentDefaultProfileWhileIncognitoAllocatesDisposableProfile() {
+        assertNull(
+            WebViewPolicy.resolveSessionProfile(
+                incognito = false,
                 multiProfileSupported = true,
+                allocatePrivateProfile = { error("ordinary session must not allocate private profile") },
+            )
+        )
+        assertNull(
+            WebViewPolicy.resolveSessionProfile(
+                incognito = false,
+                multiProfileSupported = false,
+                allocatePrivateProfile = { error("ordinary session must not allocate private profile") },
+            )
+        )
+
+        var counter = 0
+        val firstIncognito =
+            WebViewPolicy.resolveSessionProfile(
+                incognito = true,
+                multiProfileSupported = true,
+                allocatePrivateProfile = { "impasto-private-${++counter}" },
+            )
+        val secondIncognito =
+            WebViewPolicy.resolveSessionProfile(
+                incognito = true,
+                multiProfileSupported = true,
+                allocatePrivateProfile = { "impasto-private-${++counter}" },
+            )
+        assertEquals("impasto-private-1", firstIncognito)
+        assertEquals("impasto-private-2", secondIncognito)
+
+        val unsupported =
+            assertThrows(WebViewFailure::class.java) {
+                WebViewPolicy.resolveSessionProfile(
+                    incognito = true,
+                    multiProfileSupported = false,
+                )
+            }
+        assertEquals("unsupported", unsupported.code)
+    }
+
+    @Test
+    fun sharedClearGuardsMultiWindowAndRemoteOrdinarySessions() {
+        assertTrue(
+            WebViewPolicy.shouldBlockSharedClear(
                 activeHostCount = 2,
-                totalActiveSessions = 4,
-                localSessionCount = 2,
+                totalActiveOrdinarySessions = 2,
+                localOrdinarySessionCount = 1,
             )
         )
         assertTrue(
             WebViewPolicy.shouldBlockSharedClear(
-                multiProfileSupported = false,
-                activeHostCount = 2,
-                totalActiveSessions = 2,
-                localSessionCount = 1,
+                activeHostCount = 1,
+                totalActiveOrdinarySessions = 2,
+                localOrdinarySessionCount = 1,
             )
         )
         assertFalse(
             WebViewPolicy.shouldBlockSharedClear(
-                multiProfileSupported = false,
                 activeHostCount = 1,
-                totalActiveSessions = 2,
-                localSessionCount = 2,
+                totalActiveOrdinarySessions = 2,
+                localOrdinarySessionCount = 2,
+            )
+        )
+        assertFalse(
+            WebViewPolicy.shouldBlockSharedClear(
+                activeHostCount = 1,
+                totalActiveOrdinarySessions = 0,
+                localOrdinarySessionCount = 0,
             )
         )
     }

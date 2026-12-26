@@ -272,7 +272,7 @@ pub(crate) fn configure_android(
             package,
             "sh",
             "-c",
-            "umask 077 && cat > cache/impasto-devtools.tmp && mv cache/impasto-devtools.tmp cache/impasto-devtools",
+            "'umask 077 && cat > cache/impasto-devtools.tmp && mv cache/impasto-devtools.tmp cache/impasto-devtools'",
         ])
         .stdin(Stdio::piped())
         .spawn()?;
@@ -348,6 +348,70 @@ mod tests {
             );
         }
         assert!(validate_devtools_endpoint(9222, valid_token).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configure_android_preserves_remote_shell_quoting_across_adb_arg_joining() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        let outer_dir = dir.path().join("outer");
+        let app_dir = dir.path().join("app-data");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        std::fs::create_dir_all(&outer_dir).expect("mkdir outer");
+        std::fs::create_dir_all(app_dir.join("cache")).expect("mkdir app cache");
+
+        let run_as_path = bin_dir.join("run-as");
+        std::fs::write(
+            &run_as_path,
+            format!(
+                "#!/bin/sh\nset -eu\nif [ \"$1\" != \"com.example.app\" ]; then exit 2; fi\nshift\ncd '{}'\nexec \"$@\"\n",
+                app_dir.display()
+            ),
+        )
+        .expect("write mock run-as");
+        std::fs::set_permissions(&run_as_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod run-as");
+
+        // Emulate `adb shell -T <args...>`: join all remaining arguments with spaces
+        // and execute via `/bin/sh -c` in an outer directory that has no `cache/`.
+        let adb_path = bin_dir.join("mock-adb");
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        std::fs::write(
+            &adb_path,
+            format!(
+                "#!/bin/sh\nset -eu\nif [ \"$1\" != \"shell\" ] || [ \"$2\" != \"-T\" ]; then exit 3; fi\nshift 2\nremote_cmd=\"$*\"\ncd '{}'\nPATH='{}:{existing_path}' exec /bin/sh -c \"$remote_cmd\"\n",
+                outer_dir.display(),
+                bin_dir.display(),
+            ),
+        )
+        .expect("write mock adb");
+        std::fs::set_permissions(&adb_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod adb");
+
+        let valid_token = "0123456789abcdef0123456789abcdef";
+        configure_android(
+            &|| Command::new(&adb_path),
+            "com.example.app",
+            9222,
+            valid_token,
+        )
+        .expect("configure_android should succeed inside run-as");
+
+        let written = app_dir.join("cache/impasto-devtools");
+        assert_eq!(
+            std::fs::read_to_string(&written).expect("read config"),
+            format!("9222\n{valid_token}\n")
+        );
+        let mode = std::fs::metadata(&written)
+            .expect("stat config")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "umask 077 must apply inside run-as shell");
+        assert!(!outer_dir.join("cache").exists());
     }
 
     #[cfg(unix)]

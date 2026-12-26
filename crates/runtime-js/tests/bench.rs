@@ -934,7 +934,7 @@ fn bench_layout_core() {
         (tree, root, sample_leaf, sample_badge, row_nodes)
     }
 
-    let rounds = 9_usize;
+    let rounds = 101_usize;
     let mut build_samples = Vec::with_capacity(rounds);
     let mut cold_layout_samples = Vec::with_capacity(rounds);
     for round in 0..rounds {
@@ -1065,11 +1065,19 @@ fn bench_layout_core() {
         ("layout_wrap_overflow_hidden_200", wrap_overflow_samples),
     ] {
         samples.sort_unstable();
+        let last = samples.len().saturating_sub(1);
+        let pct_ns = |p_num: usize| -> u128 {
+            let idx = (last * p_num + 50) / 100;
+            samples[idx.min(last)].as_nanos()
+        };
         let min_ns = samples[0].as_nanos();
+        let p50_ns = pct_ns(50);
         let med_ns = samples[samples.len() / 2].as_nanos();
-        let max_ns = samples[samples.len() - 1].as_nanos();
+        let p95_ns = pct_ns(95);
+        let p99_ns = pct_ns(99);
+        let max_ns = samples[last].as_nanos();
         println!(
-            "IMPASTO_BENCH_JSON {{\"suite\":\"layout\",\"case\":\"{label}\",\"rounds\":{},\"min_ns\":{min_ns},\"median_ns\":{med_ns},\"max_ns\":{max_ns}}}",
+            "IMPASTO_BENCH_JSON {{\"suite\":\"layout\",\"case\":\"{label}\",\"rounds\":{},\"min_ns\":{min_ns},\"p50_ns\":{p50_ns},\"median_ns\":{med_ns},\"p95_ns\":{p95_ns},\"p99_ns\":{p99_ns},\"max_ns\":{max_ns}}}",
             samples.len()
         );
     }

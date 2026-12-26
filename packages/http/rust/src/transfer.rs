@@ -1156,6 +1156,66 @@ mod tests {
         assert!(Destination::reserve(&ctx, Scope::Cache, "a.bin.part.validator", false).is_ok());
     }
 
+    #[test]
+    fn resume_lease_keys_stay_stable_after_mixed_case_files_are_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_a = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        let ctx_b = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+
+        // Reserve mixed-case destination before any of the three files exist on disk.
+        let active = Destination::reserve(&ctx_a, Scope::Cache, "Mixed/Resume.bin", true).unwrap();
+        let (part_path, val_path) = active.partial_paths.clone().expect("resume partial paths");
+        fs::create_dir_all(active.path.parent().unwrap()).unwrap();
+        fs::write(&part_path, b"in-flight-bytes").unwrap();
+        fs::write(&val_path, b"{}").unwrap();
+        fs::write(&active.path, b"existing-target").unwrap();
+
+        // After the mixed-case files exist on disk, a sibling window must still be blocked
+        // on all three paths (destination, .part, and .part.validator).
+        for target in [
+            "Mixed/Resume.bin",
+            "Mixed/Resume.bin.part",
+            "Mixed/Resume.bin.part.validator",
+        ] {
+            assert!(
+                Destination::reserve(&ctx_b, Scope::Cache, target, false).is_err(),
+                "expected active mixed-case lease to block {target} after file creation"
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        for folded in [
+            "mixed/resume.bin",
+            "mixed/resume.bin.part",
+            "mixed/resume.bin.part.validator",
+        ] {
+            assert!(
+                Destination::reserve(&ctx_b, Scope::Cache, folded, false).is_err(),
+                "expected active Apple case-insensitive lease to block {folded}"
+            );
+        }
+
+        drop(active);
+        for target in [
+            "Mixed/Resume.bin",
+            "Mixed/Resume.bin.part",
+            "Mixed/Resume.bin.part.validator",
+        ] {
+            let reacquired = Destination::reserve(&ctx_b, Scope::Cache, target, false);
+            assert!(
+                reacquired.is_ok(),
+                "expected {target} to release cleanly on drop"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_alias_cannot_bypass_download_destination_exclusivity() {

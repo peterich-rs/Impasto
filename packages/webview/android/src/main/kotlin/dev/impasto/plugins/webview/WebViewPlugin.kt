@@ -124,20 +124,30 @@ internal object WebViewPolicy {
             (pattern.startsWith("*.") && actualHost?.endsWith(pattern.drop(1)) == true)
     }
 
-    fun shouldBlockSharedClear(
+    fun resolveSessionProfile(
+        incognito: Boolean,
         multiProfileSupported: Boolean,
+        allocatePrivateProfile: () -> String = { "impasto-private-${UUID.randomUUID()}" },
+    ): String? {
+        if (!incognito) return null
+        if (!multiProfileSupported) {
+            throw WebViewFailure("unsupported", "Isolated WebView profiles are unavailable")
+        }
+        return allocatePrivateProfile()
+    }
+
+    fun shouldBlockSharedClear(
         activeHostCount: Int,
-        totalActiveSessions: Int,
-        localSessionCount: Int,
+        totalActiveOrdinarySessions: Int,
+        localOrdinarySessionCount: Int,
     ): Boolean {
-        if (multiProfileSupported) return false
-        return activeHostCount > 1 || totalActiveSessions > localSessionCount
+        return activeHostCount > 1 || totalActiveOrdinarySessions > localOrdinarySessionCount
     }
 }
 
 object WebViewPlugin {
     private val activeHosts = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<ImpastoHost, Boolean>()))
-    private val totalActiveSessions = AtomicInteger(0)
+    private val totalActiveOrdinarySessions = AtomicInteger(0)
 
     internal fun dispatchGuarded(
         fail: (code: String, message: String) -> Unit,
@@ -162,22 +172,18 @@ object WebViewPlugin {
         dispatchGuarded({ code, message -> request.fail(code, message) }, block)
     }
 
-    @SuppressLint("RequiresFeature")
     private fun clearSharedDataGuarded(
         host: ImpastoHost,
         sessions: Map<Long, Session>,
-        hostProfileName: String?,
         scope: String,
         request: ImpastoNativeRequest,
     ) {
-        val multiProfile = hostProfileName != null
-        val localCount = sessions.size
+        val activeOrdinaryViews = sessions.values.filter { !it.isIncognito }
         if (
             WebViewPolicy.shouldBlockSharedClear(
-                multiProfileSupported = multiProfile,
                 activeHostCount = activeHosts.size,
-                totalActiveSessions = totalActiveSessions.get(),
-                localSessionCount = localCount,
+                totalActiveOrdinarySessions = totalActiveOrdinarySessions.get(),
+                localOrdinarySessionCount = activeOrdinaryViews.size,
             )
         ) {
             request.fail(
@@ -187,30 +193,12 @@ object WebViewPlugin {
             return
         }
 
-        val cookieManager: CookieManager
-        val webStorage: WebStorage
-        if (hostProfileName != null) {
-            val profile = ProfileStore.getInstance().getOrCreateProfile(hostProfileName)
-            cookieManager = profile.cookieManager
-            webStorage = profile.webStorage
-            if (scope != "cookies") {
-                val activeWindowViews = sessions.values.filter { !it.isIncognito }
-                if (activeWindowViews.isNotEmpty()) {
-                    activeWindowViews.forEach { it.view.clearCache(true) }
-                } else {
-                    val temporary = WebView(host.activity)
-                    try {
-                        WebViewCompat.setProfile(temporary, hostProfileName)
-                        temporary.clearCache(true)
-                    } finally {
-                        temporary.destroy()
-                    }
-                }
-            }
-        } else {
-            cookieManager = CookieManager.getInstance()
-            webStorage = WebStorage.getInstance()
-            if (scope != "cookies") {
+        val cookieManager = CookieManager.getInstance()
+        val webStorage = WebStorage.getInstance()
+        if (scope != "cookies") {
+            if (activeOrdinaryViews.isNotEmpty()) {
+                activeOrdinaryViews.forEach { it.view.clearCache(true) }
+            } else {
                 val temporary = WebView(host.activity)
                 try {
                     temporary.clearCache(true)
@@ -228,38 +216,19 @@ object WebViewPlugin {
         }
     }
 
-    @SuppressLint("RequiresFeature")
     fun register(host: ImpastoHost) {
         val sessions = mutableMapOf<Long, Session>()
         var next = 0L
-        val multiProfileSupported =
-            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-        val hostProfileName =
-            if (multiProfileSupported) "impasto-host-${UUID.randomUUID()}" else null
         activeHosts.add(host)
-
-        fun hostCookieManager(): CookieManager =
-            if (hostProfileName != null) {
-                ProfileStore.getInstance().getOrCreateProfile(hostProfileName).cookieManager
-            } else {
-                CookieManager.getInstance()
-            }
 
         host.registerNativePlugin(
             namespace,
             detach = {
-                val closedCount = sessions.size
+                val closedOrdinaryCount = sessions.values.count { !it.isIncognito }
                 sessions.values.forEach(Session::close)
                 sessions.clear()
-                totalActiveSessions.addAndGet(-closedCount)
+                totalActiveOrdinarySessions.addAndGet(-closedOrdinaryCount)
                 activeHosts.remove(host)
-                hostProfileName?.let {
-                    try {
-                        ProfileStore.getInstance().deleteProfile(it)
-                    } catch (_: RuntimeException) {
-                        // Best-effort cleanup during window detach.
-                    }
-                }
                 null
             },
         ) { request ->
@@ -275,15 +244,19 @@ object WebViewPlugin {
                 val action = request.operation.removePrefix("$namespace/")
                 when (action) {
                     "create" -> {
-                        if (input.optBoolean("incognito") && !multiProfileSupported) {
-                            request.fail("unsupported", "Isolated WebView profiles are unavailable")
-                            return@dispatchGuarded
-                        }
-                        val session = Session(host, ++next, input, hostProfileName)
+                        val privateProfile =
+                            WebViewPolicy.resolveSessionProfile(
+                                incognito = input.optBoolean("incognito"),
+                                multiProfileSupported =
+                                    WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE),
+                            )
+                        val session = Session(host, ++next, input, privateProfile)
                         try {
                             session.install()
                             sessions[next] = session
-                            totalActiveSessions.incrementAndGet()
+                            if (!session.isIncognito) {
+                                totalActiveOrdinarySessions.incrementAndGet()
+                            }
                             val result =
                                 JSONObject()
                                     .fields(
@@ -292,7 +265,9 @@ object WebViewPlugin {
                                     )
                             if (!request.resolveJson(result)) {
                                 sessions.remove(next)
-                                totalActiveSessions.decrementAndGet()
+                                if (!session.isIncognito) {
+                                    totalActiveOrdinarySessions.decrementAndGet()
+                                }
                                 session.close()
                             }
                         } catch (e: RuntimeException) {
@@ -304,7 +279,7 @@ object WebViewPlugin {
                         val url = input.getString("url")
                         WebViewPolicy.validateLoadUrl(url, emptyList())
                         val cookies = JSONArray()
-                        hostCookieManager().getCookie(url)?.split(';')?.forEach {
+                        CookieManager.getInstance().getCookie(url)?.split(';')?.forEach {
                             val pair = it.trim().split('=', limit = 2)
                             if (pair.size == 2)
                                 cookies.put(
@@ -333,7 +308,7 @@ object WebViewPlugin {
                             if (input.optBoolean("secure")) append("; Secure")
                             if (input.optBoolean("httpOnly")) append("; HttpOnly")
                         }
-                        hostCookieManager().setCookie(url, cookie) { ok ->
+                        CookieManager.getInstance().setCookie(url, cookie) { ok ->
                             if (ok) request.resolve()
                             else request.fail("invalid-argument", "Cookie was rejected")
                         }
@@ -343,7 +318,7 @@ object WebViewPlugin {
                         if (scope !in setOf("cookies", "cache", "all")) {
                             throw WebViewFailure("invalid-argument", "Invalid clearData scope: $scope")
                         }
-                        clearSharedDataGuarded(host, sessions, hostProfileName, scope, request)
+                        clearSharedDataGuarded(host, sessions, scope, request)
                     }
                     else -> {
                         val id = input.getLong("id")
@@ -352,7 +327,9 @@ object WebViewPlugin {
                             request.fail("closed", "WebView closed")
                         } else if (action == "dispose") {
                             sessions.remove(id)
-                            totalActiveSessions.decrementAndGet()
+                            if (!session.isIncognito) {
+                                totalActiveOrdinarySessions.decrementAndGet()
+                            }
                             session.close()
                             request.resolve()
                         } else {
@@ -372,7 +349,7 @@ object WebViewPlugin {
         val host: ImpastoHost,
         val id: Long,
         val options: JSONObject,
-        hostProfileName: String?,
+        val privateProfile: String?,
     ) {
         val origins = options.optJSONArray("allowedOrigins").strings().map(::allowedOrigin).toSet()
         val rules = options.optJSONArray("navigationRules").objects()
@@ -384,10 +361,7 @@ object WebViewPlugin {
                     action = it.getString("action"),
                 )
             }
-        val isIncognito = options.optBoolean("incognito")
-        val privateProfile =
-            if (isIncognito) "impasto-private-${UUID.randomUUID()}" else null
-        val assignedProfile = privateProfile ?: hostProfileName
+        val isIncognito = privateProfile != null
         val view = WebView(host.activity)
         val kind = "impasto.webview.$id"
         private var registered = false
@@ -424,7 +398,7 @@ object WebViewPlugin {
 
         @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
         fun install() {
-            assignedProfile?.let { WebViewCompat.setProfile(view, it) }
+            privateProfile?.let { WebViewCompat.setProfile(view, it) }
             view.settings.javaScriptEnabled = options.optBoolean("javascriptEnabled", true)
             view.settings.allowFileAccess = false
             view.settings.allowContentAccess = false

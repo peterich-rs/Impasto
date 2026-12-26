@@ -294,6 +294,15 @@ fn own_static_bounds(
         LayerKind::Fill { bounds, .. } => {
             ctm.map_bounds(PaintBounds::from_rect(*bounds).expand(1.0))
         }
+        LayerKind::PlatformView { bounds, .. } => ctm.map_bounds(PaintBounds::from_rect(*bounds)),
+        LayerKind::BackdropBlur { x, y, w, h, .. } => {
+            let local = PaintBounds::from_rect([*x, *y, *w, *h]);
+            ctm.map_bounds(local).expand(FILTER_AA_PAD)
+        }
+        LayerKind::BackdropMaterial { bounds, .. } => {
+            let local = PaintBounds::from_rect(*bounds);
+            ctm.map_bounds(local).expand(FILTER_AA_PAD)
+        }
         LayerKind::Picture { picture } => {
             if let Some(pic) = picture_ref(tree, picture_index, *picture) {
                 let pic_ctm = ctm.translate(pic.origin.0, pic.origin.1);
@@ -556,4 +565,228 @@ pub(crate) fn update_layer_bounds_incremental(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use engine::motion::{Easing, MotionCurve};
+    use engine::scene::{
+        BackdropMaterial, CompositorProp, CompositorTrack, CompositorTrackId, Picture, RectPaint,
+    };
+
+    use super::*;
+    use crate::damage::compute_layer_bounds;
+
+    #[test]
+    fn static_backdrop_ancestors_preserve_own_output_bounds_when_child_fades_to_zero() {
+        let pid = PictureId(1);
+        let pic = Arc::new(Picture::new(
+            pid,
+            1,
+            (0.0, 0.0),
+            Arc::from([RectPaint {
+                color: [255, 255, 255, 255],
+                ..Default::default()
+            }
+            .command([10.0, 10.0, 40.0, 40.0], 0.0, None)]),
+        ));
+        let material = Arc::new(BackdropMaterial {
+            sigma: 12.0,
+            saturation: 1.0,
+            brightness: 1.0,
+            tint: [0.0; 4],
+            taper: 0.0,
+        });
+        let fade_curve = MotionCurve::Tween {
+            from: 1.0,
+            to: 0.0,
+            duration_ms: 100.0,
+            easing: Easing::Linear,
+        };
+        let tree = LayerTree {
+            layers: vec![
+                // 0: Root offset containing two backdrop subtrees (1 and 4).
+                Layer {
+                    kind: LayerKind::Offset { x: 0.0, y: 0.0 },
+                    parent: None,
+                    first_child: Some(LayerId(1)),
+                    next: None,
+                },
+                // 1: Static BackdropBlur ancestor [0, 0, 120, 80].
+                Layer {
+                    kind: LayerKind::BackdropBlur {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 120.0,
+                        h: 80.0,
+                        sigma: 8.0,
+                    },
+                    parent: Some(LayerId(0)),
+                    first_child: Some(LayerId(2)),
+                    next: Some(LayerId(4)),
+                },
+                // 2: Animated Opacity child under BackdropBlur.
+                Layer {
+                    kind: LayerKind::Opacity {
+                        x: 10.0,
+                        y: 10.0,
+                        w: 40.0,
+                        h: 40.0,
+                        alpha: 255,
+                    },
+                    parent: Some(LayerId(1)),
+                    first_child: Some(LayerId(3)),
+                    next: None,
+                },
+                // 3: Leaf Picture.
+                Layer {
+                    kind: LayerKind::Picture { picture: pid },
+                    parent: Some(LayerId(2)),
+                    first_child: None,
+                    next: None,
+                },
+                // 4: Static BackdropMaterial ancestor [0, 100, 140, 90].
+                Layer {
+                    kind: LayerKind::BackdropMaterial {
+                        bounds: [0.0, 100.0, 140.0, 90.0],
+                        corners: None,
+                        material,
+                    },
+                    parent: Some(LayerId(0)),
+                    first_child: Some(LayerId(5)),
+                    next: None,
+                },
+                // 5: Animated Opacity child under BackdropMaterial.
+                Layer {
+                    kind: LayerKind::Opacity {
+                        x: 10.0,
+                        y: 110.0,
+                        w: 40.0,
+                        h: 40.0,
+                        alpha: 255,
+                    },
+                    parent: Some(LayerId(4)),
+                    first_child: Some(LayerId(6)),
+                    next: None,
+                },
+                // 6: Leaf Picture.
+                Layer {
+                    kind: LayerKind::Picture { picture: pid },
+                    parent: Some(LayerId(5)),
+                    first_child: None,
+                    next: None,
+                },
+            ],
+            pictures: vec![pic],
+            tracks: Arc::from([
+                CompositorTrack::new(
+                    CompositorTrackId(1),
+                    LayerId(2),
+                    CompositorProp::Opacity,
+                    0.0,
+                    fade_curve,
+                    None,
+                    None,
+                ),
+                CompositorTrack::new(
+                    CompositorTrackId(2),
+                    LayerId(5),
+                    CompositorProp::Opacity,
+                    0.0,
+                    fade_curve,
+                    None,
+                    None,
+                ),
+            ]),
+            root: LayerId(0),
+            epoch: 1,
+            ..LayerTree::empty()
+        };
+
+        let mut picture_index = FxHashMap::default();
+        picture_index.insert(pid, 0);
+        let empty_overrides = FxHashMap::default();
+        let mut incremental_cache = compute_layer_bounds(&tree, &picture_index, &empty_overrides);
+        let meta = StaticSceneMeta::build(&tree, &picture_index, &incremental_cache);
+
+        // Animate both children to alpha = 0 so their subtree bounds become Empty.
+        let mut overrides = FxHashMap::default();
+        let mut faded_2 = tree.layers[2].clone();
+        faded_2.kind = LayerKind::Opacity {
+            x: 10.0,
+            y: 10.0,
+            w: 40.0,
+            h: 40.0,
+            alpha: 0,
+        };
+        let mut faded_5 = tree.layers[5].clone();
+        faded_5.kind = LayerKind::Opacity {
+            x: 10.0,
+            y: 110.0,
+            w: 40.0,
+            h: 40.0,
+            alpha: 0,
+        };
+        overrides.insert(LayerId(2), faded_2);
+        overrides.insert(LayerId(5), faded_5);
+
+        let dirty = [LayerId(2), LayerId(5)];
+        assert!(update_layer_bounds_incremental(
+            &tree,
+            &picture_index,
+            &meta,
+            &overrides,
+            &dirty,
+            &mut incremental_cache,
+        ));
+
+        let full_cache = compute_layer_bounds(&tree, &picture_index, &overrides);
+        for id in [LayerId(0), LayerId(1), LayerId(2), LayerId(4), LayerId(5)] {
+            assert_eq!(
+                incremental_cache.layer_bounds(id),
+                full_cache.layer_bounds(id),
+                "mismatch at {id:?} when children faded to zero opacity"
+            );
+        }
+        assert_eq!(
+            incremental_cache.layer_bounds(LayerId(1)),
+            PaintBounds::Finite([-2.0, -2.0, 124.0, 84.0])
+        );
+        assert_eq!(
+            incremental_cache.layer_bounds(LayerId(4)),
+            PaintBounds::Finite([-2.0, 98.0, 144.0, 94.0])
+        );
+
+        // Fade back to non-zero opacity: all 7 layers match a full bounds pass.
+        if let Some(l2) = overrides.get_mut(&LayerId(2)) {
+            l2.kind = LayerKind::Opacity {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 40.0,
+                alpha: 128,
+            };
+        }
+        if let Some(l5) = overrides.get_mut(&LayerId(5)) {
+            l5.kind = LayerKind::Opacity {
+                x: 10.0,
+                y: 110.0,
+                w: 40.0,
+                h: 40.0,
+                alpha: 128,
+            };
+        }
+        assert!(update_layer_bounds_incremental(
+            &tree,
+            &picture_index,
+            &meta,
+            &overrides,
+            &dirty,
+            &mut incremental_cache,
+        ));
+        let full_restored = compute_layer_bounds(&tree, &picture_index, &overrides);
+        assert_eq!(incremental_cache.world_bounds, full_restored.world_bounds);
+    }
 }

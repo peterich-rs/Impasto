@@ -63,15 +63,38 @@ pub(super) fn metadata_kind(meta: &Metadata) -> Result<FileKind, FileError> {
     }
 }
 
-/// Opens `File` first, then inspects `file.metadata()` on the opened descriptor
-/// to eliminate path-level TOCTOU between metadata check and open.
+/// Opens `File` first (using `O_NONBLOCK` on Unix so FIFOs without writers never hang
+/// a blocking worker), inspects `file.metadata()` on the opened descriptor to eliminate
+/// path-level TOCTOU, and clears `O_NONBLOCK` once verified as a regular file.
 pub(super) fn open_regular_file(path: &Path) -> Result<(File, Metadata), FileError> {
-    let file = File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(FileError::new("not-a-file", "expected a regular file"));
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
+    {
+        use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        let file = File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(FileError::new("not-a-file", "expected a regular file"));
+        }
+        if let Ok(flags) = fcntl_getfl(&file) {
+            let _ = fcntl_setfl(&file, flags - OFlags::NONBLOCK);
+        }
+        Ok((file, meta))
     }
-    Ok((file, meta))
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
+    {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(FileError::new("not-a-file", "expected a regular file"));
+        }
+        Ok((file, meta))
+    }
 }
 
 pub(super) fn open_file(path: &Path) -> Result<File, FileError> {
@@ -423,6 +446,35 @@ mod tests {
             "outside-scope"
         );
         assert!(!source.join("new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_rejects_writerless_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let fifo_path = root.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let open_err = open_regular_file(&fifo_path).unwrap_err();
+            let read_err = read_file_bounded(&fifo_path, 1024).unwrap_err();
+            let _ = tx.send((open_err.code().to_owned(), read_err.code().to_owned()));
+        });
+
+        let (open_code, read_code) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("opening a writerless FIFO must not block");
+        join.join().expect("fifo test thread");
+        assert_eq!(open_code, "not-a-file");
+        assert_eq!(read_code, "not-a-file");
     }
 }
 

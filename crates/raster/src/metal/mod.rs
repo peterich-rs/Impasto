@@ -282,6 +282,8 @@ struct MetalBackingSurface {
     pixels: PixelSize,
     device_generation: u64,
     state: RetainedBackingState,
+    /// True whenever the backing contains rendered content not yet blitted and presented.
+    needs_present: bool,
 }
 
 /// Core Animation `CAMetalLayer` window target bound to a [`MetalContext`].
@@ -375,6 +377,7 @@ impl MetalWindowSurface {
                 pixels,
                 device_generation,
                 state: RetainedBackingState::default(),
+                needs_present: true,
             });
             self.blit_history.reset();
         }

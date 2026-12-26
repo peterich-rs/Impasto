@@ -2,161 +2,12 @@
 use super::bindings::EventRoute;
 use super::dom::node::{self, HandlerId};
 use super::js::{self, Coerced, FromJs};
-use super::kernel::{ClassBuilder, ClassToken};
+use super::routed_event::LiveRoutedEvent;
 use super::*;
 use engine::input::EventKind;
 
 fn number<'js>(ctx: &Ctx<'js>, number: impl Into<f64>) -> Value<'js> {
     Value::new_float(ctx.clone(), number.into())
-}
-
-pub(super) struct RoutedEventData {
-    pub(super) target: u64,
-    pub(super) current_target: Cell<u64>,
-    pub(super) local_x: Cell<f32>,
-    pub(super) local_y: Cell<f32>,
-    pub(super) stopped: Cell<bool>,
-    pub(super) prevented: Cell<bool>,
-    pub(super) pointer: Option<engine::input::PointerEvent>,
-    pub(super) key: Option<Box<str>>,
-    pub(super) _delta: [f64; 2],
-}
-
-pub(super) fn install_routed_event_class(ctx: &Ctx<'_>) -> js::Result<()> {
-    use engine::input::{Button, Modifiers, Phase, PointerKind};
-
-    ClassBuilder::<RoutedEventData>::new("RoutedEvent")
-        .method("stopPropagation", |ctx, inst, _| {
-            inst.borrow(ctx, |data, _| {
-                data.stopped.set(true);
-                Ok(Value::new_undefined(ctx.clone()))
-            })
-        })
-        .method("preventDefault", |ctx, inst, _| {
-            inst.borrow(ctx, |data, _| {
-                data.prevented.set(true);
-                Ok(Value::new_undefined(ctx.clone()))
-            })
-        })
-        .getter("defaultPrevented", |ctx, inst| {
-            inst.borrow(ctx, |data, _| {
-                Ok(Value::new_bool(ctx.clone(), data.prevented.get()))
-            })
-        })
-        .getter("target", |ctx, inst| {
-            inst.borrow(ctx, |data, _| Ok(number(ctx, data.target as f64)))
-        })
-        .getter("currentTarget", |ctx, inst| {
-            inst.borrow(ctx, |data, _| {
-                Ok(number(ctx, data.current_target.get() as f64))
-            })
-        })
-        .getter("localX", |ctx, inst| {
-            inst.borrow(ctx, |data, _| Ok(number(ctx, data.local_x.get())))
-        })
-        .getter("localY", |ctx, inst| {
-            inst.borrow(ctx, |data, _| Ok(number(ctx, data.local_y.get())))
-        })
-        .getter("key", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.key.as_deref() {
-                Some(key) => key.into_js(ctx),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("pointerId", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(number(ctx, p.pointer.0 as f64)),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("pointerType", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => match p.kind {
-                    PointerKind::Mouse => "mouse",
-                    PointerKind::Touch => "touch",
-                    PointerKind::Pen => "pen",
-                    PointerKind::Trackpad => "trackpad",
-                }
-                .into_js(ctx),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("button", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => {
-                    let button = match p.button {
-                        Button::None => -1,
-                        Button::Primary => 0,
-                        Button::Auxiliary => 1,
-                        Button::Secondary => 2,
-                    };
-                    Ok(Value::new_int(ctx.clone(), button))
-                }
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("buttons", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(Value::new_int(ctx.clone(), i32::from(p.buttons.bits()))),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("sceneX", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(number(ctx, p.x)),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("sceneY", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(number(ctx, p.y)),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("cancelled", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(Value::new_bool(ctx.clone(), p.phase == Phase::Cancel)),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("shiftKey", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(Value::new_bool(
-                    ctx.clone(),
-                    p.modifiers.contains(Modifiers::SHIFT),
-                )),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("ctrlKey", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(Value::new_bool(
-                    ctx.clone(),
-                    p.modifiers.contains(Modifiers::CONTROL),
-                )),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("altKey", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(Value::new_bool(
-                    ctx.clone(),
-                    p.modifiers.contains(Modifiers::ALT),
-                )),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .getter("metaKey", |ctx, inst| {
-            inst.borrow(ctx, |data, _| match data.pointer {
-                Some(p) => Ok(Value::new_bool(
-                    ctx.clone(),
-                    p.modifiers.contains(Modifiers::META),
-                )),
-                None => Ok(Value::new_undefined(ctx.clone())),
-            })
-        })
-        .build(ctx)?;
-    Ok(())
 }
 
 impl Host {
@@ -273,29 +124,10 @@ impl Host {
                 return Ok(false);
             }
             let run = || -> js::Result<bool> {
-                let token = ClassToken::<RoutedEventData>::of(&ctx)?;
-                let (event, weak_event) = token.instantiate_with_ref(
-                    &ctx,
-                    RoutedEventData {
-                        target: target.to_raw(),
-                        current_target: Cell::new(target.to_raw()),
-                        local_x: Cell::new(0.0),
-                        local_y: Cell::new(0.0),
-                        stopped: Cell::new(false),
-                        prevented: Cell::new(false),
-                        pointer,
-                        key: key.map(Box::<str>::from),
-                        _delta: delta,
-                    },
-                )?;
-                let event_handle = weak_event.upgrade().ok_or(js::Error::Unknown)?;
+                let (event, event_handle) =
+                    LiveRoutedEvent::instantiate(&ctx, target.to_raw(), pointer, key)?;
                 for (id, (x, y), callback) in capture.into_iter().rev().chain(bubble) {
-                    event_handle.borrow(&ctx, |data, _| {
-                        data.current_target.set(id.to_raw());
-                        data.local_x.set(x);
-                        data.local_y.set(y);
-                        Ok(())
-                    })?;
+                    event_handle.set_current(&ctx, id.to_raw(), x, y)?;
                     let mut args = match kind {
                         EventKind::DragBy | EventKind::DragEnd | EventKind::Wheel => {
                             vec![number(&ctx, delta[0]), number(&ctx, delta[1])]
@@ -305,11 +137,11 @@ impl Host {
                     };
                     args.push(event.clone());
                     self.call_node_listener(&ctx, &callback, args)?;
-                    if event_handle.borrow(&ctx, |data, _| Ok(data.stopped.get()))? {
+                    if event_handle.is_stopped(&ctx)? {
                         break;
                     }
                 }
-                event_handle.borrow(&ctx, |data, _| Ok(data.prevented.get()))
+                event_handle.is_prevented(&ctx)
             };
             match run() {
                 Ok(prevented) => Ok(prevented),

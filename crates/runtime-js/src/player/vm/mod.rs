@@ -25,6 +25,7 @@ pub(crate) use dom::{
 mod drivers;
 mod modules;
 mod protocol;
+mod routed_event;
 mod turns;
 pub(super) use canvas::{
     CanvasSession, CanvasStats, begin_shutdown, deliver_errors, finish_shutdown, paint,
@@ -804,7 +805,7 @@ impl JsVm {
             reactive::set_flush_mode(&ctx, reactive::FlushMode::HostScheduled)
                 .map_err(|_| Error::Runtime)?;
             dom::install(&self.host, &ctx).map_err(|_| Error::Runtime)?;
-            turns::install_routed_event_class(&ctx).map_err(|_| Error::Runtime)?;
+            routed_event::install_routed_event_class(&ctx).map_err(|_| Error::Runtime)?;
             bindings::install(&self.host, &ctx).map_err(|error| {
                 self.host.stash(&ctx, error);
                 self.host.script_error()

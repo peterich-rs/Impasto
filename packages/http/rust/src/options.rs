@@ -44,7 +44,27 @@ pub(crate) struct CookieEntry {
     secure: bool,
 }
 
-static JARS: OnceLock<CanonicalPathRegistry<Weak<CookieJar>>> = OnceLock::new();
+enum JarSlot {
+    Opening,
+    Open(Weak<CookieJar>),
+    Closing,
+}
+
+struct CookieJarRegistry {
+    entries: CanonicalPathRegistry<JarSlot>,
+    changed: Condvar,
+}
+
+impl CookieJarRegistry {
+    const fn new() -> Self {
+        Self {
+            entries: CanonicalPathRegistry::new(),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+static JARS: OnceLock<CookieJarRegistry> = OnceLock::new();
 static FLUSHER: OnceLock<CookieFlusher> = OnceLock::new();
 
 struct CookieFlusher {
@@ -110,27 +130,69 @@ pub(crate) struct CookieJar {
 }
 
 struct Persistence {
+    key: PathBuf,
     path: PathBuf,
     dirty: AtomicBool,
     flush_lock: Mutex<()>,
     owner: Weak<CookieJar>,
+    #[cfg(test)]
+    pre_write_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+struct JarOpenGuard<'a> {
+    registry: &'a CookieJarRegistry,
+    key: PathBuf,
+    armed: bool,
+}
+
+impl Drop for JarOpenGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut map = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(map.get(&self.key), Some(JarSlot::Opening)) {
+            map.remove(&self.key);
+        }
+        self.registry.changed.notify_all();
+    }
+}
+
+struct JarCloseGuard<'a> {
+    registry: &'a CookieJarRegistry,
+    key: PathBuf,
+}
+
+impl Drop for JarCloseGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(
+            map.get(&self.key),
+            Some(JarSlot::Closing) | Some(JarSlot::Open(_))
+        ) {
+            if let Some(JarSlot::Open(weak)) = map.get(&self.key)
+                && weak.strong_count() > 0
+            {
+                // A fresh open handle owns this slot; leave it intact.
+            } else {
+                map.remove(&self.key);
+            }
+        }
+        self.registry.changed.notify_all();
+    }
 }
 
 fn canonical_cookie_key(path: &Path) -> Result<PathBuf, HttpError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| error("io", "Cookie Jar directory is unavailable"))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| error("io", "Cookie Jar filename is invalid"))?;
-    let canonical_parent = impasto::canonicalize_target(parent)
-        .map_err(|_| error("io", "Cookie Jar directory is unavailable"))?;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let leaf = file_name.to_lowercase();
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let leaf = file_name;
-    Ok(canonical_parent.join(leaf))
+    impasto::canonicalize_target(path)
+        .map_err(|_| error("io", "Cookie Jar directory is unavailable"))
 }
 
 impl CookieJar {
@@ -185,14 +247,44 @@ impl CookieJar {
             .ok_or_else(|| error("io", "Cookie Jar directory is unavailable"))?;
         fs::create_dir_all(root).map_err(|_| error("io", "Cookie Jar directory is unavailable"))?;
         let key = canonical_cookie_key(&path)?;
-        let mut jars = JARS
-            .get_or_init(CanonicalPathRegistry::new)
-            .lock()
-            .map_err(|_| error("io", "Cookie Jar registry is unavailable"))?;
-        if let Some(existing) = jars.get(&key).and_then(Weak::upgrade) {
-            return Ok(existing);
+        let registry = JARS.get_or_init(CookieJarRegistry::new);
+        {
+            let mut jars = registry
+                .entries
+                .lock()
+                .map_err(|_| error("io", "Cookie Jar registry is unavailable"))?;
+            loop {
+                match jars.get(&key) {
+                    Some(JarSlot::Open(weak)) => {
+                        if let Some(existing) = weak.upgrade() {
+                            return Ok(existing);
+                        }
+                        // Last `Arc<CookieJar>` just dropped (`strong_count == 0`), so its
+                        // `Drop::drop` is about to flush or is mid-flush. Wait for completion
+                        // before loading from disk so we never read stale pre-flush contents.
+                        jars = registry
+                            .changed
+                            .wait(jars)
+                            .map_err(|_| error("io", "Cookie Jar registry is unavailable"))?;
+                    }
+                    Some(JarSlot::Opening | JarSlot::Closing) => {
+                        jars = registry
+                            .changed
+                            .wait(jars)
+                            .map_err(|_| error("io", "Cookie Jar registry is unavailable"))?;
+                    }
+                    None => {
+                        jars.insert(key.clone(), JarSlot::Opening);
+                        break;
+                    }
+                }
+            }
         }
-        jars.retain(|_, jar| jar.strong_count() > 0);
+        let mut open_guard = JarOpenGuard {
+            registry,
+            key: key.clone(),
+            armed: true,
+        };
         let store = File::open(&path)
             .ok()
             .and_then(|file| cookie_store::serde::json::load(BufReader::new(file)).ok())
@@ -200,13 +292,23 @@ impl CookieJar {
         let jar = Arc::new_cyclic(|owner| Self {
             store: Mutex::new(store),
             persistence: Some(Persistence {
+                key: key.clone(),
                 path,
                 dirty: AtomicBool::new(false),
                 flush_lock: Mutex::new(()),
                 owner: Weak::clone(owner),
+                #[cfg(test)]
+                pre_write_hook: Mutex::new(None),
             }),
         });
-        jars.insert(key, Arc::downgrade(&jar));
+        let mut jars = registry
+            .entries
+            .lock()
+            .map_err(|_| error("io", "Cookie Jar registry is unavailable"))?;
+        jars.insert(key, JarSlot::Open(Arc::downgrade(&jar)));
+        open_guard.armed = false;
+        drop(jars);
+        registry.changed.notify_all();
         Ok(jar)
     }
 
@@ -225,6 +327,17 @@ impl CookieJar {
             persistence.dirty.store(true, Ordering::Release);
             return;
         };
+        #[cfg(test)]
+        {
+            let hook = persistence
+                .pre_write_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let wrote = persistence.path.parent().is_some_and(|directory| {
             tempfile::NamedTempFile::new_in(directory)
                 .ok()
@@ -318,7 +431,25 @@ impl CookieJar {
 
 impl Drop for CookieJar {
     fn drop(&mut self) {
+        let close_guard = self.persistence.as_ref().and_then(|persistence| {
+            let registry = JARS.get()?;
+            {
+                let mut jars = registry
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(jars.get(&persistence.key), Some(JarSlot::Open(w)) if w.strong_count() == 0)
+                {
+                    jars.insert(persistence.key.clone(), JarSlot::Closing);
+                }
+            }
+            Some(JarCloseGuard {
+                registry,
+                key: persistence.key.clone(),
+            })
+        });
         self.flush_sync();
+        drop(close_guard);
     }
 }
 
@@ -444,6 +575,82 @@ mod tests {
 
         let reopened = CookieJar::persistent(path)?;
         assert_eq!(reopened.get(url)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_persistent_cookie_jar_waits_for_concurrent_drop_flush() -> Result<(), HttpError> {
+        use std::sync::Barrier;
+
+        let directory =
+            tempfile::tempdir().map_err(|_| error("io", "Could not create test directory"))?;
+        let path = directory.path().join("closing-race.json");
+        let url = "https://example.test/account";
+
+        let first = CookieJar::persistent(path.clone())?;
+        first.set(url, "first=1; Path=/; Max-Age=600; Secure")?;
+
+        let entered_flush = Arc::new(Barrier::new(2));
+        let release_flush = Arc::new(Barrier::new(2));
+        if let Some(persistence) = &first.persistence {
+            let entered = Arc::clone(&entered_flush);
+            let release = Arc::clone(&release_flush);
+            *persistence.pre_write_hook.lock().unwrap() = Some(Arc::new(move || {
+                entered.wait();
+                release.wait();
+            }));
+        }
+
+        // Drop the last reference on Thread A so `strong_count` hits 0 and `Drop` pauses mid-flush
+        // before writing `first=1` to disk.
+        let dropper = std::thread::spawn(move || {
+            drop(first);
+        });
+        entered_flush.wait();
+        assert!(
+            !path.exists(),
+            "cookie file must not exist yet while Drop flush is paused before write"
+        );
+
+        // Concurrently reopen from Thread B (another window): it must block until Thread A's
+        // final flush completes rather than loading stale/empty disk state.
+        let reopened_started = Arc::new(Barrier::new(2));
+        let reopened_started_b = Arc::clone(&reopened_started);
+        let reopened_done = Arc::new(AtomicBool::new(false));
+        let reopened_done_b = Arc::clone(&reopened_done);
+        let path_b = path.clone();
+        let opener = std::thread::spawn(move || -> Result<(), HttpError> {
+            reopened_started_b.wait();
+            let second = CookieJar::persistent(path_b)?;
+            reopened_done_b.store(true, Ordering::Release);
+            second.set(url, "second=2; Path=/; Max-Age=600; Secure")?;
+            drop(second);
+            Ok(())
+        });
+
+        reopened_started.wait();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !reopened_done.load(Ordering::Acquire),
+            "reopening must wait while the closing jar is still flushing to disk"
+        );
+
+        release_flush.wait();
+        dropper.join().expect("dropper thread");
+        opener.join().expect("opener thread")?;
+
+        let verified = CookieJar::persistent(path)?;
+        let entries = verified.get(url)?;
+        let mut pairs: Vec<(String, String)> =
+            entries.into_iter().map(|c| (c.name, c.value)).collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("first".to_owned(), "1".to_owned()),
+                ("second".to_owned(), "2".to_owned()),
+            ]
+        );
         Ok(())
     }
 }

@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -51,16 +51,14 @@ impl DirectoryLocks {
 static DIRECTORY_LOCKS: impasto::CanonicalPathRegistry<Weak<DirectoryLocks>> =
     impasto::CanonicalPathRegistry::new();
 
-fn locks_for(directory: &Path) -> Arc<DirectoryLocks> {
-    DIRECTORY_LOCKS
-        .get_or_try_init::<io::Error>(directory, |_| Ok(Arc::new(DirectoryLocks::new())))
-        .unwrap_or_else(|_| Arc::new(DirectoryLocks::new()))
+fn try_shared_locks_for(directory: &Path) -> io::Result<Arc<DirectoryLocks>> {
+    DIRECTORY_LOCKS.get_or_try_init::<io::Error>(directory, |_| Ok(Arc::new(DirectoryLocks::new())))
 }
 
 #[derive(Clone)]
 pub(crate) struct DiskImageCache {
     directory: PathBuf,
-    locks: Arc<DirectoryLocks>,
+    locks: Arc<OnceLock<Arc<DirectoryLocks>>>,
 }
 
 #[derive(Clone)]
@@ -132,18 +130,40 @@ impl CachedImage {
 impl DiskImageCache {
     pub(crate) fn new(root: &Path) -> Self {
         let directory = root.join("impasto-images-v1");
-        let locks = locks_for(&directory);
+        let locks = Arc::new(OnceLock::new());
+        if let Ok(shared) = try_shared_locks_for(&directory) {
+            let _ = locks.set(shared);
+        }
         Self { directory, locks }
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.locks.clear_gen.load(Ordering::Acquire)
+    /// Resolves and caches the process-wide shared [`DirectoryLocks`] for `self.directory`,
+    /// retrying registration if canonicalization previously failed rather than ever falling
+    /// back to private per-instance locks.
+    fn shared_locks(&self) -> io::Result<&Arc<DirectoryLocks>> {
+        if let Some(locks) = self.locks.get() {
+            return Ok(locks);
+        }
+        let shared = try_shared_locks_for(&self.directory)?;
+        let _ = self.locks.set(shared);
+        self.locks
+            .get()
+            .ok_or_else(|| io::Error::other("disk cache locks unavailable"))
     }
 
-    pub(super) async fn fetch_guard(&self, key: &CacheKey) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.shared_locks()
+            .ok()
+            .map(|locks| locks.clear_gen.load(Ordering::Acquire))
+    }
+
+    pub(super) async fn fetch_guard(
+        &self,
+        key: &CacheKey,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let locks = self.shared_locks().ok()?;
         let mutex = {
-            let mut in_flight = self
-                .locks
+            let mut in_flight = locks
                 .in_flight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -156,18 +176,18 @@ impl DiskImageCache {
                 fresh
             }
         };
-        mutex.lock_owned().await
+        Some(mutex.lock_owned().await)
     }
 
     pub(crate) async fn clear(&self) -> Result<(), String> {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let _guard = cache
-                .locks
+            let locks = cache.shared_locks()?;
+            let _guard = locks
                 .barrier
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.locks.clear_gen.fetch_add(1, Ordering::AcqRel);
+            locks.clear_gen.fetch_add(1, Ordering::AcqRel);
             if !cache.directory.exists() {
                 return Ok(());
             }
@@ -188,10 +208,10 @@ impl DiskImageCache {
     pub(super) async fn lookup(&self, key: CacheKey) -> Option<CachedImage> {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
+            let locks = cache.shared_locks().ok()?;
             let path = cache.directory.join(key.name);
             let file = {
-                let _guard = cache
-                    .locks
+                let _guard = locks
                     .barrier
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -202,8 +222,7 @@ impl DiskImageCache {
                 Ok(entry) => Some(entry),
                 Err(error) => {
                     if error.kind() == io::ErrorKind::InvalidData {
-                        let _guard = cache
-                            .locks
+                        let _guard = locks
                             .barrier
                             .read()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -220,7 +239,9 @@ impl DiskImageCache {
 
     #[cfg(test)]
     pub(super) async fn store(&self, key: CacheKey, entry: Option<(Metadata, Arc<[u8]>)>) {
-        self.store_if_gen(key, self.generation(), entry).await;
+        if let Some(expected_gen) = self.generation() {
+            self.store_if_gen(key, expected_gen, entry).await;
+        }
     }
 
     pub(super) async fn store_if_gen(
@@ -231,17 +252,17 @@ impl DiskImageCache {
     ) {
         let cache = self.clone();
         let _ = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let locks = cache.shared_locks()?;
             let path = cache.directory.join(key.name);
             let Some((metadata, bytes)) = entry else {
-                let _guard = cache
-                    .locks
+                let _guard = locks
                     .barrier
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let _ = fs::remove_file(path);
                 return Ok(());
             };
-            if cache.locks.clear_gen.load(Ordering::Acquire) != expected_gen {
+            if locks.clear_gen.load(Ordering::Acquire) != expected_gen {
                 return Ok(());
             }
             fs::create_dir_all(&cache.directory)?;
@@ -256,17 +277,16 @@ impl DiskImageCache {
             file.write_all(&bytes)?;
             file.as_file().sync_all()?;
             {
-                let _guard = cache
-                    .locks
+                let _guard = locks
                     .barrier
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if cache.locks.clear_gen.load(Ordering::Acquire) != expected_gen {
+                if locks.clear_gen.load(Ordering::Acquire) != expected_gen {
                     return Ok(());
                 }
                 file.persist(path).map_err(|err| err.error)?;
             }
-            if let Ok(mut trim_state) = cache.locks.trim_state.try_lock() {
+            if let Ok(mut trim_state) = locks.trim_state.try_lock() {
                 trim_state.writes_since_trim += 1;
                 if trim_state.writes_since_trim >= TRIM_EVERY_WRITES
                     || bytes.len() as u64 > BUDGET / 8
@@ -381,7 +401,10 @@ mod tests {
         // Construct a second instance via an unnormalized path pointing to the same physical directory.
         let unnormalized = dir.path().join(".");
         let second = DiskImageCache::new(&unnormalized);
-        assert!(Arc::ptr_eq(&first.locks, &second.locks));
+        assert!(Arc::ptr_eq(
+            first.shared_locks().unwrap(),
+            second.shared_locks().unwrap()
+        ));
 
         let url = url::Url::parse("https://example.test/shared.png").unwrap();
         let key = CacheKey::new(&url).unwrap();
@@ -389,10 +412,10 @@ mod tests {
         let metadata = Metadata::new(Some("\"v1\"".to_owned()), 60, 0, &bytes);
 
         // Snapshot generation on `first`, then clear through `second` before `first` writes back.
-        let expected_gen = first.generation();
+        let expected_gen = first.generation().unwrap();
         second.clear().await.unwrap();
-        assert_eq!(first.generation(), expected_gen + 1);
-        assert_eq!(second.generation(), expected_gen + 1);
+        assert_eq!(first.generation(), Some(expected_gen + 1));
+        assert_eq!(second.generation(), Some(expected_gen + 1));
 
         first
             .store_if_gen(
@@ -407,7 +430,7 @@ mod tests {
         );
 
         // A fresh write using the post-clear generation succeeds and is visible to both instances.
-        let post_clear_gen = first.generation();
+        let post_clear_gen = first.generation().unwrap();
         first
             .store_if_gen(
                 key.clone(),
@@ -425,20 +448,23 @@ mod tests {
         let dir_b = tempfile::tempdir().unwrap();
         let cache_a = DiskImageCache::new(dir_a.path());
         let cache_b = DiskImageCache::new(dir_b.path());
-        assert!(!Arc::ptr_eq(&cache_a.locks, &cache_b.locks));
+        assert!(!Arc::ptr_eq(
+            cache_a.shared_locks().unwrap(),
+            cache_b.shared_locks().unwrap()
+        ));
 
         let url = url::Url::parse("https://example.test/same-stripe.png").unwrap();
         let key = CacheKey::new(&url).unwrap();
 
         // Holding the stripe fetch guard on `cache_a` must not block `cache_b` on the same URL stripe.
-        let _guard_a = cache_a.fetch_guard(&key).await;
+        let _guard_a = cache_a.fetch_guard(&key).await.unwrap();
         let acquired_b = tokio::time::timeout(
             std::time::Duration::from_millis(200),
             cache_b.fetch_guard(&key),
         )
         .await;
         assert!(
-            acquired_b.is_ok(),
+            acquired_b.is_ok_and(|g| g.is_some()),
             "distinct cache directories must not serialize on each other's fetch stripes"
         );
     }
@@ -448,7 +474,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = DiskImageCache::new(dir.path());
         let second = DiskImageCache::new(&dir.path().join("."));
-        assert!(Arc::ptr_eq(&first.locks, &second.locks));
+        assert!(Arc::ptr_eq(
+            first.shared_locks().unwrap(),
+            second.shared_locks().unwrap()
+        ));
 
         // Acquire 64 distinct URLs simultaneously — previously 32 stripes would guarantee collisions.
         let mut guards = Vec::new();
@@ -460,7 +489,8 @@ mod tests {
                 first.fetch_guard(&key),
             )
             .await
-            .expect("distinct URLs must not block each other");
+            .expect("distinct URLs must not block each other")
+            .expect("shared locks available");
             guards.push(guard);
         }
         drop(guards);
@@ -468,7 +498,7 @@ mod tests {
         // Identical URL across two cache instances targeting the same physical directory coalesces.
         let same_url = url::Url::parse("https://example.test/coalesced.png").unwrap();
         let key = CacheKey::new(&same_url).unwrap();
-        let guard1 = first.fetch_guard(&key).await;
+        let guard1 = first.fetch_guard(&key).await.unwrap();
         let blocked = tokio::time::timeout(
             std::time::Duration::from_millis(40),
             second.fetch_guard(&key),
@@ -484,6 +514,50 @@ mod tests {
             second.fetch_guard(&key),
         )
         .await;
-        assert!(unblocked.is_ok());
+        assert!(unblocked.is_ok_and(|g| g.is_some()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_canonicalization_error_retries_shared_locks_instead_of_private_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real-root");
+        fs::create_dir_all(&real_root).unwrap();
+        let link_root = dir.path().join("transient-link");
+        // Self-referential symlink causes ELOOP during `DiskImageCache::new` even as root.
+        std::os::unix::fs::symlink(&link_root, &link_root).unwrap();
+
+        let broken_init_cache = DiskImageCache::new(&link_root);
+        let url = url::Url::parse("https://example.test/recover.png").unwrap();
+        let key = CacheKey::new(&url).unwrap();
+        assert!(
+            broken_init_cache.generation().is_none(),
+            "cache must not allocate private locks while canonicalization fails"
+        );
+        assert!(broken_init_cache.fetch_guard(&key).await.is_none());
+        assert!(broken_init_cache.lookup(key.clone()).await.is_none());
+
+        // Repair the symlink so it points to `real_root`, then open a second window's cache.
+        fs::remove_file(&link_root).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        let sibling_cache = DiskImageCache::new(&real_root);
+
+        // Now `broken_init_cache` retries registration and joins the exact same shared locks!
+        assert!(Arc::ptr_eq(
+            broken_init_cache.shared_locks().unwrap(),
+            sibling_cache.shared_locks().unwrap()
+        ));
+
+        let gen_before = broken_init_cache.generation().unwrap();
+        sibling_cache.clear().await.unwrap();
+        let bytes: Arc<[u8]> = Arc::from([9, 8, 7, 6]);
+        let metadata = Metadata::new(Some("\"v2\"".to_owned()), 60, 0, &bytes);
+        broken_init_cache
+            .store_if_gen(key.clone(), gen_before, Some((metadata, bytes)))
+            .await;
+        assert!(
+            sibling_cache.lookup(key).await.is_none(),
+            "clear in sibling window must invalidate stale write from recovered cache instance"
+        );
     }
 }

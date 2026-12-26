@@ -23,6 +23,7 @@ def load_module(name: str, filename: str):
 boundaries = load_module("check_javascript_boundaries", "check-javascript-boundaries.py")
 commit_msg = load_module("check_commit_msg", "check-commit-msg.py")
 verify_cross = load_module("verify_cross_artifact", "verify-cross-artifact.py")
+bench_regression = load_module("bench_regression", "bench-regression.py")
 
 
 class RepoInvariantChecksTest(unittest.TestCase):
@@ -732,6 +733,15 @@ class RepoInvariantChecksTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
             self.assertIn("CanonicalPathRegistry", str(ctx.exception))
+
+    def test_bench_regression_indexing_percentiles_and_coverage(self):
+        self.assertEqual(bench_regression._self_test(), 0)
+        true_bin = Path("/usr/bin/true")
+        if true_bin.is_file():
+            self.assertEqual(
+                bench_regression.main(["ab", str(true_bin), str(true_bin), "--rounds", "1"]),
+                1,
+            )
 
 
 if __name__ == "__main__":

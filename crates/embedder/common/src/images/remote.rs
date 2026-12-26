@@ -58,14 +58,16 @@ async fn fetch_with_policy(
         let _ = allow_http_for_test;
         CacheKey::new(&url)
     };
-    let cache = cache.zip(cache_key);
-    let _fetch = match &cache {
-        Some((cache, key)) => Some(cache.fetch_guard(key).await),
+    let cache = match cache.zip(cache_key) {
+        Some((cache, key)) => cache
+            .fetch_guard(&key)
+            .await
+            .zip(cache.generation())
+            .map(|(guard, expected_gen)| (cache, key, guard, expected_gen)),
         None => None,
     };
-    let expected_gen = cache.as_ref().map_or(0, |(cache, _)| cache.generation());
     let saved = match &cache {
-        Some((cache, key)) => cache.lookup(key.clone()).await,
+        Some((cache, key, _, _)) => cache.lookup(key.clone()).await,
         None => None,
     };
     if let Some(entry) = &saved
@@ -113,7 +115,7 @@ async fn fetch_with_policy(
                 ImageError::coded(ImageErrorCode::Network, "HTTP 304 without cached image")
             })?,
     };
-    if let Some((cache, key)) = cache {
+    if let Some((cache, key, _fetch_guard, expected_gen)) = cache {
         let metadata = if response.cacheable {
             metadata(
                 &response.headers,
@@ -558,7 +560,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         // After clear while fetch was already past expected_gen or race: clearing guarantees no stale entry
         // even if store ran concurrently before/after clear. Verify explicit stale-generation guard:
-        let stale_gen = cache.generation().wrapping_sub(1);
+        let stale_gen = cache.generation().unwrap().wrapping_sub(1);
         let meta = Metadata::new(None, 60, 0, &payload);
         cache
             .store_if_gen(
