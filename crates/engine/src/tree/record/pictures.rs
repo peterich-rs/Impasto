@@ -38,6 +38,7 @@ pub(in crate::tree) fn sweep_subtree_layers(tree: &mut Tree, id: NodeId) -> bool
         }
         let mut any = false;
         let mut owners = false;
+        let mut pvs = false;
         let mut child = tree.get(frame.id).and_then(|node| node.first_child());
         while let Some(current) = child {
             let stored = tree
@@ -49,9 +50,11 @@ pub(in crate::tree) fn sweep_subtree_layers(tree: &mut Tree, id: NodeId) -> bool
             let renders = tree
                 .get(current)
                 .is_some_and(|node| node.renders_layers(stored.requires_clip_layer()));
+            let is_pv = tree.store.platform_views.contains(&current);
+            pvs |= stored.platform_views || is_pv;
             any |= stored.effects
                 || renders
-                || tree.store.platform_views.contains(&current)
+                || is_pv
                 || tree.motion.scroll_bindings.contains_key(&current)
                 || super::retained::uses_retained_rect(tree, current)
                 || tree.has_compositor_motion_layer(current);
@@ -63,6 +66,7 @@ pub(in crate::tree) fn sweep_subtree_layers(tree: &mut Tree, id: NodeId) -> bool
             SubtreeLayers {
                 effects: any,
                 picture_owners: owners,
+                platform_views: pvs,
             },
         );
     }
@@ -296,7 +300,7 @@ pub(super) fn leave_owner(tree: &mut Tree, owner: NodeId) {
         tree.scene.runs.remove(&owner);
     } else if let Some(runs) = tree.scene.runs.get_mut(&owner) {
         runs.truncate(end);
-        tree.scene.scratch.finished_owners.push(owner);
+        tree.scene.scratch.finished_owners.insert(owner);
     }
     clear_repaint(tree, owner);
 }

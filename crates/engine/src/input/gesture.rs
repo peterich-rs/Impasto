@@ -229,8 +229,8 @@ const RELEASE_NOISE_MS: f64 = 2.0;
 pub const VELOCITY_WINDOW_MS: f64 = 120.0;
 
 /// `locks` maps a scroll to the pointer that already won it.
-pub fn scroll_locked_by_other(
-    locks: &HashMap<NodeId, PointerId>,
+pub fn scroll_locked_by_other<S: std::hash::BuildHasher>(
+    locks: &HashMap<NodeId, PointerId, S>,
     scroll: NodeId,
     pointer: Option<PointerId>,
 ) -> bool {

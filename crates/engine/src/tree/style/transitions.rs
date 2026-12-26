@@ -28,7 +28,10 @@ pub(super) fn apply_presentation(
     let clip_path_changed = old_paint.clip_shape != next.paint.clip_shape;
     let clip_path_inset_only = clip_path_changed
         && matches!(
-            (&old_paint.clip_shape, &next.paint.clip_shape),
+            (
+                old_paint.clip_shape.as_ref().map(|c| &c.shape),
+                next.paint.clip_shape.as_ref().map(|c| &c.shape)
+            ),
             (
                 Some(style::effects::ClipShape::Inset(_)),
                 Some(style::effects::ClipShape::Inset(_))
@@ -436,9 +439,9 @@ pub(super) fn settle_style_motion(tree: &mut Tree, id: NodeId, prop: AnimProp) {
                 | AnimProp::BorderColor
                 | AnimProp::Color
         ))
-        && let Ok(slot) = tree.style_slot(id)
+        && tree.ensure_style_slot(id).is_ok()
     {
-        let motion = &mut slot.cold_mut().motion;
+        let motion = &mut tree.style.nodes.cold_mut(id.index).motion;
         motion.retain(|old| !old.conflicts(prop));
         motion.push(prop);
     }
@@ -446,12 +449,7 @@ pub(super) fn settle_style_motion(tree: &mut Tree, id: NodeId, prop: AnimProp) {
 
 pub(super) fn restore_authored_motion_prop(tree: &mut Tree, id: NodeId, prop: AnimProp) {
     let Ok(node) = tree.node(id) else { return };
-    let Some(authored) = tree
-        .style
-        .nodes
-        .get(id.index)
-        .and_then(|slot| slot.authored())
-    else {
+    let Some(authored) = tree.style.nodes.authored(id.index) else {
         return;
     };
     let mut restored = Presentation::capture(node);

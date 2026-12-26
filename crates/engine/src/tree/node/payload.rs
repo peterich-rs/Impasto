@@ -176,6 +176,41 @@ pub(in crate::tree) struct ImagePayload {
     pub(in crate::tree) required: bool,
 }
 
+/// Clip-path property with pre-parsed SVG geometry shared by hit testing and layer recording.
+#[derive(Clone)]
+pub(in crate::tree) struct CompiledClipPath {
+    pub(in crate::tree) shape: style::effects::ClipShape,
+    /// Pre-parsed once on style/prop write; shared by both `hit/math.rs` and `record/layers.rs`.
+    pub(in crate::tree) parsed_svg: Option<Arc<crate::canvas::Path2D>>,
+}
+
+impl CompiledClipPath {
+    pub(in crate::tree) fn new(shape: style::effects::ClipShape) -> Self {
+        let parsed_svg = match &shape {
+            style::effects::ClipShape::Path { data, .. } => {
+                Some(Arc::new(crate::canvas::Path2D::from_svg(data)))
+            }
+            _ => None,
+        };
+        Self { shape, parsed_svg }
+    }
+}
+
+impl PartialEq for CompiledClipPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape
+    }
+}
+
+impl std::fmt::Debug for CompiledClipPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledClipPath")
+            .field("shape", &self.shape)
+            .field("parsed_svg", &self.parsed_svg.is_some())
+            .finish()
+    }
+}
+
 /// Absent when the node has no fill, stroke, shadow, blur, radius, alpha, or blend.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::tree) struct PaintProps {
@@ -193,7 +228,7 @@ pub(in crate::tree) struct PaintProps {
     pub(in crate::tree) shadow: Option<crate::scene::Shadow>,
     pub(in crate::tree) box_shadows: Arc<[crate::scene::BoxShadow]>,
     pub(in crate::tree) drop_shadows: Arc<[crate::scene::DropShadow]>,
-    pub(in crate::tree) clip_shape: Option<style::effects::ClipShape>,
+    pub(in crate::tree) clip_shape: Option<CompiledClipPath>,
     pub(in crate::tree) mask_images: Arc<[crate::scene::Gradient]>,
     pub(in crate::tree) blur: f32,
     pub(in crate::tree) backdrop: f32,

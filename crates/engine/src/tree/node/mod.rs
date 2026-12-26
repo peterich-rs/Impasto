@@ -6,10 +6,12 @@ mod payload;
 mod types;
 mod view;
 
-pub(in crate::tree) use arena::{NodeArena, SlotIdx, TopoFlags, TopoSlot};
+pub(in crate::tree) use arena::{
+    EulerSpan, NodeArena, NodePresenceFlags, SlotIdx, TopoFlags, TopoSlot,
+};
 pub(in crate::tree) use geom::TransformGeom;
 pub(in crate::tree) use payload::{
-    Content, ImagePayload, Kind, LayoutFlags, PaintFlags, PaintProps, TextPayload,
+    CompiledClipPath, Content, ImagePayload, Kind, LayoutFlags, PaintFlags, PaintProps, TextPayload,
 };
 pub use types::{
     Alignment, AxisSize, BoxEdge, Discarded, DragClaim, Edges, FocusDirection, Gesture, GridLine,

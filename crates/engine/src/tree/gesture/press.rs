@@ -1,8 +1,8 @@
 use super::{
-    ArenaMember, DragState, Error, Gesture, GestureRecognizerKind, GestureRelation, HashMap, Kind,
-    LongPressWatch, NodeId, NodeState, PendingTap, Phase, PointerEvent, PointerId, PointerRoute,
-    PointerTable, Recognizer, RecognizerRef, SecondaryPress, SwipeConfig, SwipeDirection, Tree,
-    VelocityRing, beyond, claim_long_press, drag_slop,
+    ArenaMember, DragState, Error, FxHashMap, Gesture, GestureRecognizerKind, GestureRelation,
+    Kind, LongPressWatch, NodeId, NodePresenceFlags, NodeState, PendingTap, Phase, PointerEvent,
+    PointerId, PointerRoute, PointerTable, Recognizer, RecognizerRef, SecondaryPress, SwipeConfig,
+    SwipeDirection, Tree, VelocityRing, beyond, claim_long_press, drag_slop,
 };
 
 impl PointerTable {
@@ -11,7 +11,7 @@ impl PointerTable {
         scope: NodeId,
         relations: Vec<GestureRelation>,
     ) -> Result<(), Error> {
-        let mut adj: HashMap<RecognizerRef, Vec<RecognizerRef>> = HashMap::new();
+        let mut adj: FxHashMap<RecognizerRef, Vec<RecognizerRef>> = FxHashMap::default();
         for (&existing_scope, list) in &self.relations {
             if existing_scope == scope {
                 continue;
@@ -27,11 +27,11 @@ impl PointerTable {
                 adj.entry(dependent).or_default().push(target);
             }
         }
-        let mut state: HashMap<RecognizerRef, u8> = HashMap::new();
+        let mut state: FxHashMap<RecognizerRef, u8> = FxHashMap::default();
         fn has_cycle(
             node: RecognizerRef,
-            adj: &HashMap<RecognizerRef, Vec<RecognizerRef>>,
-            state: &mut HashMap<RecognizerRef, u8>,
+            adj: &FxHashMap<RecognizerRef, Vec<RecognizerRef>>,
+            state: &mut FxHashMap<RecognizerRef, u8>,
         ) -> bool {
             match state.get(&node).copied() {
                 Some(1) => return true,
@@ -327,7 +327,25 @@ pub(super) fn set_gesture_relations(
             return Err(Error::BadNumber);
         }
     }
-    tree.interaction.pointers.set_relations(scope, relations)
+    tree.interaction.pointers.set_relations(scope, relations)?;
+    if let Some(list) = tree.interaction.pointers.relations.get(&scope) {
+        tree.store
+            .nodes
+            .add_presence(scope.index, NodePresenceFlags::HAS_INTERACTION);
+        for &rel in list {
+            let (a, b) = match rel {
+                GestureRelation::Simultaneous(a, b) | GestureRelation::Exclusive(a, b) => (a, b),
+                GestureRelation::RequireFailure { dependent, target } => (dependent, target),
+            };
+            tree.store
+                .nodes
+                .add_presence(a.node.index, NodePresenceFlags::HAS_INTERACTION);
+            tree.store
+                .nodes
+                .add_presence(b.node.index, NodePresenceFlags::HAS_INTERACTION);
+        }
+    }
+    Ok(())
 }
 
 fn detect_swipe(route: &PointerRoute, event: PointerEvent) -> Option<Gesture> {
@@ -540,6 +558,20 @@ pub(in crate::tree) fn pointer_up(
             || tree
                 .get(target)
                 .is_some_and(|node| node.recognizers().tap || node.is_pointer());
+        let focus = tree.hit_ctx().focusable_of(target);
+        tree.store
+            .nodes
+            .add_presence(target.index, NodePresenceFlags::HAS_INTERACTION);
+        if dt_node != target {
+            tree.store
+                .nodes
+                .add_presence(dt_node.index, NodePresenceFlags::HAS_INTERACTION);
+        }
+        if let Some(focus_id) = focus {
+            tree.store
+                .nodes
+                .add_presence(focus_id.index, NodePresenceFlags::HAS_INTERACTION);
+        }
         tree.interaction.pointers.pending_tap = Some(PendingTap {
             node: target,
             double_tap_node: (dt_node != target).then_some(dt_node),
@@ -548,7 +580,7 @@ pub(in crate::tree) fn pointer_up(
             time_ms: event.time_ms,
             kind: event.kind,
             deadline_ms: waits.then_some(event.time_ms + config.window_ms),
-            focus: tree.hit_ctx().focusable_of(target),
+            focus,
             window_ms: config.window_ms,
             slop: config.slop,
         });

@@ -108,7 +108,8 @@ struct LiveBody {
 pub struct Budget {
     limit: usize,
     temporary: Cell<usize>,
-    live: RefCell<Vec<LiveBody>>,
+    live_bytes: Cell<usize>,
+    live: RefCell<rustc_hash::FxHashMap<usize, LiveBody>>,
 }
 
 impl Budget {
@@ -116,7 +117,8 @@ impl Budget {
         Self {
             limit,
             temporary: Cell::new(0),
-            live: RefCell::new(Vec::new()),
+            live_bytes: Cell::new(0),
+            live: RefCell::new(rustc_hash::FxHashMap::default()),
         }
     }
 
@@ -126,15 +128,17 @@ impl Budget {
 
     pub fn used(&self) -> usize {
         self.reap();
-        self.temporary
-            .get()
-            .saturating_add(self.live.borrow().iter().map(|slot| slot.bytes).sum())
+        self.temporary.get().saturating_add(self.live_bytes.get())
     }
 
     pub fn reserve(&self, bytes: usize) -> Result<(), CanvasError> {
-        self.reap();
-        if self.used().saturating_add(bytes) > self.limit {
-            return Err(CanvasError::limit("budget"));
+        let total = self.temporary.get().saturating_add(self.live_bytes.get());
+        if total.saturating_add(bytes) > self.limit {
+            self.reap();
+            let after = self.temporary.get().saturating_add(self.live_bytes.get());
+            if after.saturating_add(bytes) > self.limit {
+                return Err(CanvasError::limit("budget"));
+            }
         }
         self.temporary
             .set(self.temporary.get().saturating_add(bytes));
@@ -148,35 +152,49 @@ impl Budget {
 
     /// Charge `list` until its last `Arc` drops.
     pub fn track(&self, list: &crate::scene::CanvasList) -> Result<(), CanvasError> {
-        self.reap();
-        let ptr = ArcPtr(std::sync::Arc::as_ptr(&list.body) as usize);
-        if self
-            .live
-            .borrow()
-            .iter()
-            .any(|slot| slot.weak.as_ptr() as usize == ptr.0)
+        let ptr = std::sync::Arc::as_ptr(&list.body) as usize;
+        if let Some(existing) = self.live.borrow().get(&ptr)
+            && existing.weak.strong_count() > 0
         {
             return Ok(());
         }
         let bytes = list.bytes();
-        if self.used().saturating_add(bytes) > self.limit {
-            return Err(CanvasError::limit("budget"));
+        let total = self.temporary.get().saturating_add(self.live_bytes.get());
+        if total.saturating_add(bytes) > self.limit {
+            self.reap();
+            let after = self.temporary.get().saturating_add(self.live_bytes.get());
+            if after.saturating_add(bytes) > self.limit {
+                return Err(CanvasError::limit("budget"));
+            }
         }
-        self.live.borrow_mut().push(LiveBody {
-            weak: std::sync::Arc::downgrade(&list.body),
-            bytes,
-        });
+        if let Some(old) = self.live.borrow_mut().insert(
+            ptr,
+            LiveBody {
+                weak: std::sync::Arc::downgrade(&list.body),
+                bytes,
+            },
+        ) {
+            self.live_bytes
+                .set(self.live_bytes.get().saturating_sub(old.bytes));
+        }
+        self.live_bytes
+            .set(self.live_bytes.get().saturating_add(bytes));
         Ok(())
     }
 
     fn reap(&self) {
-        self.live
-            .borrow_mut()
-            .retain(|slot| slot.weak.strong_count() > 0);
+        let mut live = self.live.borrow_mut();
+        let mut sum = 0usize;
+        live.retain(|_, slot| {
+            let alive = slot.weak.strong_count() > 0;
+            if alive {
+                sum = sum.saturating_add(slot.bytes);
+            }
+            alive
+        });
+        self.live_bytes.set(sum);
     }
 }
-
-struct ArcPtr(usize);
 
 /// Refunds a temporary reservation unless [`Hold::keep`] runs.
 pub struct Hold<'a> {

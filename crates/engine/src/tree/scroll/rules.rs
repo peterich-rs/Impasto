@@ -21,6 +21,10 @@ pub(super) fn add_scroll_threshold(
         return Err(Error::BadNumber);
     }
     let id = tree.motion.insert_scroll_threshold(node, rule)?;
+    tree.store.nodes.add_presence(
+        node.index,
+        crate::tree::node::NodePresenceFlags::HAS_SCROLL_RULE,
+    );
     tree.paint_layer_value();
     Ok(id)
 }
@@ -234,6 +238,20 @@ pub(super) fn add_visual_binding(
                 curve: Arc::new(curve),
             },
         );
+    tree.motion.bump_rules_epoch();
+    tree.store.nodes.add_presence(
+        target.index,
+        crate::tree::node::NodePresenceFlags::HAS_SCROLL_RULE,
+    );
+    if let BindingSource::Scroll {
+        node: source_node, ..
+    } = source
+    {
+        tree.store.nodes.add_presence(
+            source_node.index,
+            crate::tree::node::NodePresenceFlags::HAS_SCROLL_RULE,
+        );
+    }
     tree.repaint_ancestors(target);
     Ok(id)
 }

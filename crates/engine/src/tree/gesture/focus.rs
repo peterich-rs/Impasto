@@ -1,4 +1,7 @@
-use super::{Error, FocusDirection, Gesture, HashMap, InteractionState, NodeId, NodeState, Tree};
+use super::{
+    Error, FocusDirection, FxHashMap, Gesture, InteractionState, NodeId, NodePresenceFlags,
+    NodeState, Tree,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FocusOrientation {
@@ -107,6 +110,9 @@ pub(in crate::tree) fn move_focus(tree: &mut Tree, next: Option<NodeId>) -> Vec<
         gestures.push(Gesture::Blur(old));
     }
     if let Some(id) = next {
+        tree.store
+            .nodes
+            .add_presence(id.index, NodePresenceFlags::HAS_INTERACTION);
         tree.interaction.focused = Some(id);
         if let Some(group) =
             focus_group_of(tree, id).and_then(|group| tree.interaction.focus_groups.get_mut(&group))
@@ -152,6 +158,11 @@ pub(super) fn set_focus_group(
     spec: Option<(FocusOrientation, bool)>,
 ) -> Result<(), Error> {
     tree.node(id)?;
+    if spec.is_some() {
+        tree.store
+            .nodes
+            .add_presence(id.index, NodePresenceFlags::HAS_INTERACTION);
+    }
     tree.interaction.set_focus_group_spec(id, spec);
     Ok(())
 }
@@ -248,7 +259,7 @@ pub(super) fn focus_step(tree: &mut Tree, direction: FocusDirection) -> Vec<Gest
     let mut current_stop = tree.interaction.focused();
     if tabbing && !tree.interaction.focus_groups.is_empty() {
         let mut stops = Vec::new();
-        let mut group_indices = HashMap::new();
+        let mut group_indices = FxHashMap::default();
         for node in nodes {
             if let Some(id) = focus_group_of(tree, node) {
                 let index = *group_indices.entry(id).or_insert_with(|| {

@@ -276,7 +276,8 @@ pub(crate) fn parse_color(input: &str) -> Option<[u8; 4]> {
 
 #[derive(Default)]
 pub(crate) struct ColorCache {
-    entries: Vec<(String, [u8; 4])>,
+    entries: rustc_hash::FxHashMap<String, [u8; 4]>,
+    order: std::collections::VecDeque<String>,
 }
 
 impl ColorCache {
@@ -285,20 +286,39 @@ impl ColorCache {
         if trimmed.is_empty() {
             return None;
         }
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            if let Some(&color) = self.entries.get(trimmed) {
+                return Some(color);
+            }
+            if trimmed.contains("currentcolor") || trimmed.contains("var(") {
+                return None;
+            }
+            let parsed = style::css::parse_color(trimmed)?;
+            let color = parsed.0.to_be_bytes();
+            self.insert(trimmed.to_owned(), color);
+            return Some(color);
+        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("currentcolor") || lower.contains("var(") {
             return None;
         }
-        if let Some((_, color)) = self.entries.iter().find(|(stored, _)| *stored == lower) {
-            return Some(*color);
+        if let Some(&color) = self.entries.get(&lower) {
+            return Some(color);
         }
         let parsed = style::css::parse_color(trimmed)?;
         let color = parsed.0.to_be_bytes();
-        if self.entries.len() >= 256 {
-            self.entries.remove(0);
-        }
-        self.entries.push((lower, color));
+        self.insert(lower, color);
         Some(color)
+    }
+
+    fn insert(&mut self, key: String, color: [u8; 4]) {
+        if self.entries.len() >= 256
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, color);
     }
 }
 

@@ -101,6 +101,9 @@ impl Tree {
         let had_slop = self.interaction.hit_slop.contains_key(&id);
         let has_slop = edges != [0.0; 4];
         if has_slop {
+            self.store
+                .nodes
+                .add_presence(id.index, super::node::NodePresenceFlags::HAS_INTERACTION);
             self.interaction.hit_slop.insert(id, edges);
         } else {
             self.interaction.hit_slop.remove(&id);

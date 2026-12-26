@@ -53,7 +53,7 @@ pub(crate) struct DebugState {
     pub(crate) last_pointer: Option<(f32, f32, &'static str)>,
     /// Subtrees owned by the devtool layer itself; probes skip them.
     pub(crate) debug_owned: Vec<NodeId>,
-    pub(super) test_ids: std::collections::HashMap<NodeId, String>,
+    pub(super) test_ids: rustc_hash::FxHashMap<NodeId, String>,
     /// Scratch for the scan walk.
     pub(crate) walk_stack: Vec<WalkFrame>,
 }

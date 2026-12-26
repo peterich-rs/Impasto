@@ -989,7 +989,7 @@ fn list_bytes(ops: &[CanvasOp], images: &[CanvasImageRef]) -> usize {
     bytes = bytes.saturating_add(size_of_val(ops));
     bytes = bytes.saturating_add(size_of_val(images));
     // Two text ops in one list may share one frozen paragraph. Count it once.
-    let mut seen: Vec<*const crate::scene::ShapedParagraph> = Vec::new();
+    let mut seen: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
     for op in ops {
         match op {
             CanvasOp::Clip { path } | CanvasOp::Fill { path, .. } => {
@@ -1008,9 +1008,8 @@ fn list_bytes(ops: &[CanvasOp], images: &[CanvasImageRef]) -> usize {
             CanvasOp::Text(text) => {
                 bytes = bytes.saturating_add(text.utf8.len());
                 if let Some(shaped) = &text.shaped {
-                    let key = Arc::as_ptr(shaped);
-                    if !seen.contains(&key) {
-                        seen.push(key);
+                    let key = Arc::as_ptr(shaped) as usize;
+                    if seen.insert(key) {
                         bytes = bytes.saturating_add(size_of_val(shaped.as_ref()));
                         bytes = bytes.saturating_add(size_of_val(shaped.decorations.as_ref()));
                         for run in &shaped.runs {

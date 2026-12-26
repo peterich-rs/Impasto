@@ -2,10 +2,10 @@
 //!
 //! The right button keeps its own press. It never writes [`Tree::pressed`] or [`Tree::drag`].
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::NodeState;
-use super::node::Kind;
+use super::node::{Kind, NodeArena, NodePresenceFlags};
 use super::{FocusDirection, Gesture, NodeId, Tree};
 use crate::{
     Error,
@@ -28,13 +28,13 @@ use wheel::{RotateSession, TouchPoint, WheelScroll, WheelVelocity};
 /// Per-pointer gesture contests and explicit capture targets.
 /// A later structure change does not drop a route unless the target node itself is removed.
 pub(super) struct PointerTable {
-    captures: HashMap<PointerId, NodeId>,
-    pub(super) routes: HashMap<PointerId, PointerRoute>,
+    captures: FxHashMap<PointerId, NodeId>,
+    pub(super) routes: FxHashMap<PointerId, PointerRoute>,
     /// Scroll nodes that already have a locked pointer. A second finger does not join.
-    pub(super) scroll_locks: HashMap<NodeId, PointerId>,
-    pub(super) relations: HashMap<NodeId, Vec<GestureRelation>>,
-    touches: HashMap<PointerId, TouchPoint>,
-    active_rotations: HashMap<NodeId, RotateSession>,
+    pub(super) scroll_locks: FxHashMap<NodeId, PointerId>,
+    pub(super) relations: FxHashMap<NodeId, Vec<GestureRelation>>,
+    touches: FxHashMap<PointerId, TouchPoint>,
+    active_rotations: FxHashMap<NodeId, RotateSession>,
     wheel_scroll: WheelScroll,
     wheel_velocity: WheelVelocity,
     pub(super) hover_path: crate::input::HitPath,
@@ -52,12 +52,12 @@ pub(super) struct PointerTable {
 impl PointerTable {
     fn new() -> Self {
         Self {
-            captures: HashMap::new(),
-            routes: HashMap::new(),
-            scroll_locks: HashMap::new(),
-            relations: HashMap::new(),
-            touches: HashMap::new(),
-            active_rotations: HashMap::new(),
+            captures: FxHashMap::default(),
+            routes: FxHashMap::default(),
+            scroll_locks: FxHashMap::default(),
+            relations: FxHashMap::default(),
+            touches: FxHashMap::default(),
+            active_rotations: FxHashMap::default(),
             wheel_scroll: WheelScroll::Idle,
             wheel_velocity: WheelVelocity::default(),
             hover_path: Default::default(),
@@ -74,14 +74,14 @@ impl PointerTable {
 /// Owned pointer routes, hit slop, focus, scopes, focus groups, and cursor state.
 pub(super) struct InteractionState {
     pub(super) pointers: PointerTable,
-    pub(super) hit_slop: HashMap<NodeId, [f32; 4]>,
+    pub(super) hit_slop: FxHashMap<NodeId, [f32; 4]>,
     pub(super) focused: Option<NodeId>,
     pub(super) blur_on_outside_tap: bool,
     /// Innermost focus scope. Empty means the whole tree.
     pub(super) scopes: Vec<NodeId>,
-    pub(super) focus_groups: HashMap<NodeId, FocusGroup>,
-    pub(super) cursors: HashMap<NodeId, style::Cursor>,
-    pub(super) app_regions: HashMap<NodeId, style::AppRegion>,
+    pub(super) focus_groups: FxHashMap<NodeId, FocusGroup>,
+    pub(super) cursors: FxHashMap<NodeId, style::Cursor>,
+    pub(super) app_regions: FxHashMap<NodeId, style::AppRegion>,
     pub(super) window_drag_regions_enabled: bool,
     pub(super) cursor_pointer: Option<(f32, f32)>,
     pub(super) cursor_hit: crate::input::HitPath,
@@ -92,13 +92,13 @@ impl InteractionState {
     pub(super) fn new() -> Self {
         Self {
             pointers: PointerTable::new(),
-            hit_slop: HashMap::new(),
+            hit_slop: FxHashMap::default(),
             focused: None,
             blur_on_outside_tap: false,
             scopes: Vec::new(),
-            focus_groups: HashMap::new(),
-            cursors: HashMap::new(),
-            app_regions: HashMap::new(),
+            focus_groups: FxHashMap::default(),
+            cursors: FxHashMap::default(),
+            app_regions: FxHashMap::default(),
             window_drag_regions_enabled: false,
             cursor_pointer: None,
             cursor_hit: crate::input::HitPath::default(),
@@ -651,6 +651,7 @@ impl Tree {
         };
         let next_pressed = route.pressed;
         if !route.is_empty() {
+            mark_route_interaction(&mut self.store.nodes, &route);
             self.interaction
                 .pointers
                 .routes
@@ -852,6 +853,9 @@ impl Tree {
                     .has_simultaneous(winner_ref, s_ref)
         });
         let mut gestures = if is_scroll {
+            self.store
+                .nodes
+                .add_presence(target.index, NodePresenceFlags::HAS_INTERACTION);
             self.interaction
                 .pointers
                 .scroll_locks
@@ -1237,6 +1241,9 @@ impl Tree {
 
     pub fn set_pointer_capture(&mut self, id: NodeId, pointer: PointerId) -> Result<(), Error> {
         self.node(id)?;
+        self.store
+            .nodes
+            .add_presence(id.index, NodePresenceFlags::HAS_INTERACTION);
         self.interaction.pointers.captures.insert(pointer, id);
         Ok(())
     }
@@ -1370,6 +1377,44 @@ fn drag_after_slop(drag: &DragState, event: PointerEvent) -> (f32, f32) {
     let distance = x.hypot(y);
     let remaining = (distance - drag_slop(event.kind)).max(0.0);
     (x / distance * remaining, y / distance * remaining)
+}
+
+/// Marks every node referenced by a live [`PointerRoute`] with `HAS_INTERACTION`
+/// so `retire()` can skip `InteractionState::retire_slot` for untouched nodes.
+fn mark_route_interaction(nodes: &mut NodeArena, route: &PointerRoute) {
+    let f = NodePresenceFlags::HAS_INTERACTION;
+    for member in &route.contenders {
+        nodes.add_presence(member.node.index, f);
+    }
+    for member in &route.excluded {
+        nodes.add_presence(member.node.index, f);
+    }
+    if let Some(id) = route.outside_editor {
+        nodes.add_presence(id.index, f);
+    }
+    if let Some(id) = route.pressed {
+        nodes.add_presence(id.index, f);
+    }
+    if let Some(sec) = &route.secondary {
+        nodes.add_presence(sec.target.index, f);
+    }
+    if let Some(drag) = &route.drag {
+        if let Some(id) = drag.scroll {
+            nodes.add_presence(id.index, f);
+        }
+        if let Some(id) = drag.hit {
+            nodes.add_presence(id.index, f);
+        }
+    }
+    if let Some(watch) = &route.long_press {
+        nodes.add_presence(watch.target.index, f);
+    }
+    for &id in &route.simultaneous_drags {
+        nodes.add_presence(id.index, f);
+    }
+    for &(id, _) in &route.swipe_candidates {
+        nodes.add_presence(id.index, f);
+    }
 }
 
 /// Debug label for [`crate::input::PointerEvent::phase`].

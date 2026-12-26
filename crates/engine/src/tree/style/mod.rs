@@ -6,11 +6,11 @@ mod resolve;
 mod tests;
 mod transitions;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::{
     ResolveContext, ResolveInput, ResolvedClassStyle, StyleKey, StylePatch, Tokens,
     effects::{TimingFunction, Transition, TransitionProps},
@@ -94,25 +94,75 @@ impl NodeStyleCold {
     }
 }
 
-pub(super) struct NodeStyle {
-    pub(super) generation: u32,
-    pub(super) preset: Rc<taffy::Style>,
-    pub(super) preset_tag: u8,
-    class_list: Option<Rc<ClassList>>,
-    class_text: Option<Arc<str>>,
-    initial: InitialStyle,
-    initial_clip: bool,
-    resolved: Option<Rc<ResolvedClassStyle>>,
-    inherited: InheritedText,
-    known_position: Option<u8>,
-    queued: bool,
-    cold: Option<Box<NodeStyleCold>>,
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct StyleSlotFlags: u8 {
+        const OCCUPIED     = 1 << 0;
+        const QUEUED       = 1 << 1;
+        const INITIAL_CLIP = 1 << 2;
+        const PRESET_TAG_1 = 1 << 3;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StyleHotSlot {
+    pub(super) flags: StyleSlotFlags,
+    pub(super) known_position: Option<u8>,
+    pub(super) preset: Option<Rc<taffy::Style>>,
+    pub(super) class_list: Option<Rc<ClassList>>,
+    pub(super) class_text: Option<Arc<str>>,
+    pub(super) resolved: Option<Rc<ResolvedClassStyle>>,
+    inherited: Option<Rc<InheritedText>>,
+}
+
+impl StyleHotSlot {
+    #[inline]
+    pub(super) fn is_occupied(&self) -> bool {
+        self.flags.contains(StyleSlotFlags::OCCUPIED)
+    }
+
+    #[inline]
+    pub(super) fn is_queued(&self) -> bool {
+        self.flags.contains(StyleSlotFlags::QUEUED)
+    }
+
+    #[inline]
+    pub(super) fn set_queued(&mut self, queued: bool) {
+        self.flags.set(StyleSlotFlags::QUEUED, queued);
+    }
+
+    #[inline]
+    pub(super) fn initial_clip(&self) -> bool {
+        self.flags.contains(StyleSlotFlags::INITIAL_CLIP)
+    }
+
+    #[inline]
+    pub(super) fn preset_tag(&self) -> u8 {
+        u8::from(self.flags.contains(StyleSlotFlags::PRESET_TAG_1))
+    }
+
+    #[inline]
+    pub(super) fn set_preset_tag_1(&mut self, on: bool) {
+        self.flags.set(StyleSlotFlags::PRESET_TAG_1, on);
+    }
+
+    #[inline]
+    fn inherited_text(&self) -> InheritedText {
+        self.inherited.as_deref().copied().unwrap_or_default()
+    }
+
+    fn deps(&self) -> u16 {
+        self.class_list.as_ref().map_or(0, |classes| classes.deps())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct StyleNodes {
-    slots: Vec<Option<Box<NodeStyle>>>,
+    hot: Vec<StyleHotSlot>,
+    initial: FxHashMap<u32, InitialStyle>,
+    cold: FxHashMap<u32, Box<NodeStyleCold>>,
     recent_presets: Vec<Rc<taffy::Style>>,
+    recent_inherited: Vec<Rc<InheritedText>>,
 }
 
 /// Owned style storage, class caches, container/group registries, and flush queues.
@@ -126,11 +176,11 @@ pub(super) struct StyleEngine {
     keyboard_height: f32,
     resolved: style::ResolvedStyleCache,
     tailwind: tailwind::Tailwind,
-    size_dependent: HashSet<NodeId>,
+    size_dependent: FxHashSet<NodeId>,
     gestures: Vec<Gesture>,
     resolves: u32,
-    pub(super) containers: HashMap<NodeId, Option<f32>>,
-    groups: HashMap<NodeId, Arc<str>>,
+    pub(super) containers: FxHashMap<NodeId, Option<f32>>,
+    groups: FxHashMap<NodeId, Arc<str>>,
 }
 
 impl StyleEngine {
@@ -145,11 +195,11 @@ impl StyleEngine {
             keyboard_height: 0.0,
             resolved: style::ResolvedStyleCache::default(),
             tailwind,
-            size_dependent: HashSet::new(),
+            size_dependent: FxHashSet::default(),
             gestures: Vec::new(),
             resolves: 0,
-            containers: HashMap::new(),
-            groups: HashMap::new(),
+            containers: FxHashMap::default(),
+            groups: FxHashMap::default(),
         }
     }
 
@@ -175,7 +225,7 @@ impl StyleEngine {
 
     pub(in crate::tree) fn has_pointer_style(&self, id: NodeId, states: NodeState) -> bool {
         self.nodes.get(id.index).is_some_and(|slot| {
-            slot.tracked_states() & states.bits() != 0
+            self.nodes.tracked_states(id.index, slot) & states.bits() != 0
                 || slot
                     .class_list
                     .as_ref()
@@ -195,41 +245,103 @@ impl StyleEngine {
 impl StyleNodes {
     #[cfg(test)]
     pub(super) fn memory_stats(&self) -> (usize, usize, usize) {
-        let vec_cap = self.slots.capacity() * size_of::<Option<Box<NodeStyle>>>();
-        let mut occupied = 0usize;
-        let mut heap_extra = 0usize;
-        for slot in self.slots.iter().flatten() {
-            occupied += 1;
-            heap_extra += slot.initial.heap_bytes();
-            if let Some(cold) = slot.cold.as_deref() {
-                heap_extra += size_of::<NodeStyleCold>()
-                    + cold.state_styles.capacity() * size_of::<(StateStyle, StylePatch)>()
-                    + cold.data.capacity() * (size_of::<Box<str>>() + 1)
-                    + cold.motion.capacity() * size_of::<AnimProp>();
-            }
+        let vec_cap = self.hot.capacity() * size_of::<StyleHotSlot>();
+        let occupied = self.hot.iter().filter(|slot| slot.is_occupied()).count();
+        let mut heap_extra = self.initial.capacity()
+            * (size_of::<u32>() + size_of::<InitialStyle>() + 1)
+            + self
+                .initial
+                .values()
+                .map(InitialStyle::heap_bytes)
+                .sum::<usize>()
+            + self.cold.capacity() * (size_of::<u32>() + size_of::<Box<NodeStyleCold>>() + 1);
+        for cold in self.cold.values() {
+            heap_extra += size_of::<NodeStyleCold>()
+                + cold.state_styles.capacity() * size_of::<(StateStyle, StylePatch)>()
+                + cold.data.capacity() * (size_of::<Box<str>>() + 1)
+                + cold.motion.capacity() * size_of::<AnimProp>();
         }
-        (
-            occupied,
-            size_of::<NodeStyle>(),
-            vec_cap + occupied * size_of::<NodeStyle>() + heap_extra,
+        (occupied, size_of::<StyleHotSlot>(), vec_cap + heap_extra)
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: u32) -> Option<&StyleHotSlot> {
+        let slot = self.hot.get(index as usize)?;
+        slot.is_occupied().then_some(slot)
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut StyleHotSlot> {
+        let slot = self.hot.get_mut(index as usize)?;
+        slot.is_occupied().then_some(slot)
+    }
+
+    fn initial(&self, index: u32) -> &InitialStyle {
+        static PLAIN: InitialStyle = InitialStyle::Plain;
+        self.initial.get(&index).unwrap_or(&PLAIN)
+    }
+
+    fn cold_ref(&self, index: u32) -> Option<&NodeStyleCold> {
+        self.cold.get(&index).map(Box::as_ref)
+    }
+
+    fn cold_get_mut(&mut self, index: u32) -> Option<&mut NodeStyleCold> {
+        self.cold.get_mut(&index).map(Box::as_mut)
+    }
+
+    fn cold_mut(&mut self, index: u32) -> &mut NodeStyleCold {
+        self.cold.entry(index).or_default()
+    }
+
+    fn prune_cold(&mut self, index: u32) {
+        if self.cold.get(&index).is_some_and(|c| c.is_empty()) {
+            self.cold.remove(&index);
+        }
+    }
+
+    fn inline(&self, index: u32) -> Option<&StylePatch> {
+        self.cold_ref(index)?.inline.as_ref()
+    }
+
+    fn state_styles(&self, index: u32) -> &[(StateStyle, StylePatch)] {
+        self.cold_ref(index)
+            .map_or(&[], |c| c.state_styles.as_slice())
+    }
+
+    fn data_contains(&self, index: u32, key: &str) -> bool {
+        self.cold_ref(index).is_some_and(|c| c.data.contains(key))
+    }
+
+    fn layout_inset(&self, index: u32) -> Option<([f32; 4], InsetMode)> {
+        self.cold_ref(index)?.layout_inset
+    }
+
+    fn motion(&self, index: u32) -> &[AnimProp] {
+        self.cold_ref(index).map_or(&[], |c| c.motion.as_slice())
+    }
+
+    fn authored(&self, index: u32) -> Option<&Presentation> {
+        self.cold_ref(index)?.authored.as_ref()
+    }
+
+    fn last_projected_size(&self, index: u32) -> Option<(f32, f32)> {
+        self.cold_ref(index)?.last_projected_size
+    }
+
+    fn tracked_states(&self, index: u32, slot: &StyleHotSlot) -> u16 {
+        self.state_styles(index).iter().fold(
+            slot.class_list
+                .as_ref()
+                .map_or(0, |classes| classes.state_mask()),
+            |bits, (state, _)| {
+                let enabled = if state.requires_enabled() {
+                    NodeState::DISABLED
+                } else {
+                    NodeState::empty()
+                };
+                bits | (state.state() | enabled).bits()
+            },
         )
-    }
-
-    fn get(&self, index: u32) -> Option<&NodeStyle> {
-        self.slots.get(index as usize)?.as_deref()
-    }
-
-    pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut NodeStyle> {
-        self.slots.get_mut(index as usize)?.as_deref_mut()
-    }
-
-    fn occupied_mut(&mut self) -> impl Iterator<Item = (u32, &mut NodeStyle)> {
-        self.slots
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                Some((crate::cast::u32_from_usize(index), slot.as_deref_mut()?))
-            })
     }
 
     fn intern_preset(&mut self, style: &Rc<taffy::Style>) -> Rc<taffy::Style> {
@@ -249,69 +361,27 @@ impl StyleNodes {
         self.recent_presets.push(Rc::clone(style));
         Rc::clone(style)
     }
-}
 
-impl NodeStyle {
-    fn cold_ref(&self) -> Option<&NodeStyleCold> {
-        self.cold.as_deref()
-    }
-
-    fn cold_mut(&mut self) -> &mut NodeStyleCold {
-        self.cold.get_or_insert_with(Box::default)
-    }
-
-    fn prune_cold(&mut self) {
-        if self.cold.as_deref().is_some_and(NodeStyleCold::is_empty) {
-            self.cold = None;
+    fn intern_inherited(&mut self, value: InheritedText) -> Option<Rc<InheritedText>> {
+        if value == InheritedText::default() {
+            return None;
         }
-    }
-
-    fn inline(&self) -> Option<&StylePatch> {
-        self.cold_ref()?.inline.as_ref()
-    }
-
-    fn state_styles(&self) -> &[(StateStyle, StylePatch)] {
-        self.cold_ref().map_or(&[], |c| c.state_styles.as_slice())
-    }
-
-    fn data_contains(&self, key: &str) -> bool {
-        self.cold_ref().is_some_and(|c| c.data.contains(key))
-    }
-
-    pub(super) fn layout_inset(&self) -> Option<([f32; 4], InsetMode)> {
-        self.cold_ref()?.layout_inset
-    }
-
-    fn motion(&self) -> &[AnimProp] {
-        self.cold_ref().map_or(&[], |c| c.motion.as_slice())
-    }
-
-    fn authored(&self) -> Option<&Presentation> {
-        self.cold_ref()?.authored.as_ref()
-    }
-
-    fn last_projected_size(&self) -> Option<(f32, f32)> {
-        self.cold_ref()?.last_projected_size
-    }
-
-    fn deps(&self) -> u16 {
-        self.class_list.as_ref().map_or(0, |classes| classes.deps())
-    }
-
-    fn tracked_states(&self) -> u16 {
-        self.state_styles().iter().fold(
-            self.class_list
-                .as_ref()
-                .map_or(0, |classes| classes.state_mask()),
-            |bits, (state, _)| {
-                let enabled = if state.requires_enabled() {
-                    NodeState::DISABLED
-                } else {
-                    NodeState::empty()
-                };
-                bits | (state.state() | enabled).bits()
-            },
-        )
+        const RECENT_INHERITED: usize = 16;
+        if let Some(index) = self
+            .recent_inherited
+            .iter()
+            .rposition(|entry| **entry == value)
+        {
+            let entry = self.recent_inherited.remove(index);
+            self.recent_inherited.push(Rc::clone(&entry));
+            return Some(entry);
+        }
+        let rc = Rc::new(value);
+        if self.recent_inherited.len() == RECENT_INHERITED {
+            self.recent_inherited.remove(0);
+        }
+        self.recent_inherited.push(Rc::clone(&rc));
+        Some(rc)
     }
 }
 
@@ -370,14 +440,14 @@ impl Tree {
 
     /// Replaces the node's inline declarations.
     pub fn set_inline_style(&mut self, id: NodeId, patch: Option<StylePatch>) -> Result<(), Error> {
-        let slot = self.style_slot(id)?;
+        self.ensure_style_slot(id)?;
         let patch = patch.filter(|patch| !patch.is_empty());
-        if slot.inline() != patch.as_ref() {
+        if self.style.nodes.inline(id.index) != patch.as_ref() {
             if let Some(patch) = patch {
-                slot.cold_mut().inline = Some(patch);
-            } else if let Some(cold) = slot.cold.as_deref_mut() {
+                self.style.nodes.cold_mut(id.index).inline = Some(patch);
+            } else if let Some(cold) = self.style.nodes.cold_get_mut(id.index) {
                 cold.inline = None;
-                slot.prune_cold();
+                self.style.nodes.prune_cold(id.index);
             }
             self.enqueue_style(id);
         }
@@ -391,16 +461,16 @@ impl Tree {
         state: StateStyle,
         patch: Option<StylePatch>,
     ) -> Result<(), Error> {
-        let slot = self.style_slot(id)?;
+        self.ensure_style_slot(id)?;
         let patch = patch.filter(|p| !p.is_empty());
         if let Some(patch) = patch {
-            let states = &mut slot.cold_mut().state_styles;
+            let states = &mut self.style.nodes.cold_mut(id.index).state_styles;
             states.retain(|(key, _)| *key != state);
             states.push((state, patch));
             states.sort_by_key(|(state, _)| *state as u8);
-        } else if let Some(cold) = slot.cold.as_deref_mut() {
+        } else if let Some(cold) = self.style.nodes.cold_get_mut(id.index) {
             cold.state_styles.retain(|(key, _)| *key != state);
-            slot.prune_cold();
+            self.style.nodes.prune_cold(id.index);
         }
         self.interaction.mark_hit_dirty();
         self.enqueue_style(id);
@@ -417,17 +487,17 @@ impl Tree {
         if edges.iter().any(|edge| !edge.is_finite() || *edge < 0.0) {
             return Err(Error::BadNumber);
         }
-        let slot = self.style_slot(id)?;
+        self.ensure_style_slot(id)?;
         let inset = edges
             .iter()
             .any(|edge| *edge > 0.0)
             .then_some((edges, mode));
-        if slot.layout_inset() != inset {
+        if self.style.nodes.layout_inset(id.index) != inset {
             if let Some(inset) = inset {
-                slot.cold_mut().layout_inset = Some(inset);
-            } else if let Some(cold) = slot.cold.as_deref_mut() {
+                self.style.nodes.cold_mut(id.index).layout_inset = Some(inset);
+            } else if let Some(cold) = self.style.nodes.cold_get_mut(id.index) {
                 cold.layout_inset = None;
-                slot.prune_cold();
+                self.style.nodes.prune_cold(id.index);
             }
             self.enqueue_style(id);
         }
@@ -454,18 +524,29 @@ impl Tree {
             // Token names can become valid classes even in lists with no dependency bits.
             self.style.resolved.clear();
         }
-        for (index, slot) in self.style.nodes.occupied_mut() {
-            let reparse = slot.deps() & changed != 0 || (all && slot.class_list.is_some());
-            if reparse && let Some(text) = slot.class_text.as_ref() {
-                slot.class_list = Some(self.style.tailwind.classes(text));
+        let len = self.style.nodes.hot.len();
+        for idx in 0..len {
+            if !self.style.nodes.hot[idx].is_occupied() {
+                continue;
             }
+            let index = crate::cast::u32_from_usize(idx);
+            let reparse = self.style.nodes.hot[idx].deps() & changed != 0
+                || (all && self.style.nodes.hot[idx].class_list.is_some());
+            if reparse && let Some(text) = self.style.nodes.hot[idx].class_text.clone() {
+                self.style.nodes.hot[idx].class_list = Some(self.style.tailwind.classes(&text));
+            }
+            let has_inline_or_state = self.style.nodes.inline(index).is_some()
+                || !self.style.nodes.state_styles(index).is_empty();
             // Inline patches have no dependency mask. Their values may come from the host.
-            if reparse || slot.inline().is_some() || !slot.state_styles().is_empty() {
+            if reparse || has_inline_or_state {
                 self.interaction.mark_hit_dirty();
-                if !std::mem::replace(&mut slot.queued, true) {
+                if !self.style.nodes.hot[idx].is_queued()
+                    && let Some(topo) = self.store.nodes.topo.get(idx).filter(|t| t.is_live())
+                {
+                    self.style.nodes.hot[idx].set_queued(true);
                     self.style.queue.push(NodeId {
                         index,
-                        generation: slot.generation,
+                        generation: topo.generation,
                     });
                 }
             }
@@ -517,13 +598,17 @@ impl Tree {
         }
     }
 
-    fn invalidate_styles_where(&mut self, changed: impl Fn(&NodeStyle) -> bool) {
-        for (index, slot) in self.style.nodes.occupied_mut() {
-            if !slot.queued && changed(slot) {
-                slot.queued = true;
+    fn invalidate_styles_where(&mut self, changed: impl Fn(&StyleHotSlot) -> bool) {
+        for (idx, slot) in self.style.nodes.hot.iter_mut().enumerate() {
+            if slot.is_occupied()
+                && !slot.is_queued()
+                && changed(slot)
+                && let Some(topo) = self.store.nodes.topo.get(idx).filter(|t| t.is_live())
+            {
+                slot.set_queued(true);
                 self.style.queue.push(NodeId {
-                    index,
-                    generation: slot.generation,
+                    index: crate::cast::u32_from_usize(idx),
+                    generation: topo.generation,
                 });
             }
         }
@@ -546,12 +631,9 @@ impl Tree {
             && node.as_ref().state().contains(bit) != value
         {
             node.state_mut().set(bit, value);
-            if self
-                .style
-                .nodes
-                .get(id.index)
-                .is_some_and(|slot| slot.tracked_states() & bit.bits() != 0)
-            {
+            if self.style.nodes.get(id.index).is_some_and(|slot| {
+                self.style.nodes.tracked_states(id.index, slot) & bit.bits() != 0
+            }) {
                 self.enqueue_style(id);
             }
             if self.style.groups.contains_key(&id)
@@ -611,12 +693,12 @@ impl Tree {
 
     /// Updates a boolean CSS `data-*` attribute.
     pub fn set_style_data(&mut self, id: NodeId, name: &str, value: bool) -> Result<(), Error> {
-        let slot = self.style_slot(id)?;
+        self.ensure_style_slot(id)?;
         let changed = if value {
-            slot.cold_mut().data.insert(name.into())
-        } else if let Some(cold) = slot.cold.as_deref_mut() {
+            self.style.nodes.cold_mut(id.index).data.insert(name.into())
+        } else if let Some(cold) = self.style.nodes.cold_get_mut(id.index) {
             let removed = cold.data.remove(name);
-            slot.prune_cold();
+            self.style.nodes.prune_cold(id.index);
             removed
         } else {
             false
@@ -703,7 +785,7 @@ impl Tree {
         id: NodeId,
         sibling_indices: Option<&mut FxHashMap<NodeId, usize>>,
     ) -> Result<u8, Error> {
-        if self.style.nodes.get(id.index).map_or(0, NodeStyle::deps) & deps::POSITION == 0 {
+        if self.style.nodes.get(id.index).map_or(0, StyleHotSlot::deps) & deps::POSITION == 0 {
             return Ok(0);
         }
         let node = self.node(id)?;
@@ -791,9 +873,9 @@ impl Tree {
         let mut current = self.get(id).and_then(|node| node.parent());
         while let Some(ancestor) = current {
             if let Some(slot) = self.style.nodes.get(ancestor.index)
-                && (slot.resolved.is_some() || slot.inherited != InheritedText::default())
+                && (slot.resolved.is_some() || slot.inherited.is_some())
             {
-                return slot.inherited;
+                return slot.inherited_text();
             }
             current = self.get(ancestor).and_then(|node| node.parent());
         }
@@ -917,45 +999,58 @@ impl Tree {
     }
 
     pub(super) fn drop_style(&mut self, index: u32) {
-        if let Some(slot) = self
-            .style
-            .nodes
-            .slots
-            .get_mut(index as usize)
-            .and_then(Option::take)
+        if let Some(slot) = self.style.nodes.hot.get_mut(index as usize)
+            && slot.is_occupied()
         {
-            if slot.queued {
-                self.style.queue.retain(|id| id.index != index);
+            *slot = StyleHotSlot::default();
+            self.style.nodes.initial.remove(&index);
+            self.style.nodes.cold.remove(&index);
+            if let Some(topo) = self.store.nodes.topo.get(index as usize) {
+                self.style.size_dependent.remove(&NodeId {
+                    index,
+                    generation: topo.generation,
+                });
             }
-            self.style.size_dependent.remove(&NodeId {
-                index,
-                generation: slot.generation,
-            });
         }
     }
 
-    pub(super) fn style_slot(&mut self, id: NodeId) -> Result<&mut NodeStyle, Error> {
+    pub(super) fn ensure_style_slot(&mut self, id: NodeId) -> Result<(), Error> {
+        let _ = self.style_slot(id)?;
+        Ok(())
+    }
+
+    pub(super) fn style_slot(&mut self, id: NodeId) -> Result<&mut StyleHotSlot, Error> {
         let node = self.store.nodes.node(id)?;
         let styles = &mut self.style.nodes;
         let index = id.slot();
-        if index >= styles.slots.len() {
-            styles.slots.resize_with(index + 1, || None);
+        if index >= styles.hot.len() {
+            let new_len = index + 1;
+            if new_len > styles.hot.capacity() {
+                let cap = styles.hot.capacity();
+                let target = new_len.max(cap.saturating_add((cap >> 2).max(64)));
+                styles.hot.reserve_exact(target - styles.hot.len());
+            }
+            styles.hot.resize_with(new_len, StyleHotSlot::default);
         }
-        if styles.slots[index].is_none() {
-            styles.slots[index] = Some(Box::new(NodeStyle {
-                generation: id.generation,
-                preset: styles.intern_preset(node.style()),
-                preset_tag: 1,
+        if !styles.hot[index].is_occupied() {
+            let mut flags = StyleSlotFlags::OCCUPIED | StyleSlotFlags::PRESET_TAG_1;
+            if node.paint_flags().contains(PaintFlags::CLIP) {
+                flags.insert(StyleSlotFlags::INITIAL_CLIP);
+            }
+            let preset = styles.intern_preset(node.style());
+            let initial = InitialStyle::capture(node);
+            if initial != InitialStyle::Plain {
+                styles.initial.insert(id.index, initial);
+            }
+            styles.hot[index] = StyleHotSlot {
+                flags,
+                known_position: None,
+                preset: Some(preset),
                 class_list: None,
                 class_text: None,
-                initial: InitialStyle::capture(node),
-                initial_clip: node.paint_flags().contains(PaintFlags::CLIP),
                 resolved: None,
-                inherited: InheritedText::default(),
-                known_position: None,
-                queued: false,
-                cold: None,
-            }));
+                inherited: None,
+            };
         }
         styles.get_mut(id.index).ok_or(Error::UnknownNode)
     }
@@ -965,10 +1060,13 @@ impl Tree {
     }
 
     pub(super) fn enqueue_style(&mut self, id: NodeId) {
+        if self.store.nodes.opt_idx(id).is_none() {
+            return;
+        }
         if let Some(slot) = self.style.nodes.get_mut(id.index)
-            && slot.generation == id.generation
-            && !std::mem::replace(&mut slot.queued, true)
+            && !slot.is_queued()
         {
+            slot.set_queued(true);
             self.style.queue.push(id);
         }
     }
@@ -1025,7 +1123,7 @@ impl Tree {
             class: slot.class_text.as_deref(),
             dependencies: slot.deps(),
             unknown_classes: slot.class_list.as_ref().map_or(&[], |list| list.unknown()),
-            inline: slot.inline(),
+            inline: self.style.nodes.inline(id.index),
             resolved: slot.resolved.as_deref(),
         }))
     }

@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use super::is_flow_attachment;
 use crate::Error;
-use crate::tree::node::LayoutFlags;
+use crate::tree::node::{LayoutFlags, NodePresenceFlags};
 use crate::tree::topology::{RangePlan, Topology};
 use crate::tree::{Gesture, NodeId, Tree};
 
@@ -22,7 +22,7 @@ pub(super) fn reconcile_range(
             removed,
         } => (desired, attached, removed),
         RangePlan::Fallback { removed } => {
-            let mut changed_parents = HashSet::new();
+            let mut changed_parents = FxHashSet::default();
             let mut changed_parent = |parent| {
                 changed_parents.insert(parent);
             };
@@ -172,16 +172,30 @@ pub(super) fn reconcile_range(
         }
         tree.refresh_inline_layout(parent)?;
     }
+    let mut constraint_attached = false;
     for child in attached {
         tree.refresh_ancestor_style_deps(child);
         if tree.store.root == Some(child) {
             tree.store.root = None;
+        }
+        if tree
+            .store
+            .nodes
+            .presence(child.index)
+            .contains(NodePresenceFlags::CONSTRAINT_ANCESTOR)
+        {
+            constraint_attached = true;
         }
         tree.node_mut(child)?
             .layout_flags_mut()
             .insert(LayoutFlags::LAYOUT_DIRTY);
         tree.note_text_tree(child);
     }
+    if constraint_attached {
+        tree.constraints.mark_order_dirty();
+        tree.store.nodes.mark_constraint_ancestors(parent);
+    }
+    tree.store.nodes.invalidate_euler();
     crate::tree::record::invalidate_subtree_layers(tree, parent);
     if logical_changed {
         tree.mark_layout_from(parent);
@@ -192,10 +206,9 @@ pub(super) fn reconcile_range(
     }
     super::mutate::mark_structure_at(tree, logical_changed.then_some(parent));
     tree.mark_semantics_chain(parent);
-    let retained: HashSet<_> = next.iter().copied().collect();
-    tree.store
-        .pending_discard
-        .retain(|id| !retained.contains(id));
+    for &id in next {
+        tree.store.unqueue_pending_discard(id);
+    }
     gestures.extend(tree.drain_pending());
     Ok(gestures)
 }

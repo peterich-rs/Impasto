@@ -600,7 +600,7 @@ fn set_text_inline_boxes(
         return Err(Error::WrongKind);
     }
     anchors.sort_by_key(|anchor| anchor.utf16_index);
-    let mut nodes = std::collections::HashSet::new();
+    let mut nodes = rustc_hash::FxHashSet::default();
     let mut previous = None;
     for anchor in &anchors {
         if tree.node(anchor.node)?.parent() != Some(id) {

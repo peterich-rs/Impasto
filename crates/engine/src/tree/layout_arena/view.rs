@@ -263,10 +263,11 @@ where
                 let child_taffy = child.to_taffy();
                 compute_root_layout(self, child_taffy, available);
                 round_layout(self, child_taffy);
-                let size = self
-                    .arena
-                    .state(child)
-                    .map_or(Size::ZERO, |s| s.rounded.size);
+                let size = if self.arena.is_occupied(child) {
+                    self.arena.rounded[child.slot()].size
+                } else {
+                    Size::ZERO
+                };
                 (size, self.arena.baseline.get(&child).copied())
             } else {
                 let probe = LayoutInput {
@@ -347,11 +348,13 @@ where
         let inherited_baseline = self.needs_baseline;
         let needs_baseline = inherited_baseline || self.arena.wants_baseline(self.nodes, idx);
         self.needs_baseline = needs_baseline;
-        if let Some(state) = self.arena.state_mut(idx)
-            && state.needs_baseline != needs_baseline
+        if self.arena.is_occupied(idx)
+            && self.arena.slot_flags[idx.slot()].contains(super::LayoutSlotFlags::NEEDS_BASELINE)
+                != needs_baseline
         {
-            state.needs_baseline = needs_baseline;
-            state.clear_cache();
+            self.arena.slot_flags[idx.slot()]
+                .set(super::LayoutSlotFlags::NEEDS_BASELINE, needs_baseline);
+            self.arena.clear_cache(idx);
             self.arena.queries.remove(&idx);
         }
         // Inline children commit their authored constraints and final layouts
@@ -360,9 +363,9 @@ where
         if input.run_mode == RunMode::PerformLayout
             && self.arena.inline.contains_key(&idx)
             && self.arena.queries.get(&idx).and_then(|bq| bq.latest_layout) != Some(input)
-            && let Some(state) = self.arena.state_mut(idx)
+            && self.arena.is_occupied(idx)
         {
-            state.clear_cache();
+            self.arena.clear_cache(idx);
         }
         let display = self.nodes.styles[idx.slot()].display;
         let layout_spec = self.nodes.layout_spec.get(&idx).copied();
@@ -409,12 +412,11 @@ where
             if input.run_mode == RunMode::PerformLayout {
                 compute_oof_layout(self, taffy_id, &mut output);
             }
-            if (child_count > 0 || is_measured)
-                && let Some(state) = self.arena.state_mut(idx)
-            {
-                state
-                    .cache
-                    .get_or_insert_with(|| Box::new(Cache::new()))
+            if (child_count > 0 || is_measured) && self.arena.is_occupied(idx) {
+                self.arena
+                    .caches
+                    .entry(idx)
+                    .or_insert_with(|| Box::new(Cache::new()))
                     .store(&key, output.clone());
             }
             output
@@ -458,9 +460,9 @@ where
 
     fn set_unrounded_layout(&mut self, id: TaffyId, layout: &Layout) {
         if let Some(idx) = SlotIdx::from_taffy(id)
-            && let Some(state) = self.arena.state_mut(idx)
+            && self.arena.is_occupied(idx)
         {
-            state.unrounded = *layout;
+            self.arena.unrounded[idx.slot()] = *layout;
         }
     }
 
@@ -474,11 +476,7 @@ where
 
 impl<M> View<'_, M> {
     fn cached_output(&self, idx: SlotIdx, key: &LayoutInput) -> Option<LayoutOutput> {
-        let result = self
-            .arena
-            .state(idx)
-            .and_then(|s| s.cache.as_deref())
-            .and_then(|cache| cache.get(key));
+        let result = self.arena.caches.get(&idx).and_then(|cache| cache.get(key));
         let count = if result.is_some() {
             &self.arena.cache_hits
         } else {
@@ -514,10 +512,11 @@ impl<M> CacheTree for View<'_, M> {
             *input,
             self.in_block || self.root == Some(idx),
         );
-        if let Some(state) = self.arena.state_mut(idx) {
-            state
-                .cache
-                .get_or_insert_with(|| Box::new(Cache::new()))
+        if self.arena.is_occupied(idx) {
+            self.arena
+                .caches
+                .entry(idx)
+                .or_insert_with(|| Box::new(Cache::new()))
                 .store(&key, output);
         }
     }
@@ -526,9 +525,7 @@ impl<M> CacheTree for View<'_, M> {
         let Some(idx) = SlotIdx::from_taffy(id) else {
             return;
         };
-        if let Some(state) = self.arena.state_mut(idx) {
-            state.clear_cache();
-        }
+        self.arena.clear_cache(idx);
         self.arena.queries.remove(&idx);
     }
 }
@@ -684,9 +681,11 @@ impl<M> RoundTree for View<'_, M> {
                 ..Layout::with_order(0)
             }
         } else if let Some(idx) = SlotIdx::from_taffy(id) {
-            self.arena
-                .state(idx)
-                .map_or(Layout::with_order(0), |s| s.unrounded)
+            if self.arena.is_occupied(idx) {
+                self.arena.unrounded[idx.slot()]
+            } else {
+                Layout::with_order(0)
+            }
         } else {
             Layout::with_order(0)
         }
@@ -699,14 +698,14 @@ impl<M> RoundTree for View<'_, M> {
         let Some(idx) = SlotIdx::from_taffy(id) else {
             return;
         };
-        let unchanged = self.arena.state(idx).is_some_and(|s| s.rounded == *layout);
+        let unchanged = self.arena.is_occupied(idx) && self.arena.rounded[idx.slot()] == *layout;
         // A hoisted box can have a new position relative to its scene parent even
         // when the box's layout relative to its containing block stays the same.
         if unchanged && self.arena.hoisted_owner(self.nodes, idx).is_none() {
             return;
         }
-        if let Some(state) = self.arena.state_mut(idx) {
-            state.rounded = *layout;
+        if self.arena.is_occupied(idx) {
+            self.arena.rounded[idx.slot()] = *layout;
         }
         self.arena.mark_rounded_change(&self.nodes.topo, idx);
     }

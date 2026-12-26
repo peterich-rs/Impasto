@@ -79,7 +79,11 @@ pub(super) fn resolve_clip_inset(
     (bounds, corners)
 }
 
-fn resolve_clip_shape(shape: &style::effects::ClipShape, w: f32, h: f32) -> ClipPathCmd {
+fn resolve_clip_shape(
+    compiled: &crate::tree::node::CompiledClipPath,
+    w: f32,
+    h: f32,
+) -> ClipPathCmd {
     use style::effects::{ClipRadius, ClipShape};
     let empty_inset = || ClipPathCmd::Inset {
         bounds: [0.0, 0.0, 0.0, 0.0],
@@ -88,7 +92,7 @@ fn resolve_clip_shape(shape: &style::effects::ClipShape, w: f32, h: f32) -> Clip
             curve: 2.0,
         },
     };
-    match shape {
+    match &compiled.shape {
         ClipShape::Inset(inset) => {
             let (bounds, corners) = resolve_clip_inset(inset, 0.0, 0.0, w, h);
             ClipPathCmd::Inset { bounds, corners }
@@ -178,14 +182,16 @@ fn resolve_clip_shape(shape: &style::effects::ClipShape, w: f32, h: f32) -> Clip
             crate::canvas::path_to_scene(&path, rule)
                 .map_or_else(empty_inset, |path| ClipPathCmd::Path { path })
         }
-        ClipShape::Path { even_odd, data } => {
-            let path = crate::canvas::Path2D::from_svg(data);
+        ClipShape::Path { even_odd, .. } => {
             let rule = if *even_odd {
                 crate::canvas::FillRule::EvenOdd
             } else {
                 crate::canvas::FillRule::NonZero
             };
-            crate::canvas::path_to_scene(&path, rule)
+            compiled
+                .parsed_svg
+                .as_deref()
+                .and_then(|path| crate::canvas::path_to_scene(path, rule))
                 .map_or_else(empty_inset, |path| ClipPathCmd::Path { path })
         }
     }
@@ -740,7 +746,7 @@ fn layer_paint(
     let blend = node.blend();
     let blend = (blend != BlendMode::SrcOver).then_some(blend);
     let clip_path_cmd = node
-        .clip_shape()
+        .compiled_clip_path()
         .map(|shape| resolve_clip_shape(shape, w, h));
     let mask_images = node.mask_images();
     let parent_perspective = super::retained::parent_perspective(tree, id, parent_abs);

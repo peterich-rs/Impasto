@@ -404,12 +404,19 @@ pub(super) fn has_scroll_bindings_for(tree: &Tree, id: NodeId) -> bool {
 }
 
 pub(super) fn subtree_has_platform_view(tree: &Tree, id: NodeId) -> bool {
-    !tree.store.platform_views.is_empty()
-        && tree
-            .store
-            .platform_views
-            .iter()
-            .any(|&pv| pv == id || tree.store.nodes.contains(id, pv))
+    if tree.store.platform_views.is_empty() {
+        return false;
+    }
+    if tree.store.platform_views.contains(&id) {
+        return true;
+    }
+    if let Some(stored) = tree.scene.subtree_layers.get(&id) {
+        return stored.platform_views;
+    }
+    tree.store
+        .platform_views
+        .iter()
+        .any(|&pv| tree.store.nodes.contains(id, pv))
 }
 
 pub(super) fn can_patch_scene(tree: &Tree) -> bool {

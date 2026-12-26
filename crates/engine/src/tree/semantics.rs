@@ -1,6 +1,6 @@
 //! Walk a laid-out tree into a semantics update.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use super::hit::Affine;
 use super::node::{Kind, PaintFlags};
@@ -29,7 +29,7 @@ pub(super) struct SemanticsEngine {
     full: bool,
     enabled: bool,
     autofill_enabled: bool,
-    autofill_nodes: HashSet<NodeId>,
+    autofill_nodes: FxHashSet<NodeId>,
     /// Scroll nodes whose offset changed since the last full semantics walk.
     scroll_dirty: Vec<NodeId>,
 }
@@ -47,7 +47,7 @@ impl SemanticsEngine {
             full: false,
             enabled: false,
             autofill_enabled: false,
-            autofill_nodes: HashSet::new(),
+            autofill_nodes: FxHashSet::default(),
             scroll_dirty: Vec::new(),
         }
     }

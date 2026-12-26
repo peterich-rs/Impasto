@@ -1,5 +1,7 @@
 //! Geometry relationships resolved after flow layout and scrolling.
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::collections::{VecDeque, hash_map::Entry};
+
+use rustc_hash::FxHashMap;
 
 use crate::motion::{Simulation, Spring};
 
@@ -202,20 +204,24 @@ impl BoundsMotion {
 
 #[derive(Default)]
 pub(super) struct Constraints {
-    pub(super) resized_pages: HashMap<NodeId, u32>,
+    pub(super) resized_pages: FxHashMap<NodeId, u32>,
     entries: Vec<(NodeId, Constraint)>,
-    pagers: HashMap<NodeId, (NodeId, Vec<NodeId>)>,
-    measured: HashMap<NodeId, (u64, f32)>,
+    pagers: FxHashMap<NodeId, (NodeId, Vec<NodeId>)>,
+    measured: FxHashMap<NodeId, (u64, f32)>,
     epoch: Option<u64>,
-    observed: HashMap<NodeId, ObservedEntry>,
+    observed: FxHashMap<NodeId, ObservedEntry>,
     observed_scene_count: usize,
     last_layout_epoch: Option<u64>,
     last_scene_epoch: Option<(u64, u64)>,
-    constraints_structure_epoch: Option<u64>,
-    bounds_motion: HashMap<NodeId, BoundsMotion>,
+    order_dirty: bool,
+    bounds_motion: FxHashMap<NodeId, BoundsMotion>,
 }
 
 impl Constraints {
+    pub(super) fn mark_order_dirty(&mut self) {
+        self.order_dirty = true;
+    }
+
     pub(super) fn animating(&self) -> bool {
         !self.bounds_motion.is_empty()
     }
@@ -347,6 +353,21 @@ impl Tree {
         if self.constraints.pagers.get(&marker) != pager.as_ref() {
             let mut next_pagers = self.constraints.pagers.clone();
             if let Some(binding) = pager {
+                self.store
+                    .nodes
+                    .add_presence(marker.index, super::node::NodePresenceFlags::HAS_CONSTRAINT);
+                self.store.nodes.mark_constraint_ancestors(marker);
+                self.store.nodes.add_presence(
+                    binding.0.index,
+                    super::node::NodePresenceFlags::HAS_CONSTRAINT,
+                );
+                self.store.nodes.mark_constraint_ancestors(binding.0);
+                for &target in &binding.1 {
+                    self.store
+                        .nodes
+                        .add_presence(target.index, super::node::NodePresenceFlags::HAS_CONSTRAINT);
+                    self.store.nodes.mark_constraint_ancestors(target);
+                }
                 next_pagers.insert(marker, binding);
             } else {
                 next_pagers.remove(&marker);
@@ -354,7 +375,7 @@ impl Tree {
             let ordered = self.order_constraints(&self.constraints.entries, &next_pagers)?;
             self.constraints.pagers = next_pagers;
             self.constraints.entries = ordered;
-            self.constraints.constraints_structure_epoch = Some(self.store.structure_epoch);
+            self.constraints.order_dirty = false;
             self.constraints.epoch = None;
             self.mark_paint();
         }
@@ -507,7 +528,19 @@ impl Tree {
             self.constraints.bounds_motion.remove(&id);
         }
         self.constraints.entries = ordered;
-        self.constraints.constraints_structure_epoch = Some(self.store.structure_epoch);
+        self.constraints.order_dirty = false;
+        if let Some(spec) = constraint {
+            self.store
+                .nodes
+                .add_presence(id.index, super::node::NodePresenceFlags::HAS_CONSTRAINT);
+            self.store.nodes.mark_constraint_ancestors(id);
+            for dep in spec.dependencies().into_iter().flatten() {
+                self.store
+                    .nodes
+                    .add_presence(dep.index, super::node::NodePresenceFlags::HAS_CONSTRAINT);
+                self.store.nodes.mark_constraint_ancestors(dep);
+            }
+        }
         self.constraints.measured.remove(&id);
         self.constraints.epoch = None;
         self.node_mut(id)?
@@ -521,7 +554,7 @@ impl Tree {
         &'a self,
         node: NodeId,
         spec: Constraint,
-        pagers: &'a HashMap<NodeId, (NodeId, Vec<NodeId>)>,
+        pagers: &'a FxHashMap<NodeId, (NodeId, Vec<NodeId>)>,
     ) -> impl Iterator<Item = NodeId> + 'a {
         let pager = matches!(spec, Constraint::Bounds(_))
             .then(|| pagers.get(&node))
@@ -536,7 +569,7 @@ impl Tree {
     fn order_constraints(
         &self,
         entries: &[(NodeId, Constraint)],
-        pagers: &HashMap<NodeId, (NodeId, Vec<NodeId>)>,
+        pagers: &FxHashMap<NodeId, (NodeId, Vec<NodeId>)>,
     ) -> Result<Vec<(NodeId, Constraint)>, Error> {
         if entries.iter().any(|(node, spec)| {
             self.constraint_dependencies(*node, *spec, pagers)
@@ -598,12 +631,10 @@ impl Tree {
                 return Err(err);
             }
         }
-        if !self.constraints.entries.is_empty()
-            && self.constraints.constraints_structure_epoch != Some(self.store.structure_epoch)
-        {
+        if !self.constraints.entries.is_empty() && self.constraints.order_dirty {
             self.constraints.entries =
                 self.order_constraints(&self.constraints.entries, &self.constraints.pagers)?;
-            self.constraints.constraints_structure_epoch = Some(self.store.structure_epoch);
+            self.constraints.order_dirty = false;
             self.constraints.epoch = None;
         }
         if !self.layout.laid_out
@@ -774,6 +805,9 @@ impl Tree {
             return Ok(());
         }
         self.node(id)?;
+        self.store
+            .nodes
+            .add_presence(id.index, super::node::NodePresenceFlags::HAS_CONSTRAINT);
         match self.constraints.observed.entry(id) {
             Entry::Vacant(slot) => {
                 slot.insert(ObservedEntry {

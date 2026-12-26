@@ -449,6 +449,15 @@ impl<'a> NodeRef<'a> {
     }
 
     pub(in crate::tree) fn clip_shape(self) -> Option<&'a style::effects::ClipShape> {
+        self.paint_props()?
+            .clip_shape
+            .as_ref()
+            .map(|compiled| &compiled.shape)
+    }
+
+    pub(in crate::tree) fn compiled_clip_path(
+        self,
+    ) -> Option<&'a crate::tree::node::CompiledClipPath> {
         self.paint_props()?.clip_shape.as_ref()
     }
 
@@ -560,7 +569,11 @@ impl NodeMut<'_> {
 
     #[inline]
     pub(in crate::tree) fn set_z_index(&mut self, value: i32) {
-        self.arena.topo[self.idx.slot()].z_index = value;
+        let slot = &mut self.arena.topo[self.idx.slot()];
+        if slot.z_index != value {
+            slot.z_index = value;
+            self.arena.invalidate_euler();
+        }
     }
 
     #[inline]

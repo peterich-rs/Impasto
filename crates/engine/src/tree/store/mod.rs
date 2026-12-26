@@ -7,11 +7,12 @@ pub(in crate::tree) use query::{ordered_children, transformed_offset, utf16_byte
 mod reconcile;
 mod retire;
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use taffy::prelude::*;
 
-use super::node::{Kind, NodeArena, NodeMut, NodeRef, SlotIdx};
+use super::node::{EulerSpan, Kind, NodeArena, NodeMut, NodePresenceFlags, NodeRef, SlotIdx};
 use super::ops::CreateKind;
 use super::topology::{Links, Topology};
 use super::{Alignment, Discarded, Gesture, NodeId, TrackSize, Tree, TreeConfig};
@@ -31,16 +32,17 @@ pub(super) struct ListSeparatorCommands {
 /// list child orderings, platform views, image census, and structure epoch.
 pub(super) struct NodeStore {
     pub(super) nodes: NodeArena,
-    pub(super) inline_objects: HashMap<NodeId, (InlineAlign, Option<Arc<str>>)>,
+    pub(super) inline_objects: FxHashMap<NodeId, (InlineAlign, Option<Arc<str>>)>,
     pub(super) free_slots: Vec<NodeId>,
     pub(super) root: Option<NodeId>,
     /// Subtrees [`Tree::remove`] detached. [`Tree::discard_detached`] retires
     /// the ones that are still parentless.
-    pub(super) pending_discard: Vec<NodeId>,
-    pub(super) list_child_order: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
-    pub(super) list_separators: rustc_hash::FxHashMap<NodeId, ListSeparatorCommands>,
+    pub(super) pending_discard: FxHashSet<NodeId>,
+    pending_discard_order: Vec<NodeId>,
+    pub(super) list_child_order: FxHashMap<NodeId, Vec<NodeId>>,
+    pub(super) list_separators: FxHashMap<NodeId, ListSeparatorCommands>,
     pub(super) structure_epoch: u64,
-    pub(super) platform_views: HashSet<NodeId>,
+    pub(super) platform_views: FxHashSet<NodeId>,
     /// Image sources still on the tree. Maintained on insert and removal.
     pub(super) image_counts: HashMap<Arc<str>, u32>,
     pub(super) image_generation: u64,
@@ -50,17 +52,42 @@ impl NodeStore {
     pub(super) fn new() -> Self {
         Self {
             nodes: NodeArena::default(),
-            inline_objects: HashMap::new(),
+            inline_objects: FxHashMap::default(),
             free_slots: Vec::new(),
             root: None,
-            pending_discard: Vec::new(),
-            list_child_order: Default::default(),
-            list_separators: Default::default(),
+            pending_discard: FxHashSet::default(),
+            pending_discard_order: Vec::new(),
+            list_child_order: FxHashMap::default(),
+            list_separators: FxHashMap::default(),
             structure_epoch: 0,
-            platform_views: HashSet::new(),
+            platform_views: FxHashSet::default(),
             image_counts: HashMap::new(),
             image_generation: 0,
         }
+    }
+
+    pub(super) fn queue_pending_discard(&mut self, id: NodeId) {
+        if self.pending_discard.insert(id) {
+            self.pending_discard_order.push(id);
+        }
+    }
+
+    pub(super) fn unqueue_pending_discard(&mut self, id: NodeId) {
+        self.pending_discard.remove(&id);
+        if self.pending_discard.is_empty() {
+            self.pending_discard_order.clear();
+        }
+    }
+
+    pub(super) fn take_pending_discard(&mut self) -> Vec<NodeId> {
+        let mut out = Vec::with_capacity(self.pending_discard.len());
+        for id in self.pending_discard_order.drain(..) {
+            if self.pending_discard.remove(&id) {
+                out.push(id);
+            }
+        }
+        self.pending_discard.clear();
+        out
     }
 
     pub(super) fn bump_structure_epoch(&mut self) {
@@ -69,6 +96,61 @@ impl NodeStore {
 
     pub(super) fn bump_image_generation(&mut self) {
         self.image_generation = self.image_generation.wrapping_add(1);
+    }
+
+    /// Lazily builds the paint-order Euler tour `[tin, tout]` for all nodes reachable from `root`.
+    pub(in crate::tree) fn ensure_euler(&self) {
+        if self.nodes.euler.borrow().valid {
+            return;
+        }
+        let mut cache = self.nodes.euler.borrow_mut();
+        if cache.valid {
+            return;
+        }
+        let len = self.nodes.topo.len();
+        cache.spans.clear();
+        cache.spans.resize(len, EulerSpan::default());
+        if let Some(root) = self.root {
+            let mut timer = 0u32;
+            let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(64);
+            stack.push((root, false));
+            while let Some((id, exited)) = stack.pop() {
+                let Some(idx) = self.nodes.opt_idx(id) else {
+                    continue;
+                };
+                if exited {
+                    cache.spans[idx.slot()].tout = timer;
+                    continue;
+                }
+                if cache.spans[idx.slot()].tin != 0 {
+                    continue;
+                }
+                timer = timer.saturating_add(1);
+                cache.spans[idx.slot()].tin = timer;
+                stack.push((id, true));
+                if let Some(children) = ordered_children(self, id, true) {
+                    stack.extend(children.into_iter().map(|c| (c, false)));
+                } else if let Some(order) = self.list_child_order.get(&id) {
+                    stack.extend(order.iter().rev().copied().map(|c| (c, false)));
+                } else if let Some(node) = self.nodes.get(id) {
+                    let mut child = node.last_child();
+                    while let Some(c) = child {
+                        stack.push((c, false));
+                        child = self.nodes.get(c).and_then(|n| n.prev());
+                    }
+                }
+            }
+        }
+        cache.valid = true;
+    }
+
+    #[inline]
+    pub(in crate::tree) fn euler_tin(&self, id: NodeId) -> Option<u32> {
+        let idx = self.nodes.opt_idx(id)?;
+        let cache = self.nodes.euler.borrow();
+        debug_assert!(cache.valid);
+        let tin = cache.spans.get(idx.slot())?.tin;
+        (tin != 0).then_some(tin)
     }
 }
 
@@ -340,7 +422,7 @@ impl Tree {
     pub(super) fn retire_postorder(
         &mut self,
         id: NodeId,
-        retired: &mut Vec<NodeId>,
+        retired: &mut Vec<(NodeId, NodePresenceFlags)>,
     ) -> Result<(), Error> {
         retire::retire_postorder(self, id, retired)
     }
@@ -392,7 +474,7 @@ impl Tree {
     }
 
     /// Drops whatever occupies `index` and recycles it until the generation cap.
-    pub(super) fn retire(&mut self, index: u32) {
+    pub(super) fn retire(&mut self, index: u32) -> NodePresenceFlags {
         retire::retire(self, index)
     }
 

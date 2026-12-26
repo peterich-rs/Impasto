@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
@@ -260,12 +261,38 @@ pub(in crate::tree) struct BehaviorData {
     pub(in crate::tree) semantics: Option<crate::semantics::SemanticsHint>,
 }
 
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(in crate::tree) struct NodePresenceFlags: u8 {
+        const HAS_MOTION          = 1 << 0;
+        const HAS_CONSTRAINT      = 1 << 1;
+        const HAS_SCROLL_RULE     = 1 << 2;
+        const HAS_INTERACTION     = 1 << 3;
+        const CONSTRAINT_ANCESTOR = 1 << 4;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::tree) struct EulerSpan {
+    pub(in crate::tree) tin: u32,
+    pub(in crate::tree) tout: u32,
+}
+
+#[derive(Default)]
+pub(in crate::tree) struct EulerCache {
+    pub(in crate::tree) valid: bool,
+    pub(in crate::tree) spans: Vec<EulerSpan>,
+}
+
 /// Unified SoA node storage indexed by [`SlotIdx`] (`NodeId.index`).
 pub(in crate::tree) struct NodeArena {
     pub(in crate::tree) topo: Vec<TopoSlot>,
     pub(in crate::tree) geom: Vec<GeomSlot>,
     pub(in crate::tree) styles: Vec<Rc<Style>>,
     pub(in crate::tree) contents: Vec<Content>,
+    pub(in crate::tree) presence: Vec<NodePresenceFlags>,
+    pub(in crate::tree) euler: RefCell<EulerCache>,
+    euler_version: u64,
     pub(in crate::tree) paint: FxHashMap<SlotIdx, Box<PaintProps>>,
     pub(in crate::tree) transform: FxHashMap<SlotIdx, TransformGeom>,
     pub(in crate::tree) behavior: FxHashMap<SlotIdx, Box<BehaviorData>>,
@@ -280,6 +307,9 @@ impl Default for NodeArena {
             geom: Vec::new(),
             styles: Vec::new(),
             contents: Vec::new(),
+            presence: Vec::new(),
+            euler: RefCell::new(EulerCache::default()),
+            euler_version: 0,
             paint: FxHashMap::default(),
             transform: FxHashMap::default(),
             behavior: FxHashMap::default(),
@@ -334,7 +364,79 @@ impl NodeArena {
         NodeMut { arena: self, idx }
     }
 
+    #[inline]
+    pub(in crate::tree) fn presence(&self, slot: u32) -> NodePresenceFlags {
+        self.presence
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub(in crate::tree) fn add_presence(&mut self, slot: u32, flags: NodePresenceFlags) {
+        if let Some(entry) = self.presence.get_mut(slot as usize) {
+            entry.insert(flags);
+        }
+    }
+
+    #[inline]
+    #[allow(
+        dead_code,
+        reason = "symmetry with add_presence for targeted presence clears"
+    )]
+    pub(in crate::tree) fn remove_presence(&mut self, slot: u32, flags: NodePresenceFlags) {
+        if let Some(entry) = self.presence.get_mut(slot as usize) {
+            entry.remove(flags);
+        }
+    }
+
+    pub(in crate::tree) fn mark_constraint_ancestors(&mut self, id: NodeId) {
+        let mut cursor = self.opt_idx(id);
+        while let Some(idx) = cursor {
+            let slot = idx.slot();
+            if self.presence[slot].contains(NodePresenceFlags::CONSTRAINT_ANCESTOR) {
+                break;
+            }
+            self.presence[slot].insert(NodePresenceFlags::CONSTRAINT_ANCESTOR);
+            cursor = self.topo[slot].parent;
+        }
+    }
+
+    #[inline]
+    pub(in crate::tree) fn invalidate_euler(&mut self) {
+        self.euler.get_mut().valid = false;
+        self.euler_version = self.euler_version.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(in crate::tree) fn euler_version(&self) -> u64 {
+        self.euler_version
+    }
+
+    /// O(1) interval check whenever the paint-order Euler tour is fresh and both nodes are rooted;
+    /// falls back to parent walk for detached or unlisted subtrees.
     pub(in crate::tree) fn contains(&self, target: NodeId, mut hit: NodeId) -> bool {
+        if hit == target {
+            return true;
+        }
+        {
+            let euler = self.euler.borrow();
+            if euler.valid {
+                let Some(t_idx) = self.opt_idx(target) else {
+                    return false;
+                };
+                let Some(h_idx) = self.opt_idx(hit) else {
+                    return false;
+                };
+                if let (Some(&ts), Some(&hs)) =
+                    (euler.spans.get(t_idx.slot()), euler.spans.get(h_idx.slot()))
+                    && ts.tin != 0
+                    && hs.tin != 0
+                {
+                    return ts.tin <= hs.tin && hs.tin <= ts.tout;
+                }
+            }
+        }
         loop {
             if hit == target {
                 return true;
@@ -356,6 +458,7 @@ impl NodeArena {
         self.geom.push(GeomSlot::default());
         self.styles.push(Rc::clone(&self.default_style));
         self.contents.push(Content::Container);
+        self.presence.push(NodePresenceFlags::empty());
         Ok(idx)
     }
 
@@ -384,6 +487,7 @@ impl NodeArena {
         self.geom[slot] = GeomSlot::default();
         self.styles[slot] = style;
         self.contents[slot] = content;
+        self.presence[slot] = NodePresenceFlags::empty();
     }
 
     pub(in crate::tree) fn clear_slot(&mut self, idx: SlotIdx) {
@@ -393,10 +497,12 @@ impl NodeArena {
         self.geom[slot] = GeomSlot::default();
         self.styles[slot] = Rc::clone(&self.default_style);
         self.contents[slot] = Content::Container;
+        self.presence[slot] = NodePresenceFlags::empty();
         self.paint.remove(&idx);
         self.transform.remove(&idx);
         self.behavior.remove(&idx);
         self.layout_spec.remove(&idx);
+        self.invalidate_euler();
     }
 
     #[cfg(test)]

@@ -214,15 +214,18 @@ fn flush_style_queue(tree: &mut Tree) -> Result<(), Error> {
             }
         }
         for (index, &id) in pending.iter().enumerate() {
+            if tree.store.nodes.opt_idx(id).is_none() {
+                continue;
+            }
             let Some(slot) = tree
                 .style
                 .nodes
                 .get_mut(id.index)
-                .filter(|slot| slot.generation == id.generation && slot.queued)
+                .filter(|slot| slot.is_queued())
             else {
                 continue;
             };
-            slot.queued = false;
+            slot.set_queued(false);
             if let Err(error) = resolve_style(tree, id, &mut sibling_indices) {
                 tree.enqueue_style(id);
                 tree.style.queue.extend_from_slice(&pending[index + 1..]);
@@ -277,7 +280,8 @@ fn compute_style(
     if slot.deps() & deps::CH == 0 {
         return Ok(resolved);
     }
-    let (font_size, paragraph) = projection::measurement_font(slot, &resolved, inherited);
+    let initial = tree.style.nodes.initial(id.index);
+    let (font_size, paragraph) = projection::measurement_font(initial, &resolved, inherited);
     let width = tree
         .measure_text("0", font_size, f32::INFINITY, [0; 4], &paragraph)
         .width;
@@ -306,14 +310,17 @@ fn resolve_with_ch(
 ) -> Result<Rc<ResolvedClassStyle>, Error> {
     let slot = ctx.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
     let node = ctx.node(id)?;
-    let mut active = slot
-        .inline()
-        .into_iter()
-        .chain(slot.state_styles().iter().filter_map(|(state, patch)| {
-            (node.state().contains(state.state())
-                && (!state.requires_enabled() || !node.state().contains(NodeState::DISABLED)))
-            .then_some(patch)
-        }));
+    let mut active = ctx.style.nodes.inline(id.index).into_iter().chain(
+        ctx.style
+            .nodes
+            .state_styles(id.index)
+            .iter()
+            .filter_map(|(state, patch)| {
+                (node.state().contains(state.state())
+                    && (!state.requires_enabled() || !node.state().contains(NodeState::DISABLED)))
+                .then_some(patch)
+            }),
+    );
     let mut patch_buffer;
     let patches = if let Some(first) = active.next() {
         patch_buffer = [first; StateStyle::Checked as usize + 2];
@@ -331,19 +338,23 @@ fn resolve_with_ch(
             .map_or(0, |node| node.state().bits())
     };
     let data = |name: Option<&str>, key: &str| match name {
-        None => slot.data_contains(key),
+        None => ctx.style.nodes.data_contains(id.index, key),
         Some(name) => ctx
             .ancestor_group_id(id, name)
-            .and_then(|ancestor| ctx.style.nodes.get(ancestor.index))
-            .is_some_and(|slot| slot.data_contains(key)),
+            .is_some_and(|ancestor| ctx.style.nodes.data_contains(ancestor.index, key)),
     };
     let safe = ctx.viewport.safe_area();
     let titlebar = ctx.viewport.titlebar_area();
     let (width, height) = ctx.viewport.viewport_size();
+    let preset = slot
+        .preset
+        .as_ref()
+        .unwrap_or(&ctx.store.nodes.default_style);
+    let preset_tag = slot.preset_tag();
     Ok(cache.resolve(
         ResolveInput {
-            preset: &slot.preset,
-            preset_tag: slot.preset_tag,
+            preset,
+            preset_tag,
             classes: slot.class_list.as_ref(),
             theme: ctx.style.tailwind.theme(),
             // A token value update only expires entries that depend on tokens.
@@ -354,10 +365,10 @@ fn resolve_with_ch(
             },
             patches,
             spacing: ctx.sibling_spacing(id),
-            bypass_cache: slot.preset_tag == 0
+            bypass_cache: preset_tag == 0
                 || ctx.store.root == Some(id)
-                || slot.layout_inset().is_some()
-                || !slot.state_styles().is_empty()
+                || ctx.style.nodes.layout_inset(id.index).is_some()
+                || !ctx.style.nodes.state_styles(id.index).is_empty()
                 || node.text().is_some_and(|text| text.editor.is_some())
                 || (node.state().bits() & state::INTERACTION != 0
                     && slot.deps() & deps::STATE != 0
@@ -392,8 +403,8 @@ fn apply_resolved_style(
     inherited: InheritedText,
 ) -> Result<(), Error> {
     let mut layout = Rc::clone(&resolved.layout);
-    let slot = tree.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
-    if let Some((edges, mode)) = slot.layout_inset()
+    let _ = tree.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
+    if let Some((edges, mode)) = tree.style.nodes.layout_inset(id.index)
         && mode != InsetMode::Translate
     {
         projection::apply_layout_insets(Rc::make_mut(&mut layout), edges, mode);
@@ -405,9 +416,11 @@ fn apply_resolved_style(
     }
     let node = tree.node(id)?;
     let slot = tree.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
-    let (authored, inherited) = project(node, slot, &resolved, inherited);
+    let initial = tree.style.nodes.initial(id.index);
+    let cold = tree.style.nodes.cold_ref(id.index);
+    let (authored, inherited) = project(node, initial, cold, &resolved, inherited);
     let projected_size = (node.w(), node.h());
-    let prev_inherited = slot.inherited;
+    let prev_inherited = slot.inherited_text();
     let next_space = resolved.props.as_ref().and_then(|p| p.space.as_ref());
     let space_changed = slot
         .resolved
@@ -420,14 +433,20 @@ fn apply_resolved_style(
     let depends_on_size = view.is_some_and(projection::depends_on_size);
     let has_motion = tree.motion.motions.iter().any(|motion| motion.node == id);
     let graph_props = tree.motion.graph_engine.graph_bound_props(id);
-    if !slot.motion().is_empty() || has_motion || !graph_props.is_empty() || transition.is_some() {
+    let slot_motion = tree.style.nodes.motion(id.index);
+    if !slot_motion.is_empty() || has_motion || !graph_props.is_empty() || transition.is_some() {
         let live = Presentation::capture(node);
         let mut next = authored.clone();
-        let motion = slot.motion().to_vec();
+        let motion = slot_motion.to_vec();
         if slot.resolved.is_some()
             && let Some(spec) = transition
         {
-            let prev = slot.authored().cloned().unwrap_or_else(|| live.clone());
+            let prev = tree
+                .style
+                .nodes
+                .authored(id.index)
+                .cloned()
+                .unwrap_or_else(|| live.clone());
             transitions::drive_transitions(tree, id, &prev, &authored, &mut next, spec, &live);
         } else {
             tree.motion.cancel_transition_motions(id);
@@ -447,18 +466,21 @@ fn apply_resolved_style(
         transitions::apply_presentation(tree, id, &authored)?;
     }
     apply_box_flags(tree, id, &resolved)?;
-    let slot = tree.style_slot(id)?;
-    slot.inherited = inherited;
+    tree.ensure_style_slot(id)?;
+    let interned_inherited = tree.style.nodes.intern_inherited(inherited);
+    if let Some(slot) = tree.style.nodes.get_mut(id.index) {
+        slot.inherited = interned_inherited;
+        slot.resolved = Some(Rc::clone(&resolved));
+    }
     if transition.is_some() || depends_on_size {
-        let cold = slot.cold_mut();
+        let cold = tree.style.nodes.cold_mut(id.index);
         cold.authored = Some(authored);
         cold.last_projected_size = depends_on_size.then_some(projected_size);
-    } else if let Some(cold) = slot.cold.as_deref_mut() {
+    } else if let Some(cold) = tree.style.nodes.cold_get_mut(id.index) {
         cold.authored = None;
         cold.last_projected_size = None;
-        slot.prune_cold();
+        tree.style.nodes.prune_cold(id.index);
     }
-    slot.resolved = Some(Rc::clone(&resolved));
 
     if inherited != prev_inherited || direction_changed || space_changed {
         tree.enqueue_inheriting_children(id, direction_changed, space_changed);
@@ -477,10 +499,10 @@ pub(super) fn refresh_size_dependent_styles(tree: &mut Tree) -> Result<(), Error
         .size_dependent
         .iter()
         .filter_map(|&id| {
-            let slot = tree.style.nodes.get(id.index)?;
+            let _ = tree.style.nodes.get(id.index)?;
             let node = tree.get(id)?;
             let size = (node.w(), node.h());
-            (slot.last_projected_size() != Some(size)).then_some((id, size))
+            (tree.style.nodes.last_projected_size(id.index) != Some(size)).then_some((id, size))
         })
         .collect();
     for (id, size) in resized {
@@ -490,13 +512,26 @@ pub(super) fn refresh_size_dependent_styles(tree: &mut Tree) -> Result<(), Error
         let Some(resolved) = slot.resolved.as_ref() else {
             continue;
         };
-        let authored = slot.authored().cloned().unwrap_or_else(Presentation::plain);
+        let authored = tree
+            .style
+            .nodes
+            .authored(id.index)
+            .cloned()
+            .unwrap_or_else(Presentation::plain);
         let node = tree.node(id)?;
         let mut next = Presentation::capture(node);
         let mut updated = authored.clone();
-        projection::project_geometry(&mut updated, resolved, node, slot);
+        let initial = tree.style.nodes.initial(id.index);
+        let cold = tree.style.nodes.cold_ref(id.index);
+        projection::project_geometry(&mut updated, resolved, node, initial, cold);
         if authored.transform != updated.transform
-            && !slot.motion().iter().copied().any(is_transform)
+            && !tree
+                .style
+                .nodes
+                .motion(id.index)
+                .iter()
+                .copied()
+                .any(is_transform)
             && !tree
                 .motion
                 .motions
@@ -520,8 +555,8 @@ pub(super) fn refresh_size_dependent_styles(tree: &mut Tree) -> Result<(), Error
                 .clone_from(&updated.paint.mask_images);
         }
         transitions::apply_presentation(tree, id, &next)?;
-        let slot = tree.style_slot(id)?;
-        let cold = slot.cold_mut();
+        tree.ensure_style_slot(id)?;
+        let cold = tree.style.nodes.cold_mut(id.index);
         cold.authored = Some(updated);
         cold.last_projected_size = Some(size);
     }
@@ -554,7 +589,7 @@ fn apply_box_flags(tree: &mut Tree, id: NodeId, style: &ResolvedClassStyle) -> R
                 .style
                 .nodes
                 .get(id.index)
-                .is_some_and(|slot| slot.initial_clip));
+                .is_some_and(|slot| slot.initial_clip()));
     if !tree.node(id)?.is_scroll()
         && tree.node(id)?.paint_flags().contains(PaintFlags::CLIP) != clip
     {
@@ -575,10 +610,22 @@ fn apply_box_flags(tree: &mut Tree, id: NodeId, style: &ResolvedClassStyle) -> R
     let cursor = view
         .map(|view| view.cursor)
         .filter(|&cursor| cursor != style::Cursor::Auto);
+    if cursor.is_some() {
+        tree.store.nodes.add_presence(
+            id.index,
+            crate::tree::node::NodePresenceFlags::HAS_INTERACTION,
+        );
+    }
     tree.interaction.set_cursor(id, cursor);
     let app_region = view
         .map(|view| view.app_region)
         .filter(|&region| region != style::AppRegion::None);
+    if app_region.is_some() {
+        tree.store.nodes.add_presence(
+            id.index,
+            crate::tree::node::NodePresenceFlags::HAS_INTERACTION,
+        );
+    }
     tree.interaction.set_app_region(id, app_region);
     let is_container = view.is_some_and(|view| view.inline_size_container);
     if is_container != tree.style.containers.contains_key(&id) {

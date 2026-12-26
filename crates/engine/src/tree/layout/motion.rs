@@ -234,6 +234,9 @@ pub(in crate::tree) fn start_motion_entry(
     tree.motion.next_motion_id = tree.motion.next_motion_id.wrapping_add(1).max(1);
     let track = crate::scene::CompositorTrackId(tree.motion.next_motion_id);
     let started_ms = tree.motion.clock_ms + delay_ms;
+    tree.store
+        .nodes
+        .add_presence(id.index, crate::tree::node::NodePresenceFlags::HAS_MOTION);
     tree.motion
         .motions
         .push(super::super::scroll::ActiveMotion {

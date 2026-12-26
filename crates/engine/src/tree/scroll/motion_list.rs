@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 use crate::Error;
 use crate::geometry::NodeId;
@@ -23,6 +25,7 @@ pub(in crate::tree) struct ActiveMotion {
 pub(in crate::tree) struct MotionList {
     items: Vec<ActiveMotion>,
     tracks_stale: bool,
+    epoch: u64,
 }
 
 impl MotionList {
@@ -30,7 +33,16 @@ impl MotionList {
         Self {
             items: Vec::new(),
             tracks_stale: false,
+            epoch: 0,
         }
+    }
+
+    pub(in crate::tree) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn bump(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     pub(in crate::tree) fn is_empty(&self) -> bool {
@@ -56,6 +68,7 @@ impl MotionList {
     pub(in crate::tree) fn iter_mut(&mut self) -> std::slice::IterMut<'_, ActiveMotion> {
         if !self.items.is_empty() {
             self.tracks_stale = true;
+            self.bump();
         }
         self.items.iter_mut()
     }
@@ -63,16 +76,19 @@ impl MotionList {
     pub(in crate::tree) fn get_mut(&mut self, index: usize) -> Option<&mut ActiveMotion> {
         let item = self.items.get_mut(index)?;
         self.tracks_stale = true;
+        self.epoch = self.epoch.wrapping_add(1);
         Some(item)
     }
 
     pub(in crate::tree) fn push(&mut self, motion: ActiveMotion) {
         self.tracks_stale = true;
+        self.bump();
         self.items.push(motion);
     }
 
     pub(in crate::tree) fn remove(&mut self, index: usize) -> ActiveMotion {
         self.tracks_stale = true;
+        self.bump();
         self.items.remove(index)
     }
 
@@ -81,6 +97,7 @@ impl MotionList {
         self.items.retain(&mut keep);
         if self.items.len() != before {
             self.tracks_stale = true;
+            self.bump();
         }
     }
 
@@ -99,6 +116,7 @@ impl MotionList {
         }
         if !removed.is_empty() {
             self.tracks_stale = true;
+            self.bump();
         }
         removed
     }
@@ -108,12 +126,14 @@ impl MotionList {
         if !self.items.is_empty() {
             self.items.clear();
             self.tracks_stale = true;
+            self.bump();
         }
     }
 
     pub(in crate::tree) fn take_all(&mut self) -> Vec<ActiveMotion> {
         if !self.items.is_empty() {
             self.tracks_stale = true;
+            self.bump();
         }
         std::mem::take(&mut self.items)
     }
@@ -151,12 +171,13 @@ pub(in crate::tree) struct MotionScrollEngine {
     pub(in crate::tree) next_motion_id: u64,
     pub(in crate::tree) next_scroll_rule: u32,
     pub(in crate::tree) back_progress: f32,
-    pub(in crate::tree) scroll_bindings: HashMap<NodeId, BTreeMap<u32, NodeScrollBinding>>,
+    pub(in crate::tree) scroll_bindings: FxHashMap<NodeId, BTreeMap<u32, NodeScrollBinding>>,
+    pub(in crate::tree) rules_epoch: u64,
     pub(in crate::tree) scroll_geometry_epoch: u64,
     pub(in crate::tree) scroll_threshold_epoch: Option<(u64, u64)>,
     pub(in crate::tree) scroll_thresholds: BTreeMap<u32, ThresholdState>,
     pub(in crate::tree) list_compositor_windows:
-        HashMap<NodeId, Option<crate::tree::compositor_motion::ListCompositorWindow>>,
+        FxHashMap<NodeId, Option<crate::tree::compositor_motion::ListCompositorWindow>>,
     /// Motions that terminated since the last [`Tree::take_motion_end_events`].
     pub(in crate::tree) motion_ends: Vec<crate::motion::MotionEndEvent>,
     /// Last timestamp passed to [`Tree::tick_motions`]. New motions start here.
@@ -179,11 +200,12 @@ impl MotionScrollEngine {
             next_motion_id: 0,
             next_scroll_rule: 0,
             back_progress: 0.0,
-            scroll_bindings: HashMap::new(),
+            scroll_bindings: FxHashMap::default(),
+            rules_epoch: 0,
             scroll_geometry_epoch: 0,
             scroll_threshold_epoch: None,
             scroll_thresholds: BTreeMap::new(),
-            list_compositor_windows: HashMap::new(),
+            list_compositor_windows: FxHashMap::default(),
             motion_ends: Vec::new(),
             clock_ms: 0.0,
             applying_motion: false,
@@ -196,6 +218,20 @@ impl MotionScrollEngine {
 
     pub(in crate::tree) fn bump_scroll_geometry_epoch(&mut self) {
         self.scroll_geometry_epoch = self.scroll_geometry_epoch.wrapping_add(1);
+    }
+
+    pub(in crate::tree) fn bump_rules_epoch(&mut self) {
+        self.rules_epoch = self.rules_epoch.wrapping_add(1);
+    }
+
+    pub(in crate::tree) fn conflict_epoch(&self) -> u64 {
+        let mut h = self.motions.epoch();
+        h = h.rotate_left(13) ^ self.scroll_geometry_epoch;
+        h = h.rotate_left(13) ^ self.rules_epoch;
+        h = h.rotate_left(13) ^ (self.list_compositor_windows.len() as u64);
+        h = h.rotate_left(13) ^ self.graph_engine.conflict_epoch();
+        h = h.rotate_left(13) ^ self.clock_ms.to_bits();
+        h
     }
 
     pub(in crate::tree) fn record_motion_end(
@@ -389,12 +425,17 @@ impl MotionScrollEngine {
         {
             self.scroll_bindings.remove(&target);
         }
+        self.bump_rules_epoch();
         Some(target)
     }
 
     pub(in crate::tree) fn forget_scroll_rules(&mut self, node: NodeId) -> Vec<NodeId> {
+        let had_threshold = self.scroll_thresholds.len();
         self.scroll_thresholds.retain(|_, state| state.node != node);
-        self.scroll_bindings.remove(&node);
+        let removed_self = self.scroll_bindings.remove(&node).is_some();
+        if self.scroll_thresholds.len() != had_threshold || removed_self {
+            self.bump_rules_epoch();
+        }
         let stale: Vec<_> = self
             .scroll_bindings
             .values()

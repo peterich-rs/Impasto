@@ -5,13 +5,14 @@ use taffy::prelude::*;
 use super::{ListSeparatorCommands, is_flow_attachment, pins_children};
 use crate::Error;
 use crate::text::InlineAlign;
-use crate::tree::node::{Kind, LayoutFlags, TopoFlags};
+use crate::tree::node::{Kind, LayoutFlags, NodePresenceFlags, TopoFlags};
 use crate::tree::topology::{InsertPlan, Topology};
 use crate::tree::{Gesture, NodeId, Tree};
 
 pub(super) fn set_list_child_order(tree: &mut Tree, parent: NodeId, order: Vec<NodeId>) {
     if tree.store.list_child_order.get(&parent) != Some(&order) {
         tree.store.list_child_order.insert(parent, order);
+        tree.store.nodes.invalidate_euler();
         tree.mark_semantics_chain(parent);
         tree.repaint_ancestors(parent);
     }
@@ -170,9 +171,10 @@ pub(super) fn insert_child(
     tree.promote(parent);
     if previous_root != tree.store.root {
         tree.layout.laid_out = false;
+        tree.store.nodes.invalidate_euler();
     }
     mark_structure_at(tree, (!cell).then_some(parent));
-    tree.store.pending_discard.retain(|id| *id != child);
+    tree.store.unqueue_pending_discard(child);
     Ok(())
 }
 
@@ -200,7 +202,7 @@ pub(super) fn remove(
         tree.queue_positional_parent(parent);
     }
     let gestures = result?;
-    tree.store.pending_discard.push(child);
+    tree.store.queue_pending_discard(child);
     Ok(gestures)
 }
 
@@ -235,7 +237,7 @@ pub(super) fn detach_child(
     } else {
         return Err(Error::NotAChild);
     };
-    tree.store.pending_discard.retain(|id| *id != child);
+    tree.store.unqueue_pending_discard(child);
     Ok(gestures)
 }
 
@@ -364,6 +366,16 @@ pub(super) fn attach_links(
     if child_topo.subtree_hit_slop > 0 {
         tree.add_subtree_hit_slop(parent_idx, child_topo.subtree_hit_slop);
     }
+    tree.store.nodes.invalidate_euler();
+    if tree
+        .store
+        .nodes
+        .presence(child.index)
+        .contains(NodePresenceFlags::CONSTRAINT_ANCESTOR)
+    {
+        tree.constraints.mark_order_dirty();
+        tree.store.nodes.mark_constraint_ancestors(parent);
+    }
     tree.mark_semantics_chain(parent);
     Ok(())
 }
@@ -403,6 +415,15 @@ pub(super) fn detach_links(tree: &mut Tree, child: NodeId) -> Result<(), Error> 
         }
         let parent_id = tree.store.nodes.id_of(parent_idx);
         tree.mark_semantics_chain(parent_id);
+    }
+    tree.store.nodes.invalidate_euler();
+    if tree
+        .store
+        .nodes
+        .presence(child.index)
+        .contains(NodePresenceFlags::CONSTRAINT_ANCESTOR)
+    {
+        tree.constraints.mark_order_dirty();
     }
     Ok(())
 }
@@ -497,7 +518,10 @@ pub(super) fn release_taffy(tree: &mut Tree, id: NodeId) -> Result<(), Error> {
 pub(super) fn promote(tree: &mut Tree, parent: NodeId) {
     let top = tree.top(parent);
     match tree.store.root {
-        None => tree.store.root = Some(top),
+        None => {
+            tree.store.root = Some(top);
+            tree.store.nodes.invalidate_euler();
+        }
         Some(root) => {
             let rooted = tree
                 .node(root)
@@ -505,6 +529,7 @@ pub(super) fn promote(tree: &mut Tree, parent: NodeId) {
                 .is_some_and(|node| node.parent().is_some());
             if rooted {
                 tree.store.root = Some(top);
+                tree.store.nodes.invalidate_euler();
             }
         }
     }
