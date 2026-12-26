@@ -323,3 +323,27 @@ impl Default for VelocityRing {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::VelocityRing;
+
+    #[test]
+    fn velocity_ring_drops_samples_outside_the_window() {
+        let mut ring = VelocityRing::new();
+        // A flick 200ms ago and a stall just now: the flick must not count.
+        ring.push(0.0, 0.0, 0.0);
+        ring.push(0.0, -60.0, 30.0);
+        ring.push(0.0, -60.0, 200.0);
+        ring.push(0.0, -60.0, 210.0);
+        let (vx, vy) = ring.velocity_at(210.0);
+        assert!(vy.abs() < 0.02, "stale flick leaked in: {vy}");
+        assert_eq!(vx, 0.0);
+        // Inside the window the time-weighted average still works.
+        let mut ring = VelocityRing::new();
+        ring.push(0.0, 0.0, 0.0);
+        ring.push(0.0, -30.0, 100.0);
+        let (_, vy) = ring.velocity_at(100.0);
+        assert!((vy + 0.3).abs() < 0.01, "{vy}");
+    }
+}

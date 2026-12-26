@@ -21,6 +21,10 @@ mod node;
 #[doc(hidden)]
 pub mod ops;
 mod paint_props;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod picture_id;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod picture_id;
 #[doc(hidden)]
 pub mod platform_view;
@@ -65,8 +69,6 @@ pub use crate::scene::ScrollValueSource;
 pub use debug::{DebugAxis, LayoutIssue};
 #[cfg(debug_assertions)]
 pub use dev_error::{DevErrorCategory, DevErrorOverlay};
-#[cfg(test)]
-pub(crate) use hit::Affine;
 pub use layout::{LayoutCause, LayoutTrace, RootLayoutTrigger, TextProbeTrace};
 pub use layout_arena::{LayoutSpec, MAX_MASONRY_COLUMNS};
 pub use motion_graph::{MotionBindingId, ScrollProgramBlock, TimelineEndEvent};

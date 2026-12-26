@@ -11,6 +11,7 @@ description = "Internal JavaScript UI runtime adapter for Impasto."
 default = []
 gallery-tests = []
 ffi-counters = ["javascript/ffi-counters"]
+test-support = ["engine/test-support"]
 
 [dependencies]
 bitflags = "2"
@@ -25,6 +26,8 @@ tracing = { version = "0.1", default-features = false, features = ["std", "attri
 
 [dev-dependencies]
 bundler.workspace = true
+engine = { workspace = true, features = ["test-support"] }
+impasto-runtime-js = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

@@ -442,7 +442,7 @@ pub(crate) fn srgb_bytes_to_linear([r, g, b, a]: [u8; 4]) -> [f32; 4] {
     clippy::cast_possible_truncation,
     reason = "the RGBA components are clamped to bytes"
 )]
-pub(crate) fn linear_color_bytes([r, g, b, a]: [f32; 4]) -> [u8; 4] {
+pub fn linear_color_bytes([r, g, b, a]: [f32; 4]) -> [u8; 4] {
     let encode = |component: f32| {
         let value = if a == 0.0 {
             0.0

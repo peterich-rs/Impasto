@@ -10,6 +10,9 @@ description = "Internal layout, scene, and UI engine for Impasto; depend on impa
 [lib]
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 javascript = { workspace = true }
 style = { workspace = true }
@@ -24,6 +27,7 @@ kurbo = { version = "=0.13.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 bundler.workspace = true
+impasto-engine = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

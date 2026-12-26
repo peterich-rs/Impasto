@@ -251,7 +251,7 @@ impl Host {
         Weak::clone(&self.weak)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(in crate::player) fn pending_timeline_resolvers(&self) -> usize {
         self.dom.timeline_resolvers.borrow().len()
     }
@@ -260,7 +260,7 @@ impl Host {
         self.runtime.extension().with_current(ctx, body)
     }
 
-    #[cfg(all(test, feature = "gallery-tests"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn reactive_slots(&self) -> usize {
         self.with(|ctx| reactive::slots(&ctx).map_or(0, |(live, _)| live))
     }
@@ -354,7 +354,7 @@ impl Host {
             });
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn verify_topology(&self) {
         self.with(|ctx| dom::node::verify_topology(self, &ctx));
     }

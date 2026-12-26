@@ -472,8 +472,9 @@ impl Tree {
         self.scene.layer_record_visits
     }
 
-    #[cfg(test)]
-    pub(crate) fn picture_cache_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn picture_cache_len(&self) -> usize {
         self.scene.picture_cache_len()
     }
 

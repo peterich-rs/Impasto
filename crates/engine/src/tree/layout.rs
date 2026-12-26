@@ -810,8 +810,9 @@ impl Tree {
         invalidation::is_picture_owner(self, id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
         invalidation::set_picture_owner(self, id, on)
     }
 

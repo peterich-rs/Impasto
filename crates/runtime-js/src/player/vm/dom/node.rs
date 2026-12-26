@@ -561,7 +561,7 @@ pub(super) fn single_literal(host: &Host, id: engine::NodeId) -> Option<engine::
     (lookup_tag(host, child) == Some(Tag::Literal)).then_some(child)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::player::vm) fn verify_topology(host: &Host, ctx: &Ctx<'_>) {
     use engine::tree::topology::Topology;
     let live_ids: Vec<(engine::NodeId, InstanceHandle<NodeData>)> = {
@@ -579,16 +579,26 @@ pub(in crate::player::vm) fn verify_topology(host: &Host, ctx: &Ctx<'_>) {
             continue;
         }
         let mut expected = Vec::new();
-        let mut cursor = tree.links(id).expect("live node links").first;
+        let Ok(links) = tree.links(id) else {
+            panic!("live node links missing for {id:?}");
+        };
+        let mut cursor = links.first;
         while let Some(child) = cursor {
             expected.push(child);
-            cursor = tree.links(child).expect("live child links").next;
+            let Ok(child_links) = tree.links(child) else {
+                panic!("live child links missing for {child:?}");
+            };
+            cursor = child_links.next;
         }
-        let actual: Vec<_> = inst
-            .borrow(ctx, |data, _| {
-                Ok(data.children.iter().map(|&(child, _)| child).collect())
-            })
-            .expect("borrow live node");
+        let Ok(actual) = inst.borrow(ctx, |data, _| {
+            Ok(data
+                .children
+                .iter()
+                .map(|&(child, _)| child)
+                .collect::<Vec<_>>())
+        }) else {
+            panic!("failed to borrow live node {id:?}");
+        };
         assert_eq!(actual, expected, "node {id:?} JS/Tree children diverged");
     }
 }

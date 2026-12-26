@@ -5,11 +5,16 @@ mod command;
 mod compositor_program;
 mod compositor_track;
 mod scroll;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use scroll::linear_color_bytes;
+#[cfg(not(feature = "test-support"))]
+pub(crate) use scroll::linear_color_bytes;
+pub(crate) use scroll::srgb_bytes_to_linear;
 pub use scroll::{
     Extrapolate, PiecewiseColorMap, PiecewiseMap, ScrollBinding, ScrollCurve, ScrollSource,
     ScrollTargetProp, ScrollThreshold, ScrollValue, ScrollValueSource,
 };
-pub(crate) use scroll::{linear_color_bytes, srgb_bytes_to_linear};
 mod corners;
 pub mod image;
 mod layer;

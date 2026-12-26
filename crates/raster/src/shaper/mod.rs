@@ -106,8 +106,9 @@ impl SkiaShaper {
         std::mem::take(&mut self.stats)
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_pending_paragraphs(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn has_pending_paragraphs(&self) -> bool {
         self.pending_slot.is_some() || !self.pending_ring.is_empty()
     }
 

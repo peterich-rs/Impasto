@@ -56,10 +56,10 @@ gallery-tests: gallery-dist
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli --lib gallery_patch -- --ignored
 
 raster-golden:
-    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --lib -- golden:: --test-threads=1
+    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test golden_suite -- golden:: --test-threads=1
 
 raster-golden-update:
-    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --lib -- golden::matrix_ --test-threads=1
+    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test golden_suite -- golden::matrix_ --test-threads=1
 
 coverage:
     cargo llvm-cov --manifest-path "{{root}}/Cargo.toml" --lcov --output-path "{{root}}/target/coverage/rust/lcov.info" --workspace

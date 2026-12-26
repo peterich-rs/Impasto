@@ -93,23 +93,6 @@ pub(crate) struct Affine {
 }
 
 impl Affine {
-    #[cfg(test)]
-    pub(crate) fn identity() -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: 1.0,
-            f: 0.0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn translate(x: f32, y: f32) -> Self {
-        Self::paint(x, y, 0.0, 1.0, 1.0)
-    }
-
     pub(crate) fn paint(
         translate_x: f32,
         translate_y: f32,

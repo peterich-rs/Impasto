@@ -1,20 +1,15 @@
 use engine::scene::Command;
 use engine::session;
 use engine::text::test_support::mono_text;
-use session::{
-    EventType, ImmediateExec, IoEvent, Method, Module, ModuleConfig, ModuleRegistry, PluginResult,
-    PluginValue,
-};
-use session::{Metrics, Session};
+#[cfg(feature = "gallery-tests")]
+use session::{EventType, ImmediateExec, Method, Module, ModuleRegistry, PluginValue};
+use session::{Metrics, ModuleConfig, Session};
 
-use super::{Error, open};
-
+#[cfg(feature = "gallery-tests")]
 const LINKING_EVENTS: &[EventType] = &[EventType {
     name: "url",
     payload: "{ url: string }",
 }];
-
-type PluginCompletions = std::sync::Arc<std::sync::Mutex<Vec<(u64, PluginResult)>>>;
 
 fn no_log() -> super::ConsoleLog {
     Box::new(|level, line| {
@@ -22,135 +17,6 @@ fn no_log() -> super::ConsoleLog {
             eprintln!("[js {level}] {line}");
         }
     })
-}
-
-fn test_host() -> (ModuleConfig, PluginCompletions) {
-    test_host_with_launch_url(None)
-}
-
-fn test_host_with_launch_url(url: Option<String>) -> (ModuleConfig, PluginCompletions) {
-    use std::sync::{Arc, Mutex};
-    let clipboard = Arc::new(Mutex::new(String::new()));
-    let app_state = session::shared("active".to_owned());
-    let launch_url = session::shared(url);
-    let pending = Arc::new(Mutex::new(Vec::new()));
-    let settle = {
-        let pending = Arc::clone(&pending);
-        Arc::new(move |token: u64| {
-            let pending = Arc::clone(&pending);
-            session::Settle::new(move |result| {
-                pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push((token, result));
-            })
-        }) as Arc<dyn Fn(u64) -> session::Settle + Send + Sync>
-    };
-    let config = ModuleConfig {
-        asset_reader: None,
-        platform_view_capabilities: None,
-        registry: Arc::new(ModuleRegistry::new(vec![
-            Module {
-                name: "Clipboard",
-                exports: session::ModuleExports {
-                    object: true,
-                    ..Default::default()
-                },
-                specifier: "@impasto/clipboard/native",
-                methods: vec![
-                    Method::sync("getString", {
-                        let clipboard = Arc::clone(&clipboard);
-                        move |_| {
-                            Ok(PluginValue::Str(
-                                clipboard
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .clone(),
-                            ))
-                        }
-                    }),
-                    Method::sync("setString", {
-                        let clipboard = Arc::clone(&clipboard);
-                        move |args| {
-                            let text = match args.first() {
-                                Some(PluginValue::Str(text)) => text.clone(),
-                                _ => String::new(),
-                            };
-                            *clipboard
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = text;
-                            Ok(PluginValue::Null)
-                        }
-                    }),
-                ],
-            },
-            Module {
-                name: "AppState",
-                exports: session::ModuleExports {
-                    events: &[EventType {
-                        name: "change",
-                        payload: "string",
-                    }],
-                    ..Default::default()
-                },
-                specifier: "@impasto/app-state",
-                methods: vec![Method::sync("getCurrentState", {
-                    let app_state = Arc::clone(&app_state);
-                    move |_| Ok(PluginValue::Str(session::shared_read(&app_state)))
-                })],
-            },
-            Module {
-                name: "Echo",
-                exports: Default::default(),
-                specifier: "@impasto/echo",
-                methods: vec![
-                    Method::sync("fail", |_| Err("boom from host".into())),
-                    Method::promise("later", |args, settle, exec| {
-                        let value = match args.first() {
-                            Some(PluginValue::Str(text)) => text.clone(),
-                            _ => String::new(),
-                        };
-                        exec.now(settle, PluginResult::Done(PluginValue::Str(value)));
-                    }),
-                ],
-            },
-            Module {
-                name: "Linking",
-                exports: session::ModuleExports {
-                    object: true,
-                    events: LINKING_EVENTS,
-                    ..Default::default()
-                },
-                specifier: "@impasto/linking/native",
-                methods: vec![Method::sync("getInitialURL", {
-                    let launch_url = Arc::clone(&launch_url);
-                    move |_| {
-                        Ok(match session::shared_read(&launch_url) {
-                            Some(url) => PluginValue::Str(url),
-                            None => PluginValue::Null,
-                        })
-                    }
-                })],
-            },
-        ])),
-        exec: Arc::new(ImmediateExec),
-        settle,
-        post_delivery: None,
-        transport_clock: None,
-        script_execution: Default::default(),
-    };
-    (config, pending)
-}
-
-fn drain_plugin(session: &mut dyn Session, pending: &std::sync::Mutex<Vec<(u64, PluginResult)>>) {
-    let events: Vec<_> = pending
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .drain(..)
-        .collect();
-    for (token, result) in events {
-        session.io_event(IoEvent::Plugin { token, result });
-    }
 }
 
 fn metrics() -> Metrics {
@@ -244,12 +110,7 @@ fn pump_first(session: &mut dyn Session) -> session::FrameOutput {
 #[path = "../../../../examples/gallery/tools/engine_tests.rs"]
 mod gallery_tests;
 
-mod dom_and_canvas;
-mod list_and_scheduling;
-mod motion_and_lifecycle;
-mod phase4a_runtime_lifecycle;
-mod regressions;
-mod runtime_modules;
+mod fault_injection;
 
 fn tsx(source: &str) -> String {
     bundler::compile_module(std::path::Path::new("main.tsx"), source)

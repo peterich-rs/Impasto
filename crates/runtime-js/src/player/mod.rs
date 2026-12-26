@@ -284,8 +284,9 @@ impl JsSession {
         engine::session::FrameOutput::unchanged()
     }
 
-    #[cfg(all(test, feature = "gallery-tests"))]
-    pub(super) fn test_live_counts(&self) -> (usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_live_counts(&self) -> (usize, usize) {
         let inner = &self.inner;
         (
             self.vm.host.reactive_slots(),
@@ -293,26 +294,30 @@ impl JsSession {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_eval(&self, script: &str) -> Result<(), String> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_eval(&self, script: &str) -> Result<(), String> {
         self.vm.host.with_turn(|ctx| {
             let result = ctx.eval::<(), _>(script);
             self.vm.host.finish(&ctx, "test", result)
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_verify_topology(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_verify_topology(&self) {
         self.vm.host.verify_topology();
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_motion_active(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_motion_active(&self) -> bool {
         self.inner.tree.borrow().motion_active()
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_motion_counts(&self) -> (usize, usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_motion_counts(&self) -> (usize, usize, usize) {
         let tree = self.inner.tree.borrow();
         (
             tree.live_motion_value_count(),
@@ -321,8 +326,9 @@ impl JsSession {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_install_gc_binding(&self) -> javascript::runtime::js::Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_install_gc_binding(&self) -> javascript::runtime::js::Result<()> {
         self.vm.host.with(|ctx| {
             let gc = javascript::runtime::js::Function::new(
                 ctx.clone(),
@@ -332,10 +338,9 @@ impl JsSession {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_install_deadline_probes(
-        &self,
-    ) -> javascript::runtime::js::Result<Rc<Cell<bool>>> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_install_deadline_probes(&self) -> javascript::runtime::js::Result<Rc<Cell<bool>>> {
         use javascript::runtime::js::{Error as JsErr, Function};
         let reached_probe = Rc::new(Cell::new(false));
         let probe = Rc::clone(&reached_probe);
@@ -363,8 +368,9 @@ impl JsSession {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_reactive_slots(&self) -> (usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_reactive_slots(&self) -> (usize, usize) {
         self.vm
             .host
             .with(|ctx| javascript::runtime::extension::reactive::slots(&ctx).unwrap_or_default())
@@ -394,8 +400,9 @@ impl JsSession {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_collect_garbage(&mut self) -> Result<(), String> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_collect_garbage(&mut self) -> Result<(), String> {
         self.vm.host.commit_pending().map_err(|e| e.to_string())?;
         self.inner.nodes_changed_since_gc.set(false);
         self.vm.host.with_turn(|ctx| {
@@ -406,8 +413,9 @@ impl JsSession {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_text_spans(&self) -> Vec<engine::scene::TextSpan> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_text_spans(&self) -> Vec<engine::scene::TextSpan> {
         self.inner.tree.borrow().test_text_spans()
     }
 

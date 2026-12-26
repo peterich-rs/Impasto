@@ -6,9 +6,6 @@ mod prepare;
 mod record;
 mod text;
 
-#[cfg(test)]
-mod tests;
-
 pub use paint::{ColorStop, Gradient, PaintSource, Pattern};
 pub use path::{FillRule, Path2D};
 pub(crate) use prepare::path_to_scene;

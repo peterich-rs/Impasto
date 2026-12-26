@@ -53,6 +53,7 @@ cc = "1"
 
 [dev-dependencies]
 bundler.workspace = true
+engine = { workspace = true, features = ["test-support"] }
 impasto-clipboard.workspace = true
 impasto-http.workspace = true
 impasto-websocket.workspace = true
