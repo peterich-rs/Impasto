@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LockResult, Mutex, MutexGuard};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Error returned when reserving one or more canonical paths fails.
 #[derive(Debug)]
@@ -205,6 +205,28 @@ impl<T> CanonicalPathRegistry<T> {
     }
 }
 
+impl<V> CanonicalPathRegistry<Weak<V>> {
+    /// Canonicalizes `path`, prunes expired `Weak` entries, and upgrades or initializes `Arc<V>`.
+    pub fn get_or_try_init<E>(
+        &self,
+        path: &Path,
+        init: impl FnOnce(&Path) -> Result<Arc<V>, E>,
+    ) -> Result<Arc<V>, E>
+    where
+        E: From<io::Error>,
+    {
+        let key = canonicalize_target(path)?;
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = entries.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let value = init(&key)?;
+        entries.insert(key, Arc::downgrade(&value));
+        Ok(value)
+    }
+}
+
 impl CanonicalPathRegistry<()> {
     /// Atomically reserves a group of canonical paths with unit values.
     pub fn reserve_group<'a, I, P>(
@@ -291,5 +313,45 @@ mod tests {
         assert!(reg.reserve_group([&c]).is_ok());
         drop(lease);
         assert!(reg.reserve_group([&a, &b]).is_ok());
+    }
+
+    #[test]
+    fn get_or_try_init_shares_aliases_prunes_dead_entries_and_propagates_errors() {
+        let dir = TempDir::new();
+        let real = dir.0.join("cache");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        #[cfg(unix)]
+        let alias = {
+            let link = dir.0.join("cache-link");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            link
+        };
+        #[cfg(not(unix))]
+        let alias = real.clone();
+
+        let reg: CanonicalPathRegistry<Weak<usize>> = CanonicalPathRegistry::new();
+
+        // Failing init must not insert an entry.
+        let err = reg.get_or_try_init::<io::Error>(&real.join("leaf"), |_| {
+            Err(io::Error::other("init failed"))
+        });
+        assert!(err.is_err());
+
+        let first = reg
+            .get_or_try_init::<io::Error>(&real.join("sub/../leaf"), |_| Ok(Arc::new(42)))
+            .expect("init first");
+        let second = reg
+            .get_or_try_init::<io::Error>(&alias.join("leaf"), |_| Ok(Arc::new(99)))
+            .expect("reuse via alias");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(*second, 42);
+
+        drop(first);
+        drop(second);
+
+        let third = reg
+            .get_or_try_init::<io::Error>(&alias.join("leaf"), |_| Ok(Arc::new(7)))
+            .expect("reinit after drop");
+        assert_eq!(*third, 7);
     }
 }

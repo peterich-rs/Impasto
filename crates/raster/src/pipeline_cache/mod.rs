@@ -29,11 +29,11 @@ mod store {
     use std::ffi::c_void;
     use std::fs;
     use std::io::Write;
-    use std::path::{Component, Path, PathBuf};
+    use std::path::{Path, PathBuf};
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
     use std::time::SystemTime;
 
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
@@ -87,47 +87,6 @@ mod store {
 
     fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Canonicalizes a cache directory path even when leaf directories do not exist yet.
-    pub(crate) fn canonical_directory_key(directory: &Path) -> PathBuf {
-        if let Ok(canonical) = fs::canonicalize(directory) {
-            return canonical;
-        }
-        let mut existing = directory.to_path_buf();
-        let mut tail = Vec::new();
-        while !existing.exists() {
-            let Some(name) = existing.file_name() else {
-                break;
-            };
-            tail.push(name.to_os_string());
-            if !existing.pop() {
-                break;
-            }
-        }
-        let mut base = if existing.as_os_str().is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        } else {
-            fs::canonicalize(&existing).unwrap_or(existing)
-        };
-        for part in tail.into_iter().rev() {
-            base.push(part);
-        }
-        normalize_path(&base)
-    }
-
-    fn normalize_path(path: &Path) -> PathBuf {
-        let mut out = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
     }
 
     fn hash_key(key: &[u8]) -> KeyHash {
@@ -396,8 +355,8 @@ mod store {
         writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
-    static SHARED_CACHES: LazyLock<Mutex<HashMap<PathBuf, Weak<PipelineCacheCoordinator>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static SHARED_CACHES: impasto::CanonicalPathRegistry<Weak<PipelineCacheCoordinator>> =
+        impasto::CanonicalPathRegistry::new();
 
     impl PipelineCacheCoordinator {
         pub(crate) fn open(directory: &Path) -> Arc<Self> {
@@ -408,24 +367,18 @@ mod store {
             )
         }
 
-        fn open_with_budgets(
-            directory: &Path,
+        fn create_coordinator(
+            root: PathBuf,
             pending_write_budget: usize,
             disk_budget_bytes: u64,
         ) -> Arc<Self> {
-            let key = canonical_directory_key(directory);
-            let mut table = lock(&SHARED_CACHES);
-            table.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
-                return existing;
-            }
             let queue = Arc::new(WriterQueue {
                 state: Mutex::new(PendingWrites::new(pending_write_budget)),
                 wake: Condvar::new(),
                 drained: Condvar::new(),
             });
             let shared = Arc::new(Self {
-                root: key.clone(),
+                root: root.clone(),
                 #[cfg(test)]
                 disk_budget_bytes,
                 active_partitions: Mutex::new(HashMap::new()),
@@ -434,14 +387,34 @@ mod store {
                 writer: Mutex::new(None),
             });
             let weak_coord = Arc::downgrade(&shared);
-            let root = key.clone();
             let handle = std::thread::Builder::new()
                 .name("impasto-pipeline-cache".to_owned())
                 .spawn(move || writer_loop(root, queue, weak_coord, disk_budget_bytes))
                 .ok();
             *lock(&shared.writer) = handle;
-            table.insert(key, Arc::downgrade(&shared));
             shared
+        }
+
+        fn open_with_budgets(
+            directory: &Path,
+            pending_write_budget: usize,
+            disk_budget_bytes: u64,
+        ) -> Arc<Self> {
+            SHARED_CACHES
+                .get_or_try_init::<std::io::Error>(directory, |canonical| {
+                    Ok(Self::create_coordinator(
+                        canonical.to_path_buf(),
+                        pending_write_budget,
+                        disk_budget_bytes,
+                    ))
+                })
+                .unwrap_or_else(|_| {
+                    Self::create_coordinator(
+                        directory.to_path_buf(),
+                        pending_write_budget,
+                        disk_budget_bytes,
+                    )
+                })
         }
 
         pub(crate) fn open_partition(

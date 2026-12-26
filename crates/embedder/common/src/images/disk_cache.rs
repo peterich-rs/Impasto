@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, RwLock, Weak,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -48,49 +48,13 @@ impl DirectoryLocks {
     }
 }
 
-static DIRECTORY_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<DirectoryLocks>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Canonicalizes a target directory even if the leaf directory does not exist yet,
-/// resolving symlinks on the longest existing ancestor so distinct instances
-/// targeting the same physical cache share one locks.
-fn canonical_directory_key(directory: &Path) -> PathBuf {
-    if let Ok(canonical) = directory.canonicalize() {
-        return canonical;
-    }
-    let mut existing = directory;
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            break;
-        };
-        existing = parent;
-    }
-    let mut base = existing
-        .canonicalize()
-        .unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    base
-}
+static DIRECTORY_LOCKS: impasto::CanonicalPathRegistry<Weak<DirectoryLocks>> =
+    impasto::CanonicalPathRegistry::new();
 
 fn locks_for(directory: &Path) -> Arc<DirectoryLocks> {
-    let key = canonical_directory_key(directory);
-    let mut table = DIRECTORY_LOCKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    table.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
-        return existing;
-    }
-    let locks = Arc::new(DirectoryLocks::new());
-    table.insert(key, Arc::downgrade(&locks));
-    locks
+    DIRECTORY_LOCKS
+        .get_or_try_init::<io::Error>(directory, |_| Ok(Arc::new(DirectoryLocks::new())))
+        .unwrap_or_else(|_| Arc::new(DirectoryLocks::new()))
 }
 
 #[derive(Clone)]
