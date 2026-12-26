@@ -408,8 +408,8 @@ unsafe impl Send for MigratedUi {}
 impl MigratedUi {
     fn install(self, shell: &WindowRuntime, target: &dyn TaskRunner) {
         let mut ui = self.0;
-        ui.queue_placement = "platform-ui";
-        if let Some(session) = &mut ui.session {
+        ui.loop_state.queue_placement = "platform-ui";
+        if let Some(session) = &mut ui.host.session {
             session.finish_platform_handoff();
         }
         shell.ui.install_migrated(target, ui);
@@ -482,11 +482,11 @@ impl WindowRuntime {
                         Ok(false) => publish_back_ownership(runtime),
                         Err(error) => {
                             tracing::error!(target: "impasto::shell", %error, "UI host stopped");
-                            runtime.services.request_exit();
+                            runtime.host.services.request_exit();
                             return Err(error);
                         }
                     }
-                    if self.handoff.is_some() && runtime.compositor.handoff_ready {
+                    if self.handoff.is_some() && runtime.loop_state.compositor.handoff_ready {
                         break;
                     }
                 }
@@ -505,11 +505,13 @@ impl WindowRuntime {
             return false;
         }
         let prepared = self.ui.with(|ui| {
-            if !std::mem::take(&mut ui.compositor.handoff_ready) || ui.queue_placement != "ui-boot"
+            if !std::mem::take(&mut ui.loop_state.compositor.handoff_ready)
+                || ui.loop_state.queue_placement != "ui-boot"
             {
                 return false;
             }
-            ui.session
+            ui.host
+                .session
                 .as_mut()
                 .is_some_and(|session| session.prepare_platform_handoff())
         });
@@ -532,7 +534,7 @@ impl WindowRuntime {
             }
         })) {
             if let Some(MigratedUi(mut ui)) = pending.take() {
-                if let Some(session) = ui.session.as_mut() {
+                if let Some(session) = ui.host.session.as_mut() {
                     session.finish_platform_handoff();
                 }
                 self.ui.install_migrated(source.as_ref(), ui);
@@ -572,7 +574,7 @@ impl WindowRuntime {
         };
         let drop_on_current = |payload: MigratedUi| {
             let mut ui = payload.0;
-            if let Some(session) = ui.session.as_mut() {
+            if let Some(session) = ui.host.session.as_mut() {
                 session.finish_platform_handoff();
             }
             drop(ui);
@@ -600,7 +602,7 @@ impl WindowRuntime {
         let posted = handoff.source.post(Box::new(move || {
             if let Some(payload) = lock(&source_slot).take() {
                 let mut ui = payload.0;
-                if let Some(session) = ui.session.as_mut() {
+                if let Some(session) = ui.host.session.as_mut() {
                     session.finish_platform_handoff();
                 }
                 drop(ui);
@@ -617,7 +619,7 @@ impl WindowRuntime {
         let _ = handoff.platform.post(Box::new(move || {
             if let Some(payload) = lock(&platform_slot).take() {
                 let mut ui = payload.0;
-                if let Some(session) = ui.session.as_mut() {
+                if let Some(session) = ui.host.session.as_mut() {
                     session.finish_platform_handoff();
                 }
                 drop(ui);
@@ -1228,46 +1230,50 @@ fn open_ui(
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     diagnostics.attach_remote(links.remote, boot.config.devtools.console_eval);
     Ok(UiEngine {
-        shaper,
-        graphics,
-        frames: FramePipeline::default(),
         inbox: Arc::clone(inbox),
-        services,
-        session,
-        registry,
-        plugins,
-        _window: window,
-        latest: None,
-        input: Input::new(),
-        scheduler: FrameScheduler::new(),
-        vsync: boot.vsync,
-        power_source: crate::PowerSource::default(),
-        last_vsync: None,
-        frame_number: 0,
-        interaction: None,
-        queue_placement,
-        wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
-        idle_gc: idle_gc::IdleGc::default(),
+        graphics,
         busy,
-        images: ImageState::new(aliases, Some(links.image_service)),
-        compositor: CompositorState::new(compositor_mode, compositor_enabled),
-        surface: SurfaceState::new(),
-        accessibility: AccessibilityState::new(false),
-        diagnostics,
-        performance_hint,
-        startup: Some(StartupTimings {
-            emit_stderr,
-            prepare_ms: startup.prepare_ms,
-            collect_fonts_ms,
-            shaper_init_ms,
-            raster_open_ms,
-            plugins_attach_ms,
-            js_open_ms,
-            raster_wait_ms,
-            boot_ready_ms,
-            surface_open_ms: None,
-            surface_ready_at_ms: None,
-        }),
+        loop_state: super::FrameLoopState {
+            frames: FramePipeline::default(),
+            scheduler: FrameScheduler::new(),
+            vsync: boot.vsync,
+            power_source: crate::PowerSource::default(),
+            last_vsync: None,
+            frame_number: 0,
+            interaction: None,
+            queue_placement,
+            wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
+            compositor: CompositorState::new(compositor_mode, compositor_enabled),
+            surface: SurfaceState::new(),
+            performance_hint,
+            startup: Some(StartupTimings {
+                emit_stderr,
+                prepare_ms: startup.prepare_ms,
+                collect_fonts_ms,
+                shaper_init_ms,
+                raster_open_ms,
+                plugins_attach_ms,
+                js_open_ms,
+                raster_wait_ms,
+                boot_ready_ms,
+                surface_open_ms: None,
+                surface_ready_at_ms: None,
+            }),
+        },
+        host: super::SessionHost {
+            shaper,
+            services,
+            session,
+            registry,
+            plugins,
+            _window: window,
+            latest: None,
+            input: Input::new(),
+            idle_gc: idle_gc::IdleGc::default(),
+            images: ImageState::new(aliases, Some(links.image_service)),
+            accessibility: AccessibilityState::new(false),
+            diagnostics,
+        },
     })
 }
 

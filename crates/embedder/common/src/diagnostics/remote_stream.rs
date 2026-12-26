@@ -368,7 +368,7 @@ impl Subscription {
             let since = *cursor;
             match channel {
                 Channel::Frames => {
-                    if let Some(update) = take_updates(&hub.frames, since, initial) {
+                    if let Some(update) = take_updates(&hub.frame.frames, since, initial) {
                         *cursor = Some(update.revision);
                         let entries = update
                             .entries
@@ -389,37 +389,37 @@ impl Subscription {
                     }
                 }
                 Channel::Network => {
-                    if let Some(update) = take_updates(&hub.network, since, initial) {
+                    if let Some(update) = take_updates(&hub.net.network, since, initial) {
                         *cursor = Some(update.revision);
                         batch.network = Some(update);
                     }
                 }
                 Channel::Logs => {
-                    if let Some(update) = take_updates(&hub.logs, since, initial) {
+                    if let Some(update) = take_updates(&hub.log.logs, since, initial) {
                         *cursor = Some(update.revision);
                         batch.logs = Some(update);
                     }
                 }
                 Channel::Errors => {
-                    if let Some(update) = take_updates(&hub.errors, since, initial) {
+                    if let Some(update) = take_updates(&hub.log.errors, since, initial) {
                         *cursor = Some(update.revision);
                         batch.errors = Some(update);
                     }
                 }
                 Channel::Repaints => {
-                    if let Some(update) = take_updates(&hub.repaints, since, initial) {
+                    if let Some(update) = take_updates(&hub.frame.repaints, since, initial) {
                         *cursor = Some(update.revision);
                         batch.repaints = Some(update);
                     }
                 }
                 Channel::Runtime => {
-                    if let Some(update) = take_updates(&hub.runtime, since, initial) {
+                    if let Some(update) = take_updates(&hub.rt.runtime, since, initial) {
                         *cursor = Some(update.revision);
                         batch.runtime = Some(update);
                     }
                 }
                 Channel::Resources => {
-                    if let Some(update) = take_updates(&hub.resources, since, initial) {
+                    if let Some(update) = take_updates(&hub.rt.resources, since, initial) {
                         *cursor = Some(update.revision);
                         batch.resources = Some(update);
                     }

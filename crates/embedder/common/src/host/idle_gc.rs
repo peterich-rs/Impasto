@@ -78,10 +78,11 @@ impl IdleGc {
 
 pub(super) fn note_frame_activity(runtime: &mut UiEngine, now: Instant, animating: bool) {
     let needed = runtime
+        .host
         .session
         .as_ref()
         .is_some_and(|session| session.idle_gc_needed());
-    let gc = &mut runtime.idle_gc;
+    let gc = &mut runtime.host.idle_gc;
     gc.set_animating(now, animating);
     if !needed {
         gc.cancel();
@@ -94,19 +95,19 @@ pub(super) fn note_frame_activity(runtime: &mut UiEngine, now: Instant, animatin
 }
 
 pub(super) fn note_input_activity(runtime: &mut UiEngine, now: Instant) {
-    runtime.idle_gc.last_activity = Some(now);
+    runtime.host.idle_gc.last_activity = Some(now);
 }
 
 pub(super) fn resume(runtime: &mut UiEngine, now: Instant) {
-    if !runtime.input.is_paused()
-        && let Some(when) = runtime.idle_gc.deadline(now)
+    if !runtime.host.input.is_paused()
+        && let Some(when) = runtime.host.idle_gc.deadline(now)
     {
         schedule(runtime, now, when);
     }
 }
 
 fn schedule(runtime: &mut UiEngine, now: Instant, when: Instant) {
-    let gc = &mut runtime.idle_gc;
+    let gc = &mut runtime.host.idle_gc;
     if gc
         .pending
         .as_ref()
@@ -118,7 +119,7 @@ fn schedule(runtime: &mut UiEngine, now: Instant, when: Instant) {
     gc.next_ticket = gc.next_ticket.wrapping_add(1);
     let ticket = gc.next_ticket;
     let inbox = Arc::downgrade(&runtime.inbox);
-    let handle = runtime.wake.runner.post_delayed(
+    let handle = runtime.loop_state.wake.runner.post_delayed(
         when.saturating_duration_since(now),
         Box::new(move || {
             if let Some(inbox) = inbox.upgrade() {
@@ -137,7 +138,7 @@ fn schedule(runtime: &mut UiEngine, now: Instant, when: Instant) {
 }
 
 fn on_timer(runtime: &mut UiEngine, ticket: u64, now: Instant) {
-    let gc = &mut runtime.idle_gc;
+    let gc = &mut runtime.host.idle_gc;
     if gc
         .pending
         .as_ref()
@@ -146,10 +147,11 @@ fn on_timer(runtime: &mut UiEngine, ticket: u64, now: Instant) {
         return;
     }
     gc.pending = None;
-    if runtime.input.is_paused() {
+    if runtime.host.input.is_paused() {
         return;
     }
     let needed = runtime
+        .host
         .session
         .as_ref()
         .is_some_and(|session| session.idle_gc_needed());
@@ -164,14 +166,14 @@ fn on_timer(runtime: &mut UiEngine, ticket: u64, now: Instant) {
         schedule(runtime, now, when);
         return;
     }
-    let busy = runtime.interaction.is_some()
-        || runtime.input.has_pointer_activity()
-        || runtime.scheduler.token_armed();
+    let busy = runtime.loop_state.interaction.is_some()
+        || runtime.host.input.has_pointer_activity()
+        || runtime.loop_state.scheduler.token_armed();
     if busy && let Some(cap) = gc.cap().filter(|cap| now < *cap) {
         schedule(runtime, now, (now + QUIET_DELAY).min(cap));
         return;
     }
-    if let Some(session) = runtime.session.as_mut() {
+    if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| session.run_idle_gc());
     }
     gc.note_gc_ran(now);
@@ -191,7 +193,7 @@ mod tests {
     fn runtime() -> (UiEngine, Arc<ManualTaskRunner>) {
         let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
         let runner = Arc::new(ManualTaskRunner::default());
-        runtime.wake.runner = Arc::<ManualTaskRunner>::clone(&runner);
+        runtime.loop_state.wake.runner = Arc::<ManualTaskRunner>::clone(&runner);
         (runtime, runner)
     }
 
@@ -202,15 +204,15 @@ mod tests {
         note_frame_activity(&mut runtime, start, true);
         let stop = start + Duration::from_secs(6);
         note_frame_activity(&mut runtime, stop, false);
-        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
+        let ticket = runtime.host.idle_gc.pending.as_ref().unwrap().ticket;
         note_input_activity(&mut runtime, stop + Duration::from_millis(8));
         on_timer(&mut runtime, ticket, stop + QUIET_DELAY);
-        assert!(runtime.idle_gc.dirty_since.is_some());
-        let timer = runtime.idle_gc.pending.as_ref().unwrap();
+        assert!(runtime.host.idle_gc.dirty_since.is_some());
+        let timer = runtime.host.idle_gc.pending.as_ref().unwrap();
         assert_eq!(timer.earliest_fire, stop + POST_ANIMATION_DELAY);
         let ticket = timer.ticket;
         on_timer(&mut runtime, ticket, stop + POST_ANIMATION_DELAY);
-        assert!(runtime.idle_gc.dirty_since.is_none());
+        assert!(runtime.host.idle_gc.dirty_since.is_none());
     }
 
     #[test]
@@ -218,7 +220,7 @@ mod tests {
         let (mut runtime, runner) = runtime();
         let start = Instant::now();
         note_frame_activity(&mut runtime, start, false);
-        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
+        let ticket = runtime.host.idle_gc.pending.as_ref().unwrap().ticket;
         for sample in 1..=30 {
             note_input_activity(&mut runtime, start + Duration::from_millis(sample * 8));
         }
@@ -227,7 +229,7 @@ mod tests {
         assert!(!runner.run_next());
         on_timer(&mut runtime, ticket, start + QUIET_DELAY);
         assert_eq!(
-            runtime.idle_gc.pending.as_ref().unwrap().earliest_fire,
+            runtime.host.idle_gc.pending.as_ref().unwrap().earliest_fire,
             start + Duration::from_millis(240) + QUIET_DELAY
         );
     }
@@ -237,17 +239,17 @@ mod tests {
         let (mut runtime, _) = runtime();
         let start = Instant::now();
         note_frame_activity(&mut runtime, start, false);
-        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
-        runtime.input.pause();
+        let ticket = runtime.host.idle_gc.pending.as_ref().unwrap().ticket;
+        runtime.host.input.pause();
         on_timer(&mut runtime, ticket, start + QUIET_DELAY);
-        assert!(runtime.idle_gc.pending.is_none());
-        assert!(runtime.idle_gc.dirty_since.is_some());
-        runtime.input.resume();
+        assert!(runtime.host.idle_gc.pending.is_none());
+        assert!(runtime.host.idle_gc.dirty_since.is_some());
+        runtime.host.input.resume();
         let resumed = start + Duration::from_secs(1);
         resume(&mut runtime, resumed);
-        let ticket = runtime.idle_gc.pending.as_ref().unwrap().ticket;
+        let ticket = runtime.host.idle_gc.pending.as_ref().unwrap().ticket;
         on_timer(&mut runtime, ticket, resumed);
-        assert!(runtime.idle_gc.dirty_since.is_none());
+        assert!(runtime.host.idle_gc.dirty_since.is_none());
     }
 
     #[test]
@@ -255,12 +257,12 @@ mod tests {
         let (mut runtime, _) = runtime();
         let start = Instant::now();
         note_frame_activity(&mut runtime, start, true);
-        runtime.interaction = Some(1);
-        let timer = runtime.idle_gc.pending.as_ref().unwrap();
+        runtime.loop_state.interaction = Some(1);
+        let timer = runtime.host.idle_gc.pending.as_ref().unwrap();
         assert_eq!(timer.earliest_fire, start + ANIMATING_CAP);
         let ticket = timer.ticket;
         on_timer(&mut runtime, ticket, start + ANIMATING_CAP);
-        assert!(runtime.idle_gc.dirty_since.is_none());
-        assert!(runtime.idle_gc.pending.is_none());
+        assert!(runtime.host.idle_gc.dirty_since.is_none());
+        assert!(runtime.host.idle_gc.pending.is_none());
     }
 }

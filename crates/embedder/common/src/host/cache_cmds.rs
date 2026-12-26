@@ -70,6 +70,7 @@ pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, B
         } => prefetch_ready(runtime, source, bucket, ready),
         Command::DiskCacheCleared(id, scope) => {
             if runtime
+                .host
                 .images
                 .pending_cache_clears
                 .get(&id)
@@ -92,16 +93,16 @@ pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, B
             runtime.graphics.post(RasterEngine::poll_retired_leases);
         }
         Command::ReloadImage(source) => {
-            if let Some(service) = runtime.images.service.as_ref() {
+            if let Some(service) = runtime.host.images.service.as_ref() {
                 service.forget_animation(&source);
             }
             reload(runtime, source);
         }
         Command::ImageSchemeChanged(scheme) => {
-            if let Some(service) = runtime.images.service.as_ref() {
+            if let Some(service) = runtime.host.images.service.as_ref() {
                 service.stop_animation_scheme(&scheme);
             }
-            runtime.surface.raster_dirty = true;
+            runtime.loop_state.surface.raster_dirty = true;
             runtime
                 .graphics
                 .post(move |graphics| graphics.reload_image_scheme(&scheme));
@@ -114,31 +115,31 @@ pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, B
 
 fn invalidate(runtime: &mut UiEngine) {
     tracing::debug!(target: "impasto::render::gpu", "invalidate");
-    runtime.surface.raster_dirty = true;
+    runtime.loop_state.surface.raster_dirty = true;
     runtime.graphics.post(RasterEngine::invalidate_present);
-    runtime.surface.present_retry_at = None;
+    runtime.loop_state.surface.present_retry_at = None;
     arm(runtime);
 }
 
 fn memory_warning(runtime: &mut UiEngine) {
-    if let Some(service) = runtime.images.service.as_ref() {
+    if let Some(service) = runtime.host.images.service.as_ref() {
         service.stop_all_animations();
     }
-    runtime.shaper.borrow_mut().trim();
-    if let Some(session) = runtime.session.as_mut() {
+    runtime.host.shaper.borrow_mut().trim();
+    if let Some(session) = runtime.host.session.as_mut() {
         super::session_call(|| session.memory_pressure());
-        runtime.idle_gc.note_gc_ran(std::time::Instant::now());
+        runtime.host.idle_gc.note_gc_ran(std::time::Instant::now());
     }
     flush_gpu(runtime, "memory");
-    runtime.surface.raster_dirty = true;
+    runtime.loop_state.surface.raster_dirty = true;
     runtime.graphics.post(RasterEngine::trim_images_and_aliases);
-    if !runtime.input.is_paused() {
+    if !runtime.host.input.is_paused() {
         arm(runtime);
     }
 }
 
 fn image_ready(runtime: &mut UiEngine, ready: ImageReady) {
-    runtime.images.status_dirty = true;
+    runtime.host.images.status_dirty = true;
     arm(runtime);
     if let ImageReady::Aliased {
         source,
@@ -151,8 +152,8 @@ fn image_ready(runtime: &mut UiEngine, ready: ImageReady) {
             move |graphics| graphics.bind_image_alias(source, target, generation, keep_alive),
             |runtime, accepted| {
                 if accepted {
-                    runtime.surface.raster_dirty = true;
-                    runtime.images.status_dirty = true;
+                    runtime.loop_state.surface.raster_dirty = true;
+                    runtime.host.images.status_dirty = true;
                     arm(runtime);
                 }
             },
@@ -162,7 +163,7 @@ fn image_ready(runtime: &mut UiEngine, ready: ImageReady) {
     let decoded = !super::compositor_animation::prefetch_image(runtime, ready.source())
         && matches!(&ready, ImageReady::Decoded(handle) if uses_texture(runtime, &handle.source));
     if decoded {
-        runtime.surface.raster_dirty = true;
+        runtime.loop_state.surface.raster_dirty = true;
     }
     runtime
         .graphics
@@ -171,7 +172,7 @@ fn image_ready(runtime: &mut UiEngine, ready: ImageReady) {
 }
 
 fn prefetch_ready(runtime: &mut UiEngine, source: Arc<str>, bucket: u8, ready: ImageReady) {
-    runtime.images.status_dirty = true;
+    runtime.host.images.status_dirty = true;
     arm(runtime);
     let status = match &ready {
         ImageReady::Decoded(_) | ImageReady::Aliased { .. } => Ok(()),
@@ -183,17 +184,19 @@ fn prefetch_ready(runtime: &mut UiEngine, source: Arc<str>, bucket: u8, ready: I
     };
     if let ImageReady::Decoded(handle) = ready {
         if handle.animated
-            && !runtime.input.is_paused()
-            && let Some(service) = runtime.images.service.as_ref()
+            && !runtime.host.input.is_paused()
+            && let Some(service) = runtime.host.images.service.as_ref()
         {
-            service
-                .sync_active_animations(&runtime.images.requirements, runtime.surface.point_scale);
+            service.sync_active_animations(
+                &runtime.host.images.requirements,
+                runtime.loop_state.surface.point_scale,
+            );
         }
         runtime
             .graphics
             .post(move |graphics| graphics.apply_prefetched_image(bucket, handle));
     }
-    if let Some(session) = runtime.session.as_mut() {
+    if let Some(session) = runtime.host.session.as_mut() {
         super::session_call(|| session.image_prefetch_done(source, status));
         arm(runtime);
     }
@@ -210,26 +213,26 @@ fn animation_frame(
     }
     let source = Arc::clone(&handle.source);
     if !uses_texture(runtime, &source) {
-        if let Some(service) = runtime.images.service.as_ref() {
+        if let Some(service) = runtime.host.images.service.as_ref() {
             service.stop_animation(&source);
         }
         return;
     }
-    runtime.surface.raster_dirty = true;
+    runtime.loop_state.surface.raster_dirty = true;
     runtime.graphics.post(move |graphics| {
         if playback.is_cancelled() {
             return;
         }
         graphics.replace_animated_frame(bucket, handle, &source);
     });
-    if !runtime.input.is_paused() {
+    if !runtime.host.input.is_paused() {
         arm(runtime);
     }
 }
 
 fn reload(runtime: &mut UiEngine, source: String) {
     tracing::debug!(target: "impasto::render::image", source, "image reload");
-    runtime.surface.raster_dirty = true;
+    runtime.loop_state.surface.raster_dirty = true;
     runtime
         .graphics
         .post(move |graphics| graphics.reload_image(&source));
@@ -257,11 +260,11 @@ fn external_geometry(runtime: &mut UiEngine, source: String, geometry: impasto::
         return;
     }
     let used = uses_texture(runtime, &source);
-    runtime.surface.raster_dirty |= used;
+    runtime.loop_state.surface.raster_dirty |= used;
     runtime
         .graphics
         .post(move |graphics| graphics.update_external_geometry(&source, geometry, used));
-    if used && !runtime.input.is_paused() {
+    if used && !runtime.host.input.is_paused() {
         arm(runtime);
     }
 }
@@ -273,12 +276,12 @@ fn external_gpu_texture(
 ) {
     let used = uses_texture(runtime, &source);
     if used {
-        runtime.surface.raster_dirty = true;
+        runtime.loop_state.surface.raster_dirty = true;
     }
     runtime
         .graphics
         .post(move |graphics| graphics.set_external_gpu_texture(source, frame, used));
-    if used && !runtime.input.is_paused() {
+    if used && !runtime.host.input.is_paused() {
         arm(runtime);
     }
 }
@@ -288,6 +291,7 @@ fn uses_texture(runtime: &UiEngine, source: &str) -> bool {
         .strip_prefix("external:platform-view-")
         .and_then(|id| id.parse::<u64>().ok())
         && runtime
+            .host
             .accessibility
             .platform_views
             .iter()
@@ -295,8 +299,9 @@ fn uses_texture(runtime: &UiEngine, source: &str) -> bool {
     {
         return true;
     }
-    let aliases = super::lock(&runtime.images.aliases);
+    let aliases = super::lock(&runtime.host.images.aliases);
     runtime
+        .host
         .images
         .requirements
         .iter()

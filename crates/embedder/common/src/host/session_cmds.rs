@@ -64,26 +64,26 @@ fn input(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
     match command {
         Command::Pointer(event) => {
             if matches!(event.phase, engine::input::Phase::Down)
-                && let Some(hint) = runtime.performance_hint.as_ref()
+                && let Some(hint) = runtime.loop_state.performance_hint.as_ref()
             {
                 hint.notify_interaction();
             }
-            if runtime.input.push_pointer(event) {
+            if runtime.host.input.push_pointer(event) {
                 arm(runtime);
             }
         }
         Command::PointerMoves { event, history } => {
-            if runtime.input.push_pointer_moves(event, history) {
+            if runtime.host.input.push_pointer_moves(event, history) {
                 arm(runtime);
             }
         }
         Command::Input(event) => {
-            if runtime.input.push_input(event) {
+            if runtime.host.input.push_input(event) {
                 arm(runtime);
             }
         }
         Command::ImeDismissed => {
-            if runtime.input.dismiss_ime() {
+            if runtime.host.input.dismiss_ime() {
                 arm(runtime);
             }
         }
@@ -97,45 +97,48 @@ fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> 
     match command {
         Command::Lifecycle(state) => lifecycle(runtime, state),
         Command::BackGesture(event) => {
-            if let Some(session) = runtime.session.as_mut() {
+            if let Some(session) = runtime.host.session.as_mut() {
                 let mut handled = true;
                 session_call(|| handled = session.back_gesture(event));
                 if !handled {
-                    runtime.services.unhandled_back();
+                    runtime.host.services.unhandled_back();
                 }
                 arm(runtime);
             }
         }
         Command::WindowDisplay(display) => {
-            runtime.diagnostics.note_refresh_rate(display.refresh_rate);
-            if let Some(session) = runtime.session.as_mut() {
+            runtime
+                .host
+                .diagnostics
+                .note_refresh_rate(display.refresh_rate);
+            if let Some(session) = runtime.host.session.as_mut() {
                 session_call(|| session.window_display(display));
                 arm(runtime);
             }
         }
         Command::PowerSource(source) => {
-            runtime.power_source = source;
+            runtime.loop_state.power_source = source;
             let policy = super::effective_frame_rate_policy(runtime);
-            runtime.compositor.mode.set_policy(policy);
+            runtime.loop_state.compositor.mode.set_policy(policy);
         }
         Command::Settings(settings) => settings_cmd(runtime, &settings),
         Command::WindowStateChanged(key) => {
-            if let Some(plugins) = &runtime.plugins {
+            if let Some(plugins) = &runtime.host.plugins {
                 plugins.window_state_changed(&key);
             }
             io_done(runtime, |session| session.window_state_changed(key));
         }
         Command::PointerExit(event) => {
-            if let Some(session) = runtime.session.as_mut() {
+            if let Some(session) = runtime.host.session.as_mut() {
                 session_call(|| session.pointer_exit(event));
                 arm(runtime);
             }
         }
         Command::WindowFocus(focused) => {
-            if let Some(plugins) = &runtime.plugins {
+            if let Some(plugins) = &runtime.host.plugins {
                 plugins.window_focus(focused);
             }
-            if let Some(session) = runtime.session.as_mut() {
+            if let Some(session) = runtime.host.session.as_mut() {
                 session_call(|| session.window_focus(focused));
                 if !focused {
                     arm(runtime);
@@ -143,23 +146,27 @@ fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> 
             }
         }
         Command::SemanticsEnabled(enabled) => {
-            if std::mem::replace(&mut runtime.accessibility.semantics_enabled, enabled) != enabled {
-                if let Some(session) = runtime.session.as_mut() {
+            if std::mem::replace(&mut runtime.host.accessibility.semantics_enabled, enabled)
+                != enabled
+            {
+                if let Some(session) = runtime.host.session.as_mut() {
                     session_call(|| session.set_semantics_enabled(enabled));
                 }
                 arm(runtime);
             }
         }
         Command::AutofillEnabled(enabled) => {
-            if std::mem::replace(&mut runtime.accessibility.autofill_enabled, enabled) != enabled {
-                if let Some(session) = runtime.session.as_mut() {
+            if std::mem::replace(&mut runtime.host.accessibility.autofill_enabled, enabled)
+                != enabled
+            {
+                if let Some(session) = runtime.host.session.as_mut() {
                     session_call(|| session.set_autofill_enabled(enabled));
                 }
                 arm(runtime);
             }
         }
         Command::SemanticsAction(action) => {
-            if let Some(session) = runtime.session.as_mut() {
+            if let Some(session) = runtime.host.session.as_mut() {
                 session_call(|| session.semantics_action(action));
                 arm(runtime);
             }
@@ -172,50 +179,51 @@ fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> 
 
 fn metrics_cmd(runtime: &mut UiEngine, metrics: Metrics) {
     super::note_scale(runtime, metrics.device_pixel_ratio);
-    if let Some(devtools) = runtime.diagnostics.telemetry.as_ref() {
+    if let Some(devtools) = runtime.host.diagnostics.telemetry.as_ref() {
         devtools.note_metrics(metrics);
     }
-    if runtime.input.set_metrics(metrics) {
-        runtime.surface.raster_dirty = true;
+    if runtime.host.input.set_metrics(metrics) {
+        runtime.loop_state.surface.raster_dirty = true;
         arm(runtime);
     }
 }
 
 fn lifecycle(runtime: &mut UiEngine, state: engine::session::Lifecycle) {
-    if let Some(plugins) = &runtime.plugins {
+    if let Some(plugins) = &runtime.host.plugins {
         plugins.lifecycle(state);
     }
-    if let Some(session) = runtime.session.as_mut() {
+    if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| session.lifecycle(state));
     }
-    let arm_frame = match (state, runtime.input.is_paused()) {
+    let arm_frame = match (state, runtime.host.input.is_paused()) {
         (engine::session::Lifecycle::Hidden | engine::session::Lifecycle::Paused, _) => {
-            if let Some(hint) = runtime.performance_hint.as_ref() {
+            if let Some(hint) = runtime.loop_state.performance_hint.as_ref() {
                 hint.set_active(false);
             }
-            if let Some(service) = runtime.images.service.as_ref() {
+            if let Some(service) = runtime.host.images.service.as_ref() {
                 service.pause_animations();
             }
             runtime.graphics.post(RasterEngine::persist_pipeline_cache);
             flush_gpu(runtime, "trim");
-            runtime.idle_gc.cancel();
-            if runtime.input.pause() {
+            runtime.host.idle_gc.cancel();
+            if runtime.host.input.pause() {
                 super::ui_frame::flush_frozen_input_on_pause(runtime);
             }
             false
         }
         (engine::session::Lifecycle::Resumed, _) | (engine::session::Lifecycle::Inactive, true) => {
-            if let Some(hint) = runtime.performance_hint.as_ref() {
+            if let Some(hint) = runtime.loop_state.performance_hint.as_ref() {
                 hint.set_active(true);
             }
             let resumed_animations = runtime
+                .host
                 .images
                 .service
                 .as_ref()
                 .map(|service| service.take_paused_animations())
                 .unwrap_or_default();
             if !resumed_animations.is_empty() {
-                let reqs = Arc::clone(&runtime.images.requirements);
+                let reqs = Arc::clone(&runtime.host.images.requirements);
                 runtime.graphics.post(move |graphics| {
                     for source in resumed_animations {
                         if reqs.iter().any(|(req, _)| req == &source) {
@@ -224,27 +232,28 @@ fn lifecycle(runtime: &mut UiEngine, state: engine::session::Lifecycle) {
                     }
                 });
             }
-            runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
-            runtime.surface.raster_dirty = true;
+            runtime.loop_state.surface.revision =
+                runtime.loop_state.surface.revision.wrapping_add(1);
+            runtime.loop_state.surface.raster_dirty = true;
             runtime.update_raster(RasterEngine::resume_and_rearm_surface, |ui, rearmed| {
                 if rearmed {
-                    ui.surface.try_open = true;
-                    if !ui.input.is_paused() {
+                    ui.loop_state.surface.try_open = true;
+                    if !ui.host.input.is_paused() {
                         arm(ui);
                     }
                 }
             });
-            runtime.surface.present_retry_at = None;
+            runtime.loop_state.surface.present_retry_at = None;
             // A stuck armed token cannot be replaced by `arm`. Drop it so resume
             // can post a fresh vsync even if the surface never went away.
             runtime.cancel_vsync();
-            let arm = runtime.input.resume();
+            let arm = runtime.host.input.resume();
             super::idle_gc::resume(runtime, std::time::Instant::now());
             arm
         }
         (engine::session::Lifecycle::Inactive, false) => false,
         (engine::session::Lifecycle::Detached, _) => {
-            if let Some(hint) = runtime.performance_hint.as_ref() {
+            if let Some(hint) = runtime.loop_state.performance_hint.as_ref() {
                 hint.set_active(false);
             }
             false
@@ -257,7 +266,7 @@ fn lifecycle(runtime: &mut UiEngine, state: engine::session::Lifecycle) {
 }
 
 fn settings_cmd(runtime: &mut UiEngine, settings: &PlatformSettings) {
-    if let Some(session) = runtime.session.as_mut() {
+    if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| session.settings(settings));
         if session.wants_frame() {
             arm(runtime);
@@ -269,10 +278,10 @@ fn launch_url(runtime: &mut UiEngine, url: String) {
     if url.is_empty() {
         return;
     }
-    if let Some(plugins) = &runtime.plugins {
+    if let Some(plugins) = &runtime.host.plugins {
         plugins.open_url(&url);
     }
-    if let Some(session) = runtime.session.as_mut() {
+    if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| session.set_launch_url(&url));
         // A navigation listener can queue reactive work that only flushes
         // on the next frame, before the session reports any frame demand.
@@ -287,6 +296,7 @@ fn update_source(
     source: &str,
 ) -> Result<&'static str, String> {
     let session = runtime
+        .host
         .session
         .as_mut()
         .ok_or("the UI session is unavailable")?;
@@ -298,12 +308,12 @@ fn update_source(
         arm(runtime);
         return Ok("patched");
     }
-    let restoration = runtime.services.restoration();
+    let restoration = runtime.host.services.restoration();
     let staged = restoration.as_ref().map(crate::Restoration::stage_update);
-    let now = runtime.wake.runner.monotonic_ms();
+    let now = runtime.loop_state.wake.runner.monotonic_ms();
     let result = session.update_source(
         source,
-        Box::new(Rc::clone(&runtime.shaper)),
+        Box::new(Rc::clone(&runtime.host.shaper)),
         FrameTime {
             vsync_ms: now,
             target_ms: now,
@@ -315,18 +325,18 @@ fn update_source(
         if let Some(update) = staged {
             update.commit();
         }
-        runtime.input.reset_for_source_update();
-        runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
-        runtime.surface.raster_dirty = true;
+        runtime.host.input.reset_for_source_update();
+        runtime.loop_state.surface.revision = runtime.loop_state.surface.revision.wrapping_add(1);
+        runtime.loop_state.surface.raster_dirty = true;
         runtime.graphics.post(RasterEngine::invalidate_pictures);
-        runtime.accessibility.semantics = None;
-        runtime.diagnostics.diag_armed = false;
-        let services = &*runtime.services;
+        runtime.host.accessibility.semantics = None;
+        runtime.host.diagnostics.diag_armed = false;
+        let services = &*runtime.host.services;
         services.apply_ime(&engine::session::ImeUpdate::Hide);
         services.semantics(&[]);
-        runtime.accessibility.platform_views = Arc::default();
-        runtime.accessibility.published_views = None;
-        if let Some(surface) = runtime.surface.active {
+        runtime.host.accessibility.platform_views = Arc::default();
+        runtime.host.accessibility.published_views = None;
+        if let Some(surface) = runtime.loop_state.surface.active {
             services.platform_views(surface, &[]);
         }
         arm(runtime);
@@ -352,7 +362,7 @@ fn development(
                     DevErrorCategory::Runtime
                 };
                 tracing::error!(target: "impasto::script", "{error}");
-                if let Some(session) = &mut runtime.session {
+                if let Some(session) = &mut runtime.host.session {
                     session.set_dev_error(Some(runtime_overlay(
                         category,
                         "Script update failed",
@@ -385,14 +395,14 @@ fn development(
             Ok("asset")
         }
         Action::Font { path, bytes } => {
-            if let Some(session) = &mut runtime.session {
+            if let Some(session) = &mut runtime.host.session {
                 session.reload_dev_font(&path, bytes)?;
             }
             arm(runtime);
             Ok("asset")
         }
         Action::Overlay(error) => {
-            if let Some(session) = &mut runtime.session {
+            if let Some(session) = &mut runtime.host.session {
                 session.set_dev_error(error);
             }
             arm(runtime);
@@ -403,7 +413,7 @@ fn development(
 
 /// Session-side IO completion: deliver the event, arm a frame if the session asks.
 fn io_done(runtime: &mut UiEngine, dispatch: impl FnOnce(&mut dyn engine::session::Session)) {
-    if let Some(session) = runtime.session.as_mut() {
+    if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| dispatch(session.as_mut()));
         let wants_frame = session.wants_frame();
         refresh_wake(runtime);
@@ -420,7 +430,7 @@ fn devtools(
 ) -> Result<Vec<u8>, String> {
     use crate::command::DevtoolsQuery;
 
-    let session = runtime.session.as_mut().ok_or("session closed")?;
+    let session = runtime.host.session.as_mut().ok_or("session closed")?;
     let mut value = None;
     use crate::diagnostics::remote_runtime;
     match query {
@@ -435,7 +445,7 @@ fn devtools(
                 .map(|snapshot| remote_runtime::resources(snapshot).to_string());
         }),
         DevtoolsQuery::JsEval { source } => {
-            if !runtime.diagnostics.console_eval_enabled() {
+            if !runtime.host.diagnostics.console_eval_enabled() {
                 return Err("Console evaluation is disabled".to_owned());
             }
             let mut output = Err("Console evaluation interrupted".to_owned());
@@ -452,7 +462,7 @@ fn devtools(
             let mut applied = false;
             session_call(|| applied = session.set_js_sampler_config(config));
             if applied {
-                runtime.diagnostics.set_sampler_owner(owner);
+                runtime.host.diagnostics.set_sampler_owner(owner);
             }
             return if applied {
                 Ok(b"true".to_vec())
@@ -461,7 +471,7 @@ fn devtools(
             };
         }
         DevtoolsQuery::ClearSampler { owner } => {
-            if runtime.diagnostics.clear_sampler_owner(owner) {
+            if runtime.host.diagnostics.clear_sampler_owner(owner) {
                 session_call(|| {
                     session.set_js_sampler_config(engine::session::SamplerConfig::default());
                 });
@@ -490,12 +500,12 @@ fn devtools(
                     layout_scan: config.layout_scan,
                 })
             });
-            runtime.diagnostics.set_overlay_owner(owner);
+            runtime.host.diagnostics.set_overlay_owner(owner);
             arm(runtime);
             return Ok(b"true".to_vec());
         }
         DevtoolsQuery::ClearOverlay { owner } => {
-            if runtime.diagnostics.clear_overlay_owner(owner) {
+            if runtime.host.diagnostics.clear_overlay_owner(owner) {
                 session_call(|| {
                     session.set_remote_overlay(engine::session::RemoteOverlayConfig::default())
                 });

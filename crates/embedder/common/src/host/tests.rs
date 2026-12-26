@@ -268,7 +268,7 @@ impl TestHarness {
         let shaper = Rc::new(RefCell::new(raster::SkiaShaper::new(library)));
         let aliases = Arc::default();
         let runtime = UiEngine {
-            shaper,
+            inbox: Arc::new(Inbox::new()),
             graphics: RasterPort::Local(Box::new(RasterEngine::new(
                 super::raster_engine::RasterEngineConfig {
                     raster,
@@ -282,39 +282,43 @@ impl TestHarness {
                     performance_hint: None,
                 },
             ))),
-            frames: FramePipeline::default(),
-            inbox: Arc::new(Inbox::new()),
-            services: Box::new(NullServices),
-            session: Some(Box::new(MockSession {
-                log: Rc::clone(&log),
-            })),
-            plugins: None,
-            registry: Arc::new(engine::session::ModuleRegistry::new(Vec::new())),
-            _window: Arc::new(super::Poster {
-                inbox: Arc::new(Inbox::new()),
-            }),
-            latest: None,
-            input: crate::input::Input::new(),
-            scheduler: FrameScheduler::new(),
-            vsync: Arc::clone(&vsync) as Arc<dyn Vsync>,
-            power_source: crate::PowerSource::default(),
-            last_vsync: None,
-            frame_number: 0,
-            interaction: None,
-            queue_placement: "shared",
-            wake: WakeTimer::new(
-                Arc::clone(&wake_runner) as Arc<dyn crate::TaskRunner>,
-                Arc::clone(&wake_inbox),
-            ),
-            idle_gc: Default::default(),
             busy: Arc::new(crate::watchdog::Busy::new()),
-            images: ImageState::new(aliases, None),
-            compositor: CompositorState::new(Arc::default(), false),
-            surface: SurfaceState::new(),
-            accessibility: AccessibilityState::new(true),
-            diagnostics: DiagnosticsState::new(None, None, None, false, Vec::new(), None),
-            performance_hint: None,
-            startup: None,
+            loop_state: super::FrameLoopState {
+                frames: FramePipeline::default(),
+                scheduler: FrameScheduler::new(),
+                vsync: Arc::clone(&vsync) as Arc<dyn Vsync>,
+                power_source: crate::PowerSource::default(),
+                last_vsync: None,
+                frame_number: 0,
+                interaction: None,
+                queue_placement: "shared",
+                wake: WakeTimer::new(
+                    Arc::clone(&wake_runner) as Arc<dyn crate::TaskRunner>,
+                    Arc::clone(&wake_inbox),
+                ),
+                compositor: CompositorState::new(Arc::default(), false),
+                surface: SurfaceState::new(),
+                performance_hint: None,
+                startup: None,
+            },
+            host: super::SessionHost {
+                shaper,
+                services: Box::new(NullServices),
+                session: Some(Box::new(MockSession {
+                    log: Rc::clone(&log),
+                })),
+                plugins: None,
+                registry: Arc::new(engine::session::ModuleRegistry::new(Vec::new())),
+                _window: Arc::new(super::Poster {
+                    inbox: Arc::new(Inbox::new()),
+                }),
+                latest: None,
+                input: crate::input::Input::new(),
+                idle_gc: Default::default(),
+                images: ImageState::new(aliases, None),
+                accessibility: AccessibilityState::new(true),
+                diagnostics: DiagnosticsState::new(None, None, None, false, Vec::new(), None),
+            },
         };
         Self {
             runtime,
@@ -397,19 +401,19 @@ fn queued_pointer_uses_the_frame_time_before_dispatch() {
 fn a_full_frame_pipeline_defers_while_one_frame_is_in_flight() {
     let mut harness = TestHarness::new();
     harness.open_dummy();
-    assert!(harness.runtime.frames.admit());
-    harness.runtime.frames.submit();
-    assert!(harness.runtime.frames.is_busy());
+    assert!(harness.runtime.loop_state.frames.admit());
+    harness.runtime.loop_state.frames.submit();
+    assert!(harness.runtime.loop_state.frames.is_busy());
     let token = harness
         .vsync
         .last_token()
         .expect("surface requests a frame");
     assert!(!harness.command(Command::Frame { token, time: now() }));
     assert_eq!(harness.frame_count(), 0);
-    assert!(harness.runtime.frames.waiting);
-    assert!(harness.runtime.frames.complete());
-    assert!(!harness.runtime.frames.is_busy());
-    assert!(harness.runtime.frames.admit());
+    assert!(harness.runtime.loop_state.frames.waiting);
+    assert!(harness.runtime.loop_state.frames.complete());
+    assert!(!harness.runtime.loop_state.frames.is_busy());
+    assert!(harness.runtime.loop_state.frames.admit());
 }
 
 #[test]
@@ -444,20 +448,20 @@ fn ui_frame_rate_follows_policy_without_unrequested_slow_track_throttling() {
     assert_eq!(scene.tracks.len(), 1);
 
     let mut harness = TestHarness::new();
-    harness.runtime.latest = Some(scene);
-    harness.runtime.last_vsync = Some(now());
+    harness.runtime.host.latest = Some(scene);
+    harness.runtime.loop_state.last_vsync = Some(now());
 
     // Default High policy stays Interactive even when idle without pointer activity.
     assert_eq!(
         super::ui_frame_rate(&mut harness.runtime),
         crate::FrameRateHint::Interactive
     );
-    harness.runtime.interaction = Some(1);
+    harness.runtime.loop_state.interaction = Some(1);
     assert_eq!(
         super::ui_frame_rate(&mut harness.runtime),
         crate::FrameRateHint::Interactive
     );
-    harness.runtime.interaction = None;
+    harness.runtime.loop_state.interaction = None;
     for _ in 0..4 {
         assert_eq!(
             super::ui_frame_rate(&mut harness.runtime),
@@ -471,12 +475,12 @@ fn ui_frame_rate_follows_policy_without_unrequested_slow_track_throttling() {
         super::ui_frame_rate(&mut harness.runtime),
         crate::FrameRateHint::Hz30
     );
-    harness.runtime.interaction = Some(1);
+    harness.runtime.loop_state.interaction = Some(1);
     assert_eq!(
         super::ui_frame_rate(&mut harness.runtime),
         crate::FrameRateHint::Interactive
     );
-    harness.runtime.interaction = None;
+    harness.runtime.loop_state.interaction = None;
     assert_eq!(
         super::ui_frame_rate(&mut harness.runtime),
         crate::FrameRateHint::Interactive
@@ -491,7 +495,7 @@ fn ui_frame_rate_follows_policy_without_unrequested_slow_track_throttling() {
     );
 
     // Explicit policies apply immediately even when pointer interaction is active.
-    harness.runtime.interaction = Some(1);
+    harness.runtime.loop_state.interaction = Some(1);
     harness.session.borrow_mut().frame_rate_policy = Some(FrameRatePolicy::Hz60);
     assert_eq!(
         super::ui_frame_rate(&mut harness.runtime),
@@ -535,7 +539,7 @@ fn default_frame_rate_policy_follows_power_source_unless_explicitly_overridden()
         crate::FrameRateHint::Display
     );
     assert_eq!(
-        harness.runtime.compositor.mode.policy(),
+        harness.runtime.loop_state.compositor.mode.policy(),
         FrameRatePolicy::Display
     );
 
@@ -562,7 +566,7 @@ fn default_frame_rate_policy_follows_power_source_unless_explicitly_overridden()
         crate::FrameRateHint::Interactive
     );
     assert_eq!(
-        harness.runtime.compositor.mode.policy(),
+        harness.runtime.loop_state.compositor.mode.policy(),
         FrameRatePolicy::High
     );
 }
@@ -571,11 +575,11 @@ fn default_frame_rate_policy_follows_power_source_unless_explicitly_overridden()
 fn launch_url_delivers_and_arms_an_idle_surface() {
     let mut harness = TestHarness::new();
     harness.open_dummy();
-    harness.runtime.scheduler.cancel();
-    assert!(!harness.runtime.scheduler.token_armed());
+    harness.runtime.loop_state.scheduler.cancel();
+    assert!(!harness.runtime.loop_state.scheduler.token_armed());
 
     assert!(!harness.command(Command::LaunchUrl("https://app.example/item".into())));
-    assert!(harness.runtime.scheduler.token_armed());
+    assert!(harness.runtime.loop_state.scheduler.token_armed());
     assert_eq!(
         harness.session.borrow().launch_urls.as_slice(),
         ["https://app.example/item"]
@@ -594,7 +598,7 @@ fn wake_while_paused_does_not_frame() {
     let mut harness = TestHarness::new();
     harness.open_dummy();
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Paused)));
-    assert!(harness.runtime.input.is_paused());
+    assert!(harness.runtime.host.input.is_paused());
     assert!(!harness.command(Command::Wake));
     assert_eq!(harness.frame_count(), 0);
 }
@@ -643,7 +647,7 @@ fn resumed_replaces_a_stuck_armed_token() {
         .last_token()
         .expect("SurfaceReady arms one vsync token");
     assert!(
-        harness.runtime.scheduler.request().is_none(),
+        harness.runtime.loop_state.scheduler.request().is_none(),
         "an armed token must block the next request"
     );
     let cancels_before = harness.vsync.cancel_count();
@@ -654,7 +658,7 @@ fn resumed_replaces_a_stuck_armed_token() {
         .last_token()
         .expect("Resumed arms a replacement token");
     assert_ne!(next, stuck);
-    assert!(harness.runtime.scheduler.accept(next));
+    assert!(harness.runtime.loop_state.scheduler.accept(next));
 }
 
 #[test]
@@ -680,11 +684,18 @@ fn resumed_clears_present_backoff_and_rearms() {
     );
     harness.runtime.graphics.local().set_needs_present(false);
     harness.runtime.graphics.local().set_present_failures(3);
-    harness.runtime.surface.present_retry_at = Some(1);
+    harness.runtime.loop_state.surface.present_retry_at = Some(1);
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Resumed)));
     assert!(harness.runtime.graphics.local().needs_present());
     assert_eq!(harness.runtime.graphics.local().present_failures(), 0);
-    assert!(harness.runtime.surface.present_retry_at.is_none());
+    assert!(
+        harness
+            .runtime
+            .loop_state
+            .surface
+            .present_retry_at
+            .is_none()
+    );
     assert!(
         harness
             .runtime
@@ -701,10 +712,10 @@ fn visible_inactive_window_recovers_frames_after_being_hidden() {
     harness.open_dummy();
     let before = harness.vsync.last_token();
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Hidden)));
-    assert!(harness.runtime.input.is_paused());
+    assert!(harness.runtime.host.input.is_paused());
 
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Inactive)));
-    assert!(!harness.runtime.input.is_paused());
+    assert!(!harness.runtime.host.input.is_paused());
     let token = harness
         .vsync
         .last_token()
@@ -776,17 +787,17 @@ fn hidden_flushes_the_gpu_and_does_not_acquire() {
             }))
         }));
     harness.open_dummy();
-    harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
+    harness.runtime.host.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
     harness.runtime.graphics.local().set_installed_scale(2.0);
     harness.runtime.graphics.local().set_needs_present(true);
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Hidden)));
     assert_eq!(harness.runtime.graphics.local().gpu(), Gpu::Flush);
     assert!(!harness.runtime.graphics.local().has_installed_scene());
-    assert!(harness.runtime.input.is_paused());
+    assert!(harness.runtime.host.input.is_paused());
     assert!(!on_frame(&mut harness.runtime, now(), false, None, &harness.acks).unwrap());
     assert_eq!(presents.load(Ordering::Relaxed), 0);
     harness.runtime.graphics.local().set_gpu(Gpu::Dead);
-    harness.runtime.input.resume();
+    harness.runtime.host.input.resume();
     assert!(!on_frame(&mut harness.runtime, now(), false, None, &harness.acks).unwrap());
     assert_eq!(presents.load(Ordering::Relaxed), 0);
 }
@@ -807,9 +818,9 @@ fn present_passes_the_pixels_the_host_posted() {
             }))
         }));
     harness.open_dummy();
-    harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
+    harness.runtime.host.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
     harness.runtime.graphics.local().set_installed_scale(2.0);
-    harness.runtime.surface.point_scale = 2.0;
+    harness.runtime.loop_state.surface.point_scale = 2.0;
     harness.runtime.graphics.local().set_needs_present(true);
     assert!(!on_frame(&mut harness.runtime, now(), false, None, &harness.acks).unwrap());
     assert_eq!(*lock(&seen), raster::PixelSize::new(720, 1280));
@@ -850,9 +861,9 @@ fn device_loss_keeps_the_latest_layers_and_requests_a_fresh_submission() {
         }));
     harness.open_dummy();
     let latest = Arc::new(engine::scene::LayerTree::empty());
-    harness.runtime.latest = Some(Arc::clone(&latest));
+    harness.runtime.host.latest = Some(Arc::clone(&latest));
     harness.runtime.graphics.local().set_installed_scale(2.0);
-    harness.runtime.surface.point_scale = 2.0;
+    harness.runtime.loop_state.surface.point_scale = 2.0;
     harness.runtime.graphics.local().set_needs_present(true);
 
     let token = harness.vsync.last_token().expect("initial vsync");
@@ -863,6 +874,7 @@ fn device_loss_keeps_the_latest_layers_and_requests_a_fresh_submission() {
     assert!(
         harness
             .runtime
+            .host
             .latest
             .as_ref()
             .is_some_and(|tree| Arc::ptr_eq(tree, &latest))
@@ -938,7 +950,7 @@ fn a_panicking_frame_stays_on_the_render_thread() {
     }
     let mut harness = TestHarness::new();
     harness.open_dummy();
-    harness.runtime.session = Some(Box::new(PanicSession));
+    harness.runtime.host.session = Some(Box::new(PanicSession));
     let token = harness
         .vsync
         .last_token()
@@ -975,7 +987,7 @@ fn dropped_surface_cancels_vsync_and_scheduler() {
     assert!(harness.acks.poll(id));
     assert!(harness.vsync.cancel_count() > cancels_before);
     assert!(
-        harness.runtime.scheduler.request().is_some(),
+        harness.runtime.loop_state.scheduler.request().is_some(),
         "cancel must drop the armed token so the next request is accepted"
     );
 }
@@ -1084,8 +1096,8 @@ fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() 
             let mut runtime = TestHarness::new().runtime;
             runtime.graphics = RasterPort::Remote(slot);
             runtime.inbox = Arc::clone(&shell.inbox);
-            runtime.queue_placement = "ui-boot";
-            runtime.compositor.handoff_ready = pending;
+            runtime.loop_state.queue_placement = "ui-boot";
+            runtime.loop_state.compositor.handoff_ready = pending;
             shell.ui.install(runtime);
             if pending {
                 assert!(shell.migrate());
@@ -1113,9 +1125,12 @@ fn buffer_resize_repaints_even_when_logical_metrics_are_unchanged() {
     let id = harness.open_dummy();
     // An idle frame has already delivered these logical metrics.
     let metrics = Metrics::new(360.0, 640.0, 2.0);
-    assert_eq!(harness.runtime.input.begin_frame().metrics, Some(metrics));
+    assert_eq!(
+        harness.runtime.host.input.begin_frame().metrics,
+        Some(metrics)
+    );
     harness.runtime.graphics.local().set_needs_present(false);
-    harness.runtime.scheduler.cancel();
+    harness.runtime.loop_state.scheduler.cancel();
 
     assert!(!harness.command(Command::SurfaceChanged {
         id,
@@ -1123,8 +1138,8 @@ fn buffer_resize_repaints_even_when_logical_metrics_are_unchanged() {
         pixels: raster::PixelSize::new(800, 1280),
     }));
     assert!(harness.runtime.graphics.local().needs_present());
-    assert!(harness.runtime.scheduler.token_armed());
-    assert!(harness.runtime.input.begin_frame().metrics.is_none());
+    assert!(harness.runtime.loop_state.scheduler.token_armed());
+    assert!(harness.runtime.host.input.begin_frame().metrics.is_none());
 }
 
 #[test]
@@ -1184,7 +1199,7 @@ fn remaining_command_arms_are_reachable() {
         "Wake must not steal the vsync token SurfaceReady just armed"
     );
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Hidden)));
-    assert!(harness.runtime.input.is_paused());
+    assert!(harness.runtime.host.input.is_paused());
     assert!(harness.command(Command::Shutdown));
 }
 
@@ -1209,7 +1224,7 @@ fn editor_copy_calls_clipboard_set_string() {
         panic!("build clipboard modules");
     };
     let mut harness = TestHarness::new();
-    harness.runtime.registry = Arc::new(engine::session::ModuleRegistry::new(modules));
+    harness.runtime.host.registry = Arc::new(engine::session::ModuleRegistry::new(modules));
     harness.open_dummy();
     harness.session.borrow_mut().clipboard = Some("copied".into());
     let token = match harness.vsync.last_token() {
@@ -1217,7 +1232,12 @@ fn editor_copy_calls_clipboard_set_string() {
         None => panic!("SurfaceReady arms one vsync token"),
     };
     assert!(!harness.command(Command::Frame { token, time: now() }));
-    match harness.runtime.registry.call("Clipboard", "getString", &[]) {
+    match harness
+        .runtime
+        .host
+        .registry
+        .call("Clipboard", "getString", &[])
+    {
         Ok(engine::session::PluginValue::Str(text)) => assert_eq!(text, "copied"),
         other => panic!("unexpected clipboard contents {other:?}"),
     }
@@ -1345,7 +1365,7 @@ fn noop_pointer_move_does_not_record_telemetry_frame_or_present() {
     let counted = Arc::clone(&presents);
     let mut harness = TestHarness::new();
     let telemetry = Arc::new(crate::diagnostics::DiagnosticsStore::new());
-    harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
+    harness.runtime.host.diagnostics.telemetry = Some(Arc::clone(&telemetry));
     harness
         .runtime
         .graphics
@@ -1357,7 +1377,7 @@ fn noop_pointer_move_does_not_record_telemetry_frame_or_present() {
             }))
         }));
     harness.open_dummy();
-    harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
+    harness.runtime.host.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
     harness.runtime.graphics.local().set_installed_scale(2.0);
     harness.runtime.graphics.local().set_needs_present(true);
     let first_token = harness.vsync.last_token().expect("initial frame token");
@@ -1415,13 +1435,13 @@ fn resource_wait_retries_without_counting_drawable_failures() {
 
     let mut harness = TestHarness::new();
     let telemetry = Arc::new(crate::diagnostics::DiagnosticsStore::new());
-    harness.runtime.diagnostics.telemetry = Some(Arc::clone(&telemetry));
+    harness.runtime.host.diagnostics.telemetry = Some(Arc::clone(&telemetry));
     let clock = Arc::new(crate::ManualTaskRunner::default());
     let graphics = harness.runtime.graphics.local();
     graphics.set_clock(Arc::clone(&clock) as Arc<dyn crate::TaskRunner>);
     graphics.set_open_surface(Box::new(|_, _| Ok(Box::new(PendingSurface))));
     harness.open_dummy();
-    harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
+    harness.runtime.host.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
     let graphics = harness.runtime.graphics.local();
     graphics.set_installed_scale(2.0);
     graphics.set_needs_present(true);
@@ -1498,23 +1518,23 @@ fn external_aliases_keep_shared_producer_updates_live_until_unregister() {
         }));
     }
     assert_eq!(Arc::strong_count(&owner), 3);
-    harness.runtime.images.requirements = Arc::from([(Arc::from("cache:b"), false)]);
+    harness.runtime.host.images.requirements = Arc::from([(Arc::from("cache:b"), false)]);
     harness.command(Command::ReloadImage("cache:a".into()));
     assert_eq!(Arc::strong_count(&owner), 2);
     for _ in 0..2 {
-        harness.runtime.surface.raster_dirty = false;
+        harness.runtime.loop_state.surface.raster_dirty = false;
         harness.command(Command::ExternalGpuTexture {
             source: target.to_string(),
             frame: Some(Box::new(|_| None)),
         });
-        assert!(harness.runtime.surface.raster_dirty);
+        assert!(harness.runtime.loop_state.surface.raster_dirty);
     }
-    harness.runtime.surface.raster_dirty = false;
+    harness.runtime.loop_state.surface.raster_dirty = false;
     harness.command(Command::ExternalTextureGeometry {
         source: target.to_string(),
         geometry: Default::default(),
     });
-    assert!(harness.runtime.surface.raster_dirty);
+    assert!(harness.runtime.loop_state.surface.raster_dirty);
     harness.command(Command::ExternalGpuTexture {
         source: target.to_string(),
         frame: None,
@@ -1522,12 +1542,12 @@ fn external_aliases_keep_shared_producer_updates_live_until_unregister() {
     assert_eq!(Arc::strong_count(&owner), 2);
     harness.command(Command::ImageSchemeChanged("cache".into()));
     assert_eq!(Arc::strong_count(&owner), 1);
-    harness.runtime.surface.raster_dirty = false;
+    harness.runtime.loop_state.surface.raster_dirty = false;
     harness.command(Command::ExternalGpuTexture {
         source: target.to_string(),
         frame: None,
     });
-    assert!(!harness.runtime.surface.raster_dirty);
+    assert!(!harness.runtime.loop_state.surface.raster_dirty);
 }
 
 #[test]
@@ -1560,13 +1580,13 @@ fn performance_hint_receives_presented_frames_interactions_and_lifecycle() {
     let mut harness = TestHarness::new();
     let hint: Arc<dyn crate::FramePerformanceHint> =
         Arc::clone(&spy) as Arc<dyn crate::FramePerformanceHint>;
-    harness.runtime.performance_hint = Some(Arc::clone(&hint));
+    harness.runtime.loop_state.performance_hint = Some(Arc::clone(&hint));
     harness
         .runtime
         .graphics
         .local()
         .set_performance_hint(Some(hint));
-    harness.runtime.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
+    harness.runtime.host.latest = Some(Arc::new(engine::scene::LayerTree::empty()));
 
     harness.open_dummy();
     let token = harness.vsync.last_token().expect("vsync token");
@@ -1689,7 +1709,7 @@ fn destroy_after_surface_dequeued_waits_for_raster_retirement_ack() {
     let id = SurfaceId::fresh();
     harness.runtime.inbox.bind(Arc::new(|| {}));
     harness.command(Command::SurfaceReady(dummy_surface_target(id)));
-    assert_eq!(harness.runtime.surface.active, Some(id));
+    assert_eq!(harness.runtime.loop_state.surface.active, Some(id));
 
     assert!(harness.acks.arm(id));
     assert!(!harness.runtime.inbox.discard_surface(id));
@@ -1703,7 +1723,7 @@ fn destroy_after_surface_dequeued_waits_for_raster_retirement_ack() {
         id,
         std::time::Duration::from_secs(2),
     ));
-    assert_eq!(harness.runtime.surface.active, None);
+    assert_eq!(harness.runtime.loop_state.surface.active, None);
 }
 
 #[test]
@@ -1750,7 +1770,7 @@ fn surfaceless_script_deadline_advances_once_and_marks_raster_dirty() {
         log.script_deadline_ms = Some(50.0);
         log.script_invalidation = engine::session::ScriptInvalidation::Ui;
     }
-    harness.runtime.surface.raster_dirty = false;
+    harness.runtime.loop_state.surface.raster_dirty = false;
     refresh_wake(&mut harness.runtime);
 
     harness
@@ -1769,7 +1789,7 @@ fn surfaceless_script_deadline_advances_once_and_marks_raster_dirty() {
         assert_eq!(log.motion_advances.len(), 1);
         assert_eq!(log.frames.len(), 0);
     }
-    assert!(harness.runtime.surface.raster_dirty);
+    assert!(harness.runtime.loop_state.surface.raster_dirty);
     assert!(
         !harness.wake_runner.run_next(),
         "consumed script deadline must not re-arm a 0ms spin loop"
@@ -1893,7 +1913,7 @@ fn paused_host_suppresses_vsync_and_frames_for_background_commands() {
     let pointers_before_pause = harness.session.borrow().pointer_frames.len();
 
     assert!(!harness.command(Command::Lifecycle(engine::session::Lifecycle::Paused)));
-    assert!(harness.runtime.input.is_paused());
+    assert!(harness.runtime.host.input.is_paused());
     // Frozen pointer cancel was flushed directly to session.pointer without invoking session.frame or arming vsync.
     assert!(harness.session.borrow().pointer_frames.len() > pointers_before_pause);
     assert_eq!(harness.vsync.token_count(), vsync_before_pause);
@@ -2035,9 +2055,9 @@ fn shutdown_during_pending_platform_handoff_drops_ui_on_eligible_thread() {
     assert!(boot_thread.post(Box::new(move || {
         *lock(&boot_id_write) = Some(std::thread::current().id());
         let mut harness = TestHarness::new();
-        harness.runtime.queue_placement = "ui-boot";
-        harness.runtime.compositor.handoff_ready = true;
-        harness.runtime.session = Some(Box::new(ThreadCheckSession {
+        harness.runtime.loop_state.queue_placement = "ui-boot";
+        harness.runtime.loop_state.compositor.handoff_ready = true;
+        harness.runtime.host.session = Some(Box::new(ThreadCheckSession {
             expected: boot_id_write,
             dropped_on_expected: dropped_flag,
         }));
