@@ -27,7 +27,8 @@ object StoragePlugin {
     private const val androidKeyStore = "AndroidKeyStore"
     private const val gcmTransformation = "AES/GCM/NoPadding"
     private const val gcmTagLengthBits = 128
-    private const val envelopeVersion: Byte = 1
+    private const val envelopeVersionV1: Byte = 1
+    private const val envelopeVersionV2: Byte = 2
     private const val tierDefault: Byte = 0
     private const val tierUnlocked: Byte = 1
     private const val tierPasscode: Byte = 2
@@ -240,28 +241,47 @@ object StoragePlugin {
         )
     }
 
-    private fun encrypt(context: Context, service: String, accessible: String, plaintext: ByteArray): String {
-        val tier = tierForAccessible(context, accessible)
-        val key = getOrCreateKey(context, service, tier)
+    internal fun buildAad(prefsName: String, service: String, key: String, tier: Byte): ByteArray =
+        "v2\u0000${prefsName.length}:$prefsName\u0000${service.length}:$service\u0000${key.length}:$key\u0000${tier.toInt() and 0xFF}"
+            .toByteArray(StandardCharsets.UTF_8)
+
+    internal fun encryptEnvelope(
+        secretKey: SecretKey,
+        tier: Byte,
+        prefsName: String,
+        service: String,
+        key: String,
+        plaintext: ByteArray,
+    ): ByteArray {
         val cipher = Cipher.getInstance(gcmTransformation)
-        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         val iv = cipher.iv
         if (iv.isEmpty() || iv.size > 255) {
             throw StorageFailure("platform", "Unexpected AES-GCM IV length")
         }
+        cipher.updateAAD(buildAad(prefsName, service, key, tier))
         val ciphertext = cipher.doFinal(plaintext)
         val envelope = ByteArray(3 + iv.size + ciphertext.size)
-        envelope[0] = envelopeVersion
+        envelope[0] = envelopeVersionV2
         envelope[1] = tier
         envelope[2] = iv.size.toByte()
         System.arraycopy(iv, 0, envelope, 3, iv.size)
         System.arraycopy(ciphertext, 0, envelope, 3 + iv.size, ciphertext.size)
-        return Base64.encodeToString(envelope, Base64.NO_WRAP)
+        return envelope
     }
 
-    private fun decrypt(context: Context, service: String, encoded: String): ByteArray {
-        val envelope = Base64.decode(encoded, Base64.DEFAULT)
-        if (envelope.size < 4 || envelope[0] != envelopeVersion) {
+    internal fun decryptEnvelope(
+        envelope: ByteArray,
+        prefsName: String,
+        service: String,
+        key: String,
+        lookupKey: (Byte) -> SecretKey,
+    ): ByteArray {
+        if (envelope.size < 4) {
+            throw StorageFailure("platform", "Corrupted encrypted storage envelope")
+        }
+        val version = envelope[0]
+        if (version != envelopeVersionV1 && version != envelopeVersionV2) {
             throw StorageFailure("platform", "Corrupted encrypted storage envelope")
         }
         val tier = envelope[1]
@@ -269,21 +289,51 @@ object StoragePlugin {
         if (ivLength == 0 || 3 + ivLength >= envelope.size) {
             throw StorageFailure("platform", "Corrupted encrypted storage IV")
         }
-        val keyStore = KeyStore.getInstance(androidKeyStore).apply { load(null) }
-        val key = keyStore.getKey(keyAlias(service, tier), null) as? SecretKey
-            ?: throw StorageFailure("platform", "Android Keystore key is unavailable")
+        val secretKey = lookupKey(tier)
         val cipher = Cipher.getInstance(gcmTransformation)
         cipher.init(
             Cipher.DECRYPT_MODE,
-            key,
+            secretKey,
             GCMParameterSpec(gcmTagLengthBits, envelope, 3, ivLength),
         )
+        if (version == envelopeVersionV2) {
+            cipher.updateAAD(buildAad(prefsName, service, key, tier))
+        }
         return cipher.doFinal(envelope, 3 + ivLength, envelope.size - 3 - ivLength)
+    }
+
+    private fun encrypt(
+        context: Context,
+        prefsName: String,
+        service: String,
+        key: String,
+        accessible: String,
+        plaintext: ByteArray,
+    ): String {
+        val tier = tierForAccessible(context, accessible)
+        val secretKey = getOrCreateKey(context, service, tier)
+        val envelope = encryptEnvelope(secretKey, tier, prefsName, service, key, plaintext)
+        return Base64.encodeToString(envelope, Base64.NO_WRAP)
+    }
+
+    private fun decrypt(
+        context: Context,
+        prefsName: String,
+        service: String,
+        key: String,
+        encoded: String,
+    ): ByteArray {
+        val envelope = Base64.decode(encoded, Base64.DEFAULT)
+        return decryptEnvelope(envelope, prefsName, service, key) { tier ->
+            val keyStore = KeyStore.getInstance(androidKeyStore).apply { load(null) }
+            keyStore.getKey(keyAlias(service, tier), null) as? SecretKey
+                ?: throw StorageFailure("platform", "Android Keystore key is unavailable")
+        }
     }
 
     private fun readValue(context: Context, prefsName: String, service: String, key: String): String? {
         val encoded = prefs(context, prefsName).getString(key, null) ?: return null
-        val bytes = decrypt(context, service, encoded)
+        val bytes = decrypt(context, prefsName, service, key, encoded)
         return String(bytes, StandardCharsets.UTF_8)
     }
 
@@ -295,7 +345,14 @@ object StoragePlugin {
         value: String,
         accessible: String,
     ) {
-        val encoded = encrypt(context, service, accessible, value.toByteArray(StandardCharsets.UTF_8))
+        val encoded = encrypt(
+            context,
+            prefsName,
+            service,
+            key,
+            accessible,
+            value.toByteArray(StandardCharsets.UTF_8),
+        )
         if (!prefs(context, prefsName).edit().putString(key, encoded).commit()) {
             throw StorageFailure("platform", "Failed to persist encrypted entry")
         }
