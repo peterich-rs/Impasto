@@ -24,8 +24,6 @@ mod utilities;
 
 use std::{rc::Rc, sync::Arc};
 
-use rustc_hash::FxHashMap;
-
 pub use self::theme::{ClassTokens, Theme, ThemeError};
 use self::utilities::Decl;
 use self::utilities::Parts;

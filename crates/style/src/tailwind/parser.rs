@@ -2,13 +2,13 @@
 
 use super::*;
 
-/// The greatest number of parsed class tokens kept before the cache is cleared.
+/// The greatest number of parsed class tokens kept across both cache generations.
 pub(super) const TOKEN_CACHE: usize = 4096;
 
 /// Parsed class tokens shared by class strings of one engine.
 #[derive(Debug, Default)]
 pub(super) struct TokenCache {
-    pub(super) entries: FxHashMap<Box<str>, Option<Token>>,
+    pub(super) entries: crate::cache::TwoGenMap<Box<str>, Option<Token>, { TOKEN_CACHE / 2 }>,
 }
 
 impl TokenCache {
@@ -17,9 +17,6 @@ impl TokenCache {
             return parsed.clone();
         }
         let parsed = parse_token(theme, token);
-        if self.entries.len() >= TOKEN_CACHE {
-            self.entries.clear();
-        }
         self.entries.insert(token.into(), parsed.clone());
         parsed
     }
@@ -41,7 +38,7 @@ impl TokenCache {
 #[derive(Debug, Default)]
 pub struct Tailwind {
     theme: Theme,
-    cache: FxHashMap<Arc<str>, Rc<ClassList>>,
+    cache: crate::cache::TwoGenMap<Arc<str>, Rc<ClassList>>,
     recent: Option<(Arc<str>, Rc<ClassList>)>,
     pub(super) token_cache: TokenCache,
 }
@@ -143,11 +140,6 @@ impl Tailwind {
             classes,
             &mut self.token_cache,
         ));
-        // Class strings are static in practice; a bound keeps generated
-        // ones (`w-[${n}px]`) from growing the cache forever.
-        if self.cache.len() >= 4096 {
-            self.cache.clear();
-        }
         let source: Arc<str> = Arc::from(classes);
         self.cache.insert(Arc::clone(&source), Rc::clone(&parsed));
         (source, parsed)

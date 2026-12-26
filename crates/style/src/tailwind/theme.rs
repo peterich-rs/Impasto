@@ -817,6 +817,168 @@ impl Theme {
     }
 }
 
+impl Theme {
+    /// Deterministic 64-bit content fingerprint covering all Tailwind theme definitions and design tokens.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        fn hash_map_unordered(
+            acc: &mut rustc_hash::FxHasher,
+            entries: impl Iterator<Item = (&'static str, u64)>,
+        ) {
+            let mut combined: u64 = 0;
+            let mut count: u64 = 0;
+            for (tag, h) in entries {
+                let mut h2 = rustc_hash::FxHasher::default();
+                tag.hash(&mut h2);
+                h.hash(&mut h2);
+                combined = combined.wrapping_add(h2.finish());
+                count += 1;
+            }
+            count.hash(acc);
+            combined.hash(acc);
+        }
+
+        fn hash_kv<K: Hash>(k: &K, write_v: impl FnOnce(&mut rustc_hash::FxHasher)) -> u64 {
+            let mut h = rustc_hash::FxHasher::default();
+            k.hash(&mut h);
+            write_v(&mut h);
+            h.finish()
+        }
+
+        let mut h = rustc_hash::FxHasher::default();
+        self.spacing.to_bits().hash(&mut h);
+        self.rem.to_bits().hash(&mut h);
+        self.transition.0.to_bits().hash(&mut h);
+        for v in self.transition.1 {
+            v.to_bits().hash(&mut h);
+        }
+        for (name, width, is_rem) in &self.breakpoints {
+            name.hash(&mut h);
+            width.to_bits().hash(&mut h);
+            is_rem.hash(&mut h);
+        }
+        hash_map_unordered(
+            &mut h,
+            self.colors
+                .iter()
+                .map(|(k, c)| ("c", hash_kv(k, |s| c.0.hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.containers
+                .iter()
+                .map(|(k, v)| ("ct", hash_kv(k, |s| v.to_bits().hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.text.iter().map(|(k, (sz, lh))| {
+                (
+                    "tx",
+                    hash_kv(k, |s| {
+                        sz.to_bits().hash(s);
+                        lh.map(f32::to_bits).hash(s);
+                    }),
+                )
+            }),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.weights
+                .iter()
+                .map(|(k, v)| ("w", hash_kv(k, |s| v.hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.fonts
+                .iter()
+                .map(|(k, v)| ("f", hash_kv(k, |s| v.hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.tracking
+                .iter()
+                .map(|(k, v)| ("tr", hash_kv(k, |s| v.to_bits().hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.leading
+                .iter()
+                .map(|(k, v)| ("ld", hash_kv(k, |s| v.to_bits().hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.radius
+                .iter()
+                .map(|(k, v)| ("rd", hash_kv(k, |s| v.to_bits().hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.blur
+                .iter()
+                .map(|(k, v)| ("bl", hash_kv(k, |s| v.to_bits().hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.perspective
+                .iter()
+                .map(|(k, v)| ("ps", hash_kv(k, |s| v.to_bits().hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.aspect
+                .iter()
+                .map(|(k, v)| ("as", hash_kv(k, |s| v.to_bits().hash(s)))),
+        );
+        hash_map_unordered(
+            &mut h,
+            self.ease.iter().map(|(k, v)| {
+                (
+                    "es",
+                    hash_kv(k, |s| {
+                        for x in v {
+                            x.to_bits().hash(s);
+                        }
+                    }),
+                )
+            }),
+        );
+        self.shadows.len().hash(&mut h);
+        self.inset_shadows.len().hash(&mut h);
+        self.drop_shadows.len().hash(&mut h);
+        self.text_shadows.len().hash(&mut h);
+        if let Some(tokens) = &self.tokens {
+            hash_map_unordered(
+                &mut h,
+                tokens.colors.iter().map(|(k, c)| {
+                    (
+                        "tc",
+                        hash_kv(k, |s| {
+                            Color::from(c.light).0.hash(s);
+                            Color::from(c.dark).0.hash(s);
+                        }),
+                    )
+                }),
+            );
+            hash_map_unordered(
+                &mut h,
+                tokens
+                    .numbers
+                    .iter()
+                    .map(|(k, n)| ("tn", hash_kv(k, |s| n.to_bits().hash(s)))),
+            );
+            hash_map_unordered(
+                &mut h,
+                tokens
+                    .fonts
+                    .iter()
+                    .map(|(k, f)| ("tf", hash_kv(k, |s| f.hash(s)))),
+            );
+        }
+        h.finish()
+    }
+}
+
 fn strip_comments(mut css: &str) -> Result<String, ThemeError> {
     let mut out = String::with_capacity(css.len());
     while let Some((before, comment)) = css.split_once("/*") {

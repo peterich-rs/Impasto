@@ -26,7 +26,7 @@ const STATE_END: &str = "\n// impasto:hot-state-end\n";
 const PATCH: &str = "// impasto:hot-patch/1\n";
 
 /// Module metadata computed before JSX is lowered.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ComponentModule {
     boundary: Option<String>,
     replay: Option<String>,
@@ -36,7 +36,7 @@ pub(crate) struct ComponentModule {
     default: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Initializer {
     Component(String),
     Preserve,

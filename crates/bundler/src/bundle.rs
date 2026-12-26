@@ -32,7 +32,7 @@ use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 
 /// Linker input for an application and the native modules supplied by its host.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct BundleOptions {
     /// Application directory used for import resolution and map paths.
     pub root: PathBuf,
@@ -58,7 +58,34 @@ pub struct BundleOptions {
     pub defines: BTreeMap<String, String>,
     /// Framework and plugin packages application sources may import directly.
     pub declared_packages: Option<BTreeSet<String>>,
+    /// Optional Tailwind theme used for build-time class validation.
+    pub tailwind_theme: Option<Arc<style::tailwind::Theme>>,
 }
+
+impl PartialEq for BundleOptions {
+    fn eq(&self, other: &Self) -> bool {
+        let same_theme = match (&self.tailwind_theme, &other.tailwind_theme) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.fingerprint() == b.fingerprint(),
+            _ => false,
+        };
+        same_theme
+            && self.root == other.root
+            && self.assets_dir == other.assets_dir
+            && self.entry == other.entry
+            && self.framework == other.framework
+            && self.release == other.release
+            && self.split == other.split
+            && self.hot == other.hot
+            && self.plugins == other.plugins
+            && self.externals == other.externals
+            && self.virtual_modules == other.virtual_modules
+            && self.defines == other.defines
+            && self.declared_packages == other.declared_packages
+    }
+}
+
+impl Eq for BundleOptions {}
 
 /// The JavaScript-facing portion of a platform's native plugin manifest.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -203,14 +230,21 @@ fn undeclared_package(specifier: &str, declared: &BTreeSet<String>) -> bool {
 #[derive(Default)]
 pub struct WatchLinker {
     current: Option<(BundleOptions, Linker)>,
+    dirty_changes: BTreeSet<PathBuf>,
     runtime: Option<Runtime>,
     changes: Option<Vec<PathBuf>>,
+    rebuilds: usize,
 }
 
 impl WatchLinker {
     /// Set the edited paths for the next link. Pass no paths to rebuild the graph.
     pub fn set_changes(&mut self, changes: Option<Vec<PathBuf>>) {
         self.changes = changes;
+    }
+
+    /// Number of full linker graph constructions performed by this session.
+    pub fn rebuild_count(&self) -> usize {
+        self.rebuilds
     }
 
     /// Link the current sources, reusing the graph for edits to existing modules.
@@ -236,20 +270,79 @@ impl WatchLinker {
         if let Some((previous, mut linker)) = self.current.take()
             && previous == options
             && let Some(changed) = changed
-            && !changed.is_empty()
-            && let Ok(changed) = linker.changed_modules(changed)
         {
-            let result = runtime.block_on(linker.link(Some(changed)));
-            if result.is_ok() {
-                self.current = Some((options, linker));
+            self.dirty_changes.extend(changed);
+            let pending: Vec<PathBuf> = self.dirty_changes.iter().cloned().collect();
+            if !pending.is_empty()
+                && let Ok(pending) = linker.changed_modules(pending)
+            {
+                let result = runtime.block_on(linker.link(Some(pending)));
+                match result {
+                    Ok(bundle) => {
+                        self.dirty_changes.clear();
+                        self.current = Some((options, linker));
+                        return Ok(bundle);
+                    }
+                    Err(error) => {
+                        // Keep the incremental linker graph alive across recoverable source,
+                        // syntax, transform, and diagnostic errors; drop it only if the
+                        // underlying linker state itself appears poisoned.
+                        if !is_graph_poisoning_error(&error) {
+                            self.current = Some((options, linker));
+                        } else {
+                            self.dirty_changes.clear();
+                        }
+                        return Err(error);
+                    }
+                }
             }
-            return result;
         }
+        self.dirty_changes.clear();
+        self.rebuilds += 1;
         let mut linker = runtime.block_on(async { Linker::new(&options, true, cache.cloned()) })?;
         let bundle = runtime.block_on(linker.link(None))?;
         self.current = Some((options, linker));
         Ok(bundle)
     }
+}
+
+fn is_graph_poisoning_error(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.contains("panicked")
+        || message.contains("unavailable")
+        || message.contains("application did not produce an entry module")
+}
+
+fn discover_app_theme(
+    root: &Path,
+    explicit: Option<&Arc<style::tailwind::Theme>>,
+) -> (Option<Arc<style::tailwind::Theme>>, Option<PathBuf>) {
+    if let Some(theme) = explicit {
+        return (Some(Arc::clone(theme)), None);
+    }
+    for rel in ["theme.css", "src/theme.css"] {
+        let candidate = root.join(rel);
+        if candidate.is_file()
+            && let Ok(css) = fs::read_to_string(&candidate)
+            && let Ok(theme) = style::tailwind::Theme::from_css(&css)
+        {
+            let mut tw = style::tailwind::Tailwind::with_default_tokens();
+            tw.set_theme(theme);
+            return (Some(Arc::new(tw.theme().clone())), Some(candidate));
+        }
+    }
+    for rel in ["theme.json", "src/theme.json"] {
+        let candidate = root.join(rel);
+        if candidate.is_file()
+            && let Ok(json) = fs::read_to_string(&candidate)
+            && let Ok(tokens) = style::theme_vars::tokens_of(Some(&json))
+        {
+            let mut tw = style::tailwind::Tailwind::new();
+            tw.set_tokens(&tokens);
+            return (Some(Arc::new(tw.theme().clone())), Some(candidate));
+        }
+    }
+    (None, None)
 }
 
 type NativeExports = BTreeMap<String, BTreeSet<String>>;
@@ -265,6 +358,7 @@ struct Linker {
     hot_externals: Arc<Mutex<BTreeSet<String>>>,
     modules: BTreeSet<PathBuf>,
     scanned: Arc<Mutex<BTreeSet<PathBuf>>>,
+    theme_file: Option<PathBuf>,
     root: PathBuf,
 }
 
@@ -363,6 +457,11 @@ impl Linker {
                 )
             })
             .collect();
+        let (tailwind_theme, theme_file) =
+            discover_app_theme(&root, options.tailwind_theme.as_ref());
+        let theme_fingerprint = tailwind_theme
+            .as_deref()
+            .map_or(0, style::tailwind::Theme::fingerprint);
         let warnings = Arc::new(Mutex::new(BTreeMap::new()));
         let hot_metadata = Arc::new(Mutex::new(BTreeMap::new()));
         let hot_externals = Arc::new(Mutex::new(BTreeSet::new()));
@@ -377,11 +476,13 @@ impl Linker {
                 externals: options.externals.clone(),
                 virtual_modules: options.virtual_modules.clone(),
                 scanned: Arc::clone(&scanned),
-                cache: if options.hot { None } else { cache },
+                cache,
                 warnings: Arc::clone(&warnings),
                 hot: options.hot,
                 hot_metadata: Arc::clone(&hot_metadata),
                 hot_externals: Arc::clone(&hot_externals),
+                tailwind_theme,
+                theme_fingerprint,
             })],
         )
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -395,18 +496,21 @@ impl Linker {
             hot_externals,
             modules: BTreeSet::new(),
             scanned,
+            theme_file,
             root,
         })
     }
 
     fn changed_modules(&self, changed: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-        if changed
-            .iter()
-            .any(|path| !path.is_file() || !self.modules.contains(path))
-        {
-            bail!("the set of source modules changed");
+        let mut normalized = Vec::with_capacity(changed.len());
+        for path in changed {
+            let canonical = path.canonicalize().unwrap_or(path);
+            if !canonical.is_file() || !self.modules.contains(&canonical) {
+                bail!("the set of source modules changed");
+            }
+            normalized.push(canonical);
         }
-        Ok(changed)
+        Ok(normalized)
     }
 
     async fn link(&mut self, changed: Option<Vec<PathBuf>>) -> Result<Bundle> {
@@ -432,11 +536,6 @@ impl Linker {
                 .join("\n");
             anyhow::anyhow!("{formatted}")
         })?;
-        for asset in &output.assets {
-            if let Output::Chunk(chunk) = asset {
-                check_browser_globals(&chunk.code, &chunk.filename, chunk.map.as_ref())?;
-            }
-        }
         self.modules = output
             .assets
             .iter()
@@ -456,8 +555,9 @@ impl Linker {
         );
         let mut inputs = self.modules.clone();
         inputs.extend(
-            [self.root.join("app.toml")]
+            [Some(self.root.join("app.toml")), self.theme_file.clone()]
                 .into_iter()
+                .flatten()
                 .filter(|path| path.is_file()),
         );
         let warnings = self
@@ -477,6 +577,11 @@ impl Linker {
             .into_iter()
             .collect();
         if self.hot {
+            for asset in &output.assets {
+                if let Output::Chunk(chunk) = asset {
+                    inspect_linked_chunk(&chunk.code, &chunk.filename, chunk.map.as_ref(), None)?;
+                }
+            }
             let metadata = self
                 .hot_metadata
                 .lock()
@@ -522,7 +627,12 @@ impl Linker {
                 continue;
             };
             let chunk = Arc::unwrap_or_clone(chunk);
-            let uses = native_uses(&chunk.code, &self.native_exports)?;
+            let uses = inspect_linked_chunk(
+                &chunk.code,
+                &chunk.filename,
+                chunk.map.as_ref(),
+                Some(&self.native_exports),
+            )?;
             for (name, names) in &uses {
                 let aggregate = native_use
                     .entry(name.clone())
@@ -573,55 +683,84 @@ impl Linker {
     }
 }
 
-type CachedTransform = Arc<OnceLock<Result<Arc<crate::CompiledModule>, String>>>;
-type TransformKey = (String, SourceType, String);
+type CachedEntry = Arc<(crate::CompiledModule, crate::hot::ComponentModule)>;
+type CachedTransform = Arc<OnceLock<Result<CachedEntry, String>>>;
 
-/// Framework transforms shared by the independent entries in one test run.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TransformKey {
+    id: String,
+    source_type: SourceType,
+    hot: bool,
+    meta_path: Option<String>,
+    theme_fingerprint: u64,
+    source: String,
+}
+
+/// Framework and hot transforms shared across builds and entries.
 #[derive(Clone, Debug, Default)]
 pub struct ModuleCache {
     entries: Arc<Mutex<HashMap<TransformKey, CachedTransform>>>,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ModuleCache {
+    /// Number of cache hits observed by this cache.
+    pub fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn transform(
         &self,
-        id: &str,
-        source: &str,
-        source_type: SourceType,
-    ) -> Result<Arc<crate::CompiledModule>> {
+        key: TransformKey,
+        theme: Option<&style::tailwind::Theme>,
+    ) -> Result<CachedEntry> {
         const MAX_ENTRIES: usize = 512;
-        let slot = {
+        let (slot, hit) = {
             let mut entries = self
                 .entries
                 .lock()
                 .map_err(|_| anyhow::anyhow!("transform cache unavailable"))?;
-            let key = (id.to_owned(), source_type, source.to_owned());
             if let Some(slot) = entries.get(&key) {
-                Some(Arc::clone(slot))
+                (Some(Arc::clone(slot)), true)
             } else if entries.len() < MAX_ENTRIES {
-                Some(Arc::clone(entries.entry(key).or_default()))
+                (
+                    Some(Arc::clone(entries.entry(key.clone()).or_default())),
+                    false,
+                )
             } else {
-                None
+                (None, false)
             }
         };
+        if hit {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(slot) = slot {
             return slot
-                .get_or_init(|| linked_transform(id, source, source_type).map(Arc::new))
+                .get_or_init(|| {
+                    crate::compile_inner(
+                        Path::new(&key.id),
+                        &key.source,
+                        key.source_type,
+                        key.hot,
+                        key.meta_path.as_deref(),
+                        theme,
+                    )
+                    .map(Arc::new)
+                })
                 .clone()
                 .map_err(anyhow::Error::msg);
         }
-        linked_transform(id, source, source_type)
-            .map(Arc::new)
-            .map_err(anyhow::Error::msg)
+        crate::compile_inner(
+            Path::new(&key.id),
+            &key.source,
+            key.source_type,
+            key.hot,
+            key.meta_path.as_deref(),
+            theme,
+        )
+        .map(Arc::new)
+        .map_err(anyhow::Error::msg)
     }
-}
-
-fn linked_transform(
-    id: &str,
-    source: &str,
-    source_type: SourceType,
-) -> Result<crate::CompiledModule, String> {
-    crate::compile_inner(Path::new(id), source, source_type, false, None).map(|(output, _)| output)
 }
 
 #[derive(Debug)]
@@ -639,6 +778,8 @@ struct ImpastoPlugin {
     hot: bool,
     hot_metadata: Arc<Mutex<HotMetadata>>,
     hot_externals: Arc<Mutex<BTreeSet<String>>>,
+    tailwind_theme: Option<Arc<style::tailwind::Theme>>,
+    theme_fingerprint: u64,
 }
 
 impl ImpastoPlugin {
@@ -850,39 +991,43 @@ impl Plugin for ImpastoPlugin {
             }
             _ => return Ok(None),
         };
-        let (code, warnings, map) = if self.hot {
-            let (output, metadata) =
-                crate::compile_inner(Path::new(args.id), args.code, source_type, true, meta_path)
-                    .map_err(anyhow::Error::msg)?;
+        let theme = self.tailwind_theme.as_deref();
+        let entry = if let Some(cache) = &self.cache {
+            cache.transform(
+                TransformKey {
+                    id: args.id.to_owned(),
+                    source_type,
+                    hot: self.hot,
+                    meta_path: meta_path.map(str::to_owned),
+                    theme_fingerprint: self.theme_fingerprint,
+                    source: args.code.as_str().to_owned(),
+                },
+                theme,
+            )?
+        } else {
+            Arc::new(
+                crate::compile_inner(
+                    Path::new(args.id),
+                    args.code,
+                    source_type,
+                    self.hot,
+                    meta_path,
+                    theme,
+                )
+                .map_err(anyhow::Error::msg)?,
+            )
+        };
+        if self.hot {
             self.hot_metadata
                 .lock()
                 .map_err(|_| anyhow::anyhow!("component metadata unavailable"))?
-                .insert(args.id.to_owned(), metadata);
-            (output.code, output.warnings, output.map.into())
-        } else {
-            let compiled = if let Some(cache) = &self.cache
-                && Path::new(args.id).starts_with(&self.packages)
-            {
-                cache.transform(args.id, args.code, source_type)?
-            } else {
-                Arc::new(
-                    crate::compile_inner(
-                        Path::new(args.id),
-                        args.code,
-                        source_type,
-                        false,
-                        meta_path,
-                    )
-                    .map_err(anyhow::Error::msg)?
-                    .0,
-                )
-            };
-            (
-                compiled.code.clone(),
-                compiled.warnings.clone(),
-                compiled.map.clone().into(),
-            )
-        };
+                .insert(args.id.to_owned(), entry.1.clone());
+        }
+        let (code, warnings, map) = (
+            entry.0.code.clone(),
+            entry.0.warnings.clone(),
+            entry.0.map.clone().into(),
+        );
         self.warnings
             .lock()
             .map_err(|_| anyhow::anyhow!("compiler diagnostics unavailable"))?
@@ -982,36 +1127,61 @@ fn is_node_builtin(specifier: &str) -> bool {
         )
 }
 
-fn check_browser_globals(
+pub type NativeUse = BTreeMap<String, Option<BTreeSet<String>>>;
+
+const UNAVAILABLE_BROWSER_GLOBALS: &[&str] = &[
+    "document",
+    "window",
+    "XMLHttpRequest",
+    "localStorage",
+    "sessionStorage",
+    "navigator",
+];
+
+/// Parses `code` at most once to verify forbidden browser globals and extract surviving
+/// native module exports.
+fn inspect_linked_chunk(
     code: &str,
     filename: &str,
     map: Option<&oxc_sourcemap::SourceMap<'_>>,
-) -> Result<()> {
-    const UNAVAILABLE: &[&str] = &[
-        "document",
-        "window",
-        "XMLHttpRequest",
-        "localStorage",
-        "sessionStorage",
-        "navigator",
-    ];
-    if !UNAVAILABLE.iter().any(|name| code.contains(name)) {
-        return Ok(());
+    available: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> Result<NativeUse> {
+    let check_globals = UNAVAILABLE_BROWSER_GLOBALS
+        .iter()
+        .any(|name| code.contains(name));
+    let available = available.filter(|map| !map.is_empty());
+    if !check_globals && available.is_none() {
+        return Ok(BTreeMap::new());
     }
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
     if let Some(error) = parsed.diagnostics.into_iter().next() {
         bail!("invalid linked module: {error}");
     }
+    if check_globals {
+        check_browser_globals_program(&parsed.program, code, filename, map)?;
+    }
+    match available {
+        Some(available) => collect_native_uses(&parsed.program, available),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn check_browser_globals_program(
+    program: &oxc::ast::ast::Program<'_>,
+    code: &str,
+    filename: &str,
+    map: Option<&oxc_sourcemap::SourceMap<'_>>,
+) -> Result<()> {
     let semantic = SemanticBuilder::new()
         .with_build_nodes(true)
-        .build(&parsed.program)
+        .build(program)
         .semantic;
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
     let mut unsupported = Vec::new();
     for (name, references) in scoping.root_unresolved_references() {
-        if name.as_str() != "globalThis" && !UNAVAILABLE.contains(&name.as_str()) {
+        if name.as_str() != "globalThis" && !UNAVAILABLE_BROWSER_GLOBALS.contains(&name.as_str()) {
             continue;
         }
         for reference in references {
@@ -1031,7 +1201,7 @@ fn check_browser_globals(
                     }
                     _ => continue,
                 };
-                if !UNAVAILABLE.contains(&property) {
+                if !UNAVAILABLE_BROWSER_GLOBALS.contains(&property) {
                     continue;
                 }
                 name = property;
@@ -1077,16 +1247,12 @@ fn linked_location(
     format!("{filename}:{}:{}", line + 1, column + 1)
 }
 
-pub type NativeUse = BTreeMap<String, Option<BTreeSet<String>>>;
-
-fn native_uses(code: &str, available: &BTreeMap<String, BTreeSet<String>>) -> Result<NativeUse> {
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-    if let Some(error) = parsed.diagnostics.into_iter().next() {
-        bail!("invalid linked module: {error}");
-    }
+fn collect_native_uses(
+    program: &oxc::ast::ast::Program<'_>,
+    available: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<NativeUse> {
     let mut found = BTreeMap::new();
-    for statement in &parsed.program.body {
+    for statement in &program.body {
         let (module, specifiers) = match statement {
             Statement::ImportDeclaration(import) => (
                 import.source.value.as_str(),
@@ -1158,6 +1324,6 @@ fn native_uses(code: &str, available: &BTreeMap<String, BTreeSet<String>>) -> Re
         uses: &mut found,
         available,
     }
-    .visit_program(&parsed.program);
+    .visit_program(program);
     Ok(found)
 }

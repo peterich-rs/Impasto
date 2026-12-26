@@ -62,12 +62,21 @@ pub struct CompiledModule {
 ///
 /// Returns a source diagnostic when parsing or lowering the module fails.
 pub fn compile_module(path: &Path, source: &str) -> Result<CompiledModule, String> {
-    let source_type = SourceType::from_path(path).map_err(|error| error.to_string())?;
-    compile(path, source, source_type)
+    compile_module_with_theme(path, source, None)
 }
 
-fn compile(path: &Path, source: &str, source_type: SourceType) -> Result<CompiledModule, String> {
-    compile_inner(path, source, source_type, false, None).map(|(compiled, _)| compiled)
+/// Compile a JavaScript or TypeScript module with an explicit Tailwind [`style::tailwind::Theme`].
+///
+/// # Errors
+///
+/// Returns a source diagnostic when parsing or lowering the module fails.
+pub fn compile_module_with_theme(
+    path: &Path,
+    source: &str,
+    theme: Option<&style::tailwind::Theme>,
+) -> Result<CompiledModule, String> {
+    let source_type = SourceType::from_path(path).map_err(|error| error.to_string())?;
+    compile_inner(path, source, source_type, false, None, theme).map(|(compiled, _)| compiled)
 }
 
 #[cfg(feature = "bundle")]
@@ -81,6 +90,7 @@ fn compile_inner(
     source_type: SourceType,
     hot: bool,
     meta_path: Option<&str>,
+    theme: Option<&style::tailwind::Theme>,
 ) -> Result<(CompiledModule, HotMetadata), String> {
     let diagnostic = |error: OxcDiagnostic| {
         format!(
@@ -118,7 +128,7 @@ fn compile_inner(
         .collect();
     if source_type.is_jsx() {
         warnings.extend(
-            classes::check(&program, semantic.semantic.scoping(), source)
+            classes::check(&program, semantic.semantic.scoping(), source, theme)
                 .into_iter()
                 .map(|class| {
                     format!(
