@@ -418,10 +418,9 @@ impl MotionGraph {
         let mut eval_order = Vec::with_capacity(original_ids.len());
         let mut any_dirty = false;
         for (dense_idx, &orig) in original_ids.iter().enumerate() {
-            let mut entry = self.slots[orig.index as usize]
-                .entry
-                .clone()
-                .expect("kept subgraph slot is live");
+            let Some(mut entry) = self.slots[orig.index as usize].entry.clone() else {
+                continue;
+            };
             if let GraphNode::Derived { op, .. } = &mut entry.node {
                 op.remap_inputs(&remap);
             }
