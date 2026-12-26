@@ -303,6 +303,7 @@ enum RegistrySlot {
         inner: Arc<StoreInner>,
         open_handles: usize,
     },
+    Closing,
     Deleting,
 }
 
@@ -345,6 +346,25 @@ impl Drop for OpenGuard<'_> {
             }
             self.registry.changed.notify_all();
         }
+    }
+}
+
+struct CloseGuard<'a> {
+    registry: &'a StoreRegistry,
+    key: PathBuf,
+}
+
+impl Drop for CloseGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(map.get(&self.key), Some(RegistrySlot::Closing)) {
+            map.remove(&self.key);
+        }
+        self.registry.changed.notify_all();
     }
 }
 
@@ -419,8 +439,10 @@ impl Drop for MmkvStore {
                 {
                     *open_handles = open_handles.saturating_sub(1);
                     if *open_handles == 0 {
-                        map.remove(&self.inner.registry_key);
-                        registry.changed.notify_all();
+                        // Transition to Closing BEFORE releasing the registry lock so
+                        // concurrent open()/remove_storage() callers wait until
+                        // MMKV::close() finishes on the C++ singleton.
+                        map.insert(self.inner.registry_key.clone(), RegistrySlot::Closing);
                         true
                     } else {
                         false
@@ -430,6 +452,10 @@ impl Drop for MmkvStore {
                 }
             };
             if close {
+                let _close_guard = CloseGuard {
+                    registry,
+                    key: self.inner.registry_key.clone(),
+                };
                 let mut guard = self
                     .inner
                     .handle
@@ -507,7 +533,9 @@ impl MmkvStore {
                             inner: Arc::clone(inner),
                         });
                     }
-                    Some(RegistrySlot::Opening | RegistrySlot::Deleting) => {
+                    Some(
+                        RegistrySlot::Opening | RegistrySlot::Closing | RegistrySlot::Deleting,
+                    ) => {
                         map = registry.changed.wait(map).map_err(|_| {
                             MmkvError::Native("storage registry lock poisoned".into())
                         })?;
@@ -822,7 +850,9 @@ impl MmkvStore {
                             "storage '{id}' is still open; close all handles before deleting"
                         )));
                     }
-                    Some(RegistrySlot::Opening | RegistrySlot::Deleting) => {
+                    Some(
+                        RegistrySlot::Opening | RegistrySlot::Closing | RegistrySlot::Deleting,
+                    ) => {
                         map = registry.changed.wait(map).map_err(|_| {
                             MmkvError::Native("storage registry lock poisoned".into())
                         })?;
