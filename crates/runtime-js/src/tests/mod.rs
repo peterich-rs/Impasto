@@ -265,6 +265,18 @@ fn declarations_match_native_exports() {
         bundler::compile_module(std::path::Path::new(path), declarations)
             .unwrap_or_else(|error| panic!("{path}: {error}"));
     }
+
+    // Verify every protocol `PropId` and `bindings::GESTURES` key is declared in JSX Props types.
+    let types_dts = &files["impasto/types.d.ts"];
+    let (prop_names, gesture_names) = super::player::declared_prop_and_gesture_names();
+    for &name in prop_names.iter().chain(gesture_names.iter()) {
+        let optional = format!("{name}?:");
+        let required = format!("{name}:");
+        assert!(
+            types_dts.contains(&optional) || types_dts.contains(&required),
+            "native JSX prop/gesture `{name}` is missing from impasto/types.d.ts"
+        );
+    }
     let mut script = String::new();
     for (index, (module, names)) in super::player::compile_declarations()
         .into_iter()

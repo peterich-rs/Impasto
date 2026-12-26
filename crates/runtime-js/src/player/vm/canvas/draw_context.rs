@@ -18,8 +18,62 @@ pub(super) struct DrawContext {
     scratch_f64: std::cell::Cell<Vec<f64>>,
 }
 
+macro_rules! canvas_accessors {
+    ($builder:expr, $(
+        $name:literal => view(|$a:ident| $get:expr, $set:ident)
+    ),+ $(,)?) => {{
+        let mut b = $builder;
+        $(
+            b = b.accessor(
+                $name,
+                |ctx, inst| {
+                    inst.borrow(ctx, |d, _| d.view(ctx, |$a| $get))?
+                        .into_js(ctx)
+                },
+                |ctx, inst, v| inst.borrow(ctx, |d, _| d.$set(ctx, v)),
+            );
+        )+
+        b
+    }};
+}
+
+macro_rules! canvas_void_methods {
+    (
+        $builder:expr,
+        zero: [ $( $zero_name:literal => $zero_fn:ident ),* $(,)? ],
+        args: [ $( $args_name:literal => $args_fn:ident ),* $(,)? ],
+        typed_f64: [ $( $ta_name:literal => $ta_fn:ident ),* $(,)? ] $(,)?
+    ) => {{
+        let mut b = $builder;
+        $(
+            b = b.method($zero_name, |ctx, inst, _| {
+                inst.borrow(ctx, |d, _| d.$zero_fn(ctx))?;
+                Ok(Value::new_undefined(ctx.clone()))
+            });
+        )*
+        $(
+            b = b.method($args_name, |ctx, inst, args| {
+                inst.borrow(ctx, |d, _| d.$args_fn(ctx, args))?;
+                Ok(Value::new_undefined(ctx.clone()))
+            });
+        )*
+        $(
+            b = b.method($ta_name, |ctx, inst, args| {
+                let arg = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let values = TypedArray::<f64>::from_js(ctx, arg)?;
+                inst.borrow(ctx, |d, _| d.$ta_fn(ctx, values))?;
+                Ok(Value::new_undefined(ctx.clone()))
+            });
+        )*
+        b
+    }};
+}
+
 pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
-    ClassBuilder::<DrawContext>::new("CanvasRenderingContext2D")
+    let builder = ClassBuilder::<DrawContext>::new("CanvasRenderingContext2D")
         .getter("canvas", |ctx, inst| {
             inst.borrow(ctx, |d, _| d.get_canvas(ctx).map(Object::into_value))
         })
@@ -34,266 +88,82 @@ pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
             |ctx, inst, v| inst.borrow(ctx, |d, _| d.assign_style(ctx, v, true)),
         )
         .accessor(
-            "lineWidth",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.line_width()))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_width(ctx, v)),
-        )
-        .accessor(
-            "lineCap",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| cap_name(a.recorder.author().cap))
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_cap(ctx, v)),
-        )
-        .accessor(
-            "lineJoin",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| join_name(a.recorder.author().join))
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_join(ctx, v)),
-        )
-        .accessor(
-            "miterLimit",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.author().miter_limit))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_miter_limit(ctx, v)),
-        )
-        .accessor(
-            "globalAlpha",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.global_alpha()))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_global_alpha(ctx, v)),
-        )
-        .accessor(
-            "globalCompositeOperation",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| composite_name(a.recorder.author().composite))
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_composite(ctx, v)),
-        )
-        .accessor(
-            "lineDashOffset",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.author().dash_offset))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_dash_offset(ctx, v)),
-        )
-        .accessor(
             "font",
             |ctx, inst| {
                 inst.borrow(ctx, |d, _| d.view(ctx, |a| a.labels.font.clone()))?
                     .restore(ctx)
             },
             |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_font(ctx, v)),
-        )
-        .accessor(
-            "textAlign",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| align_name(a.recorder.author().align))
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_text_align(ctx, v)),
-        )
-        .accessor(
-            "textBaseline",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| baseline_name(a.recorder.author().baseline))
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_text_baseline(ctx, v)),
-        )
-        .accessor(
-            "direction",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| direction_name(a.recorder.author().direction))
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_direction(ctx, v)),
-        )
-        .accessor(
-            "imageSmoothingEnabled",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.author().smoothing))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_smoothing(ctx, v)),
-        )
-        .method("save", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.save(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("restore", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.restore(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("beginPath", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.begin_path(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("closePath", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.close_path(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("moveTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.move_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("lineTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.line_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("polyline", |ctx, inst, args| {
-            let arg = args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let points = TypedArray::<f64>::from_js(ctx, arg)?;
-            inst.borrow(ctx, |d, _| d.polyline(ctx, points))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("lineSegments", |ctx, inst, args| {
-            let arg = args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let points = TypedArray::<f64>::from_js(ctx, arg)?;
-            inst.borrow(ctx, |d, _| d.line_segments(ctx, points))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("fillRects", |ctx, inst, args| {
-            let arg = args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let rects = TypedArray::<f64>::from_js(ctx, arg)?;
-            inst.borrow(ctx, |d, _| d.fill_rects(ctx, rects))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("quadraticCurveTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.quadratic_curve_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("bezierCurveTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.bezier_curve_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("arcTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.arc_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("rect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("roundRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.round_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("arc", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.arc(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("ellipse", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.ellipse(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("translate", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.translate(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("rotate", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.rotate(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("scale", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.scale(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("transform", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.transform(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("setTransform", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.set_transform(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("resetTransform", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.reset_transform(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
+        );
+
+    let builder = canvas_accessors!(
+        builder,
+        "lineWidth" => view(|a| a.recorder.line_width(), set_line_width),
+        "lineCap" => view(|a| cap_name(a.recorder.author().cap), set_line_cap),
+        "lineJoin" => view(|a| join_name(a.recorder.author().join), set_line_join),
+        "miterLimit" => view(|a| a.recorder.author().miter_limit, set_miter_limit),
+        "globalAlpha" => view(|a| a.recorder.global_alpha(), set_global_alpha),
+        "globalCompositeOperation" => view(|a| composite_name(a.recorder.author().composite), set_composite),
+        "lineDashOffset" => view(|a| a.recorder.author().dash_offset, set_line_dash_offset),
+        "textAlign" => view(|a| align_name(a.recorder.author().align), set_text_align),
+        "textBaseline" => view(|a| baseline_name(a.recorder.author().baseline), set_text_baseline),
+        "direction" => view(|a| direction_name(a.recorder.author().direction), set_direction),
+        "imageSmoothingEnabled" => view(|a| a.recorder.author().smoothing, set_smoothing),
+    );
+
+    let builder = canvas_void_methods!(
+        builder,
+        zero: [
+            "save" => save,
+            "restore" => restore,
+            "beginPath" => begin_path,
+            "closePath" => close_path,
+            "resetTransform" => reset_transform,
+        ],
+        args: [
+            "moveTo" => move_to,
+            "lineTo" => line_to,
+            "quadraticCurveTo" => quadratic_curve_to,
+            "bezierCurveTo" => bezier_curve_to,
+            "arcTo" => arc_to,
+            "rect" => rect,
+            "roundRect" => round_rect,
+            "arc" => arc,
+            "ellipse" => ellipse,
+            "translate" => translate,
+            "rotate" => rotate,
+            "scale" => scale,
+            "transform" => transform,
+            "setTransform" => set_transform,
+            "setLineDash" => set_line_dash,
+            "fill" => fill,
+            "stroke" => stroke,
+            "clip" => clip,
+            "fillRect" => fill_rect,
+            "strokeRect" => stroke_rect,
+            "clearRect" => clear_rect,
+            "fillText" => fill_text,
+            "strokeText" => stroke_text,
+            "drawImage" => draw_image,
+        ],
+        typed_f64: [
+            "polyline" => polyline,
+            "lineSegments" => line_segments,
+            "fillRects" => fill_rects,
+        ],
+    );
+
+    builder
         .method("getTransform", |ctx, inst, _| {
             inst.borrow(ctx, |d, _| d.get_transform(ctx).map(Object::into_value))
         })
-        .method("setLineDash", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.set_line_dash(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
         .method("getLineDash", |ctx, inst, _| {
             inst.borrow(ctx, |d, _| d.get_line_dash(ctx).map(Array::into_value))
-        })
-        .method("fill", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.fill(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("stroke", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.stroke(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("clip", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.clip(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("fillRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.fill_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("strokeRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.stroke_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("clearRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.clear_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("fillText", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.fill_text(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("strokeText", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.stroke_text(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
         })
         .method("measureText", |ctx, inst, args| {
             inst.borrow(ctx, |d, _| {
                 d.measure_text(ctx, args).map(Object::into_value)
             })
-        })
-        .method("drawImage", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.draw_image(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
         })
         .method("createLinearGradient", |ctx, inst, args| {
             inst.borrow(ctx, |d, _| d.create_linear_gradient(ctx, args))

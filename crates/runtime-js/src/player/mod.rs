@@ -52,6 +52,8 @@ macro_rules! vm_entry {
     }};
 }
 pub(super) use vm::compile_declarations;
+#[cfg(test)]
+pub(super) use vm::declared_prop_and_gesture_names;
 pub(super) use vm_entry;
 
 const MAX_SETTLE_PASSES: usize = 4;

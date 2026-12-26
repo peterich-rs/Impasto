@@ -30,6 +30,8 @@ pub(super) use canvas::{
     CanvasSession, CanvasStats, begin_shutdown, deliver_errors, finish_shutdown, paint,
 };
 pub(crate) use modules::compile_declarations;
+#[cfg(test)]
+pub(crate) use modules::declared_prop_and_gesture_names;
 
 type Saved = GcRoot;
 
