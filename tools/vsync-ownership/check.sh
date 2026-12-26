@@ -64,25 +64,43 @@ check_drift() {
   echo "ok: no drift across ${#COVERED_FILES[@]} covered files since ${sha}"
 }
 
-case "${1:-}" in
-  --check-sync-commit)
-    check_sync_commit
-    exit 0
-    ;;
-  --check-drift)
-    check_drift
-    exit 0
-    ;;
-  -h|--help)
-    cat <<'EOF'
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  cat <<'EOF'
 Usage:
-  check.sh [SPEC] [CFG]       Run TLC model checking on VsyncOwnership.tla
-  check.sh --check-sync-commit Verify SKILL.md sync_commit is an ancestor of HEAD
-  check.sh --check-drift       Verify no unaudited diff in the 13 covered files since sync_commit
+  check.sh [SPEC] [CFG]                    Run TLC model checking on VsyncOwnership.tla
+  check.sh --check-sync-commit             Verify SKILL.md sync_commit is an ancestor of HEAD
+  check.sh --check-drift                   Verify no unaudited diff in the 13 covered files since sync_commit
+  check.sh --check-sync-commit --check-drift
 EOF
-    exit 0
-    ;;
-esac
+  exit 0
+fi
+
+RAN_CHECK_FLAG=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check-sync-commit)
+      check_sync_commit
+      RAN_CHECK_FLAG=1
+      shift
+      ;;
+    --check-drift)
+      check_drift
+      RAN_CHECK_FLAG=1
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$RAN_CHECK_FLAG" -eq 1 ]; then
+  if [ $# -gt 0 ]; then
+    echo "error: unexpected trailing arguments after check flag(s): $*" >&2
+    exit 2
+  fi
+  exit 0
+fi
 
 SPEC="${1:-$DEFAULT_SPEC}"
 CFG="${2:-$DEFAULT_CFG}"
