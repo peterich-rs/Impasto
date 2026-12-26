@@ -46,7 +46,7 @@ The initial stabilization work landed in three tightly scoped fixes (PR 1–3). 
 - **Verification**: Tests verifying immediate single cancel without further input and preserving ordinary pending events when layout hits `MAX_SETTLE_PASSES`.
 
 ### PR 3 (Done): Remove Dead `crates/raster` Legacy Stubs
-- **Change**: Removed constant/no-op `gpu_timings_*` and `resource_*` stubs in [raster/src/lib.rs](../../crates/raster/src/lib.rs) and cleaned up all callers in `embedder/common` and `crates/raster/src/tests/golden/mod.rs`.
+- **Change**: Removed constant/no-op `gpu_timings_*` and `resource_*` stubs in [raster/src/lib.rs](../../crates/raster/src/lib.rs) and cleaned up all callers in `embedder/common` and `crates/raster/tests/golden_suite/golden/mod.rs`.
 
 ---
 
@@ -68,7 +68,7 @@ The initial stabilization work landed in three tightly scoped fixes (PR 1–3). 
 ### PR 1C (Done): Deduplicate Platform Script Entry (X6, Keeping Bytecode Trust Boundary) & `Boot.plugins` (X7)
 - **X6 (in `crates/runtime-js`, preserving `TrustedBytecode<'a>`)**:
   - Added borrowed `ScriptProgram<'a>`, `ScriptEntryOptions<'a>`, and `open_script_session(...)` in [crates/runtime-js/src/lib.rs](../../crates/runtime-js/src/lib.rs) while preserving `#![forbid(unsafe_code)]` and platform bytecode provenance checks.
-  - Added `open_script_session_handles_missing_empty_and_non_empty_module_lists` in [runtime_modules.rs](../../crates/runtime-js/src/tests/runtime_modules.rs) verifying `None`, `Some(&[])` (retains extensions, blocks built-ins for source and bytecode), and `Some(&["demo"])`.
+  - Added `open_script_session_handles_missing_empty_and_non_empty_module_lists` in [runtime_modules.rs](../../crates/runtime-js/tests/runtime_suite/runtime_modules.rs) verifying `None`, `Some(&[])` (retains extensions, blocks built-ins for source and bytecode), and `Some(&["demo"])`.
 - **X7**: Removed `PLUGINS: OnceLock<Installed>` from `embedder/common` and the duplicate `INSTALLED: OnceLock` wrapper on iOS; introduced `PluginBundle` (`verified` / `bundled`) on `Boot.plugins` across macOS, iOS, Android, and [cli/src/plugins/generated.rs](../../crates/cli/src/plugins/generated.rs). Also added `impasto-camera` to `crates/embedder/bundled`, removed the redundant direct `impasto-camera` dependency from `crates/cli`, and enforced bundled-plugin completeness via `check_bundled_plugins_complete` in [check-javascript-boundaries.py](../../tools/check-javascript-boundaries.py).
 
 ### PR 1D (Done): Coordinate `DiskImageCache` by Canonical Directory & Move `COLOR_CACHE`

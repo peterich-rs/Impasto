@@ -572,9 +572,28 @@ pub trait Session {
     fn io_delivery(&mut self, delivery: Delivery) {
         self.io_event(delivery.event);
     }
-    /// Absolute monotonic milliseconds of the next timer, if one is armed.
-    fn next_wake_ms(&mut self) -> Option<f64> {
+    /// Earliest due JS timer deadline on the monotonic clock (ms).
+    fn next_script_deadline_ms(&mut self) -> Option<f64> {
         None
+    }
+    /// Earliest gesture recognizer deadline (long-press / multi-tap) on the monotonic clock (ms).
+    fn next_gesture_deadline_ms(&self) -> Option<f64> {
+        None
+    }
+    /// Earliest virtualized list viewability dwell deadline on the monotonic clock (ms).
+    fn next_list_wake_ms(&self) -> Option<f64> {
+        None
+    }
+    /// Combined earliest wake deadline across script timers, gestures, and list viewability.
+    fn next_wake_ms(&mut self) -> Option<f64> {
+        [
+            self.next_script_deadline_ms(),
+            self.next_gesture_deadline_ms(),
+            self.next_list_wake_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(f64::total_cmp)
     }
     /// A bounded scene snapshot for the host's developer inspector.
     /// Sets repaint demand and the frame identity before the session advances.

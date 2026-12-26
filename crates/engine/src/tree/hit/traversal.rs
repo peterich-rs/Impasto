@@ -85,7 +85,7 @@ impl HitCtx<'_> {
         let Ok((bx, by)) = self.layout_point(id) else {
             return false;
         };
-        if let Some(shape) = self.get(id).and_then(|node| node.clip_shape())
+        if let Some(shape) = self.get(id).and_then(|node| node.compiled_clip_path())
             && !point_in_clip_shape(shape, bx, by, w, h, x, y)
         {
             return false;
@@ -125,7 +125,7 @@ impl HitCtx<'_> {
                     return false;
                 };
                 let (aw, ah) = (ancestor.w(), ancestor.h());
-                if let Some(shape) = ancestor.clip_shape()
+                if let Some(shape) = ancestor.compiled_clip_path()
                     && !point_in_clip_shape(shape, abx, aby, aw, ah, ax, ay)
                 {
                     return false;
@@ -270,7 +270,7 @@ impl HitCtx<'_> {
             }
         }
         let (x, y) = (child_query.x, child_query.y);
-        if node.clip_shape().is_some_and(|shape| {
+        if node.compiled_clip_path().is_some_and(|shape| {
             !point_in_clip_shape(shape, abs_x, abs_y, node.w(), node.h(), x, y)
         }) {
             return None;

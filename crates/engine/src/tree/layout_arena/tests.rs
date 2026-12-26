@@ -90,8 +90,12 @@ impl TestStore {
         self.arena.on_style_changed(&self.nodes, idx, &style);
     }
 
-    fn at(&self, idx: SlotIdx) -> &LayoutNodeState {
-        self.arena.state(idx).unwrap()
+    fn layout_of(&self, idx: SlotIdx) -> (&Layout, &Layout) {
+        assert!(self.arena.is_occupied(idx));
+        (
+            &self.arena.unrounded[idx.slot()],
+            &self.arena.rounded[idx.slot()],
+        )
     }
 }
 
@@ -242,10 +246,10 @@ fn linear_flex_matches_taffy_for_nested_trees_and_fallbacks() -> Result<(), Erro
             assert!(!fast.arena.linear_flex_root, "case {case} must use Taffy");
         }
         for (&id, &full_id) in ids.iter().zip(&full_ids) {
-            let actual = fast.at(id);
-            let expected = full.at(full_id);
+            let (actual_unrounded, actual_rounded) = fast.layout_of(id);
+            let (expected_unrounded, expected_rounded) = full.layout_of(full_id);
             assert_eq!(
-                actual.unrounded, expected.unrounded,
+                actual_unrounded, expected_unrounded,
                 "case {case}, node {id:?}"
             );
             let geometry = |layout: &Layout| {
@@ -257,8 +261,8 @@ fn linear_flex_matches_taffy_for_nested_trees_and_fallbacks() -> Result<(), Erro
                 ]
             };
             assert_eq!(
-                geometry(&actual.rounded),
-                geometry(&expected.rounded),
+                geometry(actual_rounded),
+                geometry(expected_rounded),
                 "case {case}, node {id:?}"
             );
         }
@@ -489,15 +493,19 @@ fn linear_flex_auto_sizes_match_taffy_bit_for_bit() -> Result<(), Error> {
             nested_passes += fast.layout.arena.linear_flex_layouts - 1;
         }
         for (index, (&id, &full_id)) in ids.iter().zip(&full_ids).enumerate() {
-            let actual = fast.layout.arena.state(fast.store.nodes.idx(id)?).unwrap();
-            let expected = full
-                .layout
-                .arena
-                .state(full.store.nodes.idx(full_id)?)
-                .unwrap();
+            let a_idx = fast.store.nodes.idx(id)?;
+            let e_idx = full.store.nodes.idx(full_id)?;
+            assert!(fast.layout.arena.is_occupied(a_idx));
+            assert!(full.layout.arena.is_occupied(e_idx));
             for (actual, expected) in [
-                (&actual.unrounded, &expected.unrounded),
-                (&actual.rounded, &expected.rounded),
+                (
+                    &fast.layout.arena.unrounded[a_idx.slot()],
+                    &full.layout.arena.unrounded[e_idx.slot()],
+                ),
+                (
+                    &fast.layout.arena.rounded[a_idx.slot()],
+                    &full.layout.arena.rounded[e_idx.slot()],
+                ),
             ] {
                 assert_eq!(
                     actual, expected,
@@ -593,10 +601,10 @@ fn repeated_root_layout_does_not_duplicate_fixed_children_and_reuses_removed_slo
             .arena
             .compute_layout_with_measure(&store.nodes, root, available, measure);
         assert_eq!(store.arena.hoisted[&root].as_slice(), [fixed]);
-        assert_eq!(store.arena.hoisted_count, 1);
+        assert_eq!(store.arena.containing.len(), 1);
     }
     store.remove(fixed);
-    assert_eq!(store.arena.hoisted_count, 0);
+    assert_eq!(store.arena.containing.len(), 0);
     assert!(!store.arena.hoisted.contains_key(&root));
     assert!(!store.arena.can_relayout(&store.nodes, fixed));
     store.arena.release_slot(fixed);
@@ -608,7 +616,7 @@ fn repeated_root_layout_does_not_duplicate_fixed_children_and_reuses_removed_slo
         .arena
         .compute_layout_with_measure(&store.nodes, root, available, measure);
     assert_eq!(store.arena.hoisted[&root].as_slice(), [reused]);
-    assert_eq!(store.arena.hoisted_count, 1);
+    assert_eq!(store.arena.containing.len(), 1);
     Ok(())
 }
 
@@ -711,7 +719,7 @@ fn changes_to_hoisted_children_invalidate_the_containing_block() -> Result<(), E
         item_style.display = Display::None;
         store.set_style(item, Rc::new(item_style));
         assert_eq!(store.arena.containing.get(&item).copied(), None);
-        assert_eq!(store.arena.hoisted_count, 0);
+        assert_eq!(store.arena.containing.len(), 0);
     }
     Ok(())
 }

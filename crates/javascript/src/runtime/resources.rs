@@ -1,7 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+use rustc_hash::FxHashMap;
 
 use crate::host::{Delivery, IoEvent, MAX_SAFE_ID, Route, RuntimeKey};
 
@@ -37,7 +39,7 @@ pub(crate) struct Resource {
 
 #[derive(Default)]
 pub(crate) struct Resources {
-    entries: HashMap<u64, Resource>,
+    entries: FxHashMap<u64, Resource>,
     pub peak: usize,
     pub discarded: usize,
 }

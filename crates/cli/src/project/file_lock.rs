@@ -1,8 +1,7 @@
 //! Canonical cross-process file locks for shared physical resources.
 
-use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -29,47 +28,17 @@ impl FileLock {
     }
 }
 
-/// Canonicalize `path` by resolving its nearest existing ancestor and appending
-/// the remaining normalized path components.
-///
-/// Ensures symlinks, relative aliases, and non-existent target subdirectories
-/// map to the exact same physical lock path.
-pub fn canonical_resource_path(path: &Path) -> Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir()
-            .context("Resolve current working directory for canonical lock path")?
-            .join(path)
-    };
-
-    let mut suffix = Vec::new();
-    let mut current = absolute.as_path();
-    let base = loop {
-        match current.canonicalize() {
-            Ok(canonical) => break canonical,
-            Err(_) => {
-                if let (Some(name), Some(parent)) = (current.file_name(), current.parent()) {
-                    suffix.push(Component::Normal(name));
-                    current = parent;
-                } else {
-                    break current.to_path_buf();
-                }
-            }
-        }
-    };
-
-    let mut resolved = base;
-    for component in suffix.into_iter().rev() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            other => resolved.push(other),
-        }
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
     }
-    Ok(resolved)
+}
+
+/// Delegates directly to [`impasto::canonicalize_target`] (with lexical `.`/`..`
+/// normalization and strict propagation of all non-`NotFound` I/O errors).
+pub fn canonical_resource_path(path: &Path) -> Result<PathBuf> {
+    impasto::canonicalize_target(path)
+        .with_context(|| format!("Canonicalize lock target {}", path.display()))
 }
 
 /// Acquire a blocking advisory lock on `lock_file` (creating parent directories if needed).
@@ -130,4 +99,48 @@ fn open_lock_file(canonical_lock_file: &Path) -> Result<File> {
         .write(true)
         .open(canonical_lock_file)
         .with_context(|| format!("Open lock file {}", canonical_lock_file.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_resource_path_normalizes_missing_parent_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        fs::create_dir_all(&real).expect("mkdir");
+        let a = canonical_resource_path(&real.join("missing/../lock")).expect("missing/..");
+        let b = canonical_resource_path(&real.join("lock")).expect("direct");
+        assert_eq!(a, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_resource_path_propagates_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked");
+        fs::create_dir_all(&locked).expect("mkdir");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let probe = locked.join("child").canonicalize();
+        let err = canonical_resource_path(&locked.join("child"));
+
+        // Restore permissions so tempdir cleanup succeeds.
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+
+        // Skip assertion if running as root (where chmod 000 still allows traversal).
+        if let Err(io_err) = probe
+            && io_err.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            let err = err.expect_err("PermissionDenied must propagate");
+            let root_io = err.downcast_ref::<std::io::Error>();
+            assert!(
+                root_io.is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied, got: {err:?}"
+            );
+        }
+    }
 }

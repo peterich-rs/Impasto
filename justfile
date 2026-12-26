@@ -22,8 +22,10 @@ declarations-check:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js declarations_match_native_exports
 
 boundaries:
+    @if command -v pyflakes >/dev/null 2>&1; then pyflakes "{{root}}/tools"; elif python3 -c "import pyflakes" >/dev/null 2>&1; then python3 -m pyflakes "{{root}}/tools"; else python3 -m py_compile "{{root}}"/tools/*.py "{{root}}/tools/control-impasto"; fi
     python3 "{{root}}/tools/check-javascript-boundaries.py"
     python3 "{{root}}/tools/test-repo-invariants.py"
+    "{{root}}/tools/vsync-ownership/check.sh" --check-sync-commit --check-drift
 
 vsync-check:
     "{{root}}/tools/vsync-ownership/check.sh"
@@ -55,10 +57,10 @@ gallery-tests: gallery-dist
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli --lib gallery_patch -- --ignored
 
 raster-golden:
-    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --lib -- golden:: --test-threads=1
+    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test golden_suite -- golden:: --test-threads=1
 
 raster-golden-update:
-    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --lib -- golden::matrix_ --test-threads=1
+    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test golden_suite -- golden::matrix_ --test-threads=1
 
 coverage:
     cargo llvm-cov --manifest-path "{{root}}/Cargo.toml" --lcov --output-path "{{root}}/target/coverage/rust/lcov.info" --workspace
@@ -131,8 +133,14 @@ motion-lab:
     "{{cli}}" --project "{{root}}/examples/bench" pack src/stall.tsx dist/stall.js
     cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Motion Lab" --width 760 --height 560 --js "{{root}}/examples/bench/dist/stall.js"
 
+bench-alloc:
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --test alloc_counts -- --nocapture
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test alloc_counts -- --nocapture
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --features ffi-counters --test steady_alloc_counts -- --nocapture
+
 bench-rust:
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --test bench -- --ignored --nocapture --test-threads=1
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --test bench -- --ignored --nocapture --test-threads=1
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --lib bench_list_rebuild_offsets -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-reactive bench_reactive_updates -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-style --test bench -- --ignored --nocapture

@@ -5,14 +5,17 @@
 //! allowing Raster to execute `Sequence`, `Parallel`, `Stagger`, `Loop`, `Keyframes`, and
 //! derived value expressions without waking the UI thread on stage boundaries.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::motion::{ActiveTimeline, MotionGraph, TimelineId, TimelineTick, ValueId};
+use rustc_hash::FxHashMap;
+
+use crate::motion::{
+    ActiveTimeline, CompiledSubgraph, TimelineId, TimelineTick, ValueId, opacity_to_alpha_u8,
+};
 
 use super::{
     CompositorProp, CompositorSample, CompositorTrackId, CompositorTransform, Layer, LayerId,
-    LayerKind, ScrollValueSource, compositor_alpha,
+    LayerKind, ScrollValueSource, TransformAccumulator,
 };
 
 /// Binds a [`ValueId`] in a [`CompositorProgram`]'s [`MotionGraph`] to a composited layer target.
@@ -47,8 +50,9 @@ pub struct CompositorProgramSample {
 pub struct CompositorProgramRunner {
     id: TimelineId,
     timeline: ActiveTimeline,
-    graph: MotionGraph,
+    subgraph: CompiledSubgraph,
     bindings: Arc<[ProgramBinding]>,
+    binding_values: Vec<f32>,
 }
 
 impl CompositorProgramRunner {
@@ -56,13 +60,98 @@ impl CompositorProgramRunner {
         Self {
             id: program.id,
             timeline: program.timeline.clone(),
-            graph: program.graph.clone(),
+            subgraph: program.graph.clone(),
             bindings: Arc::clone(&program.bindings),
+            binding_values: vec![0.0; program.bindings.len()],
         }
     }
 
     pub fn id(&self) -> TimelineId {
         self.id
+    }
+
+    pub fn bindings(&self) -> &[ProgramBinding] {
+        &self.bindings
+    }
+
+    pub fn binding_values(&self) -> &[f32] {
+        &self.binding_values
+    }
+
+    /// Steady-state zero-alloc vsync step: advances `self.timeline` (with in-place `Loop` reset)
+    /// and `self.subgraph.graph_mut().evaluate_dirty_quiet()`, updating `self.binding_values` in place.
+    pub fn step(&mut self, target_ms: f64) -> Option<&[f32]> {
+        if !target_ms.is_finite() {
+            return None;
+        }
+        let tick = self.timeline.tick(target_ms, self.subgraph.graph_mut());
+        self.subgraph.graph_mut().evaluate_dirty_quiet();
+        if tick == TimelineTick::Completed {
+            return None;
+        }
+        for (slot, binding) in self.binding_values.iter_mut().zip(self.bindings.iter()) {
+            let value = self.subgraph.graph().get(binding.value)?;
+            if !value.is_finite() {
+                return None;
+            }
+            *slot = value;
+        }
+        Some(&self.binding_values)
+    }
+
+    /// Writes the current runner state into a reusable handoff buffer, mapping dense `0..K` IDs
+    /// back to UI [`ValueId`]s.
+    pub fn export_handoff_into(&self, out: &mut CompositorProgramSample) {
+        out.id = self.id;
+        out.binding_values.clear();
+        out.binding_values.extend_from_slice(&self.binding_values);
+        out.source_values.clear();
+        for &target in &self.timeline.targets {
+            if let Some(val) = self.subgraph.graph().get(target)
+                && val.is_finite()
+            {
+                out.source_values.push((
+                    self.subgraph.original_id(target),
+                    val,
+                    self.subgraph.graph().velocity(target),
+                ));
+            }
+        }
+        out.timeline_state.clone_from(&self.timeline);
+        out.timeline_state
+            .remap_value_ids(|id| self.subgraph.original_id(id));
+        self.subgraph
+            .diff_clamp_states_original_into(&mut out.diff_clamp_states);
+    }
+
+    /// Exports the current runner state as a newly allocated [`CompositorProgramSample`].
+    pub fn export_handoff(&self) -> CompositorProgramSample {
+        let mut timeline_state = self.timeline.clone();
+        timeline_state.remap_value_ids(|id| self.subgraph.original_id(id));
+        let mut sample = CompositorProgramSample {
+            id: self.id,
+            source_values: Vec::with_capacity(self.timeline.targets.len()),
+            binding_values: Vec::with_capacity(self.binding_values.len()),
+            timeline_state,
+            diff_clamp_states: Vec::new(),
+        };
+        sample
+            .binding_values
+            .extend_from_slice(&self.binding_values);
+        for &target in &self.timeline.targets {
+            if let Some(val) = self.subgraph.graph().get(target)
+                && val.is_finite()
+            {
+                sample.source_values.push((
+                    self.subgraph.original_id(target),
+                    val,
+                    self.subgraph.graph().velocity(target),
+                ));
+            }
+        }
+        self.subgraph
+            .diff_clamp_states_original_into(&mut sample.diff_clamp_states);
+        sample
     }
 
     /// Advances the runner to `target_ms`.
@@ -72,38 +161,8 @@ impl CompositorProgramRunner {
     /// completes or encounters non-finite values, handing control back to the UI thread for
     /// final completion settlement and Promise resolution.
     pub fn sample(&mut self, target_ms: f64) -> Option<CompositorProgramSample> {
-        if !target_ms.is_finite() {
-            return None;
-        }
-        let tick = self.timeline.tick(target_ms, &mut self.graph);
-        self.graph.evaluate_dirty();
-        if tick == TimelineTick::Completed {
-            return None;
-        }
-        let mut binding_values = Vec::with_capacity(self.bindings.len());
-        for binding in self.bindings.iter() {
-            let value = self.graph.get(binding.value)?;
-            if !value.is_finite() {
-                return None;
-            }
-            binding_values.push(value);
-        }
-        let mut source_values = Vec::with_capacity(self.timeline.targets.len());
-        for &target in &self.timeline.targets {
-            if let Some(val) = self.graph.get(target)
-                && val.is_finite()
-            {
-                source_values.push((target, val, self.graph.velocity(target)));
-            }
-        }
-        let diff_clamp_states = self.graph.diff_clamp_states();
-        Some(CompositorProgramSample {
-            id: self.id,
-            source_values,
-            binding_values,
-            timeline_state: self.timeline.clone(),
-            diff_clamp_states,
-        })
+        self.step(target_ms)?;
+        Some(self.export_handoff())
     }
 }
 
@@ -112,7 +171,7 @@ impl CompositorProgramRunner {
 pub struct CompositorProgram {
     pub id: TimelineId,
     pub timeline: ActiveTimeline,
-    pub graph: MotionGraph,
+    pub graph: CompiledSubgraph,
     pub bindings: Arc<[ProgramBinding]>,
     pub started_ms: f64,
     pub expected_end_ms: Option<f64>,
@@ -146,7 +205,7 @@ pub struct CompositorScrollProgram {
     /// Incremented whenever the underlying `MotionGraph` subgraph topology or static inputs change.
     pub topology_version: u64,
     pub inputs: Arc<[ScrollProgramInput]>,
-    pub graph: MotionGraph,
+    pub graph: CompiledSubgraph,
     pub bindings: Arc<[ProgramBinding]>,
 }
 
@@ -166,8 +225,10 @@ pub struct CompositorScrollProgramRunner {
     id: u64,
     topology_version: u64,
     inputs: Arc<[ScrollProgramInput]>,
-    graph: MotionGraph,
+    subgraph: CompiledSubgraph,
     bindings: Arc<[ProgramBinding]>,
+    source_values: Vec<(ValueId, f32)>,
+    binding_values: Vec<f32>,
 }
 
 impl CompositorScrollProgramRunner {
@@ -176,8 +237,14 @@ impl CompositorScrollProgramRunner {
             id: program.id,
             topology_version: program.topology_version,
             inputs: Arc::clone(&program.inputs),
-            graph: program.graph.clone(),
+            subgraph: program.graph.clone(),
             bindings: Arc::clone(&program.bindings),
+            source_values: program
+                .inputs
+                .iter()
+                .map(|input| (program.graph.original_id(input.target_value), 0.0))
+                .collect(),
+            binding_values: vec![0.0; program.bindings.len()],
         }
     }
 
@@ -189,29 +256,34 @@ impl CompositorScrollProgramRunner {
         self.topology_version
     }
 
+    pub fn bindings(&self) -> &[ProgramBinding] {
+        &self.bindings
+    }
+
+    pub fn binding_values(&self) -> &[f32] {
+        &self.binding_values
+    }
+
     pub fn diff_clamp_states(&self) -> Vec<(ValueId, f32, Option<f32>)> {
-        self.graph.diff_clamp_states()
+        self.subgraph.diff_clamp_states_original()
     }
 
     /// Rebuilds the runner for a new list window while preserving compatible `DiffClamp` history.
     pub fn transfer_history_to(&self, next: &CompositorScrollProgram) -> Self {
         let mut runner = Self::new(next);
         if self.id == next.id && self.topology_version == next.topology_version {
-            let states = self.graph.diff_clamp_states();
+            let states = self.subgraph.diff_clamp_states_original();
             if !states.is_empty() {
-                runner.graph.restore_diff_clamp_states(&states);
+                runner.subgraph.restore_diff_clamp_states_original(&states);
             }
         }
         runner
     }
 
-    /// Feeds the latest track samples into all inputs before running one topological graph pass.
-    pub fn sample(
-        &mut self,
-        track_samples: &[CompositorSample],
-    ) -> Option<CompositorScrollProgramSample> {
-        let mut source_values = Vec::with_capacity(self.inputs.len());
-        for input in self.inputs.iter() {
+    /// Steady-state zero-alloc step feeding the latest track samples into all inputs and
+    /// evaluating the dense subgraph in place.
+    pub fn step(&mut self, track_samples: &[CompositorSample]) -> Option<&[f32]> {
+        for (slot, input) in self.source_values.iter_mut().zip(self.inputs.iter()) {
             let sample = track_samples.iter().find(|s| s.id == input.track_id)?;
             if !sample.value.is_finite() || !input.paint_base.is_finite() {
                 return None;
@@ -221,38 +293,65 @@ impl CompositorScrollProgramRunner {
             } else {
                 sample.value
             };
-            if !scalar.is_finite() || !self.graph.is_source(input.target_value) {
+            if !scalar.is_finite() || !self.subgraph.graph().is_source(input.target_value) {
                 return None;
             }
-            let _ = self.graph.set(input.target_value, scalar);
-            source_values.push((input.target_value, scalar));
+            let _ = self.subgraph.graph_mut().set(input.target_value, scalar);
+            slot.1 = scalar;
         }
-        self.graph.evaluate_dirty();
-        let mut binding_values = Vec::with_capacity(self.bindings.len());
-        for binding in self.bindings.iter() {
-            let value = self.graph.get(binding.value)?;
+        self.subgraph.graph_mut().evaluate_dirty_quiet();
+        for (slot, binding) in self.binding_values.iter_mut().zip(self.bindings.iter()) {
+            let value = self.subgraph.graph().get(binding.value)?;
             if !value.is_finite() {
                 return None;
             }
-            binding_values.push(value);
+            *slot = value;
         }
-        let diff_clamp_states = self.graph.diff_clamp_states();
-        Some(CompositorScrollProgramSample {
+        Some(&self.binding_values)
+    }
+
+    /// Writes the current scroll runner state into a reusable handoff buffer.
+    pub fn export_handoff_into(&self, out: &mut CompositorScrollProgramSample) {
+        out.id = self.id;
+        out.source_values.clear();
+        out.source_values.extend_from_slice(&self.source_values);
+        out.binding_values.clear();
+        out.binding_values.extend_from_slice(&self.binding_values);
+        self.subgraph
+            .diff_clamp_states_original_into(&mut out.diff_clamp_states);
+    }
+
+    /// Exports the current scroll runner state as a newly allocated [`CompositorScrollProgramSample`].
+    pub fn export_handoff(&self) -> CompositorScrollProgramSample {
+        let mut out = CompositorScrollProgramSample {
             id: self.id,
-            source_values,
-            binding_values,
-            diff_clamp_states,
-        })
+            source_values: self.source_values.clone(),
+            binding_values: self.binding_values.clone(),
+            diff_clamp_states: Vec::new(),
+        };
+        self.subgraph
+            .diff_clamp_states_original_into(&mut out.diff_clamp_states);
+        out
+    }
+
+    /// Feeds the latest track samples into all inputs before running one topological graph pass.
+    pub fn sample(
+        &mut self,
+        track_samples: &[CompositorSample],
+    ) -> Option<CompositorScrollProgramSample> {
+        self.step(track_samples)?;
+        Some(self.export_handoff())
     }
 }
 
-fn apply_program_binding_slice(
+/// Applies one slice of `(ProgramBinding, f32)` values into reusable caller scratch maps.
+pub fn apply_program_bindings_into(
     layers: &[Layer],
     bindings: &[ProgramBinding],
     values: &[f32],
-    overrides: &mut HashMap<LayerId, Layer>,
-    shader_uniforms: &mut HashMap<LayerId, Vec<(u8, f32)>>,
-    transforms: &mut HashMap<LayerId, CompositorTransform>,
+    overrides: &mut FxHashMap<LayerId, Layer>,
+    shader_uniforms: &mut FxHashMap<LayerId, Vec<(u8, f32)>>,
+    transforms: &mut TransformAccumulator,
 ) -> bool {
     if bindings.len() != values.len() {
         return false;
@@ -264,46 +363,22 @@ fn apply_program_binding_slice(
         let Some(base_layer) = layers.get(binding.layer.0 as usize) else {
             return false;
         };
-        match binding.prop {
-            CompositorProp::TranslateX
-            | CompositorProp::TranslateY
-            | CompositorProp::Rotate
-            | CompositorProp::Scale
-            | CompositorProp::ScaleX
-            | CompositorProp::ScaleY => {
-                let Some(base) = binding.transform else {
-                    return false;
-                };
-                let transform = transforms.entry(binding.layer).or_insert_with(|| {
-                    overrides
-                        .get(&binding.layer)
-                        .and_then(|layer| match layer.kind {
-                            LayerKind::Transform {
-                                translate_x,
-                                translate_y,
-                                rotate_rad,
-                                scale_x,
-                                scale_y,
-                            } => Some(CompositorTransform::from_placed(
-                                base.pivot,
-                                [translate_x, translate_y],
-                                rotate_rad,
-                                [scale_x, scale_y],
-                            )),
-                            _ => None,
-                        })
-                        .unwrap_or(base)
-                });
-                match binding.prop {
-                    CompositorProp::TranslateX => transform.translate[0] = value,
-                    CompositorProp::TranslateY => transform.translate[1] = value,
-                    CompositorProp::Rotate => transform.rotate_rad = value,
-                    CompositorProp::Scale => transform.scale = [value, value],
-                    CompositorProp::ScaleX => transform.scale[0] = value,
-                    CompositorProp::ScaleY => transform.scale[1] = value,
-                    _ => {}
-                }
+        if let Some(field) = binding.prop.transform_field() {
+            let Some(base) = binding.transform else {
+                return false;
+            };
+            if !transforms.apply(
+                binding.layer,
+                base,
+                overrides.get(&binding.layer).map(|l| &l.kind),
+                field,
+                value,
+            ) {
+                return false;
             }
+            continue;
+        }
+        match binding.prop {
             CompositorProp::Opacity => {
                 let layer = overrides
                     .entry(binding.layer)
@@ -311,7 +386,7 @@ fn apply_program_binding_slice(
                 let LayerKind::Opacity { alpha, .. } = &mut layer.kind else {
                     return false;
                 };
-                *alpha = compositor_alpha(value.clamp(0.0, 1.0) * 255.0);
+                *alpha = opacity_to_alpha_u8(value);
             }
             CompositorProp::ShaderUniform(slot) => {
                 shader_uniforms
@@ -333,36 +408,15 @@ fn apply_program_binding_slice(
     true
 }
 
-fn flush_program_transforms(
+/// Flushes accumulated transform overrides from a reusable scratch map into `overrides`.
+pub fn flush_program_transforms_into(
     layers: &[Layer],
-    overrides: &mut HashMap<LayerId, Layer>,
-    transforms: HashMap<LayerId, CompositorTransform>,
+    overrides: &mut FxHashMap<LayerId, Layer>,
+    transforms: &mut TransformAccumulator,
 ) -> bool {
-    for (layer_id, transform) in transforms {
-        let Some(base_layer) = layers.get(layer_id.0 as usize) else {
-            return false;
-        };
-        let layer = overrides
-            .entry(layer_id)
-            .or_insert_with(|| base_layer.clone());
-        let LayerKind::Transform {
-            translate_x,
-            translate_y,
-            rotate_rad,
-            scale_x,
-            scale_y,
-        } = &mut layer.kind
-        else {
-            return false;
-        };
-        let placed = transform.placed();
-        *translate_x = placed[0];
-        *translate_y = placed[1];
-        *rotate_rad = transform.rotate_rad;
-        *scale_x = transform.scale[0];
-        *scale_y = transform.scale[1];
-    }
-    true
+    let ok = transforms.flush(layers, overrides);
+    transforms.clear();
+    ok
 }
 
 /// Applies sampled [`CompositorProgram`] outputs onto `overrides` and `shader_uniforms`.
@@ -370,8 +424,8 @@ pub fn apply_compositor_programs(
     layers: &[Layer],
     programs: &[CompositorProgram],
     samples: &[CompositorProgramSample],
-    overrides: &mut HashMap<LayerId, Layer>,
-    shader_uniforms: &mut HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &mut FxHashMap<LayerId, Layer>,
+    shader_uniforms: &mut FxHashMap<LayerId, Vec<(u8, f32)>>,
 ) -> bool {
     if programs.len() != samples.len()
         || programs
@@ -381,9 +435,9 @@ pub fn apply_compositor_programs(
     {
         return false;
     }
-    let mut transforms: HashMap<LayerId, CompositorTransform> = HashMap::new();
+    let mut transforms = TransformAccumulator::default();
     for (program, sample) in programs.iter().zip(samples) {
-        if !apply_program_binding_slice(
+        if !apply_program_bindings_into(
             layers,
             &program.bindings,
             &sample.binding_values,
@@ -394,7 +448,7 @@ pub fn apply_compositor_programs(
             return false;
         }
     }
-    flush_program_transforms(layers, overrides, transforms)
+    flush_program_transforms_into(layers, overrides, &mut transforms)
 }
 
 /// Applies sampled [`CompositorScrollProgram`] outputs onto `overrides` and `shader_uniforms`.
@@ -402,8 +456,8 @@ pub fn apply_compositor_scroll_programs(
     layers: &[Layer],
     programs: &[CompositorScrollProgram],
     samples: &[CompositorScrollProgramSample],
-    overrides: &mut HashMap<LayerId, Layer>,
-    shader_uniforms: &mut HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &mut FxHashMap<LayerId, Layer>,
+    shader_uniforms: &mut FxHashMap<LayerId, Vec<(u8, f32)>>,
 ) -> bool {
     if programs.len() != samples.len()
         || programs
@@ -413,9 +467,9 @@ pub fn apply_compositor_scroll_programs(
     {
         return false;
     }
-    let mut transforms: HashMap<LayerId, CompositorTransform> = HashMap::new();
+    let mut transforms = TransformAccumulator::default();
     for (program, sample) in programs.iter().zip(samples) {
-        if !apply_program_binding_slice(
+        if !apply_program_bindings_into(
             layers,
             &program.bindings,
             &sample.binding_values,
@@ -426,5 +480,5 @@ pub fn apply_compositor_scroll_programs(
             return false;
         }
     }
-    flush_program_transforms(layers, overrides, transforms)
+    flush_program_transforms_into(layers, overrides, &mut transforms)
 }

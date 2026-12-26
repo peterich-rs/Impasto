@@ -6,9 +6,12 @@
 )]
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::{Receiver, error::TryRecvError};
+
+use crate::SocketError;
+use crate::ios_channels::{ControlEvent, DualEvent, DualRecv, EventChannels, channel_pair};
 use crate::socket::{
     TransportEvents, WebSocketCommand, WebSocketEvent, WebSocketSettings, WebSocketTransport,
 };
@@ -27,23 +30,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_MESSAGE_BYTES: isize = 256 << 10;
-const EVENT_CAPACITY: usize = 16;
 const MAX_PENDING_SENDS: usize = 64;
 
 pub(super) struct WebSocket;
 
-enum NativeEvent {
-    Open(String),
-    Data(bool, Vec<u8>),
-    Sent(Result<(), String>),
-    Pong(Result<(), String>),
-    Terminal(Result<(), String>),
-}
-
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "ImpastoWebSocketPackageDelegate"]
-    #[ivars = SyncSender<NativeEvent>]
+    #[ivars = EventChannels]
     struct Delegate;
 
     // SAFETY: Delegate is an NSObject subclass with a thread-safe sender.
@@ -60,8 +54,10 @@ define_class!(
             _: &NSURLSessionTask,
             error: Option<&NSError>,
         ) {
-            let result = error.map_or(Ok(()), |error| Err(error.localizedDescription().to_string()));
-            let _ = self.ivars().try_send(NativeEvent::Terminal(result));
+            let result = error.map_or(Ok(()), |error| {
+                Err(error.localizedDescription().to_string())
+            });
+            self.ivars().send_control(ControlEvent::Terminal(result));
         }
     }
 
@@ -75,7 +71,7 @@ define_class!(
             protocol: Option<&NSString>,
         ) {
             let protocol = protocol.map_or_else(String::new, ToString::to_string);
-            let _ = self.ivars().try_send(NativeEvent::Open(protocol));
+            self.ivars().send_control(ControlEvent::Open(protocol));
         }
 
         #[unsafe(method(URLSession:webSocketTask:didCloseWithCode:reason:))]
@@ -86,13 +82,13 @@ define_class!(
             _: NSURLSessionWebSocketCloseCode,
             _: Option<&NSData>,
         ) {
-            let _ = self.ivars().try_send(NativeEvent::Terminal(Ok(())));
+            self.ivars().send_control(ControlEvent::Terminal(Ok(())));
         }
     }
 );
 
 impl Delegate {
-    fn new(send: SyncSender<NativeEvent>) -> Retained<Self> {
+    fn new(send: EventChannels) -> Retained<Self> {
         let this = Self::alloc().set_ivars(send);
         // SAFETY: this is an allocated NSObject subclass initialized once.
         unsafe { msg_send![super(this), init] }
@@ -110,8 +106,8 @@ impl Connection {
         url: &str,
         protocols: &[String],
         settings: &WebSocketSettings,
-        events: SyncSender<NativeEvent>,
-    ) -> Result<Self, String> {
+        events: EventChannels,
+    ) -> Result<Self, SocketError> {
         let url = NSURL::URLWithString(&NSString::from_str(url))
             .filter(|url| {
                 matches!(
@@ -119,7 +115,7 @@ impl Connection {
                     Some("ws" | "wss")
                 ) && url.host().is_some()
             })
-            .ok_or_else(|| "invalid WebSocket URL".to_owned())?;
+            .ok_or_else(|| SocketError::BadUrl("invalid WebSocket URL".to_owned()))?;
         let request = NSMutableURLRequest::requestWithURL(&url);
         if !protocols.is_empty() {
             request.addValue_forHTTPHeaderField(
@@ -160,52 +156,59 @@ impl Connection {
         self.close_requested = true;
     }
 
-    fn ping(&self, sender: &SyncSender<NativeEvent>) {
+    fn ping(&self, sender: &EventChannels) {
         let sender = sender.clone();
         let handler = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: Foundation lends the error only for this callback.
             let result =
                 unsafe { error.as_ref() }.map_or(Ok(()), |_| Err("WebSocket ping failed".into()));
-            let _ = sender.try_send(NativeEvent::Pong(result));
+            sender.send_control(ControlEvent::Pong(result));
         });
         // SAFETY: Foundation copies the block, which only captures a thread-safe sender.
         unsafe { self.task.sendPingWithPongReceiveHandler(&handler) };
     }
 
-    fn receive(&self, sender: &SyncSender<NativeEvent>) {
+    fn receive(&self, sender: &EventChannels) {
         let sender = sender.clone();
         let handler = RcBlock::new(
             move |message: *mut NSURLSessionWebSocketMessage, error: *mut NSError| {
                 // SAFETY: Foundation lends the message and error only for this callback.
                 let (message, error) = unsafe { (message.as_ref(), error.as_ref()) };
-                let event = if let Some(message) = message {
+                if let Some(message) = message {
                     if let Some(text) = message.string() {
-                        NativeEvent::Data(true, text.to_string().into_bytes())
+                        if !sender.try_send_data(true, text.to_string().into_bytes()) {
+                            sender.send_control(ControlEvent::Terminal(Err(
+                                "socket event queue is full".into(),
+                            )));
+                        }
                     } else if let Some(bytes) = message.data() {
-                        NativeEvent::Data(false, bytes.to_vec())
+                        if !sender.try_send_data(false, bytes.to_vec()) {
+                            sender.send_control(ControlEvent::Terminal(Err(
+                                "socket event queue is full".into(),
+                            )));
+                        }
                     } else {
-                        NativeEvent::Terminal(Err("unknown iOS WebSocket message".into()))
+                        sender.send_control(ControlEvent::Terminal(Err(
+                            "unknown iOS WebSocket message".into(),
+                        )));
                     }
                 } else if let Some(error) = error {
-                    NativeEvent::Terminal(Err(error.localizedDescription().to_string()))
+                    sender.send_control(ControlEvent::Terminal(Err(error
+                        .localizedDescription()
+                        .to_string())));
                 } else {
-                    NativeEvent::Terminal(Ok(()))
-                };
-                let _ = sender.try_send(event);
+                    sender.send_control(ControlEvent::Terminal(Ok(())));
+                }
             },
         );
         // SAFETY: the block only captures a Send+Sync sender and Foundation copies it.
         unsafe { self.task.receiveMessageWithCompletionHandler(&handler) }
     }
 
-    fn send(
-        &self,
-        text: bool,
-        data: &[u8],
-        sender: &SyncSender<NativeEvent>,
-    ) -> Result<(), String> {
+    fn send(&self, text: bool, data: &[u8], sender: &EventChannels) -> Result<(), SocketError> {
         let message = if text {
-            let text = std::str::from_utf8(data).map_err(|error| error.to_string())?;
+            let text = std::str::from_utf8(data)
+                .map_err(|error| SocketError::Network(error.to_string()))?;
             NSURLSessionWebSocketMessage::initWithString(
                 NSURLSessionWebSocketMessage::alloc(),
                 &NSString::from_str(text),
@@ -220,7 +223,7 @@ impl Connection {
         let handler = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: Foundation lends the error for this callback.
             let error = unsafe { error.as_ref() };
-            let _ = sender.try_send(NativeEvent::Sent(error.map_or(Ok(()), |error| {
+            sender.send_control(ControlEvent::Sent(error.map_or(Ok(()), |error| {
                 Err(error.localizedDescription().to_string())
             })));
         });
@@ -258,11 +261,11 @@ impl WebSocketTransport for WebSocket {
         url: &str,
         protocols: &[String],
         settings: &WebSocketSettings,
-        commands: Receiver<WebSocketCommand>,
+        mut commands: Receiver<WebSocketCommand>,
         active: &dyn Fn() -> bool,
         TransportEvents { emit, mut sent }: TransportEvents<'_>,
-    ) -> Result<(), String> {
-        let (sender, receive) = mpsc::sync_channel(EVENT_CAPACITY);
+    ) -> Result<(), SocketError> {
+        let (sender, receive) = channel_pair();
         let mut connection =
             autoreleasepool(|_| Connection::new(url, protocols, settings, sender.clone()))?;
         let started = Instant::now();
@@ -274,13 +277,15 @@ impl WebSocketTransport for WebSocket {
         let mut pong_deadline: Option<Instant> = None;
         while active() {
             if !opened && started.elapsed() >= CONNECT_TIMEOUT {
-                return Err("iOS WebSocket handshake timed out".into());
+                return Err(SocketError::Timeout(
+                    "iOS WebSocket handshake timed out".into(),
+                ));
             }
             if sending.is_some_and(|since| since.elapsed() >= SEND_TIMEOUT) {
-                return Err("iOS WebSocket send timed out".into());
+                return Err(SocketError::Timeout("iOS WebSocket send timed out".into()));
             }
             if pong_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err("WebSocket heartbeat timed out".into());
+                return Err(SocketError::Timeout("WebSocket heartbeat timed out".into()));
             }
             if next_ping.is_some_and(|deadline| Instant::now() >= deadline)
                 && let Some(heartbeat) = settings.heartbeat
@@ -294,7 +299,9 @@ impl WebSocketTransport for WebSocket {
                     match commands.try_recv() {
                         Ok(WebSocketCommand::Send { text, data }) => {
                             if pending_sends.len() >= MAX_PENDING_SENDS {
-                                return Err("outbound WebSocket buffer is full".into());
+                                return Err(SocketError::BufferFull(
+                                    "outbound WebSocket buffer is full".into(),
+                                ));
                             }
                             pending_sends.push_back((text, data));
                         }
@@ -330,46 +337,46 @@ impl WebSocketTransport for WebSocket {
                 sending = Some(Instant::now());
             }
             match receive.recv_timeout(POLL_INTERVAL) {
-                Ok(NativeEvent::Open(protocol)) => {
+                DualRecv::Event(DualEvent::Control(ControlEvent::Open(protocol))) => {
                     opened = true;
                     next_ping = settings
                         .heartbeat
                         .map(|heartbeat| Instant::now() + heartbeat.interval());
                     if !emit(WebSocketEvent::Open { protocol }) {
-                        return Err("socket event queue is full".into());
+                        return Err(SocketError::BufferFull("socket event queue is full".into()));
                     }
                     autoreleasepool(|_| connection.receive(&sender));
                 }
-                Ok(NativeEvent::Data(text, data)) => {
+                DualRecv::Event(DualEvent::Data(text, data)) => {
                     if !emit(WebSocketEvent::Message { text, data }) {
-                        return Err("socket event queue is full".into());
+                        return Err(SocketError::BufferFull("socket event queue is full".into()));
                     }
                     autoreleasepool(|_| connection.receive(&sender));
                 }
-                Ok(NativeEvent::Pong(result)) => {
-                    result?;
+                DualRecv::Event(DualEvent::Control(ControlEvent::Pong(result))) => {
+                    result.map_err(SocketError::Network)?;
                     pong_deadline = None;
                     next_ping = settings
                         .heartbeat
                         .map(|heartbeat| Instant::now() + heartbeat.interval());
                 }
-                Ok(NativeEvent::Sent(result)) => {
+                DualRecv::Event(DualEvent::Control(ControlEvent::Sent(result))) => {
                     sending = None;
-                    result?;
+                    result.map_err(SocketError::Network)?;
                     if let (Some(observer), Some((text, bytes))) = (sent.as_mut(), observed.take())
                     {
                         observer(text, &bytes);
                     }
                 }
-                Ok(NativeEvent::Terminal(result)) => {
+                DualRecv::Event(DualEvent::Control(ControlEvent::Terminal(result))) => {
                     // A native receive may race with the delegate's normal peer-close notice.
                     if connection.task.closeCode() != NSURLSessionWebSocketCloseCode::Invalid {
                         return Ok(());
                     }
-                    return result;
+                    return result.map_err(SocketError::Network);
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                DualRecv::Timeout => {}
+                DualRecv::Disconnected => return Ok(()),
             }
         }
         Ok(())

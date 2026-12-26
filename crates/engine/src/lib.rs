@@ -17,14 +17,5 @@ pub use style;
 pub mod text;
 pub mod tree;
 
-#[cfg(test)]
-mod barrier_test;
-#[cfg(test)]
-mod layout_test;
-#[cfg(test)]
-mod refactor_test;
-#[cfg(test)]
-mod scroll_test;
-
 pub use error::{Error, LayoutError};
 pub use geometry::{NodeId, Rect};

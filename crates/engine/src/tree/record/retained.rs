@@ -404,12 +404,19 @@ pub(super) fn has_scroll_bindings_for(tree: &Tree, id: NodeId) -> bool {
 }
 
 pub(super) fn subtree_has_platform_view(tree: &Tree, id: NodeId) -> bool {
-    !tree.store.platform_views.is_empty()
-        && tree
-            .store
-            .platform_views
-            .iter()
-            .any(|&pv| pv == id || tree.store.nodes.contains(id, pv))
+    if tree.store.platform_views.is_empty() {
+        return false;
+    }
+    if tree.store.platform_views.contains(&id) {
+        return true;
+    }
+    if let Some(stored) = tree.scene.subtree_layers.get(&id) {
+        return stored.platform_views;
+    }
+    tree.store
+        .platform_views
+        .iter()
+        .any(|&pv| tree.store.nodes.contains(id, pv))
 }
 
 pub(super) fn can_patch_scene(tree: &Tree) -> bool {
@@ -459,6 +466,35 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
     {
         return false;
     }
+    let layer_count = tree.scene.layers.layers.len();
+    let picture_count = tree.scene.layers.pictures.len();
+    for &node in &tree.scene.retained.picture_patches {
+        let Some(&owner) = tree.scene.retained.owners.get(&node) else {
+            tree.scene.retained.invalidate();
+            return false;
+        };
+        if owner.picture >= picture_count || (owner.layer.0 as usize) >= layer_count {
+            tree.scene.retained.invalidate();
+            return false;
+        }
+        if let OwnerCommands::Run { segment, .. } = owner.commands
+            && tree
+                .scene
+                .runs
+                .get(&node)
+                .is_none_or(|runs| segment >= runs.len())
+        {
+            tree.scene.retained.invalidate();
+            return false;
+        }
+    }
+    for &id in tree.scene.retained.pending.keys() {
+        if (id.0 as usize) >= layer_count {
+            tree.scene.retained.invalidate();
+            return false;
+        }
+    }
+
     tree.scene.picture_writes = 0;
     tree.scene.layer_record_visits = 0;
     tree.scene.retained.text_layout = TextLayout::None;
@@ -469,7 +505,11 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
     let mut owners = std::mem::take(&mut tree.scene.retained.picture_patches);
     let mut replacements = Vec::new();
     for &node in &owners {
-        let owner = tree.scene.retained.owners[&node];
+        let Some(&owner) = tree.scene.retained.owners.get(&node) else {
+            tree.scene.retained.picture_patches = owners;
+            tree.scene.retained.invalidate();
+            return false;
+        };
         let mut commands = match owner.commands {
             OwnerCommands::Local { .. } => super::pictures::record_owner(tree, node),
             OwnerCommands::Run {
@@ -507,15 +547,28 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
                     .first
                     .take()
                     .map(crate::tree::picture_id::self_picture_id);
-                if first != Some(tree.scene.layers.pictures[owner.picture].id) {
+                let expected = tree
+                    .scene
+                    .layers
+                    .pictures
+                    .get(owner.picture)
+                    .map(|picture| picture.id);
+                if first.is_none() || first != expected {
                     tree.scene.scratch.run.commands.clear();
                     tree.scene.retained.picture_patches = owners;
+                    if expected.is_none() {
+                        tree.scene.retained.invalidate();
+                    }
                     return false;
                 }
                 std::mem::take(&mut tree.scene.scratch.run.commands)
             }
         };
-        let prior = &tree.scene.layers.pictures[owner.picture];
+        let Some(prior) = tree.scene.layers.pictures.get(owner.picture) else {
+            tree.scene.retained.picture_patches = owners;
+            tree.scene.retained.invalidate();
+            return false;
+        };
         if prior.commands().as_ref() != commands.as_slice() {
             let picture = Arc::new(crate::scene::Picture::new(
                 prior.id,
@@ -533,6 +586,10 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
     }
     tree.scene.retained.picture_patches = owners;
     for (node, owner, picture) in replacements {
+        let Some(slot) = tree.scene.layers.pictures.get_mut(owner.picture) else {
+            tree.scene.retained.invalidate();
+            return false;
+        };
         tree.scene.picture_writes = tree
             .scene
             .picture_writes
@@ -541,6 +598,7 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
             index: owner.picture,
             id: picture.id,
         });
+        *slot = Arc::clone(&picture);
         crate::tree::repaint::commit_picture_repaint(
             tree,
             node,
@@ -548,20 +606,31 @@ pub(super) fn apply_layer_patches(tree: &mut Tree) -> bool {
             picture.id,
             picture.commands().len(),
         );
-        tree.scene.layers.pictures[owner.picture] = Arc::clone(&picture);
         match owner.commands {
             OwnerCommands::Local { .. } => {
                 tree.scene.pictures.insert(node, picture);
             }
             OwnerCommands::Run { segment, .. } => {
-                tree.scene.runs.entry(node).or_default()[segment] = picture;
+                let Some(run_slot) = tree
+                    .scene
+                    .runs
+                    .get_mut(&node)
+                    .and_then(|runs| runs.get_mut(segment))
+                else {
+                    tree.scene.retained.invalidate();
+                    return false;
+                };
+                *run_slot = picture;
             }
         }
         changed_layers.push(owner.layer);
     }
     let mut pending = std::mem::take(&mut tree.scene.retained.pending);
     for (id, kind) in pending.drain() {
-        let layer = &mut tree.scene.layers.layers[id.0 as usize];
+        let Some(layer) = tree.scene.layers.layers.get_mut(id.0 as usize) else {
+            tree.scene.retained.invalidate();
+            return false;
+        };
         if layer.kind != kind {
             layer.kind = kind;
             changed_layers.push(id);

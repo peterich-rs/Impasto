@@ -70,7 +70,9 @@ export interface AsyncStorage {
   multiRemove(keys: string[]): Promise<void>;
   getAllKeys(): Promise<string[]>;
   clear(): Promise<void>;
+  trim(): Promise<void>;
   sync(): Promise<void>;
+  reKey(encryptionKey: BytesInput | null, options?: { aes256?: boolean }): Promise<boolean>;
   close(): void;
 }
 

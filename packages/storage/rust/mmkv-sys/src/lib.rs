@@ -1,10 +1,12 @@
 //! Safe Rust wrapper and cxx FFI bridge for Tencent MMKV Core.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+
+use impasto::{CanonicalPathRegistry, canonicalize_target};
+use zeroize::Zeroizing;
 
 const DEFAULT_STORE_ID: &str = "mmkv.default";
 const AES128_MAX_KEY_LEN: usize = 16;
@@ -283,26 +285,115 @@ unsafe impl Sync for MmkvHandle {}
 
 #[derive(Clone, PartialEq, Eq)]
 struct CryptSpec {
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     aes256: bool,
 }
 
 struct StoreInner {
-    registry_key: (PathBuf, String),
+    registry_key: PathBuf,
+    root: PathBuf,
+    id: String,
     crypt: Mutex<Option<CryptSpec>>,
     handle: RwLock<Option<MmkvHandle>>,
 }
 
-struct StoreEntry {
-    inner: Arc<StoreInner>,
-    open_handles: usize,
+enum RegistrySlot {
+    Opening,
+    Open {
+        inner: Arc<StoreInner>,
+        open_handles: usize,
+    },
+    Closing,
+    Deleting,
 }
 
-type RegistryMap = HashMap<(PathBuf, String), StoreEntry>;
-static REGISTRY: OnceLock<Mutex<RegistryMap>> = OnceLock::new();
+struct StoreRegistry {
+    entries: CanonicalPathRegistry<RegistrySlot>,
+    changed: Condvar,
+}
 
-fn store_registry() -> &'static Mutex<RegistryMap> {
-    REGISTRY.get_or_init(Mutex::default)
+impl StoreRegistry {
+    fn new() -> Self {
+        Self {
+            entries: CanonicalPathRegistry::new(),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+static REGISTRY: OnceLock<StoreRegistry> = OnceLock::new();
+
+fn store_registry() -> &'static StoreRegistry {
+    REGISTRY.get_or_init(StoreRegistry::new)
+}
+
+struct OpenGuard<'a> {
+    registry: &'a StoreRegistry,
+    key: PathBuf,
+    committed: bool,
+}
+
+impl Drop for OpenGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut map = self
+                .registry
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(map.get(&self.key), Some(RegistrySlot::Opening)) {
+                map.remove(&self.key);
+            }
+            self.registry.changed.notify_all();
+        }
+    }
+}
+
+struct CloseGuard<'a> {
+    registry: &'a StoreRegistry,
+    key: PathBuf,
+}
+
+impl Drop for CloseGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(map.get(&self.key), Some(RegistrySlot::Closing)) {
+            map.remove(&self.key);
+        }
+        self.registry.changed.notify_all();
+    }
+}
+
+struct DeleteGuard<'a> {
+    registry: &'a StoreRegistry,
+    key: PathBuf,
+}
+
+impl Drop for DeleteGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(map.get(&self.key), Some(RegistrySlot::Deleting)) {
+            map.remove(&self.key);
+        }
+        self.registry.changed.notify_all();
+    }
+}
+
+fn canonical_store_key(root: &Path, id: &str) -> Result<PathBuf, MmkvError> {
+    let canonical_root = canonicalize_target(root).map_err(|err| MmkvError::Io(err.to_string()))?;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let leaf = id.to_lowercase();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let leaf = id;
+    Ok(canonical_root.join(leaf))
 }
 
 /// Safe, thread-safe handle to a single MMKV instance inside a namespace root.
@@ -312,13 +403,18 @@ pub struct MmkvStore {
 
 impl Clone for MmkvStore {
     fn clone(&self) -> Self {
-        let mut map = store_registry()
+        let registry = store_registry();
+        let mut map = registry
+            .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = map.get_mut(&self.inner.registry_key)
-            && Arc::ptr_eq(&entry.inner, &self.inner)
+        if let Some(RegistrySlot::Open {
+            inner,
+            open_handles,
+        }) = map.get_mut(&self.inner.registry_key)
+            && Arc::ptr_eq(inner, &self.inner)
         {
-            entry.open_handles = entry.open_handles.saturating_add(1);
+            *open_handles = open_handles.saturating_add(1);
         }
         Self {
             inner: Arc::clone(&self.inner),
@@ -329,23 +425,37 @@ impl Clone for MmkvStore {
 impl Drop for MmkvStore {
     fn drop(&mut self) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut map = store_registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let close = if let Some(entry) = map.get_mut(&self.inner.registry_key)
-                && Arc::ptr_eq(&entry.inner, &self.inner)
-            {
-                entry.open_handles = entry.open_handles.saturating_sub(1);
-                if entry.open_handles == 0 {
-                    map.remove(&self.inner.registry_key);
-                    true
+            let registry = store_registry();
+            let close = {
+                let mut map = registry
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(RegistrySlot::Open {
+                    inner,
+                    open_handles,
+                }) = map.get_mut(&self.inner.registry_key)
+                    && Arc::ptr_eq(inner, &self.inner)
+                {
+                    *open_handles = open_handles.saturating_sub(1);
+                    if *open_handles == 0 {
+                        // Transition to Closing BEFORE releasing the registry lock so
+                        // concurrent open()/remove_storage() callers wait until
+                        // MMKV::close() finishes on the C++ singleton.
+                        map.insert(self.inner.registry_key.clone(), RegistrySlot::Closing);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
-            } else {
-                false
             };
             if close {
+                let _close_guard = CloseGuard {
+                    registry,
+                    key: self.inner.registry_key.clone(),
+                };
                 let mut guard = self
                     .inner
                     .handle
@@ -362,8 +472,8 @@ impl Drop for MmkvStore {
 impl fmt::Debug for MmkvStore {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("MmkvStore")
-            .field("root", &self.inner.registry_key.0)
-            .field("id", &self.inner.registry_key.1)
+            .field("root", &self.inner.root)
+            .field("id", &self.inner.id)
             .finish()
     }
 }
@@ -374,7 +484,7 @@ pub struct StoreConfig {
     /// Store identifier; defaults to `"mmkv.default"` when `None`.
     pub id: Option<String>,
     /// Optional encryption key bytes (up to 16 bytes for AES-128 or 32 bytes for AES-256).
-    pub encryption_key: Option<Vec<u8>>,
+    pub encryption_key: Option<Zeroizing<Vec<u8>>>,
     /// Enables AES-256 instead of AES-128 when an encryption key is provided.
     pub aes256: bool,
 }
@@ -392,31 +502,57 @@ impl MmkvStore {
         let root_str = root
             .to_str()
             .ok_or_else(|| MmkvError::InvalidArgument("storage root path is not UTF-8".into()))?;
-        let registry_key = (root.clone(), id.clone());
+        let registry_key = canonical_store_key(&root, &id)?;
+        let registry = store_registry();
 
-        let mut map = store_registry()
-            .lock()
-            .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
-        if let Some(entry) = map.get_mut(&registry_key) {
-            let current = entry
-                .inner
-                .crypt
+        {
+            let mut map = registry
+                .entries
                 .lock()
-                .map_err(|_| MmkvError::Native("storage crypt lock poisoned".into()))?;
-            if *current != crypt {
-                return Err(MmkvError::CryptKeyInvalid(format!(
-                    "store '{id}' is already open with a different encryption key"
-                )));
+                .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
+            loop {
+                match map.get_mut(&registry_key) {
+                    Some(RegistrySlot::Open {
+                        inner,
+                        open_handles,
+                    }) => {
+                        let current = inner
+                            .crypt
+                            .lock()
+                            .map_err(|_| MmkvError::Native("storage crypt lock poisoned".into()))?;
+                        if *current != crypt {
+                            return Err(MmkvError::CryptKeyInvalid(format!(
+                                "store '{id}' is already open with a different encryption key"
+                            )));
+                        }
+                        drop(current);
+                        *open_handles = open_handles.checked_add(1).ok_or_else(|| {
+                            MmkvError::Native("storage handle count overflow".into())
+                        })?;
+                        return Ok(Self {
+                            inner: Arc::clone(inner),
+                        });
+                    }
+                    Some(
+                        RegistrySlot::Opening | RegistrySlot::Closing | RegistrySlot::Deleting,
+                    ) => {
+                        map = registry.changed.wait(map).map_err(|_| {
+                            MmkvError::Native("storage registry lock poisoned".into())
+                        })?;
+                    }
+                    None => {
+                        map.insert(registry_key.clone(), RegistrySlot::Opening);
+                        break;
+                    }
+                }
             }
-            drop(current);
-            entry.open_handles = entry
-                .open_handles
-                .checked_add(1)
-                .ok_or_else(|| MmkvError::Native("storage handle count overflow".into()))?;
-            return Ok(Self {
-                inner: Arc::clone(&entry.inner),
-            });
         }
+
+        let mut open_guard = OpenGuard {
+            registry,
+            key: registry_key.clone(),
+            committed: false,
+        };
 
         let (has_key, key_bytes, aes256) = match &crypt {
             Some(spec) => (true, spec.key.as_slice(), spec.aes256),
@@ -430,16 +566,26 @@ impl MmkvStore {
 
         let inner = Arc::new(StoreInner {
             registry_key: registry_key.clone(),
+            root,
+            id,
             crypt: Mutex::new(crypt),
             handle: RwLock::new(Some(MmkvHandle(handle))),
         });
-        map.insert(
-            registry_key,
-            StoreEntry {
-                inner: Arc::clone(&inner),
-                open_handles: 1,
-            },
-        );
+        {
+            let mut map = registry
+                .entries
+                .lock()
+                .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
+            map.insert(
+                registry_key,
+                RegistrySlot::Open {
+                    inner: Arc::clone(&inner),
+                    open_handles: 1,
+                },
+            );
+            open_guard.committed = true;
+            registry.changed.notify_all();
+        }
         Ok(Self { inner })
     }
 
@@ -642,7 +788,10 @@ impl MmkvStore {
     /// # Errors
     /// Returns [`MmkvError`] if the key exceeds MMKV limits or the store is closed.
     pub fn re_key(&self, encryption_key: Option<&[u8]>, aes256: bool) -> Result<bool, MmkvError> {
-        let crypt = validate_crypt_spec(encryption_key.map(<[u8]>::to_vec), aes256)?;
+        let crypt = validate_crypt_spec(
+            encryption_key.map(|bytes| Zeroizing::new(bytes.to_vec())),
+            aes256,
+        )?;
         let (has_key, key_bytes, use_aes256) = match &crypt {
             Some(spec) => (true, spec.key.as_slice(), spec.aes256),
             None => (false, &[][..], false),
@@ -687,16 +836,35 @@ impl MmkvStore {
             .to_str()
             .ok_or_else(|| MmkvError::InvalidArgument("storage root path is not UTF-8".into()))?;
 
-        let mut map = store_registry()
-            .lock()
-            .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
-        let key = (root.clone(), id.clone());
-        if map.contains_key(&key) {
-            return Err(MmkvError::Busy(format!(
-                "storage '{id}' is still open; close all handles before deleting"
-            )));
+        let key = canonical_store_key(&root, &id)?;
+        let registry = store_registry();
+        {
+            let mut map = registry
+                .entries
+                .lock()
+                .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
+            loop {
+                match map.get(&key) {
+                    Some(RegistrySlot::Open { .. }) => {
+                        return Err(MmkvError::Busy(format!(
+                            "storage '{id}' is still open; close all handles before deleting"
+                        )));
+                    }
+                    Some(
+                        RegistrySlot::Opening | RegistrySlot::Closing | RegistrySlot::Deleting,
+                    ) => {
+                        map = registry.changed.wait(map).map_err(|_| {
+                            MmkvError::Native("storage registry lock poisoned".into())
+                        })?;
+                    }
+                    None => {
+                        map.insert(key.clone(), RegistrySlot::Deleting);
+                        break;
+                    }
+                }
+            }
         }
-        map.remove(&key);
+        let _delete_guard = DeleteGuard { registry, key };
         Ok(ffi::remove_storage(root_str, &id))
     }
 }
@@ -733,7 +901,7 @@ fn validate_key(key: &str) -> Result<(), MmkvError> {
 }
 
 fn validate_crypt_spec(
-    encryption_key: Option<Vec<u8>>,
+    encryption_key: Option<Zeroizing<Vec<u8>>>,
     aes256: bool,
 ) -> Result<Option<CryptSpec>, MmkvError> {
     let Some(key) = encryption_key else {
@@ -847,7 +1015,7 @@ mod tests {
             dir_a.path(),
             StoreConfig {
                 id: Some("vault".into()),
-                encryption_key: Some(key128),
+                encryption_key: Some(Zeroizing::new(key128)),
                 aes256: false,
             },
         )
@@ -884,7 +1052,7 @@ mod tests {
             dir_a.path(),
             StoreConfig {
                 id: Some("vault".into()),
-                encryption_key: Some(key256),
+                encryption_key: Some(Zeroizing::new(key256)),
                 aes256: true,
             },
         )
@@ -962,7 +1130,7 @@ mod tests {
                 dir.path(),
                 StoreConfig {
                     id: None,
-                    encryption_key: Some(vec![1; 17]),
+                    encryption_key: Some(Zeroizing::new(vec![1; 17])),
                     aes256: false,
                 }
             ),
@@ -973,7 +1141,7 @@ mod tests {
                 dir.path(),
                 StoreConfig {
                     id: None,
-                    encryption_key: Some(vec![1; 33]),
+                    encryption_key: Some(Zeroizing::new(vec![1; 33])),
                     aes256: true,
                 }
             ),
@@ -1011,5 +1179,40 @@ mod tests {
             }
         });
         assert!(MmkvStore::remove_storage(dir.path(), "open-drop-race").unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn case_aliases_on_apfs_share_single_store_inner() {
+        let dir = TempDir::new().unwrap();
+        let upper = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("Default".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        let lower = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("default".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            Arc::ptr_eq(&upper.inner, &lower.inner),
+            "APFS case-folded store IDs must share one StoreInner"
+        );
+        upper.set_string("k", "v").unwrap();
+        assert_eq!(lower.get_string("k").unwrap().as_deref(), Some("v"));
+        assert!(matches!(
+            MmkvStore::remove_storage(dir.path(), "DEFAULT"),
+            Err(MmkvError::Busy(_))
+        ));
+        drop(upper);
+        drop(lower);
+        assert!(MmkvStore::remove_storage(dir.path(), "default").unwrap());
     }
 }

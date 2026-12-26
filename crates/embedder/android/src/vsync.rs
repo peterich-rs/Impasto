@@ -28,26 +28,36 @@ impl FrameClock {
         })
     }
 
+    /// Consumes `state.pending` when `token == TOUCH_VSYNC || pending == token`.
+    /// When `TOUCH_VSYNC` consumes a pending token, advances `state.order` and returns the
+    /// resulting order so `FrameScheduler.deliver()` advances `latestOrder` and rejects any
+    /// stale queued async `onMain { frames.update(oldOrder, pending) }` message.
+    /// Returns `0` when no pending token was consumed.
     pub fn on_vsync(
         &self,
         token: FrameToken,
         frame_time_nanos: i64,
         target_nanos: i64,
         interval_nanos: i64,
-    ) {
+    ) -> u64 {
         const TOUCH_VSYNC: FrameToken = FrameToken(0);
-        let (token, post) = {
+        let (token, post, consumed_order) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let Some(pending) = state.pending else {
-                return;
+                return 0;
             };
             if token != TOUCH_VSYNC && pending != token {
-                return;
+                return 0;
             }
             state.pending = None;
-            (pending, state.post.clone())
+            if token == TOUCH_VSYNC {
+                state.order = state.order.wrapping_add(1);
+            }
+            (pending, state.post.clone(), state.order)
         };
-        let Some(post) = post else { return };
+        let Some(post) = post else {
+            return consumed_order;
+        };
         let vsync_ms = frame_time_nanos as f64 / 1_000_000.0;
         let target_ms = target_nanos as f64 / 1_000_000.0;
         let interval_ms = if interval_nanos > 0 {
@@ -70,6 +80,7 @@ impl FrameClock {
                 mono_ms: 0.0,
             },
         );
+        consumed_order
     }
 }
 
@@ -152,6 +163,64 @@ mod tests {
         assert_eq!(
             *delivered.lock().unwrap_or_else(|error| error.into_inner()),
             [FrameToken(2)],
+        );
+    }
+
+    #[test]
+    fn touch_vsync_consumption_advances_order_to_invalidate_stale_async_update() {
+        let scheduled = Arc::new(Mutex::new(Vec::new()));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let schedule_log = Arc::clone(&scheduled);
+        let frame_log = Arc::clone(&delivered);
+        let clock = FrameClock::new(Arc::new(move |order, request| {
+            schedule_log
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((order, request.map(|(token, _)| token)));
+        }));
+        clock.bind(Arc::new(move |token, _| {
+            frame_log
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(token);
+        }));
+
+        // Idle TOUCH_VSYNC does not advance order.
+        assert_eq!(
+            clock.on_vsync(FrameToken(0), 1_000_000, 2_000_000, 1_000_000),
+            0
+        );
+
+        // Background thread requests T1; Handler message `(order1, T1)` is queued on Main.
+        clock.request_frame(FrameToken(1));
+        let (order1, tok1) = scheduled.lock().unwrap_or_else(|error| error.into_inner())[0];
+        assert_eq!(tok1, Some(FrameToken(1)));
+
+        // Choreographer fires early via primeTouch (TOUCH_VSYNC = 0) before Handler runs.
+        let consumed_order = clock.on_vsync(FrameToken(0), 2_000_000, 3_000_000, 1_000_000);
+        assert!(
+            consumed_order > order1,
+            "TOUCH_VSYNC consumption must return an order > queued async order ({consumed_order} <= {order1})"
+        );
+
+        // Next request gets an order strictly greater than consumed_order.
+        clock.request_frame(FrameToken(2));
+        let (order2, tok2) = scheduled.lock().unwrap_or_else(|error| error.into_inner())[1];
+        assert_eq!(tok2, Some(FrameToken(2)));
+        assert!(order2 > consumed_order);
+
+        // Mismatched token returns 0 and leaves T2 pending.
+        assert_eq!(
+            clock.on_vsync(FrameToken(1), 3_000_000, 4_000_000, 1_000_000),
+            0
+        );
+        assert_eq!(
+            clock.on_vsync(FrameToken(2), 4_000_000, 5_000_000, 1_000_000),
+            order2
+        );
+        assert_eq!(
+            *delivered.lock().unwrap_or_else(|error| error.into_inner()),
+            [FrameToken(1), FrameToken(2)],
         );
     }
 }

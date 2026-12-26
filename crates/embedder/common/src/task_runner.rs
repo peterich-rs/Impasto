@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 pub type Task = Box<dyn FnOnce() + Send + 'static>;
+pub type CancelHook = Box<dyn FnOnce() + Send + 'static>;
 pub type MainThreadPoster = Arc<dyn Fn(Task) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,8 +30,13 @@ impl TaskQueueId {
     }
 }
 
+struct TaskHandleInner {
+    done: AtomicBool,
+    on_cancel: Mutex<Option<CancelHook>>,
+}
+
 #[derive(Clone)]
-pub struct TaskHandle(Arc<AtomicBool>);
+pub struct TaskHandle(Arc<TaskHandleInner>);
 
 impl Default for TaskHandle {
     fn default() -> Self {
@@ -40,21 +46,55 @@ impl Default for TaskHandle {
 
 impl TaskHandle {
     pub fn new() -> Self {
-        Self(Arc::default())
+        Self(Arc::new(TaskHandleInner {
+            done: AtomicBool::new(false),
+            on_cancel: Mutex::new(None),
+        }))
     }
 
     pub(crate) fn is_pending(&self) -> bool {
-        !self.0.load(Ordering::Acquire)
+        !self.0.done.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_cancel(&self, on_cancel: impl FnOnce() + Send + 'static) {
+        let immediate = {
+            let mut slot = runner_lock(&self.0.on_cancel);
+            if self.0.done.load(Ordering::Acquire) {
+                Some(Box::new(on_cancel) as CancelHook)
+            } else {
+                *slot = Some(Box::new(on_cancel));
+                None
+            }
+        };
+        if let Some(hook) = immediate {
+            hook();
+        }
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        let hook = {
+            let mut slot = runner_lock(&self.0.on_cancel);
+            if self.0.done.swap(true, Ordering::AcqRel) {
+                None
+            } else {
+                slot.take()
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub fn run(&self, task: Task) {
-        if !self.0.swap(true, Ordering::AcqRel) {
-            task();
-        }
+        let dropped_hook = {
+            let mut slot = runner_lock(&self.0.on_cancel);
+            if self.0.done.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            slot.take()
+        };
+        drop(dropped_hook);
+        task();
     }
 }
 
@@ -90,10 +130,19 @@ struct Tasks {
 }
 
 impl Tasks {
-    fn schedule(&mut self, when: Duration, handle: TaskHandle, task: Task) {
+    fn schedule(
+        &mut self,
+        when: Duration,
+        handle: TaskHandle,
+        task: Task,
+    ) -> Option<(Duration, u64)> {
         if !self.closed {
             self.next = self.next.wrapping_add(1);
-            self.delayed.insert((when, self.next), (handle, task));
+            let key = (when, self.next);
+            self.delayed.insert(key, (handle, task));
+            Some(key)
+        } else {
+            None
         }
     }
 
@@ -201,17 +250,40 @@ impl TaskRunner for ThreadTaskRunner {
 
     fn post_delayed(&self, delay: Duration, task: Task) -> TaskHandle {
         let handle = TaskHandle::new();
-        let mut tasks = runner_lock(&self.queue.tasks);
-        if tasks.closed {
-            handle.cancel();
-            return handle;
+        let key = {
+            let mut tasks = runner_lock(&self.queue.tasks);
+            if tasks.closed {
+                handle.cancel();
+                return handle;
+            }
+            let key = tasks.schedule(
+                self.epoch.elapsed().saturating_add(delay),
+                handle.clone(),
+                task,
+            );
+            self.queue.changed.notify_one();
+            key
+        };
+        if let Some(key) = key {
+            let queue = Arc::downgrade(&self.queue);
+            handle.set_cancel(move || {
+                if let Some(queue) = queue.upgrade() {
+                    let removed = {
+                        let mut tasks = runner_lock(&queue.tasks);
+                        let was_earliest = tasks
+                            .delayed
+                            .first_key_value()
+                            .is_some_and(|(k, _)| *k == key);
+                        let removed = tasks.delayed.remove(&key);
+                        if removed.is_some() && was_earliest {
+                            queue.changed.notify_one();
+                        }
+                        removed
+                    };
+                    drop(removed);
+                }
+            });
         }
-        tasks.schedule(
-            self.epoch.elapsed().saturating_add(delay),
-            handle.clone(),
-            task,
-        );
-        self.queue.changed.notify_one();
         handle
     }
 
@@ -256,13 +328,28 @@ pub struct PlatformTaskRunner {
     id: TaskQueueId,
     poster: MainThreadPoster,
     is_current: fn() -> bool,
-    delay: Box<dyn Fn(Duration, Task) + Send + Sync>,
+    delay: Box<dyn Fn(Duration, Task) -> Option<CancelHook> + Send + Sync>,
 }
 
 impl PlatformTaskRunner {
     pub fn new(
         poster: MainThreadPoster,
         schedule_after: impl Fn(Duration, Task) + Send + Sync + 'static,
+        is_current: fn() -> bool,
+    ) -> Arc<Self> {
+        Self::new_cancellable(
+            poster,
+            move |delay, task| {
+                schedule_after(delay, task);
+                None
+            },
+            is_current,
+        )
+    }
+
+    pub fn new_cancellable(
+        poster: MainThreadPoster,
+        schedule_after: impl Fn(Duration, Task) -> Option<CancelHook> + Send + Sync + 'static,
         is_current: fn() -> bool,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -283,7 +370,9 @@ impl TaskRunner for PlatformTaskRunner {
     fn post_delayed(&self, delay: Duration, task: Task) -> TaskHandle {
         let handle = TaskHandle::new();
         let timer = handle.clone();
-        (self.delay)(delay, Box::new(move || timer.run(task)));
+        if let Some(cancel) = (self.delay)(delay, Box::new(move || timer.run(task))) {
+            handle.set_cancel(cancel);
+        }
         handle
     }
 
@@ -340,12 +429,14 @@ impl TaskRunner for WorkerTaskRunner {
             rt: self.rt.clone(),
         };
         let deadline = tokio::time::Instant::now() + delay;
-        self.rt.spawn(async move {
+        let join = self.rt.spawn(async move {
             tokio::time::sleep_until(deadline).await;
-            if !timer.0.load(Ordering::Acquire) {
+            if timer.is_pending() {
                 runner.post(Box::new(move || timer.run(task)));
             }
         });
+        let abort = join.abort_handle();
+        handle.set_cancel(move || abort.abort());
         handle
     }
 
@@ -363,7 +454,7 @@ impl TaskRunner for WorkerTaskRunner {
 pub struct ManualTaskRunner {
     id: TaskQueueId,
     owner: ThreadId,
-    state: Mutex<(Duration, Tasks)>,
+    state: Arc<Mutex<(Duration, Tasks)>>,
 }
 
 impl Default for ManualTaskRunner {
@@ -371,7 +462,7 @@ impl Default for ManualTaskRunner {
         Self {
             id: TaskQueueId::new(),
             owner: thread::current().id(),
-            state: Mutex::default(),
+            state: Arc::default(),
         }
     }
 }
@@ -412,9 +503,25 @@ impl TaskRunner for ManualTaskRunner {
 
     fn post_delayed(&self, delay: Duration, task: Task) -> TaskHandle {
         let handle = TaskHandle::new();
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let when = state.0.saturating_add(delay);
-        state.1.schedule(when, handle.clone(), task);
+        let key = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let when = state.0.saturating_add(delay);
+            state.1.schedule(when, handle.clone(), task)
+        };
+        if let Some(key) = key {
+            let state = Arc::downgrade(&self.state);
+            handle.set_cancel(move || {
+                if let Some(state) = state.upgrade() {
+                    let removed = state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .1
+                        .delayed
+                        .remove(&key);
+                    drop(removed);
+                }
+            });
+        }
         handle
     }
 
@@ -446,7 +553,7 @@ struct SwitchState {
     target: Option<Arc<dyn TaskRunner>>,
     generation: u64,
     ready: VecDeque<Task>,
-    delayed: BTreeMap<u64, (Instant, TaskHandle, Task)>,
+    delayed: BTreeMap<u64, (Instant, TaskHandle, Task, Option<TaskHandle>)>,
     next: u64,
 }
 
@@ -476,6 +583,27 @@ impl SwitchableTaskRunner {
         state.target.take()
     }
 
+    /// Aborts an in-flight migration during shutdown, discarding queued work and restoring a fallback target.
+    pub(crate) fn abort_migration(&self, fallback: Arc<dyn TaskRunner>) {
+        let (ready, delayed) = {
+            let mut state = runner_lock(&self.state);
+            if state.target.is_some() {
+                return;
+            }
+            state.generation = state.generation.wrapping_add(1);
+            let ready = std::mem::take(&mut state.ready);
+            let delayed = std::mem::take(&mut state.delayed);
+            state.target = Some(fallback);
+            (ready, delayed)
+        };
+        for (_, (_, _, _, inner)) in delayed {
+            if let Some(inner) = inner {
+                inner.cancel();
+            }
+        }
+        drop(ready);
+    }
+
     /// Resumes dispatch on the destination after its thread-local state is installed.
     pub(crate) fn complete_migration(&self, target: Arc<dyn TaskRunner>) {
         assert!(
@@ -492,11 +620,14 @@ impl SwitchableTaskRunner {
                 break;
             }
         }
-        state.delayed.retain(|id, (when, handle, _)| {
+        state.delayed.retain(|id, (when, handle, _, inner)| {
+            if let Some(old) = inner.take() {
+                old.cancel();
+            }
             if !handle.is_pending() {
                 return false;
             }
-            self.post_timer(target.as_ref(), generation, *id, *when);
+            *inner = Some(self.post_timer(target.as_ref(), generation, *id, *when));
             true
         });
         state.target = Some(target);
@@ -519,7 +650,13 @@ impl SwitchableTaskRunner {
         }))
     }
 
-    fn post_timer(&self, target: &dyn TaskRunner, generation: u64, id: u64, when: Instant) {
+    fn post_timer(
+        &self,
+        target: &dyn TaskRunner,
+        generation: u64,
+        id: u64,
+        when: Instant,
+    ) -> TaskHandle {
         let state = Arc::downgrade(&self.state);
         target.post_delayed(
             when.saturating_duration_since(Instant::now()),
@@ -532,11 +669,11 @@ impl SwitchableTaskRunner {
                     }
                     state.delayed.remove(&id)
                 };
-                if let Some((_, handle, task)) = delayed {
+                if let Some((_, handle, task, _)) = delayed {
                     handle.run(task);
                 }
             }),
-        );
+        )
     }
 }
 
@@ -560,16 +697,31 @@ impl TaskRunner for SwitchableTaskRunner {
             handle.cancel();
             return handle;
         };
-        let mut state = runner_lock(&self.state);
-        state
-            .delayed
-            .retain(|_, (_, handle, _)| handle.is_pending());
-        let id = state.next;
-        state.next = state.next.wrapping_add(1);
-        if let Some(target) = &state.target {
-            self.post_timer(target.as_ref(), state.generation, id, when);
-        }
-        state.delayed.insert(id, (when, handle.clone(), task));
+        let id = {
+            let mut state = runner_lock(&self.state);
+            state
+                .delayed
+                .retain(|_, (_, handle, _, _)| handle.is_pending());
+            let id = state.next;
+            state.next = state.next.wrapping_add(1);
+            let inner = state
+                .target
+                .as_ref()
+                .map(|target| self.post_timer(target.as_ref(), state.generation, id, when));
+            state
+                .delayed
+                .insert(id, (when, handle.clone(), task, inner));
+            id
+        };
+        let state = Arc::downgrade(&self.state);
+        handle.set_cancel(move || {
+            if let Some(state) = state.upgrade() {
+                let removed = runner_lock(&state).delayed.remove(&id);
+                if let Some((_, _, _, Some(inner))) = removed {
+                    inner.cancel();
+                }
+            }
+        });
         handle
     }
 
@@ -817,5 +969,69 @@ mod tests {
         let owner = initialized.recv_timeout(Duration::from_secs(2)).unwrap();
         drop(slot);
         assert_eq!(ended.recv_timeout(Duration::from_secs(2)).unwrap(), owner);
+    }
+
+    #[test]
+    fn cancelled_timers_invoke_cancel_hook_and_drop_closures_immediately() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let hooked = Arc::new(AtomicBool::new(false));
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // 1. ManualTaskRunner removes cancelled timer and drops its closure immediately.
+        let manual = ManualTaskRunner::default();
+        let ran_m = Arc::clone(&ran);
+        let flag = DropFlag(Arc::clone(&dropped));
+        let handle = manual.post_delayed(
+            Duration::from_secs(60),
+            Box::new(move || {
+                let _keep = flag;
+                ran_m.store(true, Ordering::Release);
+            }),
+        );
+        handle.cancel();
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(manual.state.lock().unwrap().1.delayed.is_empty());
+        manual.advance(Duration::from_secs(120));
+        assert!(!manual.run_next());
+        assert!(!ran.load(Ordering::Acquire));
+
+        // 2. ThreadTaskRunner removes cancelled timer immediately and drops its closure.
+        let thread_dropped = Arc::new(AtomicBool::new(false));
+        let thread_runner = ThreadTaskRunner::start("cancel-timer-test").unwrap();
+        let flag2 = DropFlag(Arc::clone(&thread_dropped));
+        let h2 = thread_runner.post_delayed(
+            Duration::from_secs(60),
+            Box::new(move || {
+                let _keep = flag2;
+                panic!("cancelled ThreadTaskRunner timer must not run");
+            }),
+        );
+        h2.cancel();
+        assert!(thread_dropped.load(Ordering::Acquire));
+        assert!(runner_lock(&thread_runner.queue.tasks).delayed.is_empty());
+        thread_runner.shutdown_and_join().unwrap();
+
+        // 3. PlatformTaskRunner::new_cancellable invokes CancelHook once on cancel.
+        let hooked_cb = Arc::clone(&hooked);
+        let platform = PlatformTaskRunner::new_cancellable(
+            Arc::new(|_| {}),
+            move |_delay, _task| {
+                let hooked_cb = Arc::clone(&hooked_cb);
+                Some(Box::new(move || {
+                    hooked_cb.store(true, Ordering::Release);
+                }))
+            },
+            || true,
+        );
+        let h3 = platform.post_delayed(Duration::from_secs(10), Box::new(|| {}));
+        h3.cancel();
+        assert!(hooked.load(Ordering::Acquire));
     }
 }

@@ -12,7 +12,7 @@ use taffy::style::{ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
 
 use crate::{cast::f32_from_f64, motion::AnimProp, scene};
 
-use super::{InsetMode, NodeStyle};
+use super::{InsetMode, NodeStyleCold};
 use crate::tree::node::{NodeRef, PaintProps, TransformGeom};
 
 /// The authored declarations and resolved values available to the inspector.
@@ -361,11 +361,11 @@ impl InheritedText {
 }
 
 pub(super) fn measurement_font(
-    slot: &NodeStyle,
+    initial: &InitialStyle,
     resolved: &ResolvedClassStyle,
     inherited: InheritedText,
 ) -> (f32, scene::TextStyle) {
-    let base = slot.initial.text();
+    let base = initial.text();
     let base_size = base.map_or(16.0, |text| text.size);
     let text = resolved.text.as_deref().copied().unwrap_or_default();
     let inherited = inherited.with_style(&text, resolved.props.as_deref(), base_size);
@@ -381,11 +381,12 @@ pub(super) fn measurement_font(
 
 pub(super) fn project(
     node: NodeRef<'_>,
-    slot: &NodeStyle,
+    initial: &InitialStyle,
+    cold: Option<&NodeStyleCold>,
     resolved: &ResolvedClassStyle,
     inherited: InheritedText,
 ) -> (Presentation, InheritedText) {
-    let mut next = slot.initial.to_presentation();
+    let mut next = initial.to_presentation();
     next.paint.backdrop_material = node.backdrop_material().map(Arc::clone);
     let base_size = next.text.as_ref().map_or(16.0, |text| text.size);
     let rtl = resolved.layout.direction == taffy::Direction::Rtl;
@@ -458,7 +459,7 @@ pub(super) fn project(
         });
     }
     project_paint(&mut next.paint, resolved);
-    project_geometry(&mut next, resolved, node, slot);
+    project_geometry(&mut next, resolved, node, initial, cold);
     (next, inherited)
 }
 
@@ -601,7 +602,9 @@ fn project_paint(paint: &mut PaintProps, style: &ResolvedClassStyle) {
     }
     let clip_path = effects.and_then(|value| value.clip_path.as_ref());
     if style.was_set(K::ClipPath) {
-        paint.clip_shape = clip_path.cloned();
+        paint.clip_shape = clip_path
+            .cloned()
+            .map(crate::tree::node::CompiledClipPath::new);
     }
 }
 
@@ -629,7 +632,8 @@ pub(super) fn project_geometry(
     next: &mut Presentation,
     style: &ResolvedClassStyle,
     node: NodeRef<'_>,
-    slot: &NodeStyle,
+    initial: &InitialStyle,
+    cold: Option<&NodeStyleCold>,
 ) {
     use StyleKey as K;
     let defaults = ViewStyle::default();
@@ -645,8 +649,8 @@ pub(super) fn project_geometry(
     let backface_set = style.was_set(K::BackfaceVisibility);
     let perspective_set = style.was_perspective_set();
     next.transform = if matrix_set || origin_set || backface_set || perspective_set {
-        let initial = slot.initial.transform();
-        let mut transform = initial.unwrap_or_else(TransformGeom::centered);
+        let initial_tf = initial.transform();
+        let mut transform = initial_tf.unwrap_or_else(TransformGeom::centered);
         if matrix_set {
             let (tx, ty, rotate_rad, scale_x, scale_y, matrix4) = decompose_transform(view, bounds);
             transform.translate_x = tx;
@@ -677,14 +681,14 @@ pub(super) fn project_geometry(
         (!transform.is_identity() || transform.child_perspective.is_some() || has_custom_pivot)
             .then_some(transform)
     } else {
-        slot.initial.transform()
+        initial.transform()
     };
-    apply_translation_inset(next, slot);
+    apply_translation_inset(next, cold);
     let gradient = first_gradient(view);
     next.paint.gradient = if style.was_set(K::BackgroundImage) {
         gradient.map(|gradient| project_gradient(gradient, bounds))
     } else {
-        slot.initial.gradient()
+        initial.gradient()
     };
     let masks = mask_images(view);
     next.paint.mask_images = if style.was_set(K::MaskImage) {
@@ -693,12 +697,14 @@ pub(super) fn project_geometry(
             .map(|gradient| project_gradient(gradient, bounds))
             .collect()
     } else {
-        slot.initial.mask_images()
+        initial.mask_images()
     };
 }
 
-fn apply_translation_inset(next: &mut Presentation, slot: &NodeStyle) {
-    if let Some(([top, right, bottom, left], InsetMode::Translate)) = slot.layout_inset() {
+fn apply_translation_inset(next: &mut Presentation, cold: Option<&NodeStyleCold>) {
+    if let Some(([top, right, bottom, left], InsetMode::Translate)) =
+        cold.and_then(|c| c.layout_inset)
+    {
         let transform = next.transform_mut();
         let dx = left - right;
         let dy = top - bottom;

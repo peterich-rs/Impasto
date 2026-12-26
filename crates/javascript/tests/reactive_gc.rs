@@ -1835,6 +1835,64 @@ fn store_draft_traps_enforce_revocation_notify_define_property_and_respect_freez
 }
 
 #[test]
+fn store_and_draft_get_own_property_descriptor_oom_propagates_and_tears_down_cleanly() {
+    // Sweep memory limits tightly around OOM while inspecting getter+setter descriptors
+    // on both StoreArray proxy and produce() draft proxy, ensuring desc.setter is never leaked.
+    let mut observed_oom = false;
+    for limit_kb in (256..=1536).step_by(32) {
+        let limits = RuntimeLimits {
+            heap_bytes: limit_kb * 1024,
+            ..RuntimeLimits::default()
+        };
+        let Ok(mut runtime) = Runtime::builder().limits(limits).build() else {
+            continue;
+        };
+        let installed = runtime.extension().with(|ctx| {
+            let api = r::install(&ctx)?;
+            ctx.globals().set("N", api)
+        });
+        if installed.is_err() {
+            let _ = runtime.run_gc();
+            drop(runtime);
+            continue;
+        }
+        let res = runtime.eval_script(
+            r#"
+            const arr = [1, 2];
+            Object.defineProperty(arr, "acc", {
+                get() { return 1; },
+                set(_v) {},
+                enumerable: true,
+                configurable: true,
+            });
+            const [s, setS] = N.store(arr);
+            const stash = [];
+            for (let i = 0; i < 400; i++) {
+                stash.push(Object.getOwnPropertyDescriptor(s, "acc"));
+            }
+            N.flush(() => {
+                setS(N.produce((draft) => {
+                    for (let i = 0; i < 400; i++) {
+                        stash.push(Object.getOwnPropertyDescriptor(draft, "acc"));
+                    }
+                }));
+            });
+            "#,
+            "store-descriptor-oom.js",
+        );
+        if res.is_err() {
+            observed_oom = true;
+        }
+        let _ = runtime.run_gc();
+        drop(runtime);
+    }
+    assert!(
+        observed_oom,
+        "tight memory limit sweep should hit OOM while building property descriptors"
+    );
+}
+
+#[test]
 fn unrelated_dirty_memo_does_not_retry_rejected_async_memo() {
     let mut runtime = boot(RuntimeLimits::default());
     runtime
@@ -2063,4 +2121,434 @@ fn changed_upstream_retries_rejected_async_memo() {
     runtime
         .eval_script("dispose();", "dispose.js")
         .expect("dispose");
+}
+
+#[test]
+fn store_cyclic_retained_draft_gc_and_vm_rebuild() {
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .eval_script(
+            r#"
+            (() => {
+                const [s, setS] = N.store({
+                    fn: null,
+                    child: { x: 1, grand: { y: 2 } },
+                });
+                // Make the root store proxy part of an unreachable reference cycle
+                // (return a closure from the updater so `raw.fn` stores `() => s`),
+                // and populate `StoreNode.children` on both root (`child`) and child (`grand`).
+                setS("fn", () => () => s);
+                void s.child.grand;
+                // Escape ONLY the child draft proxy while dropping all JS references to `s` and `setS`.
+                setS(N.produce((d) => {
+                    globalThis.leakedChildDraft = d.child;
+                }));
+            })();
+            "#,
+            "cyclic-retained-draft.js",
+        )
+        .expect("setup cyclic store with retained child draft");
+
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc while child draft retained");
+    }
+
+    // Revoked draft still throws TypeError on read and must not UAF.
+    assert!(eval::<bool>(
+        &runtime,
+        r#"
+        (() => {
+            try {
+                void globalThis.leakedChildDraft.x;
+                return false;
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        })()
+        "#
+    ));
+
+    runtime
+        .eval_script("globalThis.leakedChildDraft = null;", "drop-draft.js")
+        .expect("drop retained child draft");
+
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc after dropping child draft");
+    }
+
+    // Also cover:
+    // 1. Unreachable cyclic array store with escaped nested array draft + multiple drafts.
+    // 2. Unreachable self-cyclic draft referencing itself through the store.
+    runtime
+        .eval_script(
+            r#"
+            (() => {
+                const [arr, setArr] = N.store([{ fn: null, nested: [{ z: 3 }] }]);
+                setArr(0, "fn", () => () => arr);
+                void arr[0].nested[0];
+                setArr(N.produce((d) => {
+                    globalThis.leakedArrA = d[0].nested;
+                    globalThis.leakedArrB = d[0].nested;
+                }));
+            })();
+            (() => {
+                const [cy, setCy] = N.store({ fn: null, child: { v: 1 } });
+                void cy.child;
+                setCy(N.produce((d) => {
+                    d.fn = () => d;
+                }));
+            })();
+            "#,
+            "cyclic-array-and-self-draft.js",
+        )
+        .expect("cyclic array and self-cyclic draft setup");
+
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc with retained array drafts");
+    }
+    runtime
+        .eval_script(
+            "globalThis.leakedArrA = null; globalThis.leakedArrB = null;",
+            "drop-array-drafts.js",
+        )
+        .expect("drop array drafts");
+    for _ in 0..3 {
+        runtime.run_gc().expect("gc after dropping array drafts");
+    }
+
+    runtime.shutdown();
+
+    // Verify clean VM teardown and fresh VM recreation.
+    let mut rebuilt = boot(RuntimeLimits::default());
+    rebuilt
+        .eval_script(
+            r#"
+            const [s, setS] = N.store({ a: { b: 1 } });
+            setS(N.produce((d) => { d.a.b = 42; }));
+            if (s.a.b !== 42) throw new Error("rebuilt store mismatch");
+            "#,
+            "rebuilt-vm.js",
+        )
+        .expect("rebuilt VM store works");
+    rebuilt.run_gc().expect("gc on rebuilt VM");
+    rebuilt.shutdown();
+}
+
+#[test]
+fn bind_borrowed_survives_reentrant_owner_dispose_and_gc_and_propagates_errors() {
+    use impasto_javascript::runtime::kernel::{self, BorrowedAtom, GcAtom};
+    use rquickjs::{Ctx, Function, Object, Value};
+
+    fn apply_with_reentrant_dispose<'call, 'js>(
+        ctx: &Ctx<'js>,
+        target: Value<'js>,
+        name: BorrowedAtom<'call, 'js>,
+        getter: Value<'js>,
+    ) -> rquickjs::Result<()> {
+        let val: Value<'js> = Function::from_value(getter)?.call(())?;
+        // At this point the getter may have disposed this binding's owner AND run GC!
+        // `BorrowedAtom` must still be valid because `FunctionGuard` owns its atom ref.
+        let _id = name.id();
+        let js_str = name.to_js_string(ctx)?;
+        let owned = name.to_owned_atom(ctx)?;
+        assert!(owned.id() == name.id());
+        kernel::define_atom(ctx, &target, &name, &val)?;
+        let read_back = kernel::get_atom(ctx, &target, &name)?;
+        assert!(kernel::strict_eq(ctx, &read_back, &val));
+        assert!(kernel::has_atom(ctx, &target, &name)?);
+        // Also verify `to_js_string` produced the expected property name.
+        let name_str = kernel::with_string(ctx, &js_str, str::to_owned)?;
+        assert_eq!(name_str, "dynamicProp");
+        Ok(())
+    }
+
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .extension()
+        .with(|ctx| -> rquickjs::Result<()> {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.sig = N.signal(1);
+                globalThis.targetObj = {};
+                globalThis.disposeSelf = null;
+                globalThis.gcNow = null;
+                "#,
+            )?;
+            let gc_fn = Function::new(ctx.clone(), |ctx: Ctx<'_>| r::collect_and_compact(&ctx))?;
+            ctx.globals().set("gcNow", gc_fn)?;
+
+            let target: Value = ctx.globals().get("targetObj")?;
+            let atom = GcAtom::new(&ctx, "dynamicProp")?;
+            let getter: Value = ctx.eval(
+                r#"
+                (() => {
+                    const v = globalThis.sig();
+                    if (v === 2) {
+                        globalThis.disposeSelf();
+                        globalThis.gcNow();
+                    }
+                    return v * 10;
+                })
+                "#,
+            )?;
+
+            let (owner, res) = r::with_root(&ctx, || {
+                r::bind_borrowed(&ctx, &target, &atom, &getter, apply_with_reentrant_dispose)
+            })?;
+            res?;
+            let owner = owner.expect("live binding root");
+            let dispose_fn = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+                r::dispose_owner(&ctx, owner)
+            })?;
+            ctx.globals().set("disposeSelf", dispose_fn)?;
+
+            assert_eq!(ctx.eval::<i32, _>("globalThis.targetObj.dynamicProp")?, 10);
+
+            // Trigger re-entrant dispose + GC inside getter while `BorrowedAtom` is active.
+            ctx.eval::<(), _>("N.flush(() => globalThis.sig.set(2));")?;
+            assert_eq!(ctx.eval::<i32, _>("globalThis.targetObj.dynamicProp")?, 20);
+
+            // After self-disposal, further signal updates no longer re-run the binding.
+            ctx.eval::<(), _>("N.flush(() => globalThis.sig.set(3));")?;
+            assert_eq!(ctx.eval::<i32, _>("globalThis.targetObj.dynamicProp")?, 20);
+
+            // Verify exception propagation from getter and apply callback.
+            let throwing_getter: Value = ctx.eval("(() => { throw new Error('getter-boom'); })")?;
+            let (err_root, err_res) = r::with_root(&ctx, || {
+                r::bind_borrowed(
+                    &ctx,
+                    &target,
+                    &atom,
+                    &throwing_getter,
+                    apply_with_reentrant_dispose,
+                )
+            })?;
+            assert!(err_res.is_err());
+            if ctx.has_exception() {
+                drop(ctx.catch());
+            }
+            if let Some(root) = err_root {
+                r::dispose_owner(&ctx, root)?;
+            }
+
+            // Also verify `delete_atom` with `&impl AtomKey` works cleanly.
+            kernel::delete_atom(&ctx, &target, &atom)?;
+            assert!(!kernel::has_atom(&ctx, &target, &atom)?);
+
+            let obj = Object::from_value(target)?;
+            let ro_getter = Function::new(ctx.clone(), || 42i32)?;
+            kernel::define_readonly_getter(&ctx, &obj, &atom, ro_getter)?;
+            assert_eq!(ctx.eval::<i32, _>("globalThis.targetObj.dynamicProp")?, 42);
+            Ok(())
+        })
+        .expect("bind_borrowed re-entrant dispose + GC + error propagation");
+
+    runtime.run_gc().expect("final gc");
+    runtime.shutdown();
+}
+
+#[test]
+fn borrowed_atom_rejects_foreign_runtime_and_survives_vm_rebuild() {
+    use impasto_javascript::runtime::kernel::{self, BorrowedAtom, GcAtom};
+    use rquickjs::{Ctx, Function, Value};
+
+    thread_local! {
+        static FOREIGN_CHECK_RESULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn apply_against_foreign<'call, 'js>(
+        ctx: &Ctx<'js>,
+        _target: Value<'js>,
+        name: BorrowedAtom<'call, 'js>,
+        getter: Value<'js>,
+    ) -> rquickjs::Result<()> {
+        let _: Value<'js> = Function::from_value(getter)?.call(())?;
+        let foreign = boot(RuntimeLimits::default());
+        let all_rejected = foreign.extension().with(|foreign_ctx| {
+            let foreign_obj = Object::new(foreign_ctx.clone())
+                .expect("foreign obj")
+                .into_value();
+            let val = Value::new_int(foreign_ctx.clone(), 7);
+            let r1 = kernel::define_atom(&foreign_ctx, &foreign_obj, &name, &val).is_err();
+            if foreign_ctx.has_exception() {
+                drop(foreign_ctx.catch());
+            }
+            let r2 = kernel::get_atom(&foreign_ctx, &foreign_obj, &name).is_err();
+            if foreign_ctx.has_exception() {
+                drop(foreign_ctx.catch());
+            }
+            let r3 = kernel::has_atom(&foreign_ctx, &foreign_obj, &name).is_err();
+            if foreign_ctx.has_exception() {
+                drop(foreign_ctx.catch());
+            }
+            let r4 = kernel::delete_atom(&foreign_ctx, &foreign_obj, &name).is_err();
+            if foreign_ctx.has_exception() {
+                drop(foreign_ctx.catch());
+            }
+            let r5 = name.to_js_string(&foreign_ctx).is_err();
+            if foreign_ctx.has_exception() {
+                drop(foreign_ctx.catch());
+            }
+            let r6 = name.to_owned_atom(&foreign_ctx).is_err();
+            if foreign_ctx.has_exception() {
+                drop(foreign_ctx.catch());
+            }
+            r1 && r2 && r3 && r4 && r5 && r6
+        });
+        FOREIGN_CHECK_RESULT.with(|c| c.set(Some(all_rejected)));
+        // Same-runtime access still succeeds after foreign rejection.
+        let _ = name.to_js_string(ctx)?;
+        Ok(())
+    }
+
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .extension()
+        .with(|ctx| -> rquickjs::Result<()> {
+            let target = Object::new(ctx.clone())?.into_value();
+            let atom = GcAtom::new(&ctx, "crossRtProp")?;
+            let getter: Value = ctx.eval("(() => 1)")?;
+            let (owner, res) = r::with_root(&ctx, || {
+                r::bind_borrowed(&ctx, &target, &atom, &getter, apply_against_foreign)
+            })?;
+            res?;
+            if let Some(owner) = owner {
+                r::dispose_owner(&ctx, owner)?;
+            }
+            Ok(())
+        })
+        .expect("foreign runtime rejection");
+    assert_eq!(FOREIGN_CHECK_RESULT.with(|c| c.get()), Some(true));
+    runtime.shutdown();
+
+    // Fresh VM recreation after teardown.
+    let mut rebuilt = boot(RuntimeLimits::default());
+    rebuilt
+        .extension()
+        .with(|ctx| -> rquickjs::Result<()> {
+            let target = Object::new(ctx.clone())?.into_value();
+            let atom = GcAtom::new(&ctx, "rebuiltProp")?;
+            let getter: Value = ctx.eval("(() => 99)")?;
+            fn apply_simple<'call, 'js>(
+                ctx: &Ctx<'js>,
+                target: Value<'js>,
+                name: BorrowedAtom<'call, 'js>,
+                getter: Value<'js>,
+            ) -> rquickjs::Result<()> {
+                let v: Value<'js> = Function::from_value(getter)?.call(())?;
+                kernel::define_atom(ctx, &target, &name, &v)
+            }
+            let (owner, res) = r::with_root(&ctx, || {
+                r::bind_borrowed(&ctx, &target, &atom, &getter, apply_simple)
+            })?;
+            res?;
+            assert_eq!(kernel::get_atom(&ctx, &target, &atom)?.as_int(), Some(99));
+            if let Some(owner) = owner {
+                r::dispose_owner(&ctx, owner)?;
+            }
+            Ok(())
+        })
+        .expect("rebuilt VM bind_borrowed");
+    rebuilt.shutdown();
+}
+
+#[cfg(feature = "ffi-counters")]
+#[test]
+fn bind_borrowed_eliminates_per_update_atom_dups_and_has_zero_leaks() {
+    use impasto_javascript::ffi_counters;
+    use impasto_javascript::runtime::kernel::{self, BorrowedAtom, GcAtom};
+    use rquickjs::{Ctx, Function, Value};
+
+    fn apply_owned<'js>(
+        ctx: &Ctx<'js>,
+        target: Value<'js>,
+        name: GcAtom,
+        getter: Value<'js>,
+    ) -> rquickjs::Result<()> {
+        let v: Value<'js> = Function::from_value(getter)?.call(())?;
+        kernel::define_atom(ctx, &target, &name, &v)
+    }
+
+    fn apply_borrowed<'call, 'js>(
+        ctx: &Ctx<'js>,
+        target: Value<'js>,
+        name: BorrowedAtom<'call, 'js>,
+        getter: Value<'js>,
+    ) -> rquickjs::Result<()> {
+        let v: Value<'js> = Function::from_value(getter)?.call(())?;
+        kernel::define_atom(ctx, &target, &name, &v)
+    }
+
+    let mut runtime = boot(RuntimeLimits::default());
+    runtime
+        .extension()
+        .with(|ctx| -> rquickjs::Result<()> {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.sOwned = N.signal(0);
+                globalThis.sBorrowed = N.signal(0);
+                globalThis.tOwned = {};
+                globalThis.tBorrowed = {};
+                "#,
+            )?;
+            let t_owned: Value = ctx.globals().get("tOwned")?;
+            let t_borrowed: Value = ctx.globals().get("tBorrowed")?;
+            let g_owned: Value = ctx.eval("(() => globalThis.sOwned())")?;
+            let g_borrowed: Value = ctx.eval("(() => globalThis.sBorrowed())")?;
+            let atom = GcAtom::new(&ctx, "value")?;
+
+            let (o1, r1) = r::with_root(&ctx, || {
+                r::bind(&ctx, &t_owned, &atom, &g_owned, apply_owned)
+            })?;
+            r1?;
+            let (o2, r2) = r::with_root(&ctx, || {
+                r::bind_borrowed(&ctx, &t_borrowed, &atom, &g_borrowed, apply_borrowed)
+            })?;
+            r2?;
+
+            // Measure 100 updates on `bind` (baseline) vs `bind_borrowed`.
+            ffi_counters::reset();
+            ctx.eval::<(), _>(
+                "for (let i = 1; i <= 100; i++) N.flush(() => globalThis.sOwned.set(i));",
+            )?;
+            let owned_counts = ffi_counters::snapshot();
+
+            ffi_counters::reset();
+            ctx.eval::<(), _>(
+                "for (let i = 1; i <= 100; i++) N.flush(() => globalThis.sBorrowed.set(i));",
+            )?;
+            let borrowed_counts = ffi_counters::snapshot();
+
+            assert_eq!(ctx.eval::<i32, _>("globalThis.tOwned.value")?, 100);
+            assert_eq!(ctx.eval::<i32, _>("globalThis.tBorrowed.value")?, 100);
+            // Each binding update holds `FunctionGuard` (`1 dup_atom + 1 free_atom`), plus
+            // `bind` adds an extra `dup_atom + free_atom_rt` for `GcAtom`, whereas `bind_borrowed` does not!
+            assert_eq!(
+                owned_counts.dup_atom,
+                borrowed_counts.dup_atom + 100,
+                "owned={owned_counts:?} borrowed={borrowed_counts:?}"
+            );
+            assert_eq!(
+                owned_counts.free_atom_rt,
+                borrowed_counts.free_atom_rt + 100,
+                "owned={owned_counts:?} borrowed={borrowed_counts:?}"
+            );
+            assert_eq!(borrowed_counts.free_atom_rt, 0);
+            assert_eq!(
+                borrowed_counts.dup_atom,
+                borrowed_counts.free_atom + borrowed_counts.free_atom_rt,
+                "zero atom leaks on bind_borrowed"
+            );
+
+            if let Some(o1) = o1 {
+                r::dispose_owner(&ctx, o1)?;
+            }
+            if let Some(o2) = o2 {
+                r::dispose_owner(&ctx, o2)?;
+            }
+            Ok(())
+        })
+        .expect("ffi counter comparison for bind vs bind_borrowed");
+    runtime.run_gc().expect("gc");
+    runtime.shutdown();
 }

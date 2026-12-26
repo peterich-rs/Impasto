@@ -36,7 +36,7 @@ pub(crate) enum SurfaceBackend {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     Metal(crate::metal::MetalWindowSurface),
     #[cfg(target_os = "android")]
-    Vulkan(crate::android_vulkan::VulkanWindowSurface),
+    Vulkan(Box<crate::android_vulkan::VulkanWindowSurface>),
     #[cfg(target_os = "android")]
     Gles(crate::android_egl::EglWindowSurface),
 }
@@ -309,7 +309,7 @@ impl Rasterizer {
                         match unsafe {
                             crate::android_vulkan::VulkanWindowSurface::new(vk_ctx, window, pixels)
                         } {
-                            Ok(surface) => return Ok(SurfaceBackend::Vulkan(surface)),
+                            Ok(surface) => return Ok(SurfaceBackend::Vulkan(Box::new(surface))),
                             Err(err)
                                 if !vk_ctx.surface_verified && self.options.backend.is_none() =>
                             {
@@ -368,7 +368,7 @@ impl Rasterizer {
                     } {
                         Ok((vk_ctx, surface)) => {
                             *gpu_ref = Some(crate::GpuBackend::Vulkan(vk_ctx));
-                            return Ok(SurfaceBackend::Vulkan(surface));
+                            return Ok(SurfaceBackend::Vulkan(Box::new(surface)));
                         }
                         Err(err) => {
                             tracing::info!(
@@ -449,7 +449,7 @@ impl Rasterizer {
         let Some(SurfaceBackend::Metal(metal_surface)) = &mut surface.backend else {
             return Err(Status::SurfaceLost);
         };
-        metal_surface.configure(metal, pixels)?;
+        metal_surface.configure(metal, pixels, true)?;
         surface.pixels = pixels;
         Ok(())
     }

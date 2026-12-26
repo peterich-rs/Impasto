@@ -861,3 +861,66 @@ fn eval_seg_point_tangent(seg: PathSeg, t: f64) -> [f64; 4] {
     };
     [pt.x, pt.y, tx, ty]
 }
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use kurbo::PathEl;
+
+    use super::Path2D;
+    use crate::canvas::{Budget, CanvasError, CanvasSize, FillRule, PaintEnv, Recorder};
+
+    fn ok<T>(result: Result<T, CanvasError>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("canvas error: {error}"),
+        }
+    }
+
+    #[test]
+    fn empty_subpath_establishes_its_own_start() {
+        let budget = Rc::new(Budget::session());
+        let mut recorder = Recorder::new(
+            CanvasSize {
+                width: 120.0,
+                height: 80.0,
+            },
+            PaintEnv::default(),
+            Rc::clone(&budget),
+        );
+        ok(recorder.close_path());
+        ok(recorder.fill(FillRule::NonZero));
+        assert!(recorder.finish().ops.is_empty());
+
+        let mut line = Path2D::new();
+        ok(line.close());
+        assert!(line.path().elements().is_empty());
+        ok(line.line_to(3.0, 4.0));
+        assert!(matches!(
+            line.path().elements(),
+            [PathEl::MoveTo(point)] if point.x == 3.0 && point.y == 4.0
+        ));
+        ok(line.line_to(6.0, 8.0));
+        assert!(matches!(
+            line.path().elements(),
+            [PathEl::MoveTo(start), PathEl::LineTo(end)] if start.x == 3.0 && end.x == 6.0
+        ));
+
+        let mut quad = Path2D::new();
+        ok(quad.quad_to(1.0, 2.0, 3.0, 4.0));
+        assert!(matches!(
+            quad.path().elements(),
+            [PathEl::MoveTo(start), PathEl::QuadTo(_, end)]
+                if start.x == 1.0 && start.y == 2.0 && end.x == 3.0 && end.y == 4.0
+        ));
+
+        let mut cubic = Path2D::new();
+        ok(cubic.cubic_to(1.0, 2.0, 3.0, 4.0, 5.0, 6.0));
+        assert!(matches!(
+            cubic.path().elements(),
+            [PathEl::MoveTo(start), PathEl::CurveTo(_, _, end)]
+                if start.x == 1.0 && start.y == 2.0 && end.x == 5.0 && end.y == 6.0
+        ));
+    }
+}

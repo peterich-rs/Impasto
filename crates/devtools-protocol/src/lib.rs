@@ -106,6 +106,36 @@ pub struct LocalSessionEntry {
     pub started_at_ms: u64,
 }
 
+impl LocalSessionEntry {
+    /// Canonical per-window discovery filename: `"{pid}-{port}.json"`.
+    pub fn registration_filename(&self) -> String {
+        format!("{}-{}.json", self.pid, self.port)
+    }
+
+    /// Parses `"{pid}-{port}"` (new) or `"{pid}"` (legacy) file stems.
+    pub fn parse_registration_stem(stem: &str) -> Option<(u32, Option<u16>)> {
+        if let Some((pid_str, port_str)) = stem.split_once('-') {
+            let pid = pid_str.parse::<u32>().ok()?;
+            let port = port_str.parse::<u16>().ok()?;
+            (port != 0).then_some((pid, Some(port)))
+        } else {
+            let pid = stem.parse::<u32>().ok()?;
+            Some((pid, None))
+        }
+    }
+
+    /// Validates that `self.pid` (and `self.port` when present in `stem`) matches `stem`.
+    pub fn matches_stem(&self, stem: &str) -> bool {
+        Self::parse_registration_stem(stem)
+            .is_some_and(|(pid, port)| pid == self.pid && port.is_none_or(|p| p == self.port))
+    }
+
+    /// Stable multi-window target identifier: `"{pid}:{port}"`.
+    pub fn target_id(&self) -> String {
+        format!("{}:{}", self.pid, self.port)
+    }
+}
+
 /// Private registration for a device whose agent is reached over a tunnel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

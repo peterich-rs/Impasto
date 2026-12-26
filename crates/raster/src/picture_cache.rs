@@ -8,6 +8,8 @@ use engine::scene::{PaintBounds, Picture, PictureId};
 use rustc_hash::FxHashMap;
 use skia_safe::Image;
 
+use crate::lru::IndexedLru;
+
 const STALE_ACCESS_FRAMES: u64 = 60;
 
 /// Memory and per-frame promotion limits for [`PictureCache`].
@@ -69,7 +71,6 @@ pub(crate) struct CachedPicture {
     pub(crate) image: Image,
     /// Top-left of the cached texture in physical pixels relative to the Picture's origin.
     pub(crate) origin_px: [i32; 2],
-    pub(crate) bytes: usize,
     pub(crate) last_used_frame: u64,
 }
 
@@ -88,13 +89,12 @@ struct AccessStreak {
     last_frame: u64,
 }
 
-/// LRU raster cache of static [`Picture`] snapshots.
+/// O(1) LRU raster cache of static [`Picture`] snapshots.
 pub(crate) struct PictureCache {
     budget: PictureCacheBudget,
-    entries: FxHashMap<PictureCacheKey, CachedPicture>,
+    entries: IndexedLru<PictureCacheKey, CachedPicture>,
     by_picture: FxHashMap<PictureId, Vec<PictureCacheKey>>,
     access: FxHashMap<PictureCacheKey, AccessStreak>,
-    bytes: usize,
     peak_bytes: usize,
     frame_clock: u64,
     promotions_this_frame: usize,
@@ -111,11 +111,10 @@ impl Default for PictureCache {
 impl PictureCache {
     pub(crate) fn with_budget(budget: PictureCacheBudget) -> Self {
         Self {
+            entries: IndexedLru::new(budget.max_entries, budget.max_bytes),
             budget,
-            entries: FxHashMap::default(),
             by_picture: FxHashMap::default(),
             access: FxHashMap::default(),
-            bytes: 0,
             peak_bytes: 0,
             frame_clock: 0,
             promotions_this_frame: 0,
@@ -235,38 +234,26 @@ impl PictureCache {
 
     pub(crate) fn insert(&mut self, spec: PromotionSpec, image: Image) {
         self.evict_stale_generations(spec.key.id, spec.key.generation);
-        if let Some(old) = self.entries.remove(&spec.key) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.budget.max_entries
-                || self.bytes.saturating_add(spec.bytes) > self.budget.max_bytes)
-        {
-            let Some(&victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used_frame)
-                .map(|(k, _)| k)
-            else {
-                break;
-            };
-            self.remove_entry(victim, true);
-        }
-        if self.bytes.saturating_add(spec.bytes) > self.budget.max_bytes {
+        let entry = CachedPicture {
+            image,
+            origin_px: spec.origin_px,
+            last_used_frame: self.frame_clock,
+        };
+        let by_picture = &mut self.by_picture;
+        let mut evicted_keys: u32 = 0;
+        let accepted = self
+            .entries
+            .insert(spec.key, entry, spec.bytes, |victim, _| {
+                detach_picture_index(by_picture, victim);
+                if victim != spec.key {
+                    evicted_keys = evicted_keys.saturating_add(1);
+                }
+            });
+        self.evictions_this_frame = self.evictions_this_frame.saturating_add(evicted_keys);
+        if accepted.is_none() {
             return;
         }
-
-        self.bytes = self.bytes.saturating_add(spec.bytes);
-        self.peak_bytes = self.peak_bytes.max(self.bytes);
-        self.entries.insert(
-            spec.key,
-            CachedPicture {
-                image,
-                origin_px: spec.origin_px,
-                bytes: spec.bytes,
-                last_used_frame: self.frame_clock,
-            },
-        );
+        self.peak_bytes = self.peak_bytes.max(self.entries.bytes());
         let keys = self.by_picture.entry(spec.key.id).or_default();
         if !keys.contains(&spec.key) {
             keys.push(spec.key);
@@ -277,8 +264,7 @@ impl PictureCache {
     pub(crate) fn evict_picture(&mut self, id: PictureId) {
         if let Some(keys) = self.by_picture.remove(&id) {
             for key in keys {
-                if let Some(removed) = self.entries.remove(&key) {
-                    self.bytes = self.bytes.saturating_sub(removed.bytes);
+                if self.entries.remove(&key).is_some() {
                     self.evictions_this_frame = self.evictions_this_frame.saturating_add(1);
                 }
                 self.access.remove(&key);
@@ -289,15 +275,15 @@ impl PictureCache {
 
     pub(crate) fn trim(&mut self, keep_recent_frames: u64) {
         let cutoff = self.frame_clock.saturating_sub(keep_recent_frames);
-        let victims: Vec<PictureCacheKey> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.last_used_frame < cutoff)
-            .map(|(&k, _)| k)
-            .collect();
-        for key in victims {
-            self.remove_entry(key, true);
-        }
+        let by_picture = &mut self.by_picture;
+        let evictions = &mut self.evictions_this_frame;
+        self.entries.retain_with_evict(
+            |_, entry| entry.last_used_frame >= cutoff,
+            |key, _| {
+                detach_picture_index(by_picture, key);
+                *evictions = evictions.saturating_add(1);
+            },
+        );
         self.access.retain(|_, streak| streak.last_frame >= cutoff);
     }
 
@@ -305,14 +291,13 @@ impl PictureCache {
         self.entries.clear();
         self.by_picture.clear();
         self.access.clear();
-        self.bytes = 0;
         self.promotions_this_frame = 0;
         self.promotion_bytes_this_frame = 0;
         self.evictions_this_frame = 0;
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        self.entries.bytes()
     }
 
     pub(crate) fn peak_bytes(&self) -> usize {
@@ -344,17 +329,21 @@ impl PictureCache {
     }
 
     fn remove_entry(&mut self, key: PictureCacheKey, count_eviction: bool) {
-        if let Some(removed) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(removed.bytes);
-            if count_eviction {
-                self.evictions_this_frame = self.evictions_this_frame.saturating_add(1);
-            }
+        if self.entries.remove(&key).is_some() && count_eviction {
+            self.evictions_this_frame = self.evictions_this_frame.saturating_add(1);
         }
-        if let Some(keys) = self.by_picture.get_mut(&key.id) {
-            keys.retain(|&k| k != key);
-            if keys.is_empty() {
-                self.by_picture.remove(&key.id);
-            }
+        detach_picture_index(&mut self.by_picture, key);
+    }
+}
+
+fn detach_picture_index(
+    by_picture: &mut FxHashMap<PictureId, Vec<PictureCacheKey>>,
+    key: PictureCacheKey,
+) {
+    if let Some(keys) = by_picture.get_mut(&key.id) {
+        keys.retain(|&k| k != key);
+        if keys.is_empty() {
+            by_picture.remove(&key.id);
         }
     }
 }

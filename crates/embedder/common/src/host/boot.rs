@@ -363,6 +363,7 @@ fn task_runners(
     let handoff = match (&boot.launch, &boot.platform_runner) {
         (Launch::Migrating(_), Some(platform)) => Some(PlatformHandoff {
             ui: Arc::new(SwitchableTaskRunner::new(Arc::clone(&ui_runner))),
+            source: Arc::clone(&background),
             platform: Arc::clone(platform),
             pending: Mutex::default(),
         }),
@@ -385,6 +386,7 @@ fn task_runners(
 
 pub(super) struct PlatformHandoff {
     pub(super) ui: Arc<SwitchableTaskRunner>,
+    pub(super) source: Arc<ThreadTaskRunner>,
     pub(super) platform: Arc<dyn TaskRunner>,
     pub(super) pending: Mutex<Option<MigratedUi>>,
 }
@@ -406,8 +408,8 @@ unsafe impl Send for MigratedUi {}
 impl MigratedUi {
     fn install(self, shell: &WindowRuntime, target: &dyn TaskRunner) {
         let mut ui = self.0;
-        ui.queue_placement = "platform-ui";
-        if let Some(session) = &mut ui.session {
+        ui.loop_state.queue_placement = "platform-ui";
+        if let Some(session) = &mut ui.host.session {
             session.finish_platform_handoff();
         }
         shell.ui.install_migrated(target, ui);
@@ -480,11 +482,11 @@ impl WindowRuntime {
                         Ok(false) => publish_back_ownership(runtime),
                         Err(error) => {
                             tracing::error!(target: "impasto::shell", %error, "UI host stopped");
-                            runtime.services.request_exit();
+                            runtime.host.services.request_exit();
                             return Err(error);
                         }
                     }
-                    if self.handoff.is_some() && runtime.compositor.handoff_ready {
+                    if self.handoff.is_some() && runtime.loop_state.compositor.handoff_ready {
                         break;
                     }
                 }
@@ -503,11 +505,13 @@ impl WindowRuntime {
             return false;
         }
         let prepared = self.ui.with(|ui| {
-            if !std::mem::take(&mut ui.compositor.handoff_ready) || ui.queue_placement != "ui-boot"
+            if !std::mem::take(&mut ui.loop_state.compositor.handoff_ready)
+                || ui.loop_state.queue_placement != "ui-boot"
             {
                 return false;
             }
-            ui.session
+            ui.host
+                .session
                 .as_mut()
                 .is_some_and(|session| session.prepare_platform_handoff())
         });
@@ -530,7 +534,7 @@ impl WindowRuntime {
             }
         })) {
             if let Some(MigratedUi(mut ui)) = pending.take() {
-                if let Some(session) = ui.session.as_mut() {
+                if let Some(session) = ui.host.session.as_mut() {
                     session.finish_platform_handoff();
                 }
                 self.ui.install_migrated(source.as_ref(), ui);
@@ -553,11 +557,75 @@ impl WindowRuntime {
         if let Some(payload) = pending {
             payload.install(self, handoff.platform.as_ref());
             handoff.ui.complete_migration(Arc::clone(&handoff.platform));
-            if let Some((boot, _)) = &self.owned_threads {
-                boot.close();
-            }
+            handoff.source.close();
             self.schedule();
         }
+    }
+
+    /// Ensures an in-flight `MigratedUi` (when shutdown races between `extract` on `ui-boot`
+    /// and `finish_pending_handoff` on `platform`) is always dropped on an eligible owner thread
+    /// (`platform` or `handoff.source` `ui-boot`) before `source.close()`, never on an arbitrary caller thread.
+    pub(super) fn retire_pending_handoff(self: &Arc<Self>) {
+        let Some(handoff) = &self.handoff else {
+            return;
+        };
+        let Some(payload) = lock(&handoff.pending).take() else {
+            return;
+        };
+        let drop_on_current = |payload: MigratedUi| {
+            let mut ui = payload.0;
+            if let Some(session) = ui.host.session.as_mut() {
+                session.finish_platform_handoff();
+            }
+            drop(ui);
+        };
+        if handoff.platform.runs_on_current_thread() {
+            handoff.ui.abort_migration(Arc::clone(&handoff.platform));
+            drop_on_current(payload);
+            self.finish(Ok(()));
+            return;
+        }
+        if handoff.source.runs_on_current_thread() {
+            handoff
+                .ui
+                .abort_migration(Arc::clone(&handoff.source) as Arc<dyn TaskRunner>);
+            drop_on_current(payload);
+            self.finish(Ok(()));
+            return;
+        }
+        let fallback = Arc::clone(&handoff.source) as Arc<dyn TaskRunner>;
+        handoff.ui.abort_migration(fallback);
+        let slot = Arc::new(Mutex::new(Some(payload)));
+        let shell = Arc::clone(self);
+        let (done_tx, done_rx) = mpsc::channel();
+        let source_slot = Arc::clone(&slot);
+        let posted = handoff.source.post(Box::new(move || {
+            if let Some(payload) = lock(&source_slot).take() {
+                let mut ui = payload.0;
+                if let Some(session) = ui.host.session.as_mut() {
+                    session.finish_platform_handoff();
+                }
+                drop(ui);
+            }
+            let _ = done_tx.send(());
+            shell.finish(Ok(()));
+        }));
+        if posted {
+            let _ = done_rx.recv();
+            return;
+        }
+        let shell = Arc::clone(self);
+        let platform_slot = Arc::clone(&slot);
+        let _ = handoff.platform.post(Box::new(move || {
+            if let Some(payload) = lock(&platform_slot).take() {
+                let mut ui = payload.0;
+                if let Some(session) = ui.host.session.as_mut() {
+                    session.finish_platform_handoff();
+                }
+                drop(ui);
+            }
+            shell.finish(Ok(()));
+        }));
     }
 
     // UIKit/Android can synchronously retire a window from within a platform
@@ -1162,46 +1230,50 @@ fn open_ui(
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     diagnostics.attach_remote(links.remote, boot.config.devtools.console_eval);
     Ok(UiEngine {
-        shaper,
-        graphics,
-        frames: FramePipeline::default(),
         inbox: Arc::clone(inbox),
-        services,
-        session,
-        registry,
-        plugins,
-        _window: window,
-        latest: None,
-        input: Input::new(),
-        scheduler: FrameScheduler::new(),
-        vsync: boot.vsync,
-        power_source: crate::PowerSource::default(),
-        last_vsync: None,
-        frame_number: 0,
-        interaction: None,
-        queue_placement,
-        wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
-        idle_gc: idle_gc::IdleGc::default(),
+        graphics,
         busy,
-        images: ImageState::new(aliases, Some(links.image_service)),
-        compositor: CompositorState::new(compositor_mode, compositor_enabled),
-        surface: SurfaceState::new(),
-        accessibility: AccessibilityState::new(false),
-        diagnostics,
-        performance_hint,
-        startup: Some(StartupTimings {
-            emit_stderr,
-            prepare_ms: startup.prepare_ms,
-            collect_fonts_ms,
-            shaper_init_ms,
-            raster_open_ms,
-            plugins_attach_ms,
-            js_open_ms,
-            raster_wait_ms,
-            boot_ready_ms,
-            surface_open_ms: None,
-            surface_ready_at_ms: None,
-        }),
+        loop_state: super::FrameLoopState {
+            frames: FramePipeline::default(),
+            scheduler: FrameScheduler::new(),
+            vsync: boot.vsync,
+            power_source: crate::PowerSource::default(),
+            last_vsync: None,
+            frame_number: 0,
+            interaction: None,
+            queue_placement,
+            wake: WakeTimer::new(runners.ui, Arc::clone(inbox)),
+            compositor: CompositorState::new(compositor_mode, compositor_enabled),
+            surface: SurfaceState::new(),
+            performance_hint,
+            startup: Some(StartupTimings {
+                emit_stderr,
+                prepare_ms: startup.prepare_ms,
+                collect_fonts_ms,
+                shaper_init_ms,
+                raster_open_ms,
+                plugins_attach_ms,
+                js_open_ms,
+                raster_wait_ms,
+                boot_ready_ms,
+                surface_open_ms: None,
+                surface_ready_at_ms: None,
+            }),
+        },
+        host: super::SessionHost {
+            shaper,
+            services,
+            session,
+            registry,
+            plugins,
+            _window: window,
+            latest: None,
+            input: Input::new(),
+            idle_gc: idle_gc::IdleGc::default(),
+            images: ImageState::new(aliases, Some(links.image_service)),
+            accessibility: AccessibilityState::new(false),
+            diagnostics,
+        },
     })
 }
 

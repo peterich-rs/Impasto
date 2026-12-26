@@ -356,7 +356,7 @@ pub(super) fn apply_leaf(
                 }
                 Modifier::Produce { func } => {
                     let fn_dup = crate::runtime::quickjs::ffi_counters::dup_value(cx, *func);
-                    let res = produce_node(cx, node, fn_dup);
+                    let res = produce_node(cx, current_proxy, node, fn_dup);
                     crate::runtime::quickjs::ffi_counters::free_value(cx, fn_dup);
                     res
                 }

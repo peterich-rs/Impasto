@@ -2590,11 +2590,32 @@ fn cached_unknown_tokens_are_reported_in_every_new_string() {
 #[test]
 fn token_cache_is_bounded() {
     let mut tailwind = Tailwind::new();
-    for i in 0..TOKEN_CACHE + 17 {
+    let hot = ["p-4 bg-red-500", "flex-1 items-center", "rounded-xl px-3"];
+    for cls in hot {
+        let (_, newly_parsed) = tailwind.get(cls);
+        assert!(newly_parsed);
+    }
+    for i in 0..TOKEN_CACHE + 100 {
         let class = format!("w-[{i}px]");
         tailwind.get(&class);
+        if i % 1024 == 0 {
+            for cls in hot {
+                let (_, newly_parsed) = tailwind.get(cls);
+                assert!(
+                    !newly_parsed,
+                    "hot class {cls:?} suffered a full-wipe cliff at i={i}"
+                );
+            }
+        }
     }
     assert!(tailwind.token_cache.entries.len() <= TOKEN_CACHE);
+    for cls in hot {
+        let (_, newly_parsed) = tailwind.get(cls);
+        assert!(
+            !newly_parsed,
+            "hot class {cls:?} must survive 4100+ distinct keys"
+        );
+    }
 }
 
 #[test]

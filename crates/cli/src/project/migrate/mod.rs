@@ -172,13 +172,17 @@ impl MigrationRunner {
 }
 
 /// CLI entrypoint for `impasto migrate`.
-pub(crate) fn run(platform: Option<&str>, dry_run: bool, check: bool) -> Result<()> {
+pub(crate) fn run(
+    root: &std::path::Path,
+    platform: Option<&str>,
+    dry_run: bool,
+    check: bool,
+) -> Result<()> {
     let filter = platform.map(TargetPlatform::parse).transpose()?;
-    let root = std::env::current_dir()?;
     let app = if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
-        App::for_plugin(root)?
+        App::for_plugin(root.to_path_buf())?
     } else {
-        App::current()?
+        App::in_dir(root)?
     };
     let sdk = super::sdk::resolve_or_install()?;
     let report = MigrationRunner::run(&app, &sdk, filter, dry_run, check)?;

@@ -5,15 +5,18 @@ mod swapchain;
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ash::android::external_memory_android_hardware_buffer as ahb_ext;
 use ash::ext::queue_family_foreign;
-use ash::khr::{android_surface, surface as khr_surface, swapchain as khr_swapchain};
+use ash::khr::{
+    android_surface, external_semaphore_fd, surface as khr_surface, swapchain as khr_swapchain,
+};
 use ash::vk::{self, Handle};
 use skia_safe::gpu::{self, DirectContext, SurfaceOrigin, ganesh};
-use skia_safe::{AlphaType, BlendMode, ColorSpace, ColorType, ImageInfo, Paint, Surface};
+use skia_safe::{AlphaType, BlendMode, ColorSpace, ColorType, ImageInfo, Paint, Rect, Surface};
 
 pub(crate) use self::swapchain::VulkanWindowSurface;
 use self::swapchain::{
@@ -28,13 +31,22 @@ use crate::{DamageRect, PixelSize, RasterBackend, Rasterizer, RenderSurface, Sta
 const VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME: &CStr =
     c"VK_EXT_pipeline_creation_cache_control";
 
+pub(super) fn vk_dispatchable_ptr<T>(raw: u64) -> *mut T {
+    std::ptr::with_exposed_provenance_mut(usize::try_from(raw).unwrap_or(0))
+}
+
 #[cfg(target_pointer_width = "64")]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "converting 64-bit Vulkan raw handle to Skia's opaque pointer representation"
+    reason = "converting 64-bit Vulkan non-dispatchable handle to Skia's opaque pointer representation"
 )]
-pub(super) fn vk_handle_ptr<T>(raw: u64) -> *mut T {
+pub(super) fn vk_nondispatchable_handle<T>(raw: u64) -> *mut T {
     std::ptr::with_exposed_provenance_mut(raw as usize)
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+pub(super) fn vk_nondispatchable_handle(raw: u64) -> u64 {
+    raw
 }
 
 pub(super) fn to_skia_format(format: vk::Format) -> gpu::vk::Format {
@@ -73,9 +85,63 @@ pub(super) struct VulkanCore {
     pub(super) queue_family_index: u32,
     pub(super) queue_gate: Mutex<()>,
     pub(super) transfer_pool: vk::CommandPool,
+    transfer_ring: Mutex<Vec<ahb::TransferSlot>>,
+    pub(super) skia_submit_epoch: AtomicU64,
     max_image_dim: u32,
     ahb_supported: bool,
     pub(super) ycbcr_supported: bool,
+    pub(super) external_semaphore_fd_supported: bool,
+}
+
+impl VulkanCore {
+    pub(super) fn mark_ahb_semaphores_queued_in_skia(&self, sems: &[vk::Semaphore]) {
+        if sems.is_empty() {
+            return;
+        }
+        let mut ring = self
+            .transfer_ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in ring.iter_mut() {
+            if sems.contains(&slot.ready_sem) {
+                slot.sem_state = ahb::ReadySemState::QueuedInSkiaSurface;
+            }
+        }
+    }
+
+    pub(super) fn mark_ahb_semaphores_submitted(
+        &self,
+        sems: &[vk::Semaphore],
+        submitted_epoch: u64,
+    ) {
+        if sems.is_empty() {
+            return;
+        }
+        let mut ring = self
+            .transfer_ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in ring.iter_mut() {
+            if sems.contains(&slot.ready_sem) {
+                slot.sem_state = ahb::ReadySemState::SubmittedInSkia { submitted_epoch };
+            }
+        }
+    }
+
+    pub(super) fn mark_ahb_semaphores_unaccepted(&self, sems: &[vk::Semaphore]) {
+        if sems.is_empty() {
+            return;
+        }
+        let mut ring = self
+            .transfer_ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in ring.iter_mut() {
+            if sems.contains(&slot.ready_sem) {
+                slot.sem_state = ahb::ReadySemState::NeedsReplace;
+            }
+        }
+    }
 }
 
 impl Drop for VulkanCore {
@@ -87,6 +153,15 @@ impl Drop for VulkanCore {
         // SAFETY: `DirectContext`, surfaces, and all external leases are dropped before `VulkanCore`.
         unsafe {
             let _ = self.device.device_wait_idle();
+            let slots: Vec<ahb::TransferSlot> = self
+                .transfer_ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            for slot in slots {
+                slot.destroy(&self.device);
+            }
             if self.transfer_pool != vk::CommandPool::null() {
                 self.device.destroy_command_pool(self.transfer_pool, None);
             }
@@ -98,11 +173,13 @@ impl Drop for VulkanCore {
 
 /// Shared Skia Ganesh Vulkan 1.1+ context for Android.
 pub(crate) struct VulkanContext {
-    // Drop `direct_context` before `_pipeline_cache` and `core` so Skia releases Vulkan
-    // state while both the C++ PersistentCache bridge and `vk::Device` are still alive.
+    // Drop `direct_context` and `transfer_reaper` before `_pipeline_cache` and `core` so Skia
+    // and any deferred AHB transfer waits finish while `vk::Device` is still alive.
     pub(crate) direct_context: DirectContext,
+    transfer_reaper: ahb::TransferReaper,
     _pipeline_cache: Option<PersistentCacheHandle>,
     pub(super) core: Arc<VulkanCore>,
+    pub(super) pending_ahb_wait_sems: Vec<vk::Semaphore>,
     pub(super) lost: bool,
     pub(crate) surface_verified: bool,
 }
@@ -186,6 +263,9 @@ impl VulkanContext {
         )]
         // SAFETY: `self.core.device` is live and idle wait is safe under the queue lock.
         let _ = unsafe { self.core.device.device_wait_idle() };
+        let unwaited = std::mem::take(&mut self.pending_ahb_wait_sems);
+        self.core.mark_ahb_semaphores_unaccepted(&unwaited);
+        self.core.skia_submit_epoch.fetch_add(2, Ordering::Release);
     }
 
     pub(crate) fn try_sync_idle(&mut self) -> bool {
@@ -204,7 +284,46 @@ impl VulkanContext {
         )]
         // SAFETY: `self.core.device` is live and idle wait is safe under the queue lock.
         let vk_ok = unsafe { self.core.device.device_wait_idle().is_ok() };
+        if skia_ok && vk_ok {
+            let unwaited = std::mem::take(&mut self.pending_ahb_wait_sems);
+            self.core.mark_ahb_semaphores_unaccepted(&unwaited);
+            self.core.skia_submit_epoch.fetch_add(2, Ordering::Release);
+        }
         skia_ok && vk_ok
+    }
+
+    pub(super) fn ensure_transfer_reaper_started(&mut self) {
+        self.transfer_reaper
+            .ensure_started_and_send(Box::new(|| {}));
+    }
+
+    fn queue_ahb_wait_semaphores(
+        &mut self,
+        surface: &mut Surface,
+    ) -> Result<Vec<vk::Semaphore>, Status> {
+        if self.pending_ahb_wait_sems.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sems = std::mem::take(&mut self.pending_ahb_wait_sems);
+        #[expect(
+            unsafe_code,
+            reason = "waiting on pooled AHB transfer ready semaphores on GPU prior to Skia sampling"
+        )]
+        let wait_sems: Vec<gpu::BackendSemaphore> = sems
+            .iter()
+            .map(|sem| {
+                // SAFETY: `sem` is a live pooled transfer semaphore handle owned by `self.core`.
+                unsafe {
+                    ganesh::vk::backend_semaphores::make_vk(vk_nondispatchable_handle(sem.as_raw()))
+                }
+            })
+            .collect();
+        if !surface.wait(&wait_sems, false) {
+            self.core.mark_ahb_semaphores_unaccepted(&sems);
+            return Err(Status::PresentFailed);
+        }
+        self.core.mark_ahb_semaphores_queued_in_skia(&sems);
+        Ok(sems)
     }
 
     pub(crate) fn is_lost(&mut self) -> bool {
@@ -224,7 +343,9 @@ impl VulkanContext {
             generation,
             rgba8: alive && self.core.ahb_supported,
             yuv: alive && self.core.ycbcr_supported,
-            native_fence: false,
+            native_fence: alive
+                && self.core.ahb_supported
+                && self.core.external_semaphore_fd_supported,
         }
     }
 
@@ -245,6 +366,7 @@ pub(super) struct SelectedDevice {
     max_image_dim: u32,
     ahb_supported: bool,
     ycbcr_supported: bool,
+    external_semaphore_fd_supported: bool,
     pipeline_cache_control_supported: bool,
     pipeline_cache_control_via_ext: bool,
     vendor_id: u32,
@@ -308,6 +430,7 @@ pub(super) unsafe fn select_physical_device(
             continue;
         }
         let ahb_supported = has_ext(ahb_ext::NAME) && has_ext(queue_family_foreign::NAME);
+        let external_semaphore_fd_supported = has_ext(external_semaphore_fd::NAME);
 
         let pcc_available = props.api_version >= vk::API_VERSION_1_3
             || has_ext(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME);
@@ -332,6 +455,7 @@ pub(super) unsafe fn select_physical_device(
             max_image_dim: props.limits.max_image_dimension2_d.max(1),
             ahb_supported,
             ycbcr_supported,
+            external_semaphore_fd_supported,
             pipeline_cache_control_supported,
             pipeline_cache_control_via_ext,
             vendor_id: props.vendor_id,
@@ -427,6 +551,9 @@ pub(super) unsafe fn build_vulkan_context(
         ext_names.push(ahb_ext::NAME);
         ext_names.push(queue_family_foreign::NAME);
     }
+    if selected.external_semaphore_fd_supported {
+        ext_names.push(external_semaphore_fd::NAME);
+    }
     if selected.pipeline_cache_control_via_ext {
         ext_names.push(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_NAME);
     }
@@ -474,7 +601,10 @@ pub(super) unsafe fn build_vulkan_context(
     let swapchain_loader = khr_swapchain::Device::new(&instance, &device);
     let pool_ci = vk::CommandPoolCreateInfo::default()
         .queue_family_index(selected.queue_family_index)
-        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        .flags(
+            vk::CommandPoolCreateFlags::TRANSIENT
+                | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+        );
     // SAFETY: `pool_ci` targets our created queue family on `device`.
     let transfer_pool =
         unsafe { device.create_command_pool(&pool_ci, None) }.unwrap_or(vk::CommandPool::null());
@@ -491,9 +621,12 @@ pub(super) unsafe fn build_vulkan_context(
         queue_family_index: selected.queue_family_index,
         queue_gate: Mutex::new(()),
         transfer_pool,
+        transfer_ring: Mutex::new(Vec::new()),
+        skia_submit_epoch: AtomicU64::new(0),
         max_image_dim: selected.max_image_dim,
         ahb_supported: selected.ahb_supported && transfer_pool != vk::CommandPool::null(),
         ycbcr_supported: selected.ycbcr_supported && transfer_pool != vk::CommandPool::null(),
+        external_semaphore_fd_supported: selected.external_semaphore_fd_supported,
     });
 
     let proc_core = Arc::clone(&core);
@@ -520,11 +653,11 @@ pub(super) unsafe fn build_vulkan_context(
         vk::api_version_patch(api_version) as usize,
     );
     let mut builder = gpu::vk::BackendContext::new_builder(
-        vk_handle_ptr(core.instance.handle().as_raw()),
-        vk_handle_ptr(core.physical_device.as_raw()),
-        vk_handle_ptr(core.device.handle().as_raw()),
+        vk_dispatchable_ptr(core.instance.handle().as_raw()),
+        vk_dispatchable_ptr(core.physical_device.as_raw()),
+        vk_dispatchable_ptr(core.device.handle().as_raw()),
         (
-            vk_handle_ptr(core.queue.as_raw()),
+            vk_dispatchable_ptr(core.queue.as_raw()),
             core.queue_family_index as usize,
         ),
         &get_proc,
@@ -585,8 +718,10 @@ pub(super) unsafe fn build_vulkan_context(
     );
     Ok(VulkanContext {
         direct_context,
+        transfer_reaper: ahb::TransferReaper::new(),
         _pipeline_cache: pipeline_cache,
         core,
+        pending_ahb_wait_sems: Vec::new(),
         lost: false,
         surface_verified,
     })
@@ -671,6 +806,56 @@ impl Rasterizer {
         let generation = self.prepare_window_present(surface, pixels)?;
 
         let present_total_start = Instant::now();
+        let has_frame = self.frame.is_some();
+
+        // Check retained backing damage BEFORE acquiring a swapchain image so idle/empty-damage
+        // frames skip `vkAcquireNextImageKHR`, backing blit, and `vkQueuePresentKHR`.
+        if has_frame {
+            let empty_skip = {
+                let device = self.device.as_ref().ok_or(Status::NotReady)?;
+                let mut gpu_ref = device.gpu.borrow_mut();
+                let vk_ctx = match gpu_ref.as_mut() {
+                    Some(crate::GpuBackend::Vulkan(vk_ctx)) => vk_ctx,
+                    _ => return Err(Status::NotReady),
+                };
+                let vk_surface = match &mut surface.backend {
+                    Some(crate::surface::SurfaceBackend::Vulkan(s)) => s,
+                    _ => return Err(Status::SurfaceLost),
+                };
+                if vk_ctx.is_lost() {
+                    vk_surface.clear_backing();
+                    return Err(Status::DeviceLost);
+                }
+                vk_ctx.check_size(pixels)?;
+                if vk_surface.backing_matches(pixels, generation)
+                    && let Some(state) = vk_surface.backing_state()
+                {
+                    self.resolve_retained_damage(state, false, pixels)
+                        .is_some_and(|plan| plan.damage == DamageRect::Empty)
+                } else {
+                    false
+                }
+            };
+            if empty_skip {
+                let encode_start = Instant::now();
+                let out = self.retained_skip_output(pixels, BackingPresentMode::Retained);
+                let encode_elapsed = encode_start.elapsed();
+                surface.pixels = pixels;
+                self.finish_gpu_frame(CompletionPlan::Immediate);
+                self.record_present_outcome(PresentOutcome {
+                    damage: Some(DamageRect::Empty),
+                    render: out.stats,
+                    encode: encode_elapsed,
+                    flush: Duration::ZERO,
+                    queue_submit: Duration::ZERO,
+                    submit_done: None,
+                    surface_present: present_total_start.elapsed(),
+                    effect_failures: out.effect_failures,
+                });
+                return Ok(());
+            }
+        }
+
         let (acquired, acquire_elapsed) = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
@@ -694,8 +879,7 @@ impl Rasterizer {
         self.stats.acquire = acquire_elapsed;
 
         let render_pixels = PixelSize::new(acquired.extent.width, acquired.extent.height);
-        let has_frame = self.frame.is_some();
-        let (mut skia_surface, mut backing, recreated) = {
+        let (mut skia_surface, mut backing, recreated, queued_ahb_sems) = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
             let vk_ctx = match gpu_ref.as_mut() {
@@ -715,7 +899,7 @@ impl Rasterizer {
             // SAFETY: `vk_image` belongs to the live swapchain and stays alive until queue idle.
             let mut image_info = unsafe {
                 gpu::vk::ImageInfo::new(
-                    vk_handle_ptr(acquired.vk_image.as_raw()),
+                    vk_nondispatchable_handle(acquired.vk_image.as_raw()),
                     gpu::vk::Alloc::default(),
                     gpu::vk::ImageTiling::OPTIMAL,
                     to_skia_layout(acquired.current_layout),
@@ -729,18 +913,29 @@ impl Rasterizer {
             };
             image_info.image_usage_flags = acquired.usage.as_raw();
 
-            let width = i32::try_from(acquired.extent.width).map_err(|_| Status::BadScene)?;
-            let height = i32::try_from(acquired.extent.height).map_err(|_| Status::BadScene)?;
+            let Ok(width) = i32::try_from(acquired.extent.width) else {
+                vk_surface.set_backing(existing_backing);
+                vk_surface.abandon_acquired_image();
+                return Err(Status::BadScene);
+            };
+            let Ok(height) = i32::try_from(acquired.extent.height) else {
+                vk_surface.set_backing(existing_backing);
+                vk_surface.abandon_acquired_image();
+                return Err(Status::BadScene);
+            };
             let rt = ganesh::vk::backend_render_targets::make_vk((width, height), &image_info);
-            let mut skia_surface = gpu::surfaces::wrap_backend_render_target(
+            let Some(mut skia_surface) = gpu::surfaces::wrap_backend_render_target(
                 &mut vk_ctx.direct_context,
                 &rt,
                 SurfaceOrigin::TopLeft,
                 acquired.color_type,
                 Some(ColorSpace::new_srgb()),
                 None,
-            )
-            .ok_or(Status::PresentFailed)?;
+            ) else {
+                vk_surface.set_backing(existing_backing);
+                vk_surface.abandon_acquired_image();
+                return Err(Status::PresentFailed);
+            };
 
             #[expect(
                 unsafe_code,
@@ -748,15 +943,17 @@ impl Rasterizer {
             )]
             // SAFETY: `image_available` is signaled by `acquire_next_image` and not deleted by Skia.
             let wait_sem = unsafe {
-                ganesh::vk::backend_semaphores::make_vk(vk_handle_ptr(
+                ganesh::vk::backend_semaphores::make_vk(vk_nondispatchable_handle(
                     acquired.image_available.as_raw(),
                 ))
             };
             if !skia_surface.wait(&[wait_sem], false) {
+                vk_surface.set_backing(existing_backing);
+                vk_surface.abandon_acquired_image();
                 return Err(Status::PresentFailed);
             }
 
-            let (backing, recreated) = if has_frame {
+            let (mut backing, recreated) = if has_frame {
                 match existing_backing {
                     Some(b)
                         if b.pixels == render_pixels
@@ -766,6 +963,7 @@ impl Rasterizer {
                         (Some(b), false)
                     }
                     _ => {
+                        vk_surface.blit_history.reset();
                         let created = create_backing_surface(
                             &mut vk_ctx.direct_context,
                             render_pixels,
@@ -784,7 +982,21 @@ impl Rasterizer {
             } else {
                 (None, true)
             };
-            (skia_surface, backing, recreated)
+            let wait_res = if let Some(b) = backing.as_mut() {
+                vk_ctx.queue_ahb_wait_semaphores(&mut b.surface)
+            } else {
+                vk_ctx.queue_ahb_wait_semaphores(&mut skia_surface)
+            };
+            let queued_ahb_sems = match wait_res {
+                Ok(sems) => sems,
+                Err(err) => {
+                    drop(skia_surface);
+                    vk_surface.set_backing(backing);
+                    vk_surface.abandon_acquired_image();
+                    return Err(err);
+                }
+            };
+            (skia_surface, backing, recreated, queued_ahb_sems)
         };
 
         let (out, resolved_damage, encode_elapsed) = if let Some(b) = backing.as_mut()
@@ -814,8 +1026,8 @@ impl Rasterizer {
             FenceSubmitFailed(Status),
             Presented {
                 outcome: PostSubmitOutcome<(Arc<VulkanCore>, vk::Fence)>,
-                flush_elapsed: std::time::Duration,
-                queue_submit_elapsed: std::time::Duration,
+                flush_elapsed: Duration,
+                queue_submit_elapsed: Duration,
                 submit_done: Instant,
             },
         }
@@ -834,13 +1046,37 @@ impl Rasterizer {
 
             let flush_start = Instant::now();
             if let Some(b) = backing.as_mut() {
+                vk_surface
+                    .blit_history
+                    .record_backing_write(resolved_damage);
+                let blit_region = if acquired.current_layout == vk::ImageLayout::PRESENT_SRC_KHR {
+                    vk_surface
+                        .blit_history
+                        .plan_blit(acquired.img_idx, render_pixels)
+                } else {
+                    None
+                };
                 let snapshot = b.surface.image_snapshot();
                 let mut paint = Paint::default();
                 paint.set_blend_mode(BlendMode::Src);
                 paint.set_anti_alias(false);
-                skia_surface
-                    .canvas()
-                    .draw_image(&snapshot, (0.0, 0.0), Some(&paint));
+                if let Some([x, y, w, h]) = blit_region {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "bounded physical pixel coordinates fit within f32 for Skia blit rect"
+                    )]
+                    let rect = Rect::from_xywh(x as f32, y as f32, w as f32, h as f32);
+                    skia_surface.canvas().draw_image_rect(
+                        &snapshot,
+                        Some((&rect, skia_safe::canvas::SrcRectConstraint::Strict)),
+                        rect,
+                        &paint,
+                    );
+                } else {
+                    skia_surface
+                        .canvas()
+                        .draw_image(&snapshot, (0.0, 0.0), Some(&paint));
+                }
                 drop(snapshot);
             }
             #[expect(
@@ -849,7 +1085,7 @@ impl Rasterizer {
             )]
             // SAFETY: `render_finished` is kept alive by `VulkanWindowSurface`.
             let mut signal_sems = [unsafe {
-                ganesh::vk::backend_semaphores::make_vk(vk_handle_ptr(
+                ganesh::vk::backend_semaphores::make_vk(vk_nondispatchable_handle(
                     acquired.render_finished.as_raw(),
                 ))
             }];
@@ -875,14 +1111,20 @@ impl Rasterizer {
                 )
                 .is_err()
             {
+                vk_ctx.core.mark_ahb_semaphores_unaccepted(&queued_ahb_sems);
                 vk_ctx.lost = true;
                 return Err(Status::PresentFailed);
             }
             let submit_start = Instant::now();
             if !vk_ctx.direct_context.submit(gpu::SubmitInfo::default()) {
+                vk_ctx.core.mark_ahb_semaphores_unaccepted(&queued_ahb_sems);
                 vk_ctx.lost = true;
                 return Err(Status::DeviceLost);
             }
+            let submitted_epoch = vk_ctx.core.skia_submit_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            vk_ctx
+                .core
+                .mark_ahb_semaphores_submitted(&queued_ahb_sems, submitted_epoch);
             drop(skia_surface);
             let flush_elapsed = submit_start.duration_since(flush_start);
 
@@ -987,6 +1229,7 @@ impl Rasterizer {
         if let Some(mut b) = backing {
             self.mark_backing_valid(&mut b.state);
             if let Some(crate::surface::SurfaceBackend::Vulkan(vk_surface)) = &mut surface.backend {
+                vk_surface.blit_history.mark_presented(acquired.img_idx);
                 vk_surface.set_backing(Some(b));
             }
         }

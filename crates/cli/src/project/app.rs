@@ -301,12 +301,13 @@ impl App {
             .unwrap_or_else(|| self.entry.clone())
     }
 
-    pub fn current() -> Result<Self> {
-        Self::current_flavor(None)
+    pub(crate) fn in_dir(root: &Path) -> Result<Self> {
+        Self::in_dir_flavor(root, None)
     }
 
-    pub(crate) fn current_flavor(flavor: Option<&str>) -> Result<Self> {
-        Self::current_flavor_with_policy(
+    pub(crate) fn in_dir_flavor(root: &Path, flavor: Option<&str>) -> Result<Self> {
+        Self::in_dir_flavor_with_policy(
+            root,
             flavor,
             crate::workflow::request::ResolutionPolicy {
                 lockfile: crate::workflow::request::LockfilePolicy::Update,
@@ -315,13 +316,13 @@ impl App {
         )
     }
 
-    pub(crate) fn current_flavor_with_policy(
+    pub(crate) fn in_dir_flavor_with_policy(
+        root: &Path,
         flavor: Option<&str>,
         policy: crate::workflow::request::ResolutionPolicy,
     ) -> Result<Self> {
-        let cwd = std::env::current_dir()?;
-        if cwd.join("app.toml").is_file() {
-            return Self::load_flavor_with_policy(&cwd, flavor, policy);
+        if root.join("app.toml").is_file() {
+            return Self::load_flavor_with_policy(root, flavor, policy);
         }
         bail!("No app.toml found. Run from an application directory or pass --project <directory>");
     }

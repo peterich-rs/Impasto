@@ -27,7 +27,10 @@ pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
     unsafe_code,
     reason = "the graph is installed and we end its borrow before executing JS"
 )]
-pub(super) fn run_render_effect(cx: *mut JsContext, run: JsValue) -> (u32, u32) {
+pub(in crate::runtime::quickjs) fn run_render_effect(
+    cx: *mut JsContext,
+    run: JsValue,
+) -> (u32, u32) {
     // SAFETY: the graph is installed and we end its borrow before executing JS.
     let g = unsafe { graph(cx) };
     let gone = g.owner() == r::DISPOSED;
@@ -50,7 +53,7 @@ pub(super) unsafe fn call_safe_binding(
     target: JsValue,
     name: qjs::JSAtom,
     getter: JsValue,
-    apply: SafeApplyBinding,
+    apply: BindingApply,
 ) -> JsValue {
     let Some(non_null) = ptr::NonNull::new(cx) else {
         return qjs::JS_EXCEPTION;
@@ -60,8 +63,6 @@ pub(super) unsafe fn call_safe_binding(
     let Some(state) = opaque::owned_context(&ctx) else {
         return qjs::JS_EXCEPTION;
     };
-    // SAFETY: `state` is the live `VmOpaque` validating this primary context.
-    let registry = unsafe { std::rc::Rc::clone(&(*state).handles) };
     // SAFETY: `target` is a live borrowed JSValue on `cx`; `JS_DupValue` acquires an owned
     // wrapper dropped before returning to QuickJS.
     let target_val = unsafe {
@@ -78,11 +79,32 @@ pub(super) unsafe fn call_safe_binding(
             crate::runtime::quickjs::ffi_counters::dup_value(cx, getter),
         )
     };
-    // SAFETY: `name` is live for the duration of this binding call; `JS_DupAtom` acquires an
-    // owned reference tracked inside `GcAtom`.
-    let duped_atom = unsafe { crate::runtime::quickjs::ffi_counters::dup_atom(cx, name) };
-    let outcome = super::super::kernel::GcAtom::from_owned_raw(registry, cx, duped_atom)
-        .and_then(|atom| apply(&ctx, target_val, atom, getter_val));
+    let outcome = match apply {
+        BindingApply::Owned(apply) => {
+            // SAFETY: `state` is the live `VmOpaque` validating this primary context.
+            let registry = unsafe { std::rc::Rc::clone(&(*state).handles) };
+            // SAFETY: `name` is live for the duration of this binding call; `JS_DupAtom` acquires
+            // an owned reference tracked inside `GcAtom`.
+            let duped_atom = unsafe { crate::runtime::quickjs::ffi_counters::dup_atom(cx, name) };
+            super::super::kernel::GcAtom::from_owned_raw(registry, cx, duped_atom)
+                .and_then(|atom| apply(&ctx, target_val, atom, getter_val))
+        }
+        BindingApply::Borrowed(apply) => {
+            // SAFETY: `state` is the live `VmOpaque` validating this primary context.
+            let (runtime_id, revoked) =
+                unsafe { ((*state).handles.runtime_id(), (*state).handles.is_revoked()) };
+            if revoked {
+                Err(rquickjs::Exception::throw_type(&ctx, "runtime is closed"))
+            } else {
+                // SAFETY: `reactive::FunctionGuard` holds an owned `dup_atom` of `name` across
+                // the entire `call_safe_binding` frame, even if JS re-entrantly disposes the
+                // binding's owner and triggers GC.
+                let atom =
+                    unsafe { super::super::kernel::BorrowedAtom::from_raw(runtime_id, name) };
+                apply(&ctx, target_val, atom, getter_val)
+            }
+        }
+    };
     match outcome {
         Ok(()) => UNDEFINED,
         Err(error) => {
@@ -113,7 +135,30 @@ pub(crate) fn bind_safe(
             target: crate::runtime::quickjs::ffi_counters::dup_value(cx, target),
             getter: crate::runtime::quickjs::ffi_counters::dup_value(cx, getter),
             name: crate::runtime::quickjs::ffi_counters::dup_atom(cx, name),
-            apply,
+            apply: BindingApply::Owned(apply),
+        })
+    };
+    r::render_binding(JsBackend(cx), func);
+}
+
+#[expect(
+    unsafe_code,
+    reason = "registers a safe property binding with a borrowed atom under the active reactive owner"
+)]
+pub(crate) fn bind_safe_borrowed(
+    cx: *mut JsContext,
+    target: JsValue,
+    name: qjs::JSAtom,
+    getter: JsValue,
+    apply: SafeApplyBorrowedBinding,
+) {
+    // SAFETY: `cx` is live, `target`/`getter`/`name` belong to `cx`, and the graph owns duplicates.
+    let func = unsafe {
+        JsFunc::Binding(Binding {
+            target: crate::runtime::quickjs::ffi_counters::dup_value(cx, target),
+            getter: crate::runtime::quickjs::ffi_counters::dup_value(cx, getter),
+            name: crate::runtime::quickjs::ffi_counters::dup_atom(cx, name),
+            apply: BindingApply::Borrowed(apply),
         })
     };
     r::render_binding(JsBackend(cx), func);

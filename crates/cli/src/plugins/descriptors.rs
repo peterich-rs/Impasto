@@ -19,6 +19,8 @@ pub const DESCRIPTOR_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildDescriptor {
+    #[serde(default = "super::default_plugin_abi_version")]
+    pub abi_version: u32,
     pub name: String,
     pub specifier: String,
     pub package_id: PackageId,
@@ -34,6 +36,7 @@ impl BuildDescriptor {
     /// Convert a legacy exporter `Descriptor` into a `BuildDescriptor`.
     pub fn from_descriptor(desc: &Descriptor, package_id: PackageId) -> Self {
         Self {
+            abi_version: desc.abi_version,
             name: desc.name.clone(),
             specifier: desc.specifier.clone(),
             package_id,
@@ -48,6 +51,7 @@ impl BuildDescriptor {
     /// Convert this `BuildDescriptor` back into a legacy `Descriptor`.
     pub fn to_descriptor(&self) -> Descriptor {
         Descriptor {
+            abi_version: self.abi_version,
             name: self.name.clone(),
             specifier: self.specifier.clone(),
             typescript: self.typescript.clone(),
@@ -170,6 +174,7 @@ mod tests {
     #[test]
     fn build_descriptor_preserves_selectable_exports_across_json() -> Result<()> {
         let descriptor = BuildDescriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
             name: "Audio".to_owned(),
             specifier: "@impasto/audio/native".to_owned(),
             package_id: PackageId("@impasto/audio".to_owned()),
@@ -183,6 +188,10 @@ mod tests {
             selectable_exports: true,
         };
         let value = serde_json::to_value(&descriptor)?;
+        assert_eq!(
+            value["abiVersion"],
+            serde_json::json!(impasto::PLUGIN_ABI_VERSION)
+        );
         assert_eq!(value["selectableExports"], serde_json::json!(true));
         assert_eq!(value["packageId"], serde_json::json!("@impasto/audio"));
         assert_eq!(value["crateName"], serde_json::json!("impasto-audio"));

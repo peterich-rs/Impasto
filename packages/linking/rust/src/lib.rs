@@ -14,27 +14,20 @@ use serde::Serialize;
 use url::Url;
 
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "linking")]
-struct LinkError {
-    code: &'static str,
-    message: String,
+#[impasto(
+    scope = "linking",
+    codes("host-unavailable", "cannot-open"),
+    fallback = "platform"
+)]
+enum LinkError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    Custom(&'static str, String),
 }
 
 impl LinkError {
     fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl From<NativePluginError> for LinkError {
-    fn from(error: NativePluginError) -> Self {
-        Self::new(
-            error.map_code(&["host-unavailable", "cannot-open"], "platform"),
-            error.message,
-        )
+        Self::Custom(code, message.into())
     }
 }
 

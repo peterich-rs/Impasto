@@ -84,7 +84,7 @@ pub(in crate::tree) fn is_picture_owner(tree: &Tree, id: NodeId) -> bool {
 /// bit, so a canvas on the same node stays installed. The first transition
 /// dirties `id` and its parent owner so the parent run drops the old commands.
 /// A repeat call does not.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::tree) fn set_picture_owner(
     tree: &mut Tree,
     id: NodeId,

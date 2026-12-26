@@ -305,11 +305,152 @@ pub(crate) unsafe fn raw_value_eq(a: qjs::JSValue, b: qjs::JSValue) -> bool {
     }
 }
 
-/// Zero-allocation hash lookup key corresponding to a [`GcAtom`].
+mod private {
+    pub trait Sealed {}
+}
+
+/// Common interface for owned ([`GcAtom`]) and call-scoped borrowed ([`BorrowedAtom`]) QuickJS
+/// property atoms.
+pub trait AtomKey: private::Sealed {
+    /// Returns the runtime-scoped [`AtomId`] for zero-allocation map lookups.
+    fn id(&self) -> AtomId;
+
+    #[doc(hidden)]
+    fn raw_for(&self, ctx: &Ctx<'_>) -> Result<qjs::JSAtom>;
+
+    /// Converts this atom into a JavaScript string [`Value`] on `ctx`.
+    fn to_js_string<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>>;
+
+    /// Promotes this atom key into an owned [`GcAtom`] bound to `ctx`'s runtime.
+    fn to_owned_atom(&self, ctx: &Ctx<'_>) -> Result<GcAtom>;
+}
+
+#[expect(
+    unsafe_code,
+    reason = "runtime identity is verified before calling `JS_AtomToString`"
+)]
+fn atom_to_js_string<'js>(ctx: &Ctx<'js>, raw: qjs::JSAtom) -> Result<Value<'js>> {
+    let cx = ctx.as_raw().as_ptr();
+    // SAFETY: `raw` is a live atom in the same runtime as `cx`.
+    let val = unsafe { qjs::JS_AtomToString(cx, raw) };
+    // SAFETY: check exception tag on newly returned `JSValue`.
+    if unsafe { qjs::JS_IsException(val) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `val` is an owned string value on `cx`.
+    Ok(unsafe { Value::from_raw(ctx.clone(), val) })
+}
+
+/// Zero-allocation hash lookup key corresponding to a [`GcAtom`] or [`BorrowedAtom`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AtomId {
     runtime_id: u64,
     raw: qjs::JSAtom,
+}
+
+type InvariantLifetime<'a> = fn(&'a ()) -> &'a ();
+
+/// Stack-only, non-escaping borrowed QuickJS atom backed by a live call-frame reference
+/// (such as `reactive::FunctionGuard`'s owned `dup_atom`).
+///
+/// Invariant in both `'call` and `'js`: safe callers cannot store or return a
+/// [`BorrowedAtom`] outside the callback frame that created it.
+#[derive(Clone, Copy)]
+pub struct BorrowedAtom<'call, 'js> {
+    id: AtomId,
+    _brand: std::marker::PhantomData<(InvariantLifetime<'call>, InvariantLifetime<'js>)>,
+}
+
+impl<'call, 'js> BorrowedAtom<'call, 'js> {
+    /// Wraps a live raw `JSAtom` belonging to `runtime_id` for the duration of `'call`.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must remain a live, owned atom reference in `runtime_id` for the entire `'call` lifetime.
+    #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "caller guarantees `raw` remains live for `'call` in `runtime_id`"
+    )]
+    pub(crate) unsafe fn from_raw(runtime_id: u64, raw: qjs::JSAtom) -> Self {
+        Self {
+            id: AtomId { runtime_id, raw },
+            _brand: std::marker::PhantomData,
+        }
+    }
+
+    /// Returns the runtime-scoped [`AtomId`] for zero-allocation map lookups.
+    #[inline]
+    pub fn id(&self) -> AtomId {
+        self.id
+    }
+
+    #[inline]
+    pub(crate) fn raw_for(&self, ctx: &Ctx<'_>) -> Result<qjs::JSAtom> {
+        let _ = check_ctx_runtime(ctx, self.id.runtime_id)?;
+        Ok(self.id.raw)
+    }
+
+    /// Converts this atom into a JavaScript string [`Value`] on `ctx`.
+    pub fn to_js_string<'a>(&self, ctx: &Ctx<'a>) -> Result<Value<'a>> {
+        let raw = self.raw_for(ctx)?;
+        atom_to_js_string(ctx, raw)
+    }
+
+    /// Promotes this borrowed atom into an owned [`GcAtom`] bound to `ctx`'s runtime.
+    #[expect(
+        unsafe_code,
+        reason = "runtime identity is verified before duplicating the live borrowed atom"
+    )]
+    pub fn to_owned_atom(&self, ctx: &Ctx<'_>) -> Result<GcAtom> {
+        let registry = check_ctx_runtime(ctx, self.id.runtime_id)?;
+        let cx = ctx.as_raw().as_ptr();
+        // SAFETY: `self.id.raw` is live for `'call` on this verified runtime.
+        let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_atom(cx, self.id.raw) };
+        GcAtom::from_owned_raw(registry, cx, duped)
+    }
+}
+
+impl private::Sealed for BorrowedAtom<'_, '_> {}
+
+impl AtomKey for BorrowedAtom<'_, '_> {
+    #[inline]
+    fn id(&self) -> AtomId {
+        self.id
+    }
+
+    #[inline]
+    fn raw_for(&self, ctx: &Ctx<'_>) -> Result<qjs::JSAtom> {
+        BorrowedAtom::raw_for(self, ctx)
+    }
+
+    fn to_js_string<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        BorrowedAtom::to_js_string(self, ctx)
+    }
+
+    fn to_owned_atom(&self, ctx: &Ctx<'_>) -> Result<GcAtom> {
+        BorrowedAtom::to_owned_atom(self, ctx)
+    }
+}
+
+impl PartialEq for BorrowedAtom<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for BorrowedAtom<'_, '_> {}
+
+impl Hash for BorrowedAtom<'_, '_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Borrow<AtomId> for BorrowedAtom<'_, '_> {
+    fn borrow(&self) -> &AtomId {
+        &self.id
+    }
 }
 
 struct AtomInner {
@@ -406,21 +547,37 @@ impl GcAtom {
     }
 
     /// Converts this atom into a JavaScript string [`Value`] on `ctx`.
-    #[expect(
-        unsafe_code,
-        reason = "runtime identity is verified before calling `JS_AtomToString`"
-    )]
     pub fn to_js_string<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let raw = self.raw_for(ctx)?;
-        let cx = ctx.as_raw().as_ptr();
-        // SAFETY: `raw` is a live atom in the same runtime as `cx`.
-        let val = unsafe { qjs::JS_AtomToString(cx, raw) };
-        // SAFETY: check exception tag on newly returned `JSValue`.
-        if unsafe { qjs::JS_IsException(val) } {
-            return Err(rquickjs::Error::Exception);
-        }
-        // SAFETY: `val` is an owned string value on `cx`.
-        Ok(unsafe { Value::from_raw(ctx.clone(), val) })
+        atom_to_js_string(ctx, raw)
+    }
+
+    /// Returns a cloned owned [`GcAtom`] after verifying runtime identity against `ctx`.
+    pub fn to_owned_atom(&self, ctx: &Ctx<'_>) -> Result<GcAtom> {
+        let _ = check_ctx_runtime(ctx, self.0.registry.runtime_id())?;
+        Ok(self.clone())
+    }
+}
+
+impl private::Sealed for GcAtom {}
+
+impl AtomKey for GcAtom {
+    #[inline]
+    fn id(&self) -> AtomId {
+        self.0.id
+    }
+
+    #[inline]
+    fn raw_for(&self, ctx: &Ctx<'_>) -> Result<qjs::JSAtom> {
+        GcAtom::raw_for(self, ctx)
+    }
+
+    fn to_js_string<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        GcAtom::to_js_string(self, ctx)
+    }
+
+    fn to_owned_atom(&self, ctx: &Ctx<'_>) -> Result<GcAtom> {
+        GcAtom::to_owned_atom(self, ctx)
     }
 }
 

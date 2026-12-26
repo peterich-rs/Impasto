@@ -43,7 +43,7 @@ impl Registration {
         private_directory(root)?;
         let directory = root.join("sessions");
         private_directory(&directory)?;
-        let path = directory.join(format!("{}.json", entry.pid));
+        let path = directory.join(entry.registration_filename());
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(file.as_file_mut(), entry)?;
         file.flush()?;
@@ -162,5 +162,47 @@ mod tests {
         }
         drop(registration);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn same_pid_dual_port_registrations_isolate_files_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let discovery = root.path().join("devtools");
+        let make_entry = |port| LocalSessionEntry {
+            pid: 4242,
+            app_name: "MultiWindow".to_owned(),
+            platform: "macos".to_owned(),
+            port,
+            token: token().unwrap(),
+            protocol_version: PROTOCOL_VERSION,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms: 100,
+        };
+        let entry_a = make_entry(9201);
+        let entry_b = make_entry(9202);
+        let reg_a = Registration::write(&discovery, &entry_a).unwrap();
+        let reg_b = Registration::write(&discovery, &entry_b).unwrap();
+        let path_a = reg_a.0.clone();
+        let path_b = reg_b.0.clone();
+        assert_ne!(path_a, path_b);
+        assert_eq!(
+            path_a.file_name().and_then(|n| n.to_str()),
+            Some("4242-9201.json")
+        );
+        assert_eq!(
+            path_b.file_name().and_then(|n| n.to_str()),
+            Some("4242-9202.json")
+        );
+        assert!(path_a.is_file());
+        assert!(path_b.is_file());
+
+        drop(reg_a);
+        assert!(!path_a.exists());
+        assert!(path_b.is_file());
+
+        drop(reg_b);
+        assert!(!path_b.exists());
     }
 }

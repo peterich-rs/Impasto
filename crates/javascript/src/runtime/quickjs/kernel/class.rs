@@ -67,8 +67,6 @@ impl EdgeStore {
 }
 
 #[derive(Clone, Copy)]
-struct RuntimePtr(*mut qjs::JSRuntime);
-
 /// Read-only view into the GC-traced [`EdgeSlot`]s of a managed object.
 ///
 /// Only borrows the underlying edge slab briefly per call so `gc_mark` can always
@@ -108,7 +106,31 @@ impl EdgeView<'_> {
 pub struct EdgeMut<'a> {
     handles: &'a HandleRegistry,
     edges: &'a RefCell<EdgeStore>,
-    deferred_free: Vec<(RuntimePtr, qjs::JSValue)>,
+    deferred_free: Vec<qjs::JSValue>,
+}
+
+impl Drop for EdgeMut<'_> {
+    #[expect(
+        unsafe_code,
+        reason = "releases deferred QuickJS values after re-verifying that the owning runtime is still live"
+    )]
+    fn drop(&mut self) {
+        if self.deferred_free.is_empty() {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.deferred_free);
+        let Some(rt) = self.handles.runtime_ptr() else {
+            return;
+        };
+        if opaque::of_runtime(rt).is_none() {
+            return;
+        }
+        for val in deferred {
+            // SAFETY: `rt` is still registered and live on its owning thread,
+            // and each deferred value owns one refcount on `rt`.
+            unsafe { crate::runtime::quickjs::ffi_counters::free_value_rt(rt, val) };
+        }
+    }
 }
 
 impl EdgeMut<'_> {
@@ -151,9 +173,7 @@ impl EdgeMut<'_> {
         match inserted {
             Ok(slot) => Ok(slot),
             Err(error) => {
-                if let Some(rt) = self.handles.runtime_ptr() {
-                    self.deferred_free.push((RuntimePtr(rt), duped));
-                }
+                self.deferred_free.push(duped);
                 Err(error)
             }
         }
@@ -177,12 +197,10 @@ impl EdgeMut<'_> {
         let duped = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, value.as_raw()) };
         let prev = self.edges.borrow_mut().replace_slot(slot, duped);
         if let Some(prev) = prev {
-            if let Some(rt) = self.handles.runtime_ptr() {
-                self.deferred_free.push((RuntimePtr(rt), prev));
-            }
-        } else if let Some(rt) = self.handles.runtime_ptr() {
+            self.deferred_free.push(prev);
+        } else {
             // Invalid slot index: release unused duplicate.
-            self.deferred_free.push((RuntimePtr(rt), duped));
+            self.deferred_free.push(duped);
             return Err(Exception::throw_type(ctx, "invalid edge slot"));
         }
         Ok(())
@@ -206,23 +224,10 @@ impl EdgeMut<'_> {
     /// Removes an edge slot, deferring release of its QuickJS reference.
     pub fn remove(&mut self, ctx: &Ctx<'_>, slot: EdgeSlot) -> Result<()> {
         let _ = check_ctx_runtime(ctx, self.handles.runtime_id())?;
-        if let Some(prev) = self.edges.borrow_mut().take(slot)
-            && let Some(rt) = self.handles.runtime_ptr()
-        {
-            self.deferred_free.push((RuntimePtr(rt), prev));
+        if let Some(prev) = self.edges.borrow_mut().take(slot) {
+            self.deferred_free.push(prev);
         }
         Ok(())
-    }
-}
-
-#[expect(
-    unsafe_code,
-    reason = "called after all RefCell borrows are released; runtime pointer is still live"
-)]
-fn flush_deferred(deferred: Vec<(RuntimePtr, qjs::JSValue)>) {
-    for (rt, val) in deferred {
-        // SAFETY: deferred values own one refcount on the live owning runtime.
-        unsafe { crate::runtime::quickjs::ffi_counters::free_value_rt(rt.0, val) };
     }
 }
 
@@ -253,14 +258,16 @@ unsafe extern "C" fn finalize_managed<S: 'static>(rt: *mut qjs::JSRuntime, value
     unsafe { qjs::JS_SetOpaque(value, ptr::null_mut()) };
     // SAFETY: `raw` came from `Box::into_raw` on instantiation and is freed exactly once here.
     let slot = *unsafe { Box::from_raw(raw) };
+    slot.alive.set(false);
+    slot.self_value.set(qjs::JS_UNDEFINED);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        slot.alive.set(false);
-        slot.self_value.set(qjs::JS_UNDEFINED);
         if let Some(hook) = &slot.on_finalize
             && let Ok(mut state) = slot.state.try_borrow_mut()
         {
             hook(&mut state);
         }
+    }));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
         let edges = slot.edges.borrow_mut().drain_all();
         // SAFETY: `rt` is live on its owning thread and `edges` has released its borrow.
         unsafe {
@@ -268,6 +275,8 @@ unsafe extern "C" fn finalize_managed<S: 'static>(rt: *mut qjs::JSRuntime, value
                 crate::runtime::quickjs::ffi_counters::free_value_rt(rt, edge);
             }
         }
+    }));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
         drop(slot);
     }));
 }
@@ -334,7 +343,7 @@ impl<S: 'static> InstanceHandle<S> {
 
     /// Mutable borrow of `S` and its traced [`EdgeSlot`]s.
     ///
-    /// Displaced JS values are freed after `state` borrow drops.
+    /// Displaced JS values are freed after `state` borrow drops (both on normal return and panic unwind).
     pub fn borrow_mut<R>(
         &self,
         ctx: &Ctx<'_>,
@@ -344,21 +353,19 @@ impl<S: 'static> InstanceHandle<S> {
         if !self.0.alive.get() {
             return Err(Exception::throw_type(ctx, "managed object has been freed"));
         }
-        let (result, deferred) = {
-            let mut state =
-                self.0.state.try_borrow_mut().map_err(|_| {
-                    Exception::throw_type(ctx, "reentrant access to managed object")
-                })?;
-            let mut edge_mut = EdgeMut {
-                handles: &self.0.handles,
-                edges: &self.0.edges,
-                deferred_free: Vec::new(),
-            };
-            let result = f(&mut state, &mut edge_mut);
-            (result, edge_mut.deferred_free)
+        // Declare `edge_mut` BEFORE `state` so Rust drops `state` (`RefMut<S>`) before
+        // `EdgeMut::drop` frees deferred values (whose finalizers may re-enter `S`).
+        let mut edge_mut = EdgeMut {
+            handles: &self.0.handles,
+            edges: &self.0.edges,
+            deferred_free: Vec::new(),
         };
-        flush_deferred(deferred);
-        result
+        let mut state = self
+            .0
+            .state
+            .try_borrow_mut()
+            .map_err(|_| Exception::throw_type(ctx, "reentrant access to managed object"))?;
+        f(&mut state, &mut edge_mut)
     }
 
     /// Reads only the GC edges of this object without borrowing `S`.
@@ -384,17 +391,12 @@ impl<S: 'static> InstanceHandle<S> {
         if !self.0.alive.get() {
             return Err(Exception::throw_type(ctx, "managed object has been freed"));
         }
-        let (result, deferred) = {
-            let mut edge_mut = EdgeMut {
-                handles: &self.0.handles,
-                edges: &self.0.edges,
-                deferred_free: Vec::new(),
-            };
-            let result = f(&mut edge_mut);
-            (result, edge_mut.deferred_free)
+        let mut edge_mut = EdgeMut {
+            handles: &self.0.handles,
+            edges: &self.0.edges,
+            deferred_free: Vec::new(),
         };
-        flush_deferred(deferred);
-        result
+        f(&mut edge_mut)
     }
 
     /// Duplicates the underlying QuickJS object onto `ctx`.
@@ -541,19 +543,29 @@ impl<S: 'static> ClassToken<S> {
             on_finalize: self.on_finalize.as_ref().map(Rc::clone),
         });
 
-        {
+        let init_res = {
             let mut edge_mut = EdgeMut {
                 handles: &handles,
                 edges: &slot.edges,
                 deferred_free: Vec::new(),
             };
-            let init_res = init_edges(&mut edge_mut);
-            flush_deferred(edge_mut.deferred_free);
-            if let Err(error) = init_res {
-                slot.alive.set(false);
-                slot.self_value.set(qjs::JS_UNDEFINED);
-                return Err(error);
+            init_edges(&mut edge_mut)
+        };
+        if let Err(error) = init_res {
+            slot.alive.set(false);
+            slot.self_value.set(qjs::JS_UNDEFINED);
+            let edges = slot.edges.borrow_mut().drain_all();
+            if let Some(rt) = handles.runtime_ptr()
+                && opaque::of_runtime(rt).is_some()
+            {
+                // SAFETY: `rt` is live on its owning thread.
+                unsafe {
+                    for edge in edges {
+                        crate::runtime::quickjs::ffi_counters::free_value_rt(rt, edge);
+                    }
+                }
             }
+            return Err(error);
         }
 
         let weak = WeakInstance(Rc::downgrade(&slot));
@@ -878,5 +890,97 @@ impl<S: 'static> ClassBuilder<S> {
                 .insert(TypeId::of::<S>(), (class_id, boxed_hook));
         }
         Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+
+    use rquickjs::{Object, Value};
+
+    use super::*;
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn edge_mut_drop_releases_deferred_values_on_panic_inside_borrow_mut() {
+        struct State {
+            slot: Option<EdgeSlot>,
+        }
+
+        let mut runtime = Runtime::builder().build_unstarted().expect("build runtime");
+        runtime.extension().with(|ctx| {
+            let token = ClassBuilder::<State>::new("EdgePanicTest")
+                .build(&ctx)
+                .expect("register class");
+            let obj1 = Object::new(ctx.clone()).expect("obj1").into_value();
+            let obj2 = Object::new(ctx.clone()).expect("obj2").into_value();
+            let slot_cell = Cell::new(None);
+            let (val, weak) = token
+                .instantiate_with_edges(&ctx, State { slot: None }, |edges| {
+                    let s = edges.push(&ctx, &obj1)?;
+                    slot_cell.set(Some(s));
+                    Ok(())
+                })
+                .expect("instantiate");
+            let inst = weak.upgrade().expect("live instance");
+            inst.borrow_mut(&ctx, |state, _| {
+                state.slot = slot_cell.get();
+                Ok(())
+            })
+            .expect("set slot");
+
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _: Result<()> = inst.borrow_mut(&ctx, |state, edges| {
+                    edges.set(&ctx, state.slot.expect("slot"), &obj2)?;
+                    panic!("simulated panic after displacing edge");
+                });
+            }));
+            assert!(panicked.is_err());
+
+            // Verify borrow state was cleanly released and replacement edge is live.
+            inst.borrow(&ctx, |state, view| {
+                let current: Value<'_> = view.get(&ctx, state.slot.expect("slot"))?;
+                assert!(current.is_object());
+                Ok(())
+            })
+            .expect("borrow after panic unwind");
+            drop(val);
+        });
+        let _ = runtime.run_gc();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn finalize_managed_drains_edges_even_when_on_finalize_hook_panics() {
+        struct FinalizePanicState;
+
+        let finalized = Rc::new(Cell::new(false));
+        let finalized_hook = Rc::clone(&finalized);
+
+        let mut runtime = Runtime::builder().build_unstarted().expect("build runtime");
+        runtime.extension().with(|ctx| {
+            let token = ClassBuilder::<FinalizePanicState>::new("FinalizePanicTest")
+                .on_finalize(move |_| {
+                    finalized_hook.set(true);
+                    panic!("simulated hook panic during GC finalization");
+                })
+                .build(&ctx)
+                .expect("register class");
+            let retained = Object::new(ctx.clone()).expect("retained").into_value();
+            let (instance, _weak) = token
+                .instantiate_with_edges(&ctx, FinalizePanicState, |edges| {
+                    let _ = edges.push(&ctx, &retained)?;
+                    Ok(())
+                })
+                .expect("instantiate");
+            drop(instance);
+            drop(retained);
+        });
+        let _ = runtime.run_gc();
+        assert!(finalized.get(), "on_finalize hook must have run");
+        runtime.shutdown();
     }
 }

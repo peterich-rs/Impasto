@@ -111,6 +111,7 @@ pub(in crate::player::vm::dom) struct ListData {
     pub(super) store_len: u32,
     pub(super) store_epoch: u64,
     pub(super) store_initialized: bool,
+    pub(super) store_dirty: bool,
     pub(super) keys: Vec<ItemKey>,
     pub(super) type_interner: FxHashMap<KeyId, u16>,
     pub(super) type_values: Vec<EdgeSlot>,

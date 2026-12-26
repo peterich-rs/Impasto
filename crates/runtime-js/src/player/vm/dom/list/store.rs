@@ -144,11 +144,7 @@ pub(in crate::player::vm) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
                     .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
                 let pairs = Array::from_value(pairs_val)
                     .map_err(|_| type_error(ctx, "ListStore.updateMany expects an array"))?;
-                instance.borrow(ctx, |store, _| {
-                    store.batch_depth.set(store.batch_depth.get() + 1);
-                    Ok(())
-                })?;
-                let res = (|| -> js::Result<()> {
+                with_store_batch(&host, ctx, &instance, || {
                     for i in 0..pairs.len() {
                         let entry: Value = pairs.get(i)?;
                         if let Some(arr) = entry.as_array() {
@@ -165,15 +161,7 @@ pub(in crate::player::vm) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
                         }
                     }
                     Ok(())
-                })();
-                instance.borrow(ctx, |store, _| {
-                    store
-                        .batch_depth
-                        .set(store.batch_depth.get().saturating_sub(1));
-                    Ok(())
                 })?;
-                res?;
-                maybe_flush(&host, ctx, &instance)?;
                 Ok(Value::new_undefined(ctx.clone()))
             })
         })
@@ -217,19 +205,10 @@ pub(in crate::player::vm) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
                     .cloned()
                     .and_then(|v| Function::from_value(v).ok())
                     .ok_or_else(|| type_error(ctx, "ListStore.batch expects a function"))?;
-                instance.borrow(ctx, |store, _| {
-                    store.batch_depth.set(store.batch_depth.get() + 1);
+                with_store_batch(&host, ctx, &instance, || {
+                    let _: Value = callback.call(())?;
                     Ok(())
                 })?;
-                let result = callback.call::<_, Value>(());
-                instance.borrow(ctx, |store, _| {
-                    store
-                        .batch_depth
-                        .set(store.batch_depth.get().saturating_sub(1));
-                    Ok(())
-                })?;
-                result?;
-                maybe_flush(&host, ctx, &instance)?;
                 Ok(Value::new_undefined(ctx.clone()))
             })
         })
@@ -430,24 +409,77 @@ fn splice_store<'js>(
     Ok(())
 }
 
+fn with_store_batch<'js, R>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    instance: &InstanceHandle<ListStoreData>,
+    body: impl FnOnce() -> js::Result<R>,
+) -> js::Result<R> {
+    instance.borrow(ctx, |store, _| {
+        store.batch_depth.set(store.batch_depth.get() + 1);
+        Ok(())
+    })?;
+    let res = body();
+    let depth_after = instance.borrow(ctx, |store, _| {
+        let next = store.batch_depth.get().saturating_sub(1);
+        store.batch_depth.set(next);
+        Ok(next)
+    });
+    let depth_after = match depth_after {
+        Ok(d) => d,
+        Err(err) => return if res.is_err() { res } else { Err(err) },
+    };
+    if depth_after == 0 {
+        match res {
+            Ok(val) => {
+                maybe_flush(host, ctx, instance)?;
+                Ok(val)
+            }
+            Err(primary_err) => {
+                let primary_exc = ctx.has_exception().then(|| ctx.catch());
+                if maybe_flush(host, ctx, instance).is_err() && ctx.has_exception() {
+                    drop(ctx.catch());
+                }
+                if let Some(exc) = primary_exc {
+                    return Err(ctx.throw(exc));
+                }
+                Err(primary_err)
+            }
+        }
+    } else {
+        res
+    }
+}
+
 fn apply_single_update<'js>(
     ctx: &Ctx<'js>,
     instance: &InstanceHandle<ListStoreData>,
     index: u32,
     arg: &Value<'js>,
 ) -> js::Result<()> {
-    instance.borrow(ctx, |store, edges| {
+    let idx = index as usize;
+    let current = instance.borrow(ctx, |store, edges| {
         let arr = Array::from_value(edges.get(ctx, store.items_slot(ctx)?)?)?;
-        let idx = index as usize;
         if idx >= arr.len() {
             return Err(type_error(ctx, "ListStore.update index out of bounds"));
         }
-        let next = if let Some(updater) = arg.as_function() {
-            let current: Value = arr.get(idx)?;
-            updater.call((current, index))?
+        if arg.is_function() {
+            Ok(Some(arr.get::<Value>(idx)?))
         } else {
-            arg.clone()
-        };
+            Ok(None)
+        }
+    })?;
+    let next = if let Some(updater) = arg.as_function() {
+        let current = current.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        updater.call((current, index))?
+    } else {
+        arg.clone()
+    };
+    instance.borrow(ctx, |store, edges| {
+        let arr = Array::from_value(edges.get(ctx, store.items_slot(ctx)?)?)?;
+        if idx >= arr.len() {
+            return Err(type_error(ctx, "ListStore.update index out of bounds"));
+        }
         arr.set(idx, next)?;
         store.pending.borrow_mut().push(StoreOp::Update { index });
         Ok(())
@@ -478,14 +510,35 @@ fn maybe_flush<'js>(
         .unwrap_or(0);
     let ops = &ops[start_idx..];
 
+    let mut first_err: Option<js::Error> = None;
+    let mut first_exc: Option<Value<'js>> = None;
     for viewport_id in subs {
         let viewport = lookup(host, ctx, viewport_id)?;
         if viewport.is_null() {
             continue;
         }
-        flush_viewport(host, ctx, &viewport, &items, ops)?;
+        if let Err(err) = flush_viewport(host, ctx, &viewport, &items, ops) {
+            if first_err.is_none() {
+                if ctx.has_exception() {
+                    first_exc = Some(ctx.catch());
+                }
+                first_err = Some(err);
+            } else if ctx.has_exception() {
+                drop(ctx.catch());
+            }
+            let _ = node::with_list_mut(ctx, &viewport, |list, _| {
+                list.store_dirty = true;
+                Ok(())
+            });
+        }
     }
     host.wants_frame.set(true);
+    if let Some(exc) = first_exc {
+        return Err(ctx.throw(exc));
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -508,34 +561,41 @@ fn flush_viewport<'js>(
             list.store_projection.is_some(),
             filter_fn,
             list.store_initialized,
+            list.store_dirty,
         ))
     })?;
-    let Some((props_val, has_projection, filter_fn, store_initialized)) = state else {
+    let Some((props_val, has_projection, filter_fn, store_initialized, store_dirty)) = state else {
         return Ok(());
     };
     if !store_initialized {
         return Ok(());
     }
+    let effective_ops: &[StoreOp] = if store_dirty { &[StoreOp::Reset] } else { ops };
     let props = Object::from_value(props_val)?;
     let item_type_fn: Option<Function> = props.get("itemType")?;
     let span_fn: Option<Function> = props.get("span")?;
 
     if has_projection && let Some(filter_fn) = filter_fn {
-        return flush_filtered_viewport(
+        flush_filtered_viewport(
             host,
             ctx,
             viewport,
             items,
-            ops,
+            effective_ops,
             &filter_fn,
             &item_type_fn,
             &span_fn,
-        );
+        )?;
+        let _ = node::with_list_mut(ctx, viewport, |list, _| {
+            list.store_dirty = false;
+            Ok(())
+        });
+        return Ok(());
     }
 
     let total_len = engine::cast::u32_from_usize(items.len());
     reactive::untracked(ctx, || -> js::Result<()> {
-        for &op in ops {
+        for &op in effective_ops {
             match op {
                 StoreOp::Reset => {
                     let mut types = Vec::new();
@@ -740,7 +800,12 @@ fn flush_viewport<'js>(
             }
         }
         Ok(())
-    })?
+    })??;
+    let _ = node::with_list_mut(ctx, viewport, |list, _| {
+        list.store_dirty = false;
+        Ok(())
+    });
+    Ok(())
 }
 
 #[expect(

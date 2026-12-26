@@ -2,6 +2,12 @@
 //! the raster, the session, and the surface.
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
+pub mod apple_compositor;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub use apple_compositor::{
+    AppleCompositor, FrameAck, MAX_OVERLAYS, RetainedLayer, acquire_drawable,
+};
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 mod apple_frame;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use apple_frame::NativeMetalFrame;
@@ -13,6 +19,10 @@ mod diagnostics;
 mod error;
 mod exec;
 mod host;
+mod host_helpers;
+pub use host_helpers::{
+    c_str_to_string, external_texture_source, ffi_guard, ffi_guard_with, load_packaged_asset_bytes,
+};
 mod images;
 mod input;
 mod log_sub;
@@ -72,8 +82,8 @@ pub use rt::{RuntimeLimits, WeakWorkerPool, WorkerPool};
 pub use semantics::{ProjectedNode, content_extent, project, scroll_step};
 pub use surface::pixel_size;
 pub use task_runner::{
-    MainThreadPoster, ManualTaskRunner, PlatformTaskRunner, SwitchableTaskRunner, Task, TaskHandle,
-    TaskQueueId, TaskRunner, TaskRunners, ThreadTaskRunner,
+    CancelHook, MainThreadPoster, ManualTaskRunner, PlatformTaskRunner, SwitchableTaskRunner, Task,
+    TaskHandle, TaskQueueId, TaskRunner, TaskRunners, ThreadTaskRunner,
 };
 pub use timing::FrameTiming;
 pub use tracing_subscriber::filter::{LevelFilter, Targets};

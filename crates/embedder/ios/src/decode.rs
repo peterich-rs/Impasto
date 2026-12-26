@@ -1,7 +1,5 @@
 //! ImageIO decoding on the common host's image worker.
 
-use std::fs;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -60,27 +58,7 @@ impl ImageDecoder for Decoder {
         source: &str,
         scale_bucket: u8,
     ) -> Option<Result<Arc<[u8]>, ImageError>> {
-        for relative in embedder::asset_image_candidates(source, scale_bucket) {
-            #[cfg(debug_assertions)]
-            let path = match embedder::dev_channel::asset_override(&relative) {
-                embedder::dev_channel::AssetOverride::File(path) => path,
-                embedder::dev_channel::AssetOverride::Removed => continue,
-                embedder::dev_channel::AssetOverride::Packaged => self.root.join(&relative),
-            };
-            #[cfg(not(debug_assertions))]
-            let path = self.root.join(relative);
-            match fs::read(&path) {
-                Ok(bytes) => return Some(Ok(Arc::from(bytes))),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Some(Err(ImageError::Failed(format!(
-                        "failed to read {}: {error}",
-                        path.display()
-                    ))));
-                }
-            }
-        }
-        None
+        embedder::load_packaged_asset_bytes(&self.root, source, scale_bucket)
     }
 
     fn decode_bytes(&self, source: &str, bytes: &[u8]) -> Result<ImageHandle, ImageError> {

@@ -11,7 +11,9 @@ use skia_safe::ColorType;
 use super::timing::{SendCommandBuffer, build_tracked_passes, collect_gpu_timing};
 use super::{CommandBuffer, Drawable, MetalBackingSurface, MetalOffscreenTarget, Texture};
 use crate::playback::PlaybackOutput;
-use crate::present::{BackingPresentMode, CompletionPlan, PresentOutcome, RetainedBackingState};
+use crate::present::{
+    BackingPresentMode, CompletionPlan, PresentOutcome, RetainedBackingState, RetainedDamagePlan,
+};
 use crate::profiler::{GpuFrameTiming, GpuPassKind, GpuSample, GpuTimingStatus};
 use crate::{DamageRect, PixelSize, Rasterizer, RenderSurface, Status};
 
@@ -29,9 +31,10 @@ impl super::MetalContext {
         dst: &Texture,
         drawable: &Drawable,
         pixels: PixelSize,
+        region: Option<[u32; 4]>,
     ) -> Result<(Duration, Instant, Retained<CommandBuffer>), Status> {
         let submit_start = Instant::now();
-        let command_buffer = self.encode_full_blit(src, dst, pixels)?;
+        let command_buffer = self.encode_region_blit(src, dst, pixels, region)?;
         let mtl_drawable: Retained<ProtocolObject<dyn MTLDrawable>> = drawable.into();
         command_buffer.presentDrawable(&mtl_drawable);
         command_buffer.commit();
@@ -41,17 +44,12 @@ impl super::MetalContext {
 }
 
 impl Rasterizer {
-    fn render_metal_backing(
+    fn render_metal_backing_with_plan(
         &mut self,
         backing_texture: &Texture,
-        backing_state: RetainedBackingState,
-        recreated: bool,
+        plan: RetainedDamagePlan,
         pixels: PixelSize,
     ) -> Result<MetalBackingPass, Status> {
-        let plan = self
-            .resolve_retained_damage(backing_state, recreated, pixels)
-            .ok_or(Status::NotReady)?;
-
         if plan.damage == DamageRect::Empty {
             let encode_start = Instant::now();
             let output = self.retained_skip_output(pixels, BackingPresentMode::Retained);
@@ -81,25 +79,39 @@ impl Rasterizer {
         );
 
         let flush_start = Instant::now();
-        {
+        let flush_res = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
             let metal = match gpu_ref.as_mut() {
                 Some(crate::GpuBackend::Metal(metal)) => metal,
                 None => return Err(Status::NotReady),
             };
-            metal
-                .direct_context
-                .flush_and_submit()
-                .map_err(|_| Status::PresentFailed)?;
-        }
+            metal.direct_context.flush_and_submit()
+        };
         drop(skia_surface);
+        if flush_res.is_err() {
+            self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
+            return Err(Status::PresentFailed);
+        }
         Ok(MetalBackingPass {
             output,
             damage: plan.damage,
             encode,
             flush: flush_start.elapsed(),
         })
+    }
+
+    fn render_metal_backing(
+        &mut self,
+        backing_texture: &Texture,
+        backing_state: RetainedBackingState,
+        recreated: bool,
+        pixels: PixelSize,
+    ) -> Result<MetalBackingPass, Status> {
+        let plan = self
+            .resolve_retained_damage(backing_state, recreated, pixels)
+            .ok_or(Status::NotReady)?;
+        self.render_metal_backing_with_plan(backing_texture, plan, pixels)
     }
 
     pub(crate) fn present_metal(
@@ -111,35 +123,6 @@ impl Rasterizer {
         let timing_guard = self.start_metal_timing_guard();
         let generation = self.prepare_window_present(surface, pixels)?;
 
-        let drawable = {
-            let device = self.device.as_ref().ok_or(Status::NotReady)?;
-            let mut gpu_ref = device.gpu.borrow_mut();
-            let metal = match gpu_ref.as_mut() {
-                Some(crate::GpuBackend::Metal(metal)) => metal,
-                None => return Err(Status::NotReady),
-            };
-            if metal.is_lost() {
-                return Err(Status::DeviceLost);
-            }
-            let Some(crate::surface::SurfaceBackend::Metal(metal_surface)) = &mut surface.backend
-            else {
-                return Err(Status::SurfaceLost);
-            };
-            metal_surface.configure(metal, pixels)?;
-            let acquire_start = Instant::now();
-            let drawable = metal_surface
-                .layer
-                .nextDrawable()
-                .ok_or(Status::AcquireMiss)?;
-            self.stats.acquire = acquire_start.elapsed();
-            let texture = drawable.texture();
-            if !metal.matches_texture(&texture, pixels) {
-                return Err(Status::AcquireMiss);
-            }
-            drawable
-        };
-
-        let drawable_texture = drawable.texture();
         let has_frame = self.frame.is_some();
 
         let (
@@ -151,7 +134,63 @@ impl Rasterizer {
             submit_done,
             committed_cmd,
         ) = if has_frame {
-            let (backing_texture, backing_state, recreated) = {
+            // Configure layer + ensure backing BEFORE acquiring nextDrawable so empty-damage
+            // frames never stall on Core Animation or allocate a blit command buffer.
+            let (backing_texture, backing_state, recreated, backing_needs_present) = {
+                let device = self.device.as_ref().ok_or(Status::NotReady)?;
+                let mut gpu_ref = device.gpu.borrow_mut();
+                let metal = match gpu_ref.as_mut() {
+                    Some(crate::GpuBackend::Metal(metal)) => metal,
+                    None => return Err(Status::NotReady),
+                };
+                if metal.is_lost() {
+                    return Err(Status::DeviceLost);
+                }
+                let Some(crate::surface::SurfaceBackend::Metal(metal_surface)) =
+                    &mut surface.backend
+                else {
+                    return Err(Status::SurfaceLost);
+                };
+                metal_surface.configure(metal, pixels, false)?;
+                let (backing, recreated) =
+                    metal_surface.ensure_backing(metal, pixels, generation)?;
+                (
+                    Retained::clone(&backing.texture),
+                    backing.state,
+                    recreated || backing.state.revision.is_none(),
+                    backing.needs_present,
+                )
+            };
+
+            let plan = self
+                .resolve_retained_damage(backing_state, recreated, pixels)
+                .ok_or(Status::NotReady)?;
+
+            if !recreated && !backing_needs_present && plan.damage == DamageRect::Empty {
+                let encode_start = Instant::now();
+                let mut out = self.retained_skip_output(pixels, BackingPresentMode::Retained);
+                out.stats.direct_present = false;
+                let encode_elapsed = encode_start.elapsed();
+                surface.pixels = pixels;
+                let _ = timing_guard.finish();
+                self.finish_gpu_frame(CompletionPlan::Immediate);
+                self.record_present_outcome(PresentOutcome {
+                    damage: Some(DamageRect::Empty),
+                    render: out.stats,
+                    encode: encode_elapsed,
+                    flush: Duration::ZERO,
+                    queue_submit: Duration::ZERO,
+                    submit_done: None,
+                    surface_present: present_total_start.elapsed(),
+                    effect_failures: out.effect_failures,
+                });
+                return Ok(());
+            }
+
+            // Acquire and validate the drawable BEFORE rendering or submitting the backing pass
+            // so `AcquireMiss` neither marks the backing valid without presenting nor submits
+            // GPU work sampling external texture leases without a completion plan.
+            let drawable = {
                 let device = self.device.as_ref().ok_or(Status::NotReady)?;
                 let gpu_ref = device.gpu.borrow();
                 let metal = match gpu_ref.as_ref() {
@@ -163,24 +202,55 @@ impl Rasterizer {
                 else {
                     return Err(Status::SurfaceLost);
                 };
-                let (backing, recreated) =
-                    metal_surface.ensure_backing(metal, pixels, generation)?;
-                (Retained::clone(&backing.texture), backing.state, recreated)
+                let acquire_start = Instant::now();
+                let drawable = metal_surface
+                    .layer
+                    .nextDrawable()
+                    .ok_or(Status::AcquireMiss)?;
+                self.stats.acquire = acquire_start.elapsed();
+                let texture = drawable.texture();
+                if !metal.matches_texture(&texture, pixels) {
+                    return Err(Status::AcquireMiss);
+                }
+                drawable
             };
 
-            let mut pass =
-                self.render_metal_backing(&backing_texture, backing_state, recreated, pixels)?;
+            let mut pass = self.render_metal_backing_with_plan(&backing_texture, plan, pixels)?;
             pass.output.stats.direct_present = false;
 
-            let blit_result = {
-                let device = self.device.as_ref().ok_or(Status::NotReady)?;
-                let gpu_ref = device.gpu.borrow();
-                let metal = match gpu_ref.as_ref() {
-                    Some(crate::GpuBackend::Metal(metal)) => metal,
-                    None => return Err(Status::NotReady),
+            let drawable_texture = drawable.texture();
+            let drawable_key = std::ptr::from_ref::<Texture>(&*drawable_texture) as usize;
+            let blit_region = {
+                let Some(crate::surface::SurfaceBackend::Metal(metal_surface)) =
+                    &mut surface.backend
+                else {
+                    self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
+                    return Err(Status::SurfaceLost);
                 };
-                metal.blit_and_present(&backing_texture, &drawable_texture, &drawable, pixels)
+                if let Some(backing) = metal_surface.backing_mut() {
+                    self.mark_backing_valid(&mut backing.state);
+                    backing.needs_present = true;
+                }
+                metal_surface.blit_history.record_backing_write(pass.damage);
+                metal_surface.blit_history.plan_blit(drawable_key, pixels)
             };
+
+            let blit_result =
+                (|| -> Result<(Duration, Instant, Retained<CommandBuffer>), Status> {
+                    let device = self.device.as_ref().ok_or(Status::NotReady)?;
+                    let gpu_ref = device.gpu.borrow();
+                    let metal = match gpu_ref.as_ref() {
+                        Some(crate::GpuBackend::Metal(metal)) => metal,
+                        None => return Err(Status::NotReady),
+                    };
+                    metal.blit_and_present(
+                        &backing_texture,
+                        &drawable_texture,
+                        &drawable,
+                        pixels,
+                        blit_region,
+                    )
+                })();
             let (queue_submit_elapsed, done, command_buffer) = match blit_result {
                 Ok(res) => res,
                 Err(err) => {
@@ -189,9 +259,11 @@ impl Rasterizer {
                 }
             };
             if let Some(crate::surface::SurfaceBackend::Metal(metal_surface)) = &mut surface.backend
-                && let Some(backing) = metal_surface.backing_mut()
             {
-                self.mark_backing_valid(&mut backing.state);
+                if let Some(backing) = metal_surface.backing_mut() {
+                    backing.needs_present = false;
+                }
+                metal_surface.blit_history.mark_presented(drawable_key);
             }
             (
                 pass.output,
@@ -203,6 +275,35 @@ impl Rasterizer {
                 command_buffer,
             )
         } else {
+            let drawable = {
+                let device = self.device.as_ref().ok_or(Status::NotReady)?;
+                let mut gpu_ref = device.gpu.borrow_mut();
+                let metal = match gpu_ref.as_mut() {
+                    Some(crate::GpuBackend::Metal(metal)) => metal,
+                    None => return Err(Status::NotReady),
+                };
+                if metal.is_lost() {
+                    return Err(Status::DeviceLost);
+                }
+                let Some(crate::surface::SurfaceBackend::Metal(metal_surface)) =
+                    &mut surface.backend
+                else {
+                    return Err(Status::SurfaceLost);
+                };
+                metal_surface.configure(metal, pixels, true)?;
+                let acquire_start = Instant::now();
+                let drawable = metal_surface
+                    .layer
+                    .nextDrawable()
+                    .ok_or(Status::AcquireMiss)?;
+                self.stats.acquire = acquire_start.elapsed();
+                let texture = drawable.texture();
+                if !metal.matches_texture(&texture, pixels) {
+                    return Err(Status::AcquireMiss);
+                }
+                drawable
+            };
+            let drawable_texture = drawable.texture();
             let mut skia_surface = {
                 let device = self.device.as_ref().ok_or(Status::NotReady)?;
                 let mut gpu_ref = device.gpu.borrow_mut();
@@ -221,10 +322,12 @@ impl Rasterizer {
                     Some(crate::GpuBackend::Metal(metal)) => metal,
                     None => return Err(Status::NotReady),
                 };
-                metal
-                    .direct_context
-                    .flush_and_submit()
-                    .map_err(|_| Status::PresentFailed)?;
+                if metal.direct_context.flush_and_submit().is_err() {
+                    drop(skia_surface);
+                    drop(gpu_ref);
+                    self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
+                    return Err(Status::PresentFailed);
+                }
                 drop(skia_surface);
                 let flush_elapsed = flush_start.elapsed();
                 let submit_start = Instant::now();
@@ -320,6 +423,7 @@ impl Rasterizer {
                         pixels,
                         device_generation: generation,
                         state: RetainedBackingState::default(),
+                        needs_present: false,
                     },
                     dst: dst_tex,
                 });

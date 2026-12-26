@@ -234,6 +234,9 @@ pub(in crate::tree) fn start_motion_entry(
     tree.motion.next_motion_id = tree.motion.next_motion_id.wrapping_add(1).max(1);
     let track = crate::scene::CompositorTrackId(tree.motion.next_motion_id);
     let started_ms = tree.motion.clock_ms + delay_ms;
+    tree.store
+        .nodes
+        .add_presence(id.index, crate::tree::node::NodePresenceFlags::HAS_MOTION);
     tree.motion
         .motions
         .push(super::super::scroll::ActiveMotion {
@@ -395,6 +398,28 @@ pub(in crate::tree) fn animate_snap(
     }
 }
 
+struct ApplyingMotionGuard<'a>(&'a mut Tree);
+
+impl std::ops::Deref for ApplyingMotionGuard<'_> {
+    type Target = Tree;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for ApplyingMotionGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl Drop for ApplyingMotionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.motion.applying_motion = false;
+    }
+}
+
 pub(in crate::tree) fn apply_motion(
     tree: &mut Tree,
     id: NodeId,
@@ -403,35 +428,34 @@ pub(in crate::tree) fn apply_motion(
     color_endpoints: Option<([f32; 4], [f32; 4])>,
 ) -> bool {
     tree.motion.applying_motion = true;
-    let stop = match prop {
+    let mut guard = ApplyingMotionGuard(tree);
+    match prop {
         crate::motion::AnimProp::ScrollX | crate::motion::AnimProp::ScrollY => {
-            super::super::scroll::apply_scroll(tree, id, prop, value)
+            super::super::scroll::apply_scroll(&mut guard, id, prop, value)
         }
         crate::motion::AnimProp::Opacity => {
-            let alpha = crate::scene::compositor_alpha(value);
-            tree.write_alpha(id, alpha).is_err()
+            let alpha = crate::scene::opacity_to_alpha_u8(value);
+            guard.write_alpha(id, alpha).is_err()
         }
         crate::motion::AnimProp::TranslateX
         | crate::motion::AnimProp::TranslateY
         | crate::motion::AnimProp::Rotate
         | crate::motion::AnimProp::Scale
         | crate::motion::AnimProp::ScaleX
-        | crate::motion::AnimProp::ScaleY => apply_transform_prop(tree, id, prop, value),
-        crate::motion::AnimProp::BorderRadius => tree.set_radius(id, value.max(0.0)).is_err(),
+        | crate::motion::AnimProp::ScaleY => apply_transform_prop(&mut guard, id, prop, value),
+        crate::motion::AnimProp::BorderRadius => guard.set_radius(id, value.max(0.0)).is_err(),
         crate::motion::AnimProp::BackgroundColor
         | crate::motion::AnimProp::BorderColor
         | crate::motion::AnimProp::Color => {
-            apply_color_motion(tree, id, prop, value, color_endpoints)
+            apply_color_motion(&mut guard, id, prop, value, color_endpoints)
         }
         crate::motion::AnimProp::OverscrollX | crate::motion::AnimProp::OverscrollY => {
-            super::super::scroll::apply_overscroll(tree, id, prop, value)
+            super::super::scroll::apply_overscroll(&mut guard, id, prop, value)
         }
         crate::motion::AnimProp::ShaderUniform(index) => {
-            super::super::shader::apply_shader_uniform(tree, id, index, value)
+            super::super::shader::apply_shader_uniform(&mut guard, id, index, value)
         }
-    };
-    tree.motion.applying_motion = false;
-    stop
+    }
 }
 
 fn apply_color_motion(

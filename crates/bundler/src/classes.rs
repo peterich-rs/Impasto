@@ -30,10 +30,16 @@ pub(crate) struct UnknownClass {
 }
 
 /// The unknown classes in `source`'s JSX.
-pub(crate) fn check(program: &Program<'_>, scoping: &Scoping, source: &str) -> Vec<UnknownClass> {
+pub(crate) fn check(
+    program: &Program<'_>,
+    scoping: &Scoping,
+    source: &str,
+    theme: Option<&Theme>,
+) -> Vec<UnknownClass> {
     let mut v = Checker {
         source,
         scoping,
+        theme: theme.unwrap_or(&DEFAULT_THEME),
         scopes: Vec::new(),
         primitives: imported_primitives(program),
         found: Vec::new(),
@@ -45,6 +51,7 @@ pub(crate) fn check(program: &Program<'_>, scoping: &Scoping, source: &str) -> V
 struct Checker<'s> {
     source: &'s str,
     scoping: &'s Scoping,
+    theme: &'s Theme,
     scopes: Vec<ScopeId>,
     primitives: HashMap<String, Compiled>,
     found: Vec<UnknownClass>,
@@ -66,7 +73,7 @@ impl Checker<'_> {
 
     /// Checks the classes of the string at byte `offset` of the source.
     fn classes(&mut self, classes: &str, offset: u32) {
-        let list = parse(&DEFAULT_THEME, classes);
+        let list = parse(self.theme, classes);
         let mut unknown = list.unknown().iter().peekable();
         let mut start = offset as usize;
         for part in classes.split_inclusive(|ch: char| ch.is_ascii_whitespace()) {

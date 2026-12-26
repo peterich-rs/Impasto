@@ -435,27 +435,28 @@ pub(crate) fn pack_defines(
 }
 
 pub(crate) fn pack(
+    project_root: &Path,
     entry: &Path,
     output: &Path,
     options: &BuildOptions,
     flavor: Option<&str>,
 ) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let entry = cwd.join(entry);
-    let app = cwd
+    let entry = project_root.join(entry);
+    let output = project_root.join(output);
+    let app = project_root
         .join("app.toml")
         .is_file()
-        .then(|| App::load_flavor(&cwd, flavor))
+        .then(|| App::load_flavor(project_root, flavor))
         .transpose()?;
     anyhow::ensure!(
         flavor.is_none() || app.is_some(),
         "--flavor requires app.toml"
     );
-    let linked = link_source_mode(&cwd, app.as_ref(), &entry, options, None, false)?;
+    let linked = link_source_mode(project_root, app.as_ref(), &entry, options, None, false)?;
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    fs::write(output, linked.code)?;
+    fs::write(&output, linked.code)?;
     if let Some(map) = linked.source_map {
         let mut name = output.as_os_str().to_os_string();
         name.push(".map");

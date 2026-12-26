@@ -122,7 +122,9 @@ export const asyncStorage: AsyncStorage = {
   multiRemove: keys => defaultAsyncStore().multiRemove(keys),
   getAllKeys: () => defaultAsyncStore().getAllKeys(),
   clear: () => defaultAsyncStore().clear(),
+  trim: () => defaultAsyncStore().trim(),
   sync: () => defaultAsyncStore().sync(),
+  reKey: (encryptionKey, options) => defaultAsyncStore().reKey(encryptionKey, options),
   close: closeDefaultHandle,
 };
 

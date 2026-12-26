@@ -212,16 +212,16 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeOnVsync(
     frame_time_nanos: jlong,
     target_nanos: jlong,
     interval_nanos: jlong,
-) {
+) -> jlong {
     jni_guard(|| {
         let Some(host) = host(handle) else {
-            return;
+            return 0;
         };
         host.clock.on_vsync(
             FrameToken(token as u64),
             frame_time_nanos,
             target_nanos,
             interval_nanos,
-        );
+        ) as jlong
     })
 }

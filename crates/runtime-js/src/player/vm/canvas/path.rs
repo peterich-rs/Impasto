@@ -1,8 +1,8 @@
 use super::draw_context::{matrix_of, radii_of};
 use super::{
     CanvasError, ClassBuilder, ClassToken, Ctx, Inner, InstanceHandle, IntoJs, Object, PATH_NEW,
-    PATH_STEP, Path2D, Rc, Value, Weak, host_from_ctx, js, js_string, numbers, optional_bool,
-    raise,
+    PATH_STEP, Path2D, Rc, Value, Weak, host_from_ctx, js, numbers, optional_bool, raise,
+    with_js_str,
 };
 
 pub(super) struct JsPath {
@@ -228,9 +228,10 @@ fn build_path(ctx: &Ctx<'_>, source: Option<&Value<'_>>) -> Result<Path2D, Canva
     match source {
         None => Ok(Path2D::new()),
         Some(value) if value.is_undefined() => Ok(Path2D::new()),
-        Some(value) if value.is_string() => {
-            Ok(Path2D::from_svg(&js_string(value).unwrap_or_default()))
-        }
+        Some(value) if value.is_string() => Ok(with_js_str(ctx, value, Path2D::from_svg)
+            .ok()
+            .flatten()
+            .unwrap_or_else(Path2D::new)),
         Some(value) if is_path(ctx, value) => cloned_path(ctx, value)
             .ok_or_else(|| CanvasError::argument("Path2D", "expected a path")),
         Some(_) => Err(CanvasError::argument(

@@ -93,23 +93,6 @@ pub(crate) struct Affine {
 }
 
 impl Affine {
-    #[cfg(test)]
-    pub(crate) fn identity() -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: 1.0,
-            f: 0.0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn translate(x: f32, y: f32) -> Self {
-        Self::paint(x, y, 0.0, 1.0, 1.0)
-    }
-
     pub(crate) fn paint(
         translate_x: f32,
         translate_y: f32,
@@ -306,8 +289,67 @@ fn resolve_hit_len(len: style::geometry::DefiniteLength, base: f32) -> f32 {
     .0
 }
 
+/// Direct zero-allocation ray-casting / winding-number polygon hit-test.
+fn point_in_polygon(
+    points: &[(
+        style::geometry::DefiniteLength,
+        style::geometry::DefiniteLength,
+    )],
+    w: f32,
+    h: f32,
+    even_odd: bool,
+    lx: f32,
+    ly: f32,
+) -> bool {
+    let n = points.len();
+    if n < 3 {
+        return false;
+    }
+    let px = f64::from(lx);
+    let py = f64::from(ly);
+    let last = points[n - 1];
+    let mut prev_x = f64::from(resolve_hit_len(last.0, w));
+    let mut prev_y = f64::from(resolve_hit_len(last.1, h));
+    if even_odd {
+        let mut inside = false;
+        for &(nx, ny) in points {
+            let cur_x = f64::from(resolve_hit_len(nx, w));
+            let cur_y = f64::from(resolve_hit_len(ny, h));
+            if (prev_y > py) != (cur_y > py) {
+                let x_hit = prev_x + (py - prev_y) * (cur_x - prev_x) / (cur_y - prev_y);
+                if px < x_hit {
+                    inside = !inside;
+                }
+            }
+            prev_x = cur_x;
+            prev_y = cur_y;
+        }
+        inside
+    } else {
+        let mut winding = 0i32;
+        for &(nx, ny) in points {
+            let cur_x = f64::from(resolve_hit_len(nx, w));
+            let cur_y = f64::from(resolve_hit_len(ny, h));
+            if prev_y <= py {
+                if cur_y > py
+                    && (cur_x - prev_x) * (py - prev_y) - (px - prev_x) * (cur_y - prev_y) > 0.0
+                {
+                    winding += 1;
+                }
+            } else if cur_y <= py
+                && (cur_x - prev_x) * (py - prev_y) - (px - prev_x) * (cur_y - prev_y) < 0.0
+            {
+                winding -= 1;
+            }
+            prev_x = cur_x;
+            prev_y = cur_y;
+        }
+        winding != 0
+    }
+}
+
 pub(super) fn point_in_clip_shape(
-    shape: &style::effects::ClipShape,
+    compiled: &crate::tree::node::CompiledClipPath,
     abs_x: f32,
     abs_y: f32,
     w: f32,
@@ -318,7 +360,7 @@ pub(super) fn point_in_clip_shape(
     use style::effects::{ClipRadius, ClipShape};
     let lx = px - abs_x;
     let ly = py - abs_y;
-    match shape {
+    match &compiled.shape {
         ClipShape::Inset(inset) => inset.contains(
             style::geometry::size(style::geometry::px(w), style::geometry::px(h)),
             style::geometry::point(style::geometry::px(lx), style::geometry::px(ly)),
@@ -367,52 +409,18 @@ pub(super) fn point_in_clip_shape(
             nx * nx + ny * ny <= 1.0
         }
         ClipShape::Polygon { even_odd, points } => {
-            let mut path = crate::canvas::Path2D::new();
-            if let Some((first, rest)) = points.split_first() {
-                let _ = path.move_to(
-                    f64::from(resolve_hit_len(first.0, w)),
-                    f64::from(resolve_hit_len(first.1, h)),
-                );
-                for &(x, y) in rest {
-                    let _ = path.line_to(
-                        f64::from(resolve_hit_len(x, w)),
-                        f64::from(resolve_hit_len(y, h)),
-                    );
-                }
-                let _ = path.close();
-            }
-            let rule = if *even_odd {
-                crate::canvas::FillRule::EvenOdd
-            } else {
-                crate::canvas::FillRule::NonZero
-            };
-            path.contains_point(f64::from(lx), f64::from(ly), rule)
+            point_in_polygon(points, w, h, *even_odd, lx, ly)
         }
-        ClipShape::Path { even_odd, data } => {
-            use std::cell::RefCell;
-            const MAX_CACHED_CLIP_PATHS: usize = 64;
-            thread_local! {
-                static CLIP_PATH_CACHE: RefCell<rustc_hash::FxHashMap<std::sync::Arc<str>, crate::canvas::Path2D>> =
-                    RefCell::new(rustc_hash::FxHashMap::default());
-            }
+        ClipShape::Path { even_odd, .. } => {
             let rule = if *even_odd {
                 crate::canvas::FillRule::EvenOdd
             } else {
                 crate::canvas::FillRule::NonZero
             };
-            CLIP_PATH_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if let Some(path) = cache.get(data) {
-                    return path.contains_point(f64::from(lx), f64::from(ly), rule);
-                }
-                let path = crate::canvas::Path2D::from_svg(data);
-                let hit = path.contains_point(f64::from(lx), f64::from(ly), rule);
-                if cache.len() >= MAX_CACHED_CLIP_PATHS {
-                    cache.clear();
-                }
-                cache.insert(std::sync::Arc::clone(data), path);
-                hit
-            })
+            compiled
+                .parsed_svg
+                .as_deref()
+                .is_some_and(|path| path.contains_point(f64::from(lx), f64::from(ly), rule))
         }
     }
 }

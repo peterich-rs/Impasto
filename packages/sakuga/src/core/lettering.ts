@@ -19,10 +19,56 @@ interface WordShape {
   p: Path;
 }
 
-const wordRegistry: Record<string, SakugaWordTuple> = { ...SAKUGA_WORDS };
+export const MAX_BAKED_WORDS = 32;
+export const MAX_HALFTONE_TILES = 16;
+
+export class OffscreenLruCache<K> {
+  private readonly entries = new Map<K, OffscreenCanvas>();
+
+  constructor(readonly maxEntries: number) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(key: K): OffscreenCanvas | undefined {
+    const value = this.entries.get(key);
+    if (value === undefined) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    return value;
+  }
+
+  set(key: K, canvas: OffscreenCanvas): void {
+    const existing = this.entries.get(key);
+    if (existing !== undefined) {
+      if (existing !== canvas) {
+        existing.dispose();
+      }
+      this.entries.delete(key);
+    }
+    this.entries.set(key, canvas);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      const evicted = this.entries.get(oldest.value);
+      this.entries.delete(oldest.value);
+      evicted?.dispose();
+    }
+  }
+
+  clear(): void {
+    for (const canvas of this.entries.values()) {
+      canvas.dispose();
+    }
+    this.entries.clear();
+  }
+}
+
+const wordRegistry: Record<string, SakugaWordTuple> = {};
 const shapeCache = new Map<string, WordShape>();
-const bakedCache = new Map<string, OffscreenCanvas>();
-const halftoneCache = new Map<string, OffscreenCanvas>();
+const bakedCache = new OffscreenLruCache<string>(MAX_BAKED_WORDS);
+const halftoneCache = new OffscreenLruCache<string>(MAX_HALFTONE_TILES);
 
 export function registerWords(dict: Record<string, SakugaWordTuple>): void {
   for (const [key, val] of Object.entries(dict)) {
@@ -34,7 +80,11 @@ export function registerWords(dict: Record<string, SakugaWordTuple>): void {
 export function getWordShape(name: string): WordShape | null {
   const cached = shapeCache.get(name);
   if (cached) return cached;
-  const entry = wordRegistry[name];
+  const entry =
+    wordRegistry[name] ??
+    (Object.prototype.hasOwnProperty.call(SAKUGA_WORDS, name)
+      ? SAKUGA_WORDS[name as SakugaWordName]
+      : undefined);
   if (!entry) return null;
   const shape: WordShape = {
     w: entry[0],
@@ -46,13 +96,7 @@ export function getWordShape(name: string): WordShape | null {
 }
 
 export function clearBakedWords(): void {
-  for (const off of bakedCache.values()) {
-    off.dispose();
-  }
   bakedCache.clear();
-  for (const tile of halftoneCache.values()) {
-    tile.dispose();
-  }
   halftoneCache.clear();
 }
 

@@ -46,7 +46,7 @@ impl Target {
     pub(crate) fn summary(&self) -> TargetSummary {
         match self {
             Self::Local(entry) => TargetSummary {
-                id: entry.pid.to_string(),
+                id: entry.target_id(),
                 name: entry.app_name.clone(),
                 platform: entry.platform.clone(),
                 pid: Some(entry.pid),
@@ -107,7 +107,7 @@ impl Target {
     pub(crate) fn same_registration(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local(left), Self::Local(right)) => {
-                left.pid == right.pid && left.token == right.token
+                left.pid == right.pid && left.port == right.port && left.token == right.token
             }
             (Self::Device(left), Self::Device(right)) => {
                 left.token == right.token && self.matches(other)
@@ -158,8 +158,7 @@ fn targets_in(root: &Path) -> Vec<Target> {
         registrations::<LocalSessionEntry>(&root.join("sessions"), |path, entry| {
             path.file_stem()
                 .and_then(|stem| stem.to_str())
-                .and_then(|stem| stem.parse::<u32>().ok())
-                == Some(entry.pid)
+                .is_some_and(|stem| entry.matches_stem(stem))
         })
         .into_iter()
         .filter_map(|(path, entry)| live_local_entry(&path, entry, now_ms))
@@ -464,5 +463,50 @@ mod tests {
             dead_fresh_path.exists(),
             "fresh registration within grace period must not be deleted prematurely"
         );
+    }
+
+    #[test]
+    fn native_discovery_supports_same_pid_dual_port_targets_with_distinct_ids() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("discovery");
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).expect("mkdir");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod root");
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).expect("chmod sessions");
+
+        let pid = std::process::id();
+        let now = now_epoch_ms();
+        let make = |port, started_at_ms| LocalSessionEntry {
+            pid,
+            app_name: "DualWindow".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            port,
+            token: "0123456789abcdef0123456789abcdef".to_owned(),
+            protocol_version: devtools_protocol::PROTOCOL_VERSION,
+            project_root: None,
+            framework_root: None,
+            source_map: None,
+            started_at_ms,
+        };
+        let first = make(19001, now);
+        let second = make(19002, now + 1);
+        let p1 = sessions.join(first.registration_filename());
+        let p2 = sessions.join(second.registration_filename());
+        for (path, entry) in [(&p1, &first), (&p2, &second)] {
+            fs::write(path, serde_json::to_vec(entry).expect("json")).expect("write");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+
+        let found = targets_in(&root);
+        assert_eq!(found.len(), 2);
+        let ids: Vec<String> = found.iter().map(|t| t.summary().id).collect();
+        assert_eq!(ids, vec![format!("{pid}:19002"), format!("{pid}:19001")]);
+
+        fs::remove_file(&p1).expect("remove first");
+        let remaining = targets_in(&root);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].summary().id, format!("{pid}:19002"));
     }
 }

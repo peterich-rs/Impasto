@@ -2,11 +2,11 @@
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
 use taffy::{Dimension, LengthPercentage, LengthPercentageAuto, Overflow};
 
 use crate::{
     Color, ResizeMode, Style, StylePatch, TextStyle, ViewStyle,
+    cache::TwoGenMap,
     style::{AuthoredProperties, EnvVar, StyleKey, apply_direction},
     tailwind::{
         self, ClassApplication, ClassList, ClassProps, Context, CurrentColor, Data, Space, Theme,
@@ -214,7 +214,7 @@ struct CachedStyle {
 /// A bounded, per-tree cache. Each entry holds the allocations used by its pointer key.
 #[derive(Debug, Default)]
 pub struct ResolvedStyleCache {
-    entries: FxHashMap<ResolvedKey, CachedStyle>,
+    entries: TwoGenMap<ResolvedKey, CachedStyle>,
 }
 
 impl ResolvedStyleCache {
@@ -260,9 +260,6 @@ impl ResolvedStyleCache {
             authored: style.pending.authored,
         });
         if reusable && let (Some(key), Some(list)) = (key, entry) {
-            if self.entries.len() >= 4096 {
-                self.entries.clear();
-            }
             self.entries.insert(
                 key,
                 CachedStyle {
@@ -899,5 +896,44 @@ mod tests {
         let overridden = resolve_classes("perspective-normal !perspective-none", false, 0);
         assert!(overridden.was_perspective_set());
         assert_eq!(overridden.perspective, None);
+    }
+
+    #[test]
+    fn resolved_style_cache_preserves_hot_entries_across_4100_keys() {
+        let mut cache = ResolvedStyleCache::default();
+        let theme = Theme::default();
+        let preset = Rc::new(Style::default().layout);
+        let cx = context();
+
+        let hot_classes = Rc::new(tailwind::parse(&theme, "flex-1 p-4 bg-red-500"));
+        let make_input = |rev: u64| ResolveInput {
+            preset: &preset,
+            preset_tag: 1,
+            classes: Some(&hot_classes),
+            theme: &theme,
+            theme_rev: rev,
+            patches: &[],
+            spacing: None,
+            bypass_cache: false,
+        };
+        let hot_resolved = cache.resolve(make_input(0), &cx);
+
+        for rev in 1..=4_150u64 {
+            let cold = cache.resolve(make_input(rev), &cx);
+            assert!(!Rc::ptr_eq(&hot_resolved, &cold));
+            if rev % 1024 == 0 {
+                let rehit = cache.resolve(make_input(0), &cx);
+                assert!(
+                    Rc::ptr_eq(&hot_resolved, &rehit),
+                    "hot resolved entry was wiped at rev={rev}"
+                );
+            }
+        }
+        assert!(cache.entries.len() <= 4096);
+        let final_hit = cache.resolve(make_input(0), &cx);
+        assert!(
+            Rc::ptr_eq(&hot_resolved, &final_hit),
+            "hot resolved entry must survive 4,150 distinct keys"
+        );
     }
 }

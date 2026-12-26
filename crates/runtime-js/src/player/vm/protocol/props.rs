@@ -20,10 +20,10 @@ pub(super) fn set_prop_value<'js>(
     ctx: &Ctx<'js>,
     node: &Value<'js>,
     id: NodeId,
+    tag: Tag,
     prop_id: PropId,
     value: Value<'js>,
 ) -> js::Result<()> {
-    let tag = node::tag(host, ctx, node).ok_or_else(|| type_error(ctx, "invalid node"))?;
     let invalid = |e: engine::Error| type_error(ctx, &e.to_string());
     let native =
         |key, val: Value<'js>| dispatch(host, ctx, key, &[node::number(ctx, id), val]).map(drop);
@@ -362,7 +362,7 @@ pub(super) fn set_prop_value<'js>(
     {
         host.enqueue(Op::RefreshImeFor { id });
     }
-    refresh_prop_paragraph(host, id, prop_id);
+    refresh_prop_paragraph(host, id, tag, prop_id);
     Ok(())
 }
 

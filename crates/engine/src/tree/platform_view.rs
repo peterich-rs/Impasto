@@ -90,6 +90,7 @@ pub(in crate::tree) fn install_platform_view(
         tree.store.platform_views.remove(&node)
     };
     if changed {
+        tree.store.nodes.invalidate_euler();
         tree.repaint_ancestors(node);
         tree.mark_semantics_chain(node);
     }

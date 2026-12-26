@@ -8,7 +8,6 @@ mod shadow_cache;
 mod tests;
 mod text;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::scene::{
@@ -32,7 +31,8 @@ use crate::{GpuImage, PixelSize, RenderStats};
 
 use self::filters::{
     apply_backdrop_blur, apply_backdrop_material, apply_gradient_masks, blend_mode_to_sk,
-    build_drop_shadow_filter, linear_color_matrix_filter,
+    build_drop_shadow_filter, drop_shadow_layer_bounds, expand_damage_for_blur_input,
+    expand_damage_for_drop_shadow_input, linear_color_matrix_filter, matrix_max_scale,
 };
 pub(crate) use self::shadow_cache::ShadowCache;
 pub(crate) use self::text::{TextPlaybackCache, draw_shaped_paragraph_with_paint};
@@ -51,8 +51,8 @@ struct Playback<'a> {
     text_cache: &'a mut TextPlaybackCache,
     shadows: &'a mut ShadowCache,
     picture_cache: Option<&'a mut PictureCache>,
-    overrides: &'a HashMap<LayerId, Layer>,
-    shader_uniform_overrides: &'a HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &'a FxHashMap<LayerId, Layer>,
+    shader_uniform_overrides: &'a FxHashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&'a FxHashSet<LayerId>>,
     damage_logical: Option<Rect>,
     layer_bounds: Option<&'a LayerBoundsCache>,
@@ -168,8 +168,8 @@ pub(crate) fn render_tree(
     text_cache: &mut TextPlaybackCache,
     shadows: &mut ShadowCache,
     picture_cache: Option<&mut PictureCache>,
-    overrides: &HashMap<LayerId, Layer>,
-    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &FxHashMap<LayerId, Layer>,
+    shader_uniform_overrides: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     damage_logical: Option<Rect>,
     layer_bounds: Option<&LayerBoundsCache>,
     point_scale: f32,
@@ -214,8 +214,8 @@ pub(crate) fn render_tree_slice(
     text_cache: &mut TextPlaybackCache,
     shadows: &mut ShadowCache,
     picture_cache: Option<&mut PictureCache>,
-    overrides: &HashMap<LayerId, Layer>,
-    shader_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
+    overrides: &FxHashMap<LayerId, Layer>,
+    shader_uniform_overrides: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     subset: Option<&FxHashSet<LayerId>>,
     damage_logical: Option<Rect>,
     layer_bounds: Option<&LayerBoundsCache>,
@@ -311,6 +311,48 @@ impl<'a> Playback<'a> {
             return false;
         }
         self.surface.canvas().quick_reject(&padded)
+    }
+
+    /// Returns the current canvas CTM in logical/scene world coordinates (excluding `point_scale`).
+    fn logical_ctm(&mut self) -> Matrix {
+        let mut m = self.surface.canvas().local_to_device_as_3x3();
+        if self.point_scale.is_finite() && self.point_scale > 0.0 && self.point_scale != 1.0 {
+            let inv = 1.0 / self.point_scale;
+            m.post_scale((inv, inv), None);
+        }
+        m
+    }
+
+    /// Maps the precomputed world bounds of `id` back to the current local coordinate space,
+    /// uniting with `fallback` when available so overflowing children are never clipped.
+    fn local_content_bounds_for_layer(
+        &mut self,
+        id: LayerId,
+        fallback: Option<Rect>,
+    ) -> Option<Rect> {
+        let Some(cache) = self.layer_bounds else {
+            return fallback;
+        };
+        match cache.layer_bounds(id) {
+            PaintBounds::Unbounded => None,
+            PaintBounds::Empty => fallback,
+            PaintBounds::Finite([wx, wy, ww, wh]) => {
+                let inv = self.logical_ctm().invert()?;
+                let mapped = inv.map_rect(Rect::from_xywh(wx, wy, ww, wh)).0;
+                if !mapped.left.is_finite()
+                    || !mapped.top.is_finite()
+                    || !mapped.right.is_finite()
+                    || !mapped.bottom.is_finite()
+                {
+                    return None;
+                }
+                let mut united = mapped;
+                if let Some(fb) = fallback {
+                    united.join(fb);
+                }
+                Some(united)
+            }
+        }
     }
 
     fn picture(&self, id: PictureId) -> Option<&'a Picture> {
@@ -502,20 +544,33 @@ impl<'a> Playback<'a> {
                 let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
-                // Disable culling inside an active Blur so neighbor geometry within 3*sigma
-                // of the damage clip still contributes to the Gaussian kernel.
-                let prev_damage = self.damage_logical.take();
+                // Expand logical damage by the reverse 3*sigma Gaussian halo so neighbor
+                // geometry contributing to damaged pixels is kept while distant subtrees still cull.
+                let prev_damage = self.damage_logical;
+                let logical_ctm = self.logical_ctm();
+                self.damage_logical = prev_damage.and_then(|dmg| {
+                    let max_scale = matrix_max_scale(&logical_ctm)?;
+                    Some(expand_damage_for_blur_input(dmg, *sigma, max_scale))
+                });
                 self.layer_depth += 1;
                 self.render_children(layer);
                 self.layer_depth -= 1;
                 self.damage_logical = prev_damage;
                 self.surface.canvas().restore_to_count(saved);
             }
-            LayerKind::ColorFilter { matrix } => {
+            LayerKind::ColorFilter { bounds, matrix } => {
                 let mut paint = Paint::default();
                 let cf = linear_color_matrix_filter(matrix);
                 paint.set_color_filter(cf);
-                let rec = SaveLayerRec::default().paint(&paint);
+                let layer_bounds = if matrix[3][4].abs() <= 1e-6 {
+                    self.local_content_bounds_for_layer(id, bounds.and_then(rect_from_array))
+                } else {
+                    None
+                };
+                let rec = match layer_bounds.as_ref() {
+                    Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(&paint),
+                    None => SaveLayerRec::default().paint(&paint),
+                };
                 let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
@@ -525,10 +580,10 @@ impl<'a> Playback<'a> {
                 self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::DropShadow {
-                x: _,
-                y: _,
-                w: _,
-                h: _,
+                x,
+                y,
+                w,
+                h,
                 shadows,
             } => {
                 if shadows.is_empty() {
@@ -539,12 +594,24 @@ impl<'a> Playback<'a> {
                 if let Some(filter) = build_drop_shadow_filter(shadows) {
                     paint.set_image_filter(filter);
                 }
-                let rec = SaveLayerRec::default().paint(&paint);
+                let local_content =
+                    self.local_content_bounds_for_layer(id, rect_from_array([*x, *y, *w, *h]));
+                let layer_bounds =
+                    local_content.and_then(|rect| drop_shadow_layer_bounds(rect, shadows));
+                let rec = match layer_bounds.as_ref() {
+                    Some(bounds) => SaveLayerRec::default().bounds(bounds).paint(&paint),
+                    None => SaveLayerRec::default().paint(&paint),
+                };
                 let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
-                // Disable culling inside DropShadow so offset/blurred child shadows remain complete.
-                let prev_damage = self.damage_logical.take();
+                // Expand logical damage by reverse shadow offsets and blur halos so source
+                // geometry casting shadows into the damaged area stays unculled.
+                let prev_damage = self.damage_logical;
+                let logical_ctm = self.logical_ctm();
+                self.damage_logical = prev_damage.and_then(|dmg| {
+                    expand_damage_for_drop_shadow_input(dmg, shadows, &logical_ctm)
+                });
                 self.layer_depth += 1;
                 self.render_children(layer);
                 self.layer_depth -= 1;
@@ -572,9 +639,7 @@ impl<'a> Playback<'a> {
                     self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
                 }
-                let prev_damage = self.damage_logical.take();
                 self.render_children(layer);
-                self.damage_logical = prev_damage;
                 self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::BackdropMaterial {
@@ -596,9 +661,7 @@ impl<'a> Playback<'a> {
                     self.stats.backdrop_passes = self.stats.backdrop_passes.saturating_add(1);
                     self.stats.passes = self.stats.passes.saturating_add(1);
                 }
-                let prev_damage = self.damage_logical.take();
                 self.render_children(layer);
-                self.damage_logical = prev_damage;
                 self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::Blend { x, y, w, h, mode } => {
@@ -616,13 +679,9 @@ impl<'a> Playback<'a> {
                 let saved = self.surface.canvas().save_layer(&rec);
                 self.stats.offscreen_passes = self.stats.offscreen_passes.saturating_add(1);
                 self.stats.passes = self.stats.passes.saturating_add(1);
-                // Disable culling inside an active Blur so neighbor geometry within 3*sigma
-                // of the damage clip still contributes to the Gaussian kernel.
-                let prev_damage = self.damage_logical.take();
                 self.layer_depth += 1;
                 self.render_children(layer);
                 self.layer_depth -= 1;
-                self.damage_logical = prev_damage;
                 self.surface.canvas().restore_to_count(saved);
             }
             LayerKind::TransformMatrix {

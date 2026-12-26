@@ -127,8 +127,14 @@ export function wrapAsyncStorageHandle(
     async clear() {
       return active().clearAllAsync();
     },
+    async trim() {
+      return active().trimAsync();
+    },
     async sync() {
       return active().syncAsync();
+    },
+    async reKey(encryptionKey: BytesInput | null, options?: { aes256?: boolean }) {
+      return active().reKeyAsync(encryptionKey, options?.aes256 ?? null);
     },
     close() {
       if (closed) return;

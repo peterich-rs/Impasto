@@ -265,12 +265,14 @@ pub(crate) fn external_textures(inbox: &Arc<Inbox>) -> impasto::ExternalTextureR
                 queue.post(Command::ExternalTexture { source, frame });
             }
             impasto::ExternalTextureOp::UpdateGeometry(geometry) => {
-                queue.post(Command::ExternalTextureGeometry { source, geometry })
+                queue.post(Command::ExternalTextureGeometry { source, geometry });
             }
-            impasto::ExternalTextureOp::Clear => queue.post(Command::ExternalTexture {
-                source,
-                frame: None,
-            }),
+            impasto::ExternalTextureOp::Clear => {
+                queue.post(Command::ExternalTexture {
+                    source,
+                    frame: None,
+                });
+            }
         }
         true
     })
@@ -321,21 +323,25 @@ fn hardware_buffer_frame(
     geometry: impasto::FrameGeometry,
 ) -> crate::ImportExternalFrame {
     Box::new(move |raster| {
-        // Asynchronous acquire_fence GPU import lands in Phase 1B; reject fenced
-        // frames until then rather than sampling an unsynchronized buffer.
-        if acquire_fence.is_some() {
-            return None;
-        }
+        let fence = match acquire_fence.as_ref() {
+            Some(fd) => Some(fd.try_clone().ok()?),
+            None => None,
+        };
         let ptr = std::ptr::NonNull::new(buffer.as_ptr().cast_mut())?;
         let lease = buffer.clone();
         // SAFETY: the SDK constructor guarantees a live, GPU-sampleable AHardwareBuffer
         // whose backing storage remains immutable until `lease` drops after GPU retirement.
         let mut image = unsafe {
             raster
-                .import_android_texture(ptr, raster::PixelSize::new(size[0], size[1]), move || {
-                    lease.set_release(impasto::HardwareBufferRelease::Completed);
-                    drop(lease);
-                })
+                .import_android_texture_fenced(
+                    ptr,
+                    fence,
+                    raster::PixelSize::new(size[0], size[1]),
+                    move || {
+                        lease.set_release(impasto::HardwareBufferRelease::Completed);
+                        drop(lease);
+                    },
+                )
                 .ok()??
         };
         image.geometry = geometry;

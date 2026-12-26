@@ -178,6 +178,12 @@ pub(crate) struct PermissionMethod {
 
 #[derive(Deserialize, Serialize)]
 pub struct Descriptor {
+    #[serde(
+        default = "default_plugin_abi_version",
+        rename = "abiVersion",
+        alias = "abi_version"
+    )]
+    pub abi_version: u32,
     pub name: String,
     pub specifier: String,
     pub typescript: String,
@@ -190,6 +196,10 @@ pub struct Descriptor {
     export_signatures: BTreeMap<String, String>,
     #[serde(default, skip_serializing)]
     selectable_exports: bool,
+}
+
+pub(crate) const fn default_plugin_abi_version() -> u32 {
+    impasto::PLUGIN_ABI_VERSION
 }
 
 #[derive(Deserialize, Serialize)]
@@ -273,6 +283,16 @@ impl Manifest {
                     "The installed shell is missing native module {specifier}. Rebuild and reinstall the app"
                 );
             };
+            if current.abi_version != impasto::PLUGIN_ABI_VERSION
+                || prior.abi_version != current.abi_version
+            {
+                bail!(
+                    "Native module {specifier} uses incompatible plugin ABI version (installed={}, current={}, expected={}). Run `impasto sync` and rebuild/reinstall the app",
+                    prior.abi_version,
+                    current.abi_version,
+                    impasto::PLUGIN_ABI_VERSION,
+                );
+            }
             let required = exports.as_ref().map_or_else(
                 || current.exports.iter().collect::<Vec<_>>(),
                 |exports| exports.iter().collect(),
@@ -349,6 +369,8 @@ pub(crate) const SCRIPT_ABI: u32 = 4;
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InstalledModule {
+    #[serde(default)]
+    abi_version: u32,
     specifier: String,
     #[serde(default)]
     export_abi: BTreeMap<String, String>,
@@ -360,7 +382,7 @@ pub struct NativeBuild {
     pub package: String,
     data: Manifest,
     crates: Vec<(PathBuf, String)>,
-    _lock: fs::File,
+    _lock: crate::project::file_lock::FileLock,
 }
 
 impl NativeBuild {
@@ -380,6 +402,7 @@ impl NativeBuild {
                 .modules
                 .iter()
                 .map(|module| InstalledModule {
+                    abi_version: module.abi_version,
                     specifier: module.specifier.clone(),
                     export_abi: module.export_abi.clone(),
                 })
@@ -410,11 +433,18 @@ impl NativeBuild {
         {
             return Ok(None);
         }
-        use std::hash::{Hash as _, Hasher as _};
-        let mut hash = std::hash::DefaultHasher::new();
-        self.workspace.hash(&mut hash);
-        self.data.platform.hash(&mut hash);
-        let name = format!("impasto-native-tests-{:016x}", hash.finish());
+        let name = format!(
+            "impasto-native-tests-{}",
+            generated::stable_short_sha256(|hasher| {
+                use sha2::Digest as _;
+                let ws = self.workspace.as_os_str().as_encoded_bytes();
+                hasher.update((ws.len() as u64).to_le_bytes());
+                hasher.update(ws);
+                let plat = self.data.platform.as_bytes();
+                hasher.update((plat.len() as u64).to_le_bytes());
+                hasher.update(plat);
+            })
+        );
         let registry = format!("registry-{}", self.data.platform);
         let directory = self.workspace.join(&name);
         fs::create_dir_all(directory.join("src"))?;
@@ -541,7 +571,7 @@ pub(crate) fn cargo_package(root: &Path) -> Result<(PathBuf, String)> {
 }
 
 #[derive(Default)]
-struct Resolved {
+pub(crate) struct Resolved {
     crates: Vec<(PathBuf, String)>,
     rust_features: BTreeMap<String, BTreeSet<String>>,
     allowed: BTreeMap<String, BTreeSet<String>>,
@@ -858,6 +888,7 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
             )]),
         );
         let module = Descriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
             name: "Camera".to_owned(),
             specifier: specifier.to_owned(),
             typescript: String::new(),
@@ -915,6 +946,7 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
             platform: "android".to_owned(),
             build_identity: None,
             modules: vec![InstalledModule {
+                abi_version: impasto::PLUGIN_ABI_VERSION,
                 specifier: specifier.to_owned(),
                 export_abi: manifest.modules[0].export_abi.clone(),
             }],
@@ -923,6 +955,21 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
         manifest.validate_update(&installed, &bundle(Some("ping")))?;
         let error = manifest.validate_update(&installed, &bundle(Some("open")));
         assert!(error.is_err_and(|error| error.to_string().contains(permission)));
+
+        let mismatched_abi = serde_json::to_vec(&InstalledContract {
+            schema_version: 1,
+            script_abi: SCRIPT_ABI,
+            platform: "android".to_owned(),
+            build_identity: None,
+            modules: vec![InstalledModule {
+                abi_version: impasto::PLUGIN_ABI_VERSION + 1,
+                specifier: specifier.to_owned(),
+                export_abi: manifest.modules[0].export_abi.clone(),
+            }],
+            android_permissions: BTreeSet::new(),
+        })?;
+        let abi_err = manifest.validate_update(&mismatched_abi, &bundle(Some("ping")));
+        assert!(abi_err.is_err_and(|error| error.to_string().contains("plugin ABI version")));
         Ok(())
     }
 }

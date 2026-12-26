@@ -555,14 +555,11 @@ impl Tree {
                 }
             }
         }
-        if !self.style.applying {
-            let generation = id.generation;
-            if let Some(slot) = self.style.nodes.get_mut(id.index)
-                && slot.generation == generation
-            {
-                slot.preset = Rc::clone(&style);
-                slot.preset_tag = 0;
-            }
+        if !self.style.applying
+            && let Some(slot) = self.style.nodes.get_mut(id.index)
+        {
+            slot.preset = Some(Rc::clone(&style));
+            slot.set_preset_tag_1(false);
         }
         if changed {
             self.note_layout(LayoutCause::Style);
@@ -766,6 +763,9 @@ impl Tree {
         geom.content_w = content_w;
         geom.content_h = content_h;
         if let Some(page) = resized_page {
+            self.store
+                .nodes
+                .add_presence(id.index, super::node::NodePresenceFlags::HAS_CONSTRAINT);
             self.constraints.resized_pages.insert(id, page);
         }
         self.layout.bump_geometry_epoch();
@@ -810,8 +810,9 @@ impl Tree {
         invalidation::is_picture_owner(self, id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_picture_owner(&mut self, id: NodeId, on: bool) -> Result<(), Error> {
         invalidation::set_picture_owner(self, id, on)
     }
 

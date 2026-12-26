@@ -18,6 +18,18 @@ pub(crate) struct Busy {
     reported: AtomicBool,
 }
 
+/// RAII guard that marks a host thread busy until dropped, even across early returns or panics.
+#[must_use = "dropping BusyGuard immediately marks the thread idle"]
+pub(crate) struct BusyGuard<'a> {
+    busy: &'a Busy,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.busy.leave();
+    }
+}
+
 impl Busy {
     pub(crate) fn new() -> Self {
         Self {
@@ -33,10 +45,14 @@ impl Busy {
             .tag
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = tag;
-        self.since_ms.store(
-            crate::timing::ms_i64(crate::timing::mono_ms()) as u64,
-            Ordering::Release,
-        );
+        // `0` is the idle sentinel, so clamp active timestamps to `>= 1`.
+        let since_ms = crate::timing::ms_i64(crate::timing::mono_ms()).max(1) as u64;
+        self.since_ms.store(since_ms, Ordering::Release);
+    }
+
+    pub(crate) fn enter_guard(&self, tag: &'static str) -> BusyGuard<'_> {
+        self.enter(tag);
+        BusyGuard { busy: self }
     }
 
     pub(crate) fn leave(&self) {
@@ -45,6 +61,11 @@ impl Busy {
 
     pub(crate) fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.since_ms.load(Ordering::Acquire) != 0
     }
 }
 
@@ -68,7 +89,7 @@ pub(crate) fn spawn(
                 break;
             };
             let since = state.since_ms.load(Ordering::Acquire);
-            let now = crate::timing::ms_i64(crate::timing::mono_ms()) as u64;
+            let now = crate::timing::ms_i64(crate::timing::mono_ms()).max(1) as u64;
             let armed = state.armed.load(Ordering::Acquire);
             if !stalled(armed, since, now) {
                 if state.reported.swap(false, Ordering::AcqRel) {
@@ -113,5 +134,27 @@ mod tests {
         assert!(!stalled(true, 0, 10_000));
         assert!(!stalled(true, 1_000, 1_000 + STALL_MS - 1));
         assert!(stalled(true, 1_000, 1_000 + STALL_MS));
+    }
+
+    #[test]
+    fn busy_guard_leaves_on_normal_exit_and_panic() {
+        let busy = Busy::new();
+        assert!(!busy.is_busy());
+        {
+            let _guard = busy.enter_guard("surface_open");
+            assert!(busy.is_busy());
+        }
+        assert!(!busy.is_busy());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = busy.enter_guard("surface_retire");
+            assert!(busy.is_busy());
+            panic!("simulated panic inside guarded section");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !busy.is_busy(),
+            "BusyGuard must clear busy state when unwinding from a panic"
+        );
     }
 }

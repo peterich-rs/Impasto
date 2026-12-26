@@ -213,18 +213,72 @@ fn is_framework_root(path: &Path) -> bool {
     path.join("Cargo.toml").is_file() && path.join("crates/engine/Cargo.toml").is_file()
 }
 
+/// Allows only `https://...` or loopback `http://127.0.0.1(:port)...`,
+/// `http://[::1](:port)...`, `http://localhost(:port)...`.
+pub(crate) fn validate_sdk_base_url(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        anyhow::ensure!(
+            !authority.is_empty() && !authority.contains('@'),
+            "Invalid IMPASTO_SDK_BASE_URL: {raw:?}"
+        );
+        return Ok(trimmed);
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        anyhow::ensure!(
+            !authority.is_empty() && !authority.contains('@'),
+            "Invalid IMPASTO_SDK_BASE_URL authority: {raw:?}"
+        );
+        let is_loopback = ["127.0.0.1", "[::1]", "localhost"].iter().any(|host| {
+            authority.strip_prefix(host).is_some_and(|after| {
+                after.is_empty()
+                    || after.strip_prefix(':').is_some_and(|port| {
+                        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+        });
+        if is_loopback {
+            return Ok(trimmed);
+        }
+        bail!(
+            "Insecure IMPASTO_SDK_BASE_URL {raw:?}: only https:// or loopback http:// (127.0.0.1, [::1], localhost) is permitted"
+        );
+    }
+    bail!("Unsupported IMPASTO_SDK_BASE_URL scheme: {raw:?} (expected https://)")
+}
+
+/// Acquires `SdkInstallGuard` BEFORE checking cache, re-checks `inspect_candidate` under lock,
+/// and streams download + SHA-256 verification into a staging dir before atomic rename.
 pub fn install_from_release(version: &str) -> Result<ResolvedSdk> {
     let version = version.trim_start_matches('v');
     let target_dir = cache_dir(version)?;
-    if let Some(existing) = inspect_candidate(&target_dir, SdkOrigin::Cache) {
-        return Ok(existing);
-    }
-
     let base = env::var("IMPASTO_SDK_BASE_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_RELEASE_BASE.to_owned());
-    let base = base.trim_end_matches('/');
+    install_from_release_to(version, &base, &target_dir)
+}
+
+fn install_from_release_to(
+    version: &str,
+    base_url: &str,
+    target_dir: &Path,
+) -> Result<ResolvedSdk> {
+    let version = version.trim_start_matches('v');
+    let base = validate_sdk_base_url(base_url)?.trim_end_matches('/');
+
+    let parent = target_dir
+        .parent()
+        .context("Invalid Impasto SDK cache path")?;
+    fs::create_dir_all(parent)?;
+    let _guard = crate::project::locks::SdkInstallGuard::acquire(parent)?;
+
+    if let Some(existing) = inspect_candidate(target_dir, SdkOrigin::Cache) {
+        return Ok(existing);
+    }
+
     let archive_name = format!("impasto-sdk-v{version}.tar.gz");
     let archive_url = format!("{base}/v{version}/{archive_name}");
     let checksum_url = format!("{archive_url}.sha256");
@@ -241,40 +295,146 @@ pub fn install_from_release(version: &str) -> Result<ResolvedSdk> {
         std::str::from_utf8(&checksum_bytes).context("SDK checksum file is not valid UTF-8")?;
     let expected_hex = parse_sha256(checksum_text)?;
 
-    let archive_bytes = download_bytes(&agent, &archive_url).with_context(|| {
+    let response = agent.get(&archive_url).call().with_context(|| {
         format!(
             "Failed to download SDK archive from {archive_url}. \
              Set IMPASTO_SDK=/path/to/Impasto or run `cargo impasto sdk install --archive <path>` for offline use"
         )
     })?;
-    verify_sha256(&archive_bytes, &expected_hex)?;
-
-    install_tarball_bytes(&archive_bytes, &target_dir)
+    let reader = response.into_body().into_reader();
+    install_tarball_reader_locked(reader, target_dir, Some(&expected_hex), Some(version))
 }
 
-pub fn install_from_archive(archive: &Path, version: &str) -> Result<ResolvedSdk> {
+/// Streams `File::open(archive)` under `SdkInstallGuard` without buffering the whole archive in RAM;
+/// verifies `expected_sha256` when provided (or `<archive>.sha256` sidecar if present) and validates
+/// `sdk-manifest.json` version.
+pub fn install_from_archive(
+    archive: &Path,
+    version: &str,
+    expected_sha256: Option<&str>,
+) -> Result<ResolvedSdk> {
     let version = version.trim_start_matches('v');
     let target_dir = cache_dir(version)?;
-    let bytes =
-        fs::read(archive).with_context(|| format!("Read SDK archive {}", archive.display()))?;
-    install_tarball_bytes(&bytes, &target_dir)
+    install_from_archive_to(archive, version, expected_sha256, &target_dir)
 }
 
-pub fn install_tarball_bytes(bytes: &[u8], target_dir: &Path) -> Result<ResolvedSdk> {
+fn install_from_archive_to(
+    archive: &Path,
+    version: &str,
+    expected_sha256: Option<&str>,
+    target_dir: &Path,
+) -> Result<ResolvedSdk> {
+    let version = version.trim_start_matches('v');
+    let sidecar_hex = if expected_sha256.is_none() {
+        let mut sidecar_os = archive.as_os_str().to_os_string();
+        sidecar_os.push(".sha256");
+        let sidecar = PathBuf::from(sidecar_os);
+        if sidecar.is_file() {
+            let text = fs::read_to_string(&sidecar)
+                .with_context(|| format!("Read SDK checksum sidecar {}", sidecar.display()))?;
+            Some(parse_sha256(&text)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_sha256 = expected_sha256.or(sidecar_hex.as_deref());
+    let file = fs::File::open(archive)
+        .with_context(|| format!("Open SDK archive {}", archive.display()))?;
     let parent = target_dir
         .parent()
         .context("Invalid Impasto SDK cache path")?;
     fs::create_dir_all(parent)?;
-
     let _guard = crate::project::locks::SdkInstallGuard::acquire(parent)?;
+    install_tarball_reader_locked(file, target_dir, effective_sha256, Some(version))
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: std::io::Read> std::io::Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.hasher.update(&buf[..count]);
+        }
+        Ok(count)
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public streaming tarball entry point used by archive callers and tests"
+    )
+)]
+pub fn install_tarball_reader(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<ResolvedSdk> {
+    let parent = target_dir
+        .parent()
+        .context("Invalid Impasto SDK cache path")?;
+    fs::create_dir_all(parent)?;
+    let _guard = crate::project::locks::SdkInstallGuard::acquire(parent)?;
+    install_tarball_reader_locked(reader, target_dir, expected_sha256, None)
+}
+
+fn install_tarball_reader_locked(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    expected_sha256: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<ResolvedSdk> {
+    let parent = target_dir
+        .parent()
+        .context("Invalid Impasto SDK cache path")?;
+    let expected_hex = expected_sha256.map(parse_sha256).transpose()?;
 
     let staging = tempfile::tempdir_in(parent)?;
-    tar::Archive::new(flate2::read::GzDecoder::new(bytes))
+    let mut decoder = flate2::read::GzDecoder::new(HashingReader {
+        inner: reader,
+        hasher: Sha256::new(),
+    });
+    tar::Archive::new(&mut decoder)
         .unpack(staging.path())
         .context("Unpack Impasto Framework SDK archive")?;
+    let mut hashing = decoder.into_inner();
+    std::io::copy(&mut hashing, &mut std::io::sink())
+        .context("Finish reading Impasto Framework SDK archive stream")?;
+
+    if let Some(expected_hex) = expected_hex {
+        let actual = digest_to_hex(hashing.hasher.finalize());
+        if actual != expected_hex {
+            bail!("SDK SHA-256 mismatch: expected {expected_hex}, got {actual}");
+        }
+    }
 
     let staged_root = find_unpacked_sdk_root(staging.path())
         .context("Impasto SDK archive is missing `impasto-tools/framework/Cargo.toml`")?;
+
+    if let Some(expected_ver) = expected_version {
+        let manifest_path = [
+            staged_root.join("impasto-tools/sdk-manifest.json"),
+            staged_root.join("sdk-manifest.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        if let Some(manifest_path) = manifest_path {
+            let manifest: SdkManifest = serde_json::from_slice(&fs::read(&manifest_path)?)
+                .with_context(|| format!("Parse {}", manifest_path.display()))?;
+            let actual_ver = manifest.sdk_version.trim_start_matches('v');
+            anyhow::ensure!(
+                actual_ver == expected_ver,
+                "SDK archive version mismatch: expected {expected_ver}, archive contains {actual_ver}"
+            );
+        }
+    }
 
     let previous = staging.path().join(".previous-sdk");
     if target_dir.exists() {
@@ -294,6 +454,17 @@ pub fn install_tarball_bytes(bytes: &[u8], target_dir: &Path) -> Result<Resolved
             target_dir.display()
         )
     })
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public tarball bytes helper retained for callers and tests"
+    )
+)]
+pub fn install_tarball_bytes(bytes: &[u8], target_dir: &Path) -> Result<ResolvedSdk> {
+    install_tarball_reader(bytes, target_dir, None)
 }
 
 fn find_unpacked_sdk_root(root: &Path) -> Option<PathBuf> {
@@ -343,11 +514,21 @@ pub(crate) fn run_path() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run_install(version: Option<&str>, archive: Option<&Path>) -> Result<()> {
+pub(crate) fn run_install(
+    version: Option<&str>,
+    archive: Option<&Path>,
+    sha256: Option<&str>,
+) -> Result<()> {
     let version = version.unwrap_or(CLI_VERSION);
     let sdk = match archive {
-        Some(path) => install_from_archive(path, version)?,
-        None => install_from_release(version)?,
+        Some(path) => install_from_archive(path, version, sha256)?,
+        None => {
+            anyhow::ensure!(
+                sha256.is_none(),
+                "--sha256 can only be used together with --archive"
+            );
+            install_from_release(version)?
+        }
     };
     println!("{}", sdk.framework.display());
     Ok(())
@@ -394,16 +575,21 @@ fn parse_sha256(text: &str) -> Result<String> {
     Ok(token.to_ascii_lowercase())
 }
 
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    let mut actual = String::with_capacity(64);
-    for byte in digest {
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut actual = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(actual, "{byte:02x}");
     }
     actual
 }
 
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    digest_to_hex(Sha256::digest(data))
+}
+
+#[cfg(test)]
 fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<()> {
     let actual = sha256_hex(data);
     if actual != expected_hex {
@@ -536,5 +722,143 @@ mod tests {
             .unwrap_or_else(|err| panic!("{err}"));
         assert!(!downloaded);
         assert_eq!(resolved, local);
+    }
+
+    #[test]
+    fn validate_sdk_base_url_rejects_non_loopback_http_and_allows_https_or_loopback() {
+        assert!(validate_sdk_base_url("https://github.com/org/repo/releases/download").is_ok());
+        assert!(validate_sdk_base_url("http://127.0.0.1:8080/releases").is_ok());
+        assert!(validate_sdk_base_url("http://[::1]:9000/releases").is_ok());
+        assert!(validate_sdk_base_url("http://localhost:8080").is_ok());
+        assert!(validate_sdk_base_url("http://localhost").is_ok());
+
+        for bad in [
+            "http://example.com/releases",
+            "http://127.0.0.1.evil.com/releases",
+            "http://localhost.evil.com/releases",
+            "http://localhost:80@evil.com/releases",
+            "ftp://github.com/releases",
+            "file:///tmp/sdk",
+        ] {
+            assert!(
+                validate_sdk_base_url(bad).is_err(),
+                "expected base URL {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn install_tarball_reader_rejects_bad_sha256_without_polluting_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("sdk/v0.1.0");
+        let bytes = make_fake_sdk_tarball();
+        let good_sha = sha256_hex(&bytes);
+        let bad_sha = "0".repeat(64);
+        assert_ne!(good_sha, bad_sha);
+
+        let err = install_tarball_reader(bytes.as_slice(), &target, Some(&bad_sha));
+        assert!(err.is_err());
+        assert!(
+            !target.exists(),
+            "failed SHA-256 verification must not create or pollute target_dir"
+        );
+
+        let ok = install_tarball_reader(bytes.as_slice(), &target, Some(&good_sha))
+            .expect("matching sha256 succeeds");
+        assert!(ok.framework.join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn concurrent_install_from_release_downloads_only_once() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let archive_bytes = Arc::new(make_fake_sdk_tarball());
+        let sha_body = Arc::new(format!(
+            "{}  impasto-sdk-v9.9.9.tar.gz\n",
+            sha256_hex(&archive_bytes)
+        ));
+        let archive_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let server_archive = Arc::clone(&archive_bytes);
+        let server_sha = Arc::clone(&sha_body);
+        let server_hits = Arc::clone(&archive_hits);
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(&stream);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).is_err() {
+                            continue;
+                        }
+                        loop {
+                            let mut hdr = String::new();
+                            if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                                break;
+                            }
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                        let body: &[u8] = if path.ends_with(".sha256") {
+                            server_sha.as_bytes()
+                        } else {
+                            server_hits.fetch_add(1, Ordering::AcqRel);
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            server_archive.as_slice()
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = Arc::new(dir.path().join("sdk/v9.9.9"));
+        let base_url = Arc::new(format!("http://127.0.0.1:{port}"));
+        let barrier = Arc::new(Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let target = Arc::clone(&target);
+            let base_url = Arc::clone(&base_url);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                install_from_release_to("9.9.9", &base_url, &target)
+            }));
+        }
+        for handle in handles {
+            let resolved = handle
+                .join()
+                .expect("worker thread")
+                .expect("install succeeds");
+            assert!(resolved.framework.join("Cargo.toml").is_file());
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        assert_eq!(
+            archive_hits.load(Ordering::Acquire),
+            1,
+            "4 concurrent installs must trigger exactly 1 download"
+        );
     }
 }

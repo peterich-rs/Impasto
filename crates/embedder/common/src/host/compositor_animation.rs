@@ -286,13 +286,13 @@ impl CompositorMode {
         }
         let raster_started = Instant::now();
         let installed_window = self.install_window(graphics, token, generation, time)?;
-        let snapshot = if let Some(window) = installed_window {
+        let motion_digest = if let Some(window) = installed_window {
             plan = window;
-            graphics.sample_compositor_window(plan.tree.epoch, time.target_ms)
+            graphics.tick_compositor_window(plan.tree.epoch, time.target_ms)
         } else {
-            graphics.sample_compositor_tracks(plan.tree.epoch, time.target_ms)
+            graphics.tick_compositor_tracks(plan.tree.epoch, time.target_ms)
         };
-        let Some(snapshot) = snapshot else {
+        let Some(motion_digest) = motion_digest else {
             if plan
                 .tree
                 .tracks
@@ -323,7 +323,6 @@ impl CompositorMode {
             #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
             let _ = hub;
         }
-        let motion_digest = crate::timing::snapshot_motion_digest(&snapshot);
         let submission = plan.submission(time, posted_at, raster_started, motion_digest);
         let span = tracing::info_span!(target: "impasto::compositor", "compositor_frame",
             frame_id = submission.number, queue = "raster", active_tracks = plan.tree.tracks.len(),
@@ -354,15 +353,26 @@ impl CompositorMode {
                     policy,
                     compositor_rate(policy, &run.plan.tree.tracks, time.target_ms),
                 );
-                if !snapshot.samples.is_empty() {
-                    run.latest = Some(Arc::new(snapshot));
+                if !run.plan.tree.tracks.is_empty()
+                    || !run.plan.tree.programs.is_empty()
+                    || !run.plan.tree.scroll_programs.is_empty()
+                {
+                    let latest = run.latest.get_or_insert_with(|| {
+                        Arc::new(CompositorSnapshot {
+                            target_ms: time.target_ms,
+                            samples: Vec::new(),
+                            program_samples: Vec::new(),
+                            scroll_program_samples: Vec::new(),
+                        })
+                    });
+                    graphics.export_shown_compositor_state_into(Arc::make_mut(latest));
                 }
             }
         }
         if output.stop {
             self.cancel_callback(token);
             inbox.complete(Box::new(|runtime| {
-                runtime.services.request_exit();
+                runtime.host.services.request_exit();
                 Ok(end_frame(runtime, false, true))
             }));
         } else if output.shown {
@@ -399,6 +409,10 @@ impl CompositorMode {
 
     pub(super) fn running(&self) -> bool {
         self.expected.load(Ordering::Acquire) != 0
+    }
+
+    pub(super) fn active_surface(&self) -> Option<SurfaceId> {
+        lock(&self.active).as_ref().and_then(|run| run.surface)
     }
 
     pub(super) fn prepare_content(&self, generation: u64) -> bool {
@@ -555,7 +569,7 @@ impl CompositorMode {
 
 /// Allows the next raster sample to request another UI turn while rows settle.
 pub(super) fn defer_window(runtime: &UiEngine, generation: u64) {
-    if let Some(run) = lock(&runtime.compositor.mode.active).as_mut()
+    if let Some(run) = lock(&runtime.loop_state.compositor.mode.active).as_mut()
         && run.generation == generation
         && matches!(run.window, ListWindow::Preparing)
     {
@@ -565,9 +579,9 @@ pub(super) fn defer_window(runtime: &UiEngine, generation: u64) {
 
 /// A newly decoded asset for a pending window can be installed without stopping the old one.
 pub(super) fn prefetch_image(runtime: &UiEngine, source: &str) -> bool {
-    let active = lock(&runtime.compositor.mode.active);
+    let active = lock(&runtime.loop_state.compositor.mode.active);
     active.as_ref().is_some_and(|run| {
-        runtime.compositor.generation == Some(run.generation)
+        runtime.loop_state.compositor.generation == Some(run.generation)
             && !run
                 .plan
                 .requirements
@@ -644,22 +658,22 @@ impl Plan {
 /// Give Raster display-link ownership only after all preceding UI frames are installed.
 pub(super) fn activate(runtime: &mut UiEngine, completion: &RasterCompletion) -> bool {
     let submission = &completion.submission;
-    if submission.compositor_epoch != Some(runtime.compositor.epoch) {
+    if submission.compositor_epoch != Some(runtime.loop_state.compositor.epoch) {
         return false;
     }
     if !completion.output.shown
         || !completion.output.again
         || completion.retry_at.is_some()
-        || submission.revision != runtime.surface.revision
-        || runtime.compositor.generation.is_some()
-        || runtime.frames.is_busy()
-        || runtime.input.is_paused()
+        || submission.revision != runtime.loop_state.surface.revision
+        || runtime.loop_state.compositor.generation.is_some()
+        || runtime.loop_state.frames.is_busy()
+        || runtime.host.input.is_paused()
         || runtime.inbox.has_pending()
     {
         tracing::event!(name: "compositor_deferred", target: "impasto::compositor",
             tracing::Level::DEBUG, trace_event = true, queue = "ui",
             status = "queued_work", shown = completion.output.shown,
-            in_flight = usize::from(runtime.frames.is_busy()), armed = runtime.scheduler.token_armed(),
+            in_flight = usize::from(runtime.loop_state.frames.is_busy()), armed = runtime.loop_state.scheduler.token_armed(),
             pending = runtime.inbox.has_pending());
         return false;
     }
@@ -671,17 +685,20 @@ pub(super) fn activate(runtime: &mut UiEngine, completion: &RasterCompletion) ->
     }
     // A preceding UI frame may have prearmed the next tick while Raster
     // was encoding. Retire that token before transferring vsync ownership.
-    if runtime.scheduler.token_armed() {
+    if runtime.loop_state.scheduler.token_armed() {
         runtime.cancel_vsync();
     }
     let policy = super::effective_frame_rate_policy(runtime);
-    runtime.compositor.mode.set_policy(policy);
+    runtime.loop_state.compositor.mode.set_policy(policy);
     let initial_rate = compositor_rate(
         policy,
         &tree.tracks,
-        runtime.last_vsync.map_or(0.0, |time| time.target_ms),
+        runtime
+            .loop_state
+            .last_vsync
+            .map_or(0.0, |time| time.target_ms),
     );
-    let token = runtime.compositor.mode.begin(
+    let token = runtime.loop_state.compositor.mode.begin(
         Plan {
             platform_views: Arc::clone(&submission.platform_views),
             window_drag_regions: Arc::clone(&submission.window_drag_regions),
@@ -689,39 +706,56 @@ pub(super) fn activate(runtime: &mut UiEngine, completion: &RasterCompletion) ->
             revision: submission.revision,
             requirements: Arc::clone(&submission.requirements),
             scale: submission.scale,
-            topology: runtime.queue_placement,
-            vsync: Some(Arc::clone(&runtime.vsync)),
-            fps: runtime.diagnostics.fps.clone(),
-            telemetry: runtime.diagnostics.telemetry.clone(),
+            topology: runtime.loop_state.queue_placement,
+            vsync: Some(Arc::clone(&runtime.loop_state.vsync)),
+            fps: runtime.host.diagnostics.fps.clone(),
+            telemetry: runtime.host.diagnostics.telemetry.clone(),
         },
         completion.surface,
         policy,
         initial_rate,
     );
-    runtime.compositor.generation = Some(token.0);
+    runtime.loop_state.compositor.generation = Some(token.0);
     refresh_wake(runtime);
-    runtime.vsync.request_frame_with_rate(token, initial_rate);
+    runtime
+        .loop_state
+        .vsync
+        .request_frame_with_rate(token, initial_rate);
     true
 }
 
 /// Cancel callbacks and commit the latest completed sample without waiting for Raster.
 pub(super) fn stop(runtime: &mut UiEngine, announced: Option<Arc<CompositorSnapshot>>) -> bool {
-    let Some(generation) = runtime.compositor.generation.take() else {
+    let Some(generation) = runtime.loop_state.compositor.generation.take() else {
         return false;
     };
-    runtime.compositor.mode.cancel(runtime.vsync.as_ref());
-    let active = lock(&runtime.compositor.mode.active)
+    runtime
+        .loop_state
+        .compositor
+        .mode
+        .cancel(runtime.loop_state.vsync.as_ref());
+    let active = lock(&runtime.loop_state.compositor.mode.active)
         .take()
         .filter(|active| active.generation == generation);
     let latest = active.and_then(|active| {
-        runtime.surface.active = active.surface;
-        runtime.surface.present_retry_at = active.retry_at;
+        if active.plan.revision == runtime.loop_state.surface.revision
+            && let Some(id) = active.surface
+            && runtime.inbox.admits_surface(id)
+            && runtime
+                .loop_state
+                .surface
+                .active
+                .is_none_or(|cur| id.0 >= cur.0)
+        {
+            runtime.loop_state.surface.active = Some(id);
+            runtime.loop_state.surface.present_retry_at = active.retry_at;
+        }
         if let Some(last_vsync) = active.last_vsync {
-            runtime.last_vsync = Some(last_vsync);
+            runtime.loop_state.last_vsync = Some(last_vsync);
         }
         if !active.plan.tree.tracks.is_empty() || !active.plan.tree.programs.is_empty() {
             // The raster queue invalidates its sampled tree before the next UI submission.
-            runtime.surface.raster_dirty = true;
+            runtime.loop_state.surface.raster_dirty = true;
             runtime.graphics.post(RasterEngine::clear_installed_scene);
         }
         active.latest
@@ -732,7 +766,7 @@ pub(super) fn stop(runtime: &mut UiEngine, announced: Option<Arc<CompositorSnaps
         ui_woken = true,
     ).entered();
     if let Some(snapshot) = snapshot
-        && let Some(session) = runtime.session.as_mut()
+        && let Some(session) = runtime.host.session.as_mut()
     {
         super::session_call(|| session.commit_compositor_state(&snapshot));
     }
@@ -768,19 +802,19 @@ mod tests {
     fn aborted_prefetch_releases_only_the_list_window() {
         for active_surface in [None, Some(crate::SurfaceId::fresh())] {
             let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
-            runtime.surface.active = active_surface;
-            runtime.session = None;
-            let ui_token = runtime.scheduler.request().unwrap();
-            assert!(runtime.scheduler.accept(ui_token));
-            assert!(runtime.scheduler.request().is_none());
-            let mode = Arc::clone(&runtime.compositor.mode);
+            runtime.loop_state.surface.active = active_surface;
+            runtime.host.session = None;
+            let ui_token = runtime.loop_state.scheduler.request().unwrap();
+            assert!(runtime.loop_state.scheduler.accept(ui_token));
+            assert!(runtime.loop_state.scheduler.request().is_none());
+            let mode = Arc::clone(&runtime.loop_state.compositor.mode);
             let raster_token = mode.begin(
                 plan(),
                 active_surface,
                 FrameRatePolicy::High,
                 FrameRateHint::Interactive,
             );
-            runtime.compositor.generation = Some(raster_token.0);
+            runtime.loop_state.compositor.generation = Some(raster_token.0);
             assert!(mode.prepare_content(raster_token.0));
 
             assert!(
@@ -795,8 +829,52 @@ mod tests {
             );
             assert!(mode.expects(raster_token));
             assert!(mode.prepare_content(raster_token.0));
-            assert!(!runtime.scheduler.token_armed());
+            assert!(!runtime.loop_state.scheduler.token_armed());
         }
+    }
+
+    #[test]
+    fn compositor_stop_does_not_restore_retired_or_discarded_surface() {
+        let mut runtime = super::super::tests::runtime_with_pending_idle_gc();
+        let id1 = crate::SurfaceId::fresh();
+        runtime.loop_state.surface.active = Some(id1);
+
+        let mut p1 = plan();
+        p1.revision = runtime.loop_state.surface.revision;
+        p1.vsync = Some(Arc::clone(&runtime.loop_state.vsync));
+        let token = runtime.loop_state.compositor.mode.begin(
+            p1,
+            Some(id1),
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
+        );
+        runtime.loop_state.compositor.generation = Some(token.0);
+
+        // Discard id1 and deliver did_retire(id1): compositor must stop and active surface must be None.
+        let _ = runtime.inbox.discard_surface(id1);
+        let epoch_before = runtime.loop_state.compositor.epoch;
+        super::super::surface_cmds::did_retire(&mut runtime, id1, true);
+        assert_eq!(runtime.loop_state.surface.active, None);
+        assert_eq!(runtime.loop_state.compositor.generation, None);
+        assert_eq!(
+            runtime.loop_state.compositor.epoch,
+            epoch_before.wrapping_add(1)
+        );
+
+        // Even if stop() runs directly after discard_surface(id1) without did_retire bumping revision,
+        // admits_surface(id1) rejects restoring id1.
+        let mut p2 = plan();
+        p2.revision = runtime.loop_state.surface.revision;
+        p2.vsync = Some(Arc::clone(&runtime.loop_state.vsync));
+        let token2 = runtime.loop_state.compositor.mode.begin(
+            p2,
+            Some(id1),
+            FrameRatePolicy::High,
+            FrameRateHint::Interactive,
+        );
+        runtime.loop_state.compositor.generation = Some(token2.0);
+        assert!(super::stop(&mut runtime, None));
+        assert_eq!(runtime.loop_state.surface.active, None);
     }
 
     #[test]
@@ -1129,8 +1207,8 @@ mod tests {
             node,
             AnimProp::Opacity,
             Box::new(Tween {
-                from: 200.0,
-                to: 200.5,
+                from: 0.2,
+                to: 0.7,
                 duration_ms: 1000.0,
                 easing: Easing::Linear,
             }),

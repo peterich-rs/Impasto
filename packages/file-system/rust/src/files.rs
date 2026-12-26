@@ -1,12 +1,14 @@
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use impasto::Bytes;
+use impasto::{Bytes, ImpastoError as _};
 use tempfile::NamedTempFile;
 
 use crate::{DirEntry, FileError, FileKind, FileStat};
+
+pub const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn relative_path(path: &str) -> Result<&str, FileError> {
     if path
@@ -61,11 +63,64 @@ pub(super) fn metadata_kind(meta: &Metadata) -> Result<FileKind, FileError> {
     }
 }
 
-pub(super) fn open_file(path: &Path) -> Result<File, FileError> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(FileError::new("not-a-file", "expected a regular file"));
+/// Opens `File` first (using `O_NONBLOCK` on Unix so FIFOs without writers never hang
+/// a blocking worker), inspects `file.metadata()` on the opened descriptor to eliminate
+/// path-level TOCTOU, and clears `O_NONBLOCK` once verified as a regular file.
+pub(super) fn open_regular_file(path: &Path) -> Result<(File, Metadata), FileError> {
+    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
+    {
+        use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        let file = File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(FileError::new("not-a-file", "expected a regular file"));
+        }
+        if let Ok(flags) = fcntl_getfl(&file) {
+            let _ = fcntl_setfl(&file, flags - OFlags::NONBLOCK);
+        }
+        Ok((file, meta))
     }
-    Ok(File::open(path)?)
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
+    {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(FileError::new("not-a-file", "expected a regular file"));
+        }
+        Ok((file, meta))
+    }
+}
+
+pub(super) fn open_file(path: &Path) -> Result<File, FileError> {
+    open_regular_file(path).map(|(file, _)| file)
+}
+
+/// Reads at most `max_bytes` from a regular file using an opened descriptor and `Read::take`,
+/// returning `FileError("too-large", ...)` when the file exceeds `max_bytes`.
+pub(super) fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, FileError> {
+    let (file, meta) = open_regular_file(path)?;
+    if meta.len() > max_bytes {
+        return Err(FileError::new(
+            "too-large",
+            format!("file exceeds maximum readable size of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(FileError::new(
+            "too-large",
+            format!("file exceeds maximum readable size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(super) fn stat(path: &Path) -> Result<FileStat, FileError> {
@@ -104,7 +159,7 @@ pub(super) fn list(root: &Path, parent: &str) -> Result<Vec<DirEntry>, FileError
         };
         let full = match resolve(root, &path) {
             Ok(full) => full,
-            Err(error) if error.code == "outside-scope" => continue,
+            Err(error) if error.code() == "outside-scope" => continue,
             Err(error) => return Err(error),
         };
         let meta = fs::metadata(full)?;
@@ -274,7 +329,7 @@ impl FileWriter {
                     Ok(mut original) => {
                         io::copy(&mut original, &mut staged)?;
                     }
-                    Err(error) if error.code == "not-found" => {}
+                    Err(error) if error.code() == "not-found" => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -344,9 +399,12 @@ mod tests {
         fs::write(from.join("new.txt"), "new").unwrap();
         fs::write(to.join("old.txt"), "old").unwrap();
 
-        assert_eq!(copy(&from, &to, false).unwrap_err().code, "already-exists");
         assert_eq!(
-            move_entry(&from, &to, false).unwrap_err().code,
+            copy(&from, &to, false).unwrap_err().code(),
+            "already-exists"
+        );
+        assert_eq!(
+            move_entry(&from, &to, false).unwrap_err().code(),
             "already-exists"
         );
         assert!(to.join("old.txt").is_file());
@@ -374,7 +432,7 @@ mod tests {
         .unwrap();
         for path in ["external/new/file", "dangling"] {
             assert_eq!(
-                resolve(root.path(), path).unwrap_err().code,
+                resolve(root.path(), path).unwrap_err().code(),
                 "outside-scope"
             );
         }
@@ -384,10 +442,39 @@ mod tests {
         symlink(&source, root.path().join("alias")).unwrap();
         let destination = root.path().join("alias/new/copy");
         assert_eq!(
-            copy(&source, &destination, false).unwrap_err().code,
+            copy(&source, &destination, false).unwrap_err().code(),
             "outside-scope"
         );
         assert!(!source.join("new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_rejects_writerless_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let fifo_path = root.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let open_err = open_regular_file(&fifo_path).unwrap_err();
+            let read_err = read_file_bounded(&fifo_path, 1024).unwrap_err();
+            let _ = tx.send((open_err.code().to_owned(), read_err.code().to_owned()));
+        });
+
+        let (open_code, read_code) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("opening a writerless FIFO must not block");
+        join.join().expect("fifo test thread");
+        assert_eq!(open_code, "not-a-file");
+        assert_eq!(read_code, "not-a-file");
     }
 }
 

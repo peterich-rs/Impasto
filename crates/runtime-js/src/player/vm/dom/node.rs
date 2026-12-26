@@ -1,5 +1,11 @@
 //! Node identities are generational tree handles backed by safe managed instances.
 
+mod staged;
+
+#[cfg(test)]
+pub(crate) use staged::test_set_fail_stage_edge;
+pub(super) use staged::{StagedDetach, StagedInsert, StagedRange};
+
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -7,7 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::js::{self, FromJs};
 use super::kernel::{
-    AtomId, ClassBuilder, ClassToken, EdgeMut, EdgeSlot, EdgeView, GcAtom, InstanceHandle,
+    AtomId, AtomKey, ClassBuilder, ClassToken, EdgeMut, EdgeSlot, EdgeView, GcAtom, InstanceHandle,
     WeakInstance,
 };
 use super::protocol::PropId;
@@ -95,7 +101,7 @@ struct RareNodeData {
     props: Option<EdgeSlot>,
 }
 
-pub(super) struct NodeData {
+pub(in crate::player::vm) struct NodeData {
     id: engine::NodeId,
     tag: Tag,
     flags: NodeFlags,
@@ -420,6 +426,85 @@ fn instance(ctx: &Ctx<'_>, value: &Value<'_>) -> Option<InstanceHandle<NodeData>
         .and_then(|token| token.instance(ctx, value))
 }
 
+pub(in crate::player::vm) struct ResolvedNode {
+    pub(in crate::player::vm) handle: InstanceHandle<NodeData>,
+    pub(in crate::player::vm) id: engine::NodeId,
+    pub(in crate::player::vm) tag: Tag,
+    pub(in crate::player::vm) flags: NodeFlags,
+}
+
+/// Resolves a JS node handle and verifies tree liveness in a single class lookup and tree check.
+pub(in crate::player::vm) fn resolve_live_node(
+    host: &Host,
+    ctx: &Ctx<'_>,
+    value: &Value<'_>,
+    add_flags: NodeFlags,
+) -> js::Result<ResolvedNode> {
+    let handle = instance(ctx, value).ok_or_else(|| type_error(ctx, "expected a Node"))?;
+    let (id, tag, flags) = if add_flags.is_empty() {
+        handle.borrow(ctx, |data, _| Ok((data.id, data.tag, data.flags)))?
+    } else {
+        handle.borrow_mut(ctx, |data, _| {
+            data.flags.insert(add_flags);
+            Ok((data.id, data.tag, data.flags))
+        })?
+    };
+    if !host.inner().tree.borrow().is_live(id) {
+        return Err(type_error(ctx, "retired Node"));
+    }
+    if host.dom.index.borrow().slot(id).is_none() {
+        return Err(type_error(ctx, "node is not in this tree"));
+    }
+    Ok(ResolvedNode {
+        handle,
+        id,
+        tag,
+        flags,
+    })
+}
+
+pub(in crate::player::vm) fn write_style_slot(
+    ctx: &Ctx<'_>,
+    handle: &InstanceHandle<NodeData>,
+    value: &Value<'_>,
+) -> js::Result<NodeFlags> {
+    handle.borrow_mut(ctx, |data, edges| {
+        data.flags.insert(NodeFlags::STYLE_WRITTEN);
+        set_edge_slot(edges, ctx, &mut data.style, value)?;
+        Ok(data.flags)
+    })
+}
+
+pub(in crate::player::vm) fn write_class_slot(
+    ctx: &Ctx<'_>,
+    handle: &InstanceHandle<NodeData>,
+    value: &Value<'_>,
+) -> js::Result<NodeFlags> {
+    handle.borrow_mut(ctx, |data, edges| {
+        set_edge_slot(edges, ctx, &mut data.class, value)?;
+        Ok(data.flags)
+    })
+}
+
+pub(in crate::player::vm) fn set_flag_handle(
+    ctx: &Ctx<'_>,
+    handle: &InstanceHandle<NodeData>,
+    flag: NodeFlags,
+    enabled: bool,
+) -> js::Result<NodeFlags> {
+    handle.borrow_mut(ctx, |data, _| {
+        data.flags.set(flag, enabled);
+        Ok(data.flags)
+    })
+}
+
+pub(in crate::player::vm) fn flags_handle(
+    ctx: &Ctx<'_>,
+    handle: &InstanceHandle<NodeData>,
+) -> js::Result<NodeFlags> {
+    handle.borrow(ctx, |data, _| Ok(data.flags))
+}
+
 pub(in crate::player::vm) fn id(
     host: &Host,
     ctx: &Ctx<'_>,
@@ -476,7 +561,7 @@ pub(super) fn single_literal(host: &Host, id: engine::NodeId) -> Option<engine::
     (lookup_tag(host, child) == Some(Tag::Literal)).then_some(child)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::player::vm) fn verify_topology(host: &Host, ctx: &Ctx<'_>) {
     use engine::tree::topology::Topology;
     let live_ids: Vec<(engine::NodeId, InstanceHandle<NodeData>)> = {
@@ -494,16 +579,26 @@ pub(in crate::player::vm) fn verify_topology(host: &Host, ctx: &Ctx<'_>) {
             continue;
         }
         let mut expected = Vec::new();
-        let mut cursor = tree.links(id).expect("live node links").first;
+        let Ok(links) = tree.links(id) else {
+            panic!("live node links missing for {id:?}");
+        };
+        let mut cursor = links.first;
         while let Some(child) = cursor {
             expected.push(child);
-            cursor = tree.links(child).expect("live child links").next;
+            let Ok(child_links) = tree.links(child) else {
+                panic!("live child links missing for {child:?}");
+            };
+            cursor = child_links.next;
         }
-        let actual: Vec<_> = inst
-            .borrow(ctx, |data, _| {
-                Ok(data.children.iter().map(|&(child, _)| child).collect())
-            })
-            .expect("borrow live node");
+        let Ok(actual) = inst.borrow(ctx, |data, _| {
+            Ok(data
+                .children
+                .iter()
+                .map(|&(child, _)| child)
+                .collect::<Vec<_>>())
+        }) else {
+            panic!("failed to borrow live node {id:?}");
+        };
         assert_eq!(actual, expected, "node {id:?} JS/Tree children diverged");
     }
 }
@@ -535,127 +630,6 @@ pub(in crate::player::vm) fn set_flag(
     Ok(())
 }
 
-pub(super) fn reserve_child(host: &Host, ctx: &Ctx<'_>, parent: engine::NodeId) -> js::Result<()> {
-    let Some(inst) = host.dom.index.borrow().get(parent) else {
-        return Ok(());
-    };
-    inst.borrow_mut(ctx, |data, _| {
-        data.children
-            .try_reserve(1)
-            .map_err(|_| js::Error::Allocation)
-    })
-}
-
-pub(super) fn retain_insert(
-    host: &Host,
-    ctx: &Ctx<'_>,
-    parent: engine::NodeId,
-    child: engine::NodeId,
-    before: Option<engine::NodeId>,
-    old: Option<engine::NodeId>,
-) -> js::Result<()> {
-    let (child_val, old_inst, parent_inst) = {
-        let index = host.dom.index.borrow();
-        let Some(child_inst) = index.get(child) else {
-            return Ok(());
-        };
-        (
-            child_inst.value(ctx)?,
-            old.and_then(|id| index.get(id)),
-            index.get(parent),
-        )
-    };
-    if let Some(old_inst) = old_inst {
-        old_inst.borrow_mut(ctx, |data, edges| {
-            if let Some(slot) = unlink(data, child) {
-                edges.remove(ctx, slot)?;
-            }
-            Ok(())
-        })?;
-    }
-    if let Some(parent_inst) = parent_inst {
-        parent_inst.borrow_mut(ctx, |node, edges| {
-            let position = before
-                .and_then(|id| node.children.iter().position(|&(c, _)| c == id))
-                .unwrap_or(node.children.len());
-            let slot = edges.push(ctx, &child_val)?;
-            node.children.insert(position, (child, slot));
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-pub(super) fn retain_detach(
-    host: &Host,
-    ctx: &Ctx<'_>,
-    parent: engine::NodeId,
-    child: engine::NodeId,
-) -> js::Result<()> {
-    let parent_inst = host.dom.index.borrow().get(parent);
-    if let Some(parent_inst) = parent_inst {
-        parent_inst.borrow_mut(ctx, |data, edges| {
-            if let Some(slot) = unlink(data, child) {
-                edges.remove(ctx, slot)?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-fn unlink(node: &mut NodeData, child: engine::NodeId) -> Option<EdgeSlot> {
-    let position = node.children.iter().position(|&(id, _)| id == child)?;
-    Some(node.children.remove(position).1)
-}
-
-pub(super) fn retain_range(
-    host: &Host,
-    ctx: &Ctx<'_>,
-    parent: engine::NodeId,
-    children: &[engine::NodeId],
-) -> js::Result<()> {
-    let (parent_inst, objs) = {
-        let index = host.dom.index.borrow();
-        let Some(parent_inst) = index.get(parent) else {
-            return Ok(());
-        };
-        let mut objs = Vec::with_capacity(children.len());
-        for &id in children {
-            if let Some(child_inst) = index.get(id) {
-                objs.push((id, child_inst.value(ctx)?));
-            }
-        }
-        (parent_inst, objs)
-    };
-    parent_inst.borrow_mut(ctx, |data, edges| {
-        let previous = std::mem::take(&mut data.children);
-        for (_, slot) in previous {
-            edges.remove(ctx, slot)?;
-        }
-        for (id, value) in objs {
-            let slot = edges.push(ctx, &value)?;
-            data.children.push((id, slot));
-        }
-        Ok(())
-    })
-}
-
-pub(in crate::player::vm) fn set_style(
-    _host: &Host,
-    ctx: &Ctx<'_>,
-    node: &Value<'_>,
-    value: &Value<'_>,
-) -> js::Result<()> {
-    if let Some(inst) = instance(ctx, node) {
-        inst.borrow_mut(ctx, |data, edges| {
-            data.flags.insert(NodeFlags::STYLE_WRITTEN);
-            set_edge_slot(edges, ctx, &mut data.style, value)
-        })?;
-    }
-    Ok(())
-}
-
 pub(in crate::player::vm) fn style_value<'js>(
     _host: &Host,
     ctx: &Ctx<'js>,
@@ -665,20 +639,6 @@ pub(in crate::player::vm) fn style_value<'js>(
         return Ok(Value::new_undefined(ctx.clone()));
     };
     inst.borrow(ctx, |data, edges| get_edge_slot(edges, ctx, data.style))
-}
-
-pub(in crate::player::vm) fn set_class(
-    _host: &Host,
-    ctx: &Ctx<'_>,
-    node: &Value<'_>,
-    value: &Value<'_>,
-) -> js::Result<()> {
-    if let Some(inst) = instance(ctx, node) {
-        inst.borrow_mut(ctx, |data, edges| {
-            set_edge_slot(edges, ctx, &mut data.class, value)
-        })?;
-    }
-    Ok(())
 }
 
 pub(in crate::player::vm) fn class_value<'js>(
@@ -953,7 +913,7 @@ pub(in crate::player::vm) fn set_rare_prop_atom<'js>(
     _host: &Host,
     ctx: &Ctx<'js>,
     node: &Value<'js>,
-    atom: &GcAtom,
+    atom: &impl AtomKey,
     value: &Value<'js>,
 ) -> js::Result<()> {
     let inst = instance(ctx, node).ok_or_else(|| type_error(ctx, "expected a Node"))?;

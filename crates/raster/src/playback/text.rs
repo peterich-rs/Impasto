@@ -14,6 +14,7 @@ use crate::RenderStats;
 use crate::color::{build_gradient_shader, srgb_u8_to_color};
 use crate::fonts::FontLibrary;
 use crate::geometry::rect_from_array;
+use crate::lru::IndexedLru;
 
 const MAX_CACHED_TEXT_BLOBS: usize = 2048;
 
@@ -36,20 +37,17 @@ struct TextBlobKey {
 }
 
 struct CachedTextBlob {
-    stamp: u64,
     blob: TextBlob,
     uniform_y: Option<f32>,
 }
 
 /// Raster-thread-local cache eliminating per-run `FontLibrary` mutex locking, per-draw
 /// `Vec` allocations, and transient `SkTextBlob` builds during playback.
-#[derive(Default)]
 pub(crate) struct TextPlaybackCache {
     /// Local mirror of `FontLibrary`'s append-only `FontFaceId -> Typeface` registry.
     faces: FxHashMap<FontFaceId, Typeface>,
-    /// Bounded LRU cache of Skia `TextBlob`s keyed by `(paragraph.id, run_index, grid)`.
-    blobs: FxHashMap<TextBlobKey, CachedTextBlob>,
-    clock: u64,
+    /// Bounded O(1) LRU cache of Skia `TextBlob`s keyed by `(paragraph.id, run_index, grid)`.
+    blobs: IndexedLru<TextBlobKey, CachedTextBlob>,
     /// Reusable scratch buffers for fractional-translation `GlyphGrid::Device` fallback.
     scratch_ids: Vec<u16>,
     scratch_pos: Vec<Point>,
@@ -57,6 +55,21 @@ pub(crate) struct TextPlaybackCache {
     pub(crate) blob_hits: u64,
     #[cfg(test)]
     pub(crate) blob_misses: u64,
+}
+
+impl Default for TextPlaybackCache {
+    fn default() -> Self {
+        Self {
+            faces: FxHashMap::default(),
+            blobs: IndexedLru::new(MAX_CACHED_TEXT_BLOBS, usize::MAX),
+            scratch_ids: Vec::new(),
+            scratch_pos: Vec::new(),
+            #[cfg(test)]
+            blob_hits: 0,
+            #[cfg(test)]
+            blob_misses: 0,
+        }
+    }
 }
 
 /// Identity of one shaped run drawn through the playback text cache.
@@ -84,28 +97,6 @@ impl TextPlaybackCache {
         Some(resolved)
     }
 
-    fn bump_clock(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        if self.clock == 0 {
-            for entry in self.blobs.values_mut() {
-                entry.stamp = 0;
-            }
-            self.clock = 1;
-        }
-        self.clock
-    }
-
-    fn evict_if_full(&mut self) {
-        if self.blobs.len() < MAX_CACHED_TEXT_BLOBS {
-            return;
-        }
-        let mut stamps: Vec<u64> = self.blobs.values().map(|entry| entry.stamp).collect();
-        let keep_from = stamps.len() / 2;
-        stamps.select_nth_unstable(keep_from);
-        let cutoff = stamps[keep_from];
-        self.blobs.retain(|_, entry| entry.stamp >= cutoff);
-    }
-
     fn get_or_build_blob(
         &mut self,
         fonts: &FontLibrary,
@@ -119,9 +110,7 @@ impl TextPlaybackCache {
             run_index: u32::try_from(run_index).unwrap_or(u32::MAX),
             grid: grid_key,
         };
-        let stamp = self.bump_clock();
-        if let Some(entry) = self.blobs.get_mut(&key) {
-            entry.stamp = stamp;
+        if let Some(entry) = self.blobs.get(&key) {
             #[cfg(test)]
             {
                 self.blob_hits = self.blob_hits.saturating_add(1);
@@ -159,14 +148,14 @@ impl TextPlaybackCache {
             }
         }
         let blob = builder.make()?;
-        self.evict_if_full();
-        self.blobs.insert(
+        let _ = self.blobs.insert(
             key,
             CachedTextBlob {
-                stamp,
                 blob: blob.clone(),
                 uniform_y,
             },
+            1,
+            |_, _| {},
         );
         Some((blob, uniform_y))
     }

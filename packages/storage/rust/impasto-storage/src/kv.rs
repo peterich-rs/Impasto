@@ -8,21 +8,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use impasto::{Bytes, ImpastoError, ImpastoType};
 use mmkv_sys::{MmkvError, MmkvStore, StoreConfig};
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 /// Errors surfaced by `@impasto/storage`.
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "storage")]
-pub struct StorageError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
+#[impasto(
+    scope = "storage",
+    codes("host-unavailable", "invalid-argument", "not-found", "cancelled"),
+    fallback = "platform"
+)]
+pub enum StorageError {
+    #[impasto(transparent)]
+    Native(impasto::os::NativePluginError),
+    Custom(&'static str, String),
 }
 
 impl StorageError {
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
+        Self::Custom(code, message.into())
     }
 
     pub(crate) fn closed() -> Self {
@@ -36,7 +39,10 @@ impl StorageError {
 
 impl fmt::Display for StorageError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(&self.message)
+        match self {
+            Self::Native(error) => out.write_str(&error.message),
+            Self::Custom(_, message) => out.write_str(message),
+        }
     }
 }
 
@@ -79,6 +85,10 @@ impl StorageHandle {
         options: Option<OpenStorageOptions>,
     ) -> Result<Self, StorageError> {
         let config = store_config(options);
+        Self::open_with_config(root, config)
+    }
+
+    pub(crate) fn open_with_config(root: &Path, config: StoreConfig) -> Result<Self, StorageError> {
         let store = MmkvStore::open(root, config)?;
         Ok(Self {
             closed: AtomicBool::new(false),
@@ -96,7 +106,7 @@ impl StorageHandle {
             tempfile::tempdir().map_err(|err| StorageError::new("io", err.to_string()))?;
         let config = StoreConfig {
             id,
-            encryption_key: encryption_key.map(|bytes| bytes.0),
+            encryption_key: encryption_key.map(|bytes| Zeroizing::new(bytes.0)),
             aes256: aes256.unwrap_or(false),
         };
         let store = MmkvStore::open(temp_dir.path(), config)?;
@@ -123,7 +133,7 @@ fn store_config(options: Option<OpenStorageOptions>) -> StoreConfig {
     let options = options.unwrap_or_default();
     StoreConfig {
         id: options.id,
-        encryption_key: options.encryption_key.map(|bytes| bytes.0),
+        encryption_key: options.encryption_key.map(|bytes| Zeroizing::new(bytes.0)),
         aes256: options.aes256.unwrap_or(false),
     }
 }
@@ -212,10 +222,11 @@ impl StorageHandle {
         encryption_key: Option<Bytes>,
         aes256: Option<bool>,
     ) -> Result<bool, StorageError> {
-        let key_bytes = encryption_key.map(|bytes| bytes.0);
-        Ok(self
-            .store()?
-            .re_key(key_bytes.as_deref(), aes256.unwrap_or(false))?)
+        let key_bytes = encryption_key.map(|bytes| Zeroizing::new(bytes.0));
+        Ok(self.store()?.re_key(
+            key_bytes.as_deref().map(Vec::as_slice),
+            aes256.unwrap_or(false),
+        )?)
     }
 
     pub fn close_store(&self) -> Result<(), StorageError> {
@@ -295,7 +306,21 @@ impl StorageHandle {
     }
 
     #[impasto::method(blocking)]
+    pub fn trim_async(&self) -> Result<(), StorageError> {
+        self.trim()
+    }
+
+    #[impasto::method(blocking)]
     pub fn sync_async(&self) -> Result<(), StorageError> {
         self.sync_store()
+    }
+
+    #[impasto::method(blocking)]
+    pub fn re_key_async(
+        &self,
+        encryption_key: Option<Bytes>,
+        aes256: Option<bool>,
+    ) -> Result<bool, StorageError> {
+        self.re_key(encryption_key, aes256)
     }
 }

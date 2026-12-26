@@ -127,6 +127,26 @@ impl TimelineSpec {
         }
     }
 
+    pub fn remap_value_ids(&mut self, map: &mut impl FnMut(ValueId) -> ValueId) {
+        match self {
+            Self::Timing { target, .. }
+            | Self::Spring { target, .. }
+            | Self::Decay { target, .. }
+            | Self::Keyframes { target, .. } => *target = map(*target),
+            Self::Delay { .. } => {}
+            Self::Sequence(items)
+            | Self::Parallel(items)
+            | Self::Stagger {
+                children: items, ..
+            } => {
+                for item in items {
+                    item.remap_value_ids(map);
+                }
+            }
+            Self::Loop { body, .. } => body.remap_value_ids(map),
+        }
+    }
+
     /// Conservative finite duration upper bound in milliseconds (`None` for infinite loops).
     pub fn upper_bound_duration_ms(&self) -> Option<f64> {
         match self {
@@ -358,6 +378,77 @@ impl ActiveNode {
         }
     }
 
+    /// Resets per-iteration runtime state in place so `Loop` wraparounds reuse existing
+    /// child `Box`/`Vec` allocations with zero heap allocations.
+    fn reset_for_loop(&mut self) {
+        match self {
+            Self::Timing { started, .. } => {
+                *started = None;
+            }
+            Self::Spring {
+                started,
+                completed_end_ms,
+                ..
+            } => {
+                *started = None;
+                *completed_end_ms = None;
+            }
+            Self::Decay {
+                started,
+                completed_end_ms,
+                ..
+            } => {
+                *started = None;
+                *completed_end_ms = None;
+            }
+            Self::Keyframes { started_ms, .. } | Self::Delay { started_ms, .. } => {
+                *started_ms = None;
+            }
+            Self::Sequence {
+                steps,
+                current,
+                next_start_ms,
+            } => {
+                *current = 0;
+                *next_start_ms = None;
+                for step in steps {
+                    step.reset_for_loop();
+                }
+            }
+            Self::Parallel {
+                children,
+                completed_end_ms,
+            } => {
+                completed_end_ms.fill(None);
+                for child in children {
+                    child.reset_for_loop();
+                }
+            }
+            Self::Stagger {
+                children,
+                completed_end_ms,
+                started_ms,
+                ..
+            } => {
+                *started_ms = None;
+                completed_end_ms.fill(None);
+                for child in children {
+                    child.reset_for_loop();
+                }
+            }
+            Self::Loop {
+                completed_iters,
+                current,
+                iter_start_ms,
+                ..
+            } => {
+                *completed_iters = 0;
+                *iter_start_ms = None;
+                current.reset_for_loop();
+            }
+        }
+    }
+
     fn shift_start(&mut self, delta_ms: f64) {
         match self {
             Self::Timing { started, .. } => {
@@ -500,7 +591,10 @@ impl ActiveNode {
                     )
                 });
                 let elapsed = (now_ms - s_ms).max(0.0);
-                if spring.done(elapsed) {
+                if !elapsed.is_finite()
+                    || elapsed >= Spring::MAX_DURATION_MS
+                    || spring.done(elapsed)
+                {
                     graph.set_with_velocity(*target, spring.target, 0.0);
                     *completed_end_ms = Some(now_ms);
                     StepOutcome::Completed { end_ms: now_ms }
@@ -713,7 +807,8 @@ impl ActiveNode {
                             let advanced = end_ms > cursor_start;
                             cursor_start = end_ms;
                             *iter_start_ms = Some(cursor_start);
-                            **current = Self::from_spec(template);
+                            let _ = template;
+                            current.reset_for_loop();
                             spins += 1;
                             if !advanced || spins >= MAX_SPINS_PER_FRAME {
                                 // Yield until the next frame to prevent single-frame infinite spin.
@@ -722,6 +817,32 @@ impl ActiveNode {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn remap_value_ids(&mut self, map: &mut impl FnMut(ValueId) -> ValueId) {
+        match self {
+            Self::Timing { target, .. }
+            | Self::Spring { target, .. }
+            | Self::Decay { target, .. }
+            | Self::Keyframes { target, .. } => *target = map(*target),
+            Self::Delay { .. } => {}
+            Self::Sequence { steps, .. } => {
+                for step in steps {
+                    step.remap_value_ids(map);
+                }
+            }
+            Self::Parallel { children, .. } | Self::Stagger { children, .. } => {
+                for child in children {
+                    child.remap_value_ids(map);
+                }
+            }
+            Self::Loop {
+                template, current, ..
+            } => {
+                template.remap_value_ids(map);
+                current.remap_value_ids(map);
             }
         }
     }
@@ -869,10 +990,19 @@ impl ActiveTimeline {
         }
     }
 
+    /// Remaps every [`ValueId`] stored in `targets` and the active node tree in place.
+    pub fn remap_value_ids(&mut self, mut map: impl FnMut(ValueId) -> ValueId) {
+        for target in &mut self.targets {
+            *target = map(*target);
+        }
+        self.root.remap_value_ids(&mut map);
+    }
+
     /// Advances the timeline to `now_ms`, writing updated values into `graph`.
     pub fn tick(&mut self, now_ms: f64, graph: &mut MotionGraph) -> TimelineTick {
         if !now_ms.is_finite() {
-            return TimelineTick::Running;
+            self.root.snap_to_end(graph);
+            return TimelineTick::Completed;
         }
         if !self.first_frame_checked {
             self.first_frame_checked = true;
@@ -887,15 +1017,7 @@ impl ActiveTimeline {
             }
         }
         match self.root.tick(self.started_ms, now_ms, graph) {
-            StepOutcome::Running => {
-                // Prevent past-deadline busy-spinning on non-converging springs past 30s.
-                if let Some(end) = &mut self.expected_end_ms
-                    && *end <= now_ms
-                {
-                    *end = now_ms + 1_000.0;
-                }
-                TimelineTick::Running
-            }
+            StepOutcome::Running => TimelineTick::Running,
             StepOutcome::Completed { .. } => TimelineTick::Completed,
         }
     }

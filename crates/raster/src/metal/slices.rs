@@ -191,10 +191,11 @@ impl Rasterizer {
                 None => return Err(Status::NotReady),
             };
             let flush_start = Instant::now();
-            metal
-                .direct_context
-                .flush_and_submit()
-                .map_err(|_| Status::PresentFailed)?;
+            if metal.direct_context.flush_and_submit().is_err() {
+                drop(gpu_ref);
+                self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
+                return Err(Status::PresentFailed);
+            }
             let flush_elapsed = flush_start.elapsed();
 
             let submit_start = Instant::now();

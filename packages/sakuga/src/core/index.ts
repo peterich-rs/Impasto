@@ -1,7 +1,11 @@
 export * from "./math.ts";
 export * from "./theme.ts";
 export * from "./clock.ts";
-export * from "./words-data.ts";
+export {
+  SAKUGA_WORD_NAMES,
+  type SakugaWordName,
+  type SakugaWordTuple,
+} from "./words-names.ts";
 export * from "./lettering.ts";
 export * from "./mesh3d.ts";
 export * from "./fx-v1.ts";

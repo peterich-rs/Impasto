@@ -59,7 +59,7 @@ impl NativePluginError {
         }
     }
 
-    fn from_channel(error: ChannelError) -> Self {
+    pub fn from_channel(error: ChannelError) -> Self {
         match error {
             ChannelError::SessionClosed | ChannelError::WindowDetached => Self {
                 code: "cancelled".into(),
@@ -168,8 +168,18 @@ impl NativePlugin {
         &self,
         event: &str,
     ) -> Result<NativeEventStream, NativePluginError> {
+        self.subscribe_latest_with_params(event, "", 4).await
+    }
+
+    /// Subscribes to a bounded topic carrying the latest available state with custom parameters.
+    pub async fn subscribe_latest_with_params(
+        &self,
+        event: &str,
+        params: &str,
+        capacity: usize,
+    ) -> Result<NativeEventStream, NativePluginError> {
         self.event_channel()?
-            .subscribe_latest(format!("{}/{event}", self.namespace), "", 4)
+            .subscribe_latest(format!("{}/{event}", self.namespace), params, capacity)
             .await
             .map_err(NativePluginError::from_channel)
     }

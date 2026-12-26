@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -18,6 +19,7 @@ pub(super) struct SweepFrame {
 pub(in crate::tree) struct SubtreeLayers {
     pub(in crate::tree) effects: bool,
     pub(in crate::tree) picture_owners: bool,
+    pub(in crate::tree) platform_views: bool,
 }
 
 impl SubtreeLayers {
@@ -80,7 +82,7 @@ pub(super) struct RecordScratch {
     /// Capture in progress. Empty outside `record_layers`.
     pub(super) run: RunState,
     /// Owners whose runs were sealed by the current `record_layers`.
-    pub(super) finished_owners: Vec<NodeId>,
+    pub(super) finished_owners: FxHashSet<NodeId>,
     /// Parent layer while `record` is linking the layer tree.
     pub(super) layer_stack: Vec<crate::scene::LayerId>,
     /// Last sibling linked under each layer, indexed by [`crate::scene::LayerId`].
@@ -96,7 +98,7 @@ impl RecordScratch {
     pub(super) fn new() -> Self {
         Self {
             run: RunState::new(),
-            finished_owners: Vec::new(),
+            finished_owners: FxHashSet::default(),
             layer_stack: Vec::new(),
             layer_tail: Vec::new(),
             layer_top: None,
@@ -113,6 +115,16 @@ impl RecordScratch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tree) struct PvConflictKey {
+    pub(in crate::tree) structure_epoch: u64,
+    pub(in crate::tree) euler_version: u64,
+    pub(in crate::tree) motion_epoch: u64,
+    pub(in crate::tree) layout_epoch: u64,
+}
+
+type PvConflictCache = Option<(PvConflictKey, Option<(NodeId, NodeId)>)>;
+
 /// Owned scene snapshots, picture caches, shader bindings, repaint flags, and recording scratch.
 pub(in crate::tree) struct SceneState {
     pub(super) scratch: RecordScratch,
@@ -126,6 +138,8 @@ pub(in crate::tree) struct SceneState {
     pub(in crate::tree) runs: FxHashMap<NodeId, Vec<Arc<crate::scene::Picture>>>,
     /// Layer and picture ownership summaries, invalidated along changed paths.
     pub(in crate::tree) subtree_layers: FxHashMap<NodeId, SubtreeLayers>,
+    /// Cached per-frame platform view conflict analysis keyed by `(structure, euler, motion, layout)`.
+    pub(in crate::tree) cached_pv_conflict: Cell<PvConflictCache>,
     /// Commands written into pictures by the latest `record`.
     pub(in crate::tree) picture_writes: usize,
     pub(in crate::tree) layer_record_visits: u32,
@@ -150,6 +164,7 @@ impl SceneState {
             pictures: FxHashMap::default(),
             runs: FxHashMap::default(),
             subtree_layers: FxHashMap::default(),
+            cached_pv_conflict: Cell::new(None),
             picture_writes: 0,
             layer_record_visits: 0,
             layer_epoch: 0,

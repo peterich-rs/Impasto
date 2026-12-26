@@ -485,7 +485,7 @@ impl<'a> Playback<'a> {
             });
             return;
         }
-        if compiled.has_time
+        if compiled.uses_time
             && let Err(err) =
                 builder.set_uniform_float(crate::runtime_effect::BUILTIN_TIME, &[self.elapsed_secs])
         {
@@ -573,7 +573,8 @@ impl<'a> Playback<'a> {
             }
         }
 
-        if let Some(backdrop_name) = &compiled.backdrop_child {
+        if compiled.reads_backdrop {
+            let backdrop_name = crate::runtime_effect::BUILTIN_BACKDROP;
             let saved = self.surface.canvas().save();
             self.surface.canvas().translate((rect.left, rect.top));
             let local_rect = Rect::from_wh(rect.width(), rect.height());

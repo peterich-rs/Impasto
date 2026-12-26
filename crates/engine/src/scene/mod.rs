@@ -5,11 +5,16 @@ mod command;
 mod compositor_program;
 mod compositor_track;
 mod scroll;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use scroll::linear_color_bytes;
+#[cfg(not(feature = "test-support"))]
+pub(crate) use scroll::linear_color_bytes;
+pub(crate) use scroll::srgb_bytes_to_linear;
 pub use scroll::{
     Extrapolate, PiecewiseColorMap, PiecewiseMap, ScrollBinding, ScrollCurve, ScrollSource,
     ScrollTargetProp, ScrollThreshold, ScrollValue, ScrollValueSource,
 };
-pub(crate) use scroll::{linear_color_bytes, srgb_bytes_to_linear};
 mod corners;
 pub mod image;
 mod layer;
@@ -19,23 +24,26 @@ pub mod shader;
 pub mod text;
 mod window_region;
 
+pub use crate::motion::{AnimChannel, TransformField, opacity_to_alpha_u8};
 pub use canvas::{
     CanvasBody, CanvasBrush, CanvasComposite, CanvasImageOp, CanvasImageRef, CanvasIsolation,
     CanvasList, CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, DashPattern, FillRule, LineCap,
     LineJoin, OffscreenCanvasSpec, PathVerb, PatternRepeat, TextStrokeStyle,
 };
-pub use command::{Command, DrawList, RectPaint};
+pub use command::{Command, CommandAction, CommandScope, DrawList, RectPaint};
 pub use compositor_program::{
     CompositorProgram, CompositorProgramRunner, CompositorProgramSample, CompositorScrollProgram,
     CompositorScrollProgramRunner, CompositorScrollProgramSample, ProgramBinding,
     ScrollProgramInput, apply_compositor_programs, apply_compositor_scroll_programs,
+    apply_program_bindings_into, flush_program_transforms_into,
 };
+pub(crate) use compositor_track::list_scroll_prediction;
 pub use compositor_track::{
     CompositorBlockReason, CompositorEligibility, CompositorProp, CompositorSample,
     CompositorSnapshot, CompositorTrack, CompositorTrackId, CompositorTransform,
-    apply_compositor_samples, compositor_layer_samples,
+    TransformAccumulator, apply_compositor_samples, compositor_layer_samples,
+    compositor_layer_samples_into,
 };
-pub(crate) use compositor_track::{compositor_alpha, list_scroll_prediction};
 pub use corners::CornerShape;
 pub use image::ContentMode;
 pub use layer::{

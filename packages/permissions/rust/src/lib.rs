@@ -98,7 +98,17 @@ pub struct NotificationPermissionOptions {
 
 /// Failure to perform a permission operation.
 #[derive(Debug, thiserror::Error, ImpastoError)]
-#[impasto(scope = "permissions")]
+#[impasto(
+    scope = "permissions",
+    codes(
+        "not-enabled",
+        "missing-config",
+        "already-requesting",
+        "host-unavailable",
+        "cancelled",
+    ),
+    fallback = "platform"
+)]
 #[non_exhaustive]
 pub enum PermissionError {
     #[error("{0}")]
@@ -113,35 +123,14 @@ pub enum PermissionError {
     Cancelled(String),
     #[error("{0}")]
     Platform(String),
+    #[error("{0}")]
+    #[impasto(transparent)]
+    Native(impasto::os::NativePluginError),
 }
 
 impl PermissionError {
     fn from_channel(error: impasto::os::ChannelError) -> Self {
-        use impasto::os::ChannelError;
-        match error {
-            ChannelError::SessionClosed | ChannelError::WindowDetached => {
-                Self::Cancelled(error.to_string())
-            }
-            ChannelError::WindowUnavailable => Self::HostUnavailable(error.to_string()),
-            ChannelError::Exhausted => Self::Platform(error.to_string()),
-            ChannelError::Platform(message) => {
-                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&message)
-                    && let (Some(code), Some(message)) =
-                        (reply["code"].as_str(), reply["message"].as_str())
-                {
-                    let message = message.to_owned();
-                    return match code {
-                        "not-enabled" => Self::NotEnabled(message),
-                        "missing-config" => Self::MissingConfig(message),
-                        "already-requesting" => Self::AlreadyRequesting(message),
-                        "host-unavailable" => Self::HostUnavailable(message),
-                        "cancelled" => Self::Cancelled(message),
-                        _ => Self::Platform(message),
-                    };
-                }
-                Self::Platform(message)
-            }
-        }
+        Self::Native(impasto::os::NativePluginError::from_channel(error))
     }
 }
 

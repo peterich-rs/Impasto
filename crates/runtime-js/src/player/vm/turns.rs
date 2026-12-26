@@ -2,6 +2,7 @@
 use super::bindings::EventRoute;
 use super::dom::node::{self, HandlerId};
 use super::js::{self, Coerced, FromJs};
+use super::routed_event::LiveRoutedEvent;
 use super::*;
 use engine::input::EventKind;
 
@@ -68,7 +69,6 @@ impl Host {
         key: Option<&str>,
         delta: [f64; 2],
     ) -> Result<bool, String> {
-        use engine::input::{Button, Modifiers, PointerKind};
         self.check_exhausted()?;
         self.commit_pending().map_err(|e| e.to_string())?;
         if self.events.borrow().routed_counts[kind.as_index()] == 0 {
@@ -124,84 +124,10 @@ impl Host {
                 return Ok(false);
             }
             let run = || -> js::Result<bool> {
-                let event = Object::new(ctx.clone())?;
-                let flags = kernel::null_object(&ctx)?;
-                let stopped = self.dom.fixed_atom(&ctx, "stopped")?;
-                let prevented = self.dom.fixed_atom(&ctx, "prevented")?;
-                let flags_val = flags.as_value();
-                let stopped_set = stopped.clone();
-                let stop_fn = kernel::bound_fn(
-                    &ctx,
-                    std::slice::from_ref(flags_val),
-                    move |ctx, _this, _args, captures| {
-                        let flags = captures.first().ok_or(js::Error::Unknown)?;
-                        let truth = Value::new_bool(ctx.clone(), true);
-                        kernel::define_atom(ctx, flags, &stopped_set, &truth)?;
-                        Ok(Value::new_undefined(ctx.clone()))
-                    },
-                )?;
-                event.set("stopPropagation", stop_fn)?;
-                let prevented_set = prevented.clone();
-                let prevent_fn = kernel::bound_fn(
-                    &ctx,
-                    std::slice::from_ref(flags_val),
-                    move |ctx, _this, _args, captures| {
-                        let flags = captures.first().ok_or(js::Error::Unknown)?;
-                        let truth = Value::new_bool(ctx.clone(), true);
-                        kernel::define_atom(ctx, flags, &prevented_set, &truth)?;
-                        Ok(Value::new_undefined(ctx.clone()))
-                    },
-                )?;
-                event.set("preventDefault", prevent_fn)?;
-                let prevented_get = prevented.clone();
-                let getter = kernel::bound_fn(
-                    &ctx,
-                    std::slice::from_ref(flags_val),
-                    move |ctx, _this, _args, captures| {
-                        let flags = captures.first().ok_or(js::Error::Unknown)?;
-                        let flag = kernel::get_atom(ctx, flags, &prevented_get)?;
-                        Ok(Value::new_bool(ctx.clone(), kernel::to_bool(ctx, &flag)?))
-                    },
-                )?;
-                let default_prevented = self.dom.fixed_atom(&ctx, "defaultPrevented")?;
-                kernel::define_readonly_getter(&ctx, &event, &default_prevented, getter)?;
-                event.set("target", target.to_raw() as f64)?;
-                if let Some(key) = key {
-                    event.set("key", key)?;
-                }
-                if let Some(p) = pointer {
-                    let kind = match p.kind {
-                        PointerKind::Mouse => "mouse",
-                        PointerKind::Touch => "touch",
-                        PointerKind::Pen => "pen",
-                        PointerKind::Trackpad => "trackpad",
-                    };
-                    let button = match p.button {
-                        Button::None => -1,
-                        Button::Primary => 0,
-                        Button::Auxiliary => 1,
-                        Button::Secondary => 2,
-                    };
-                    event.set("pointerId", p.pointer.0 as f64)?;
-                    event.set("pointerType", kind)?;
-                    event.set("button", button)?;
-                    event.set("buttons", p.buttons.bits())?;
-                    event.set("sceneX", p.x)?;
-                    event.set("sceneY", p.y)?;
-                    event.set("cancelled", p.phase == engine::input::Phase::Cancel)?;
-                    for (name, flag) in [
-                        ("shiftKey", Modifiers::SHIFT),
-                        ("ctrlKey", Modifiers::CONTROL),
-                        ("altKey", Modifiers::ALT),
-                        ("metaKey", Modifiers::META),
-                    ] {
-                        event.set(name, p.modifiers.contains(flag))?;
-                    }
-                }
+                let (event, event_handle) =
+                    LiveRoutedEvent::instantiate(&ctx, target.to_raw(), pointer, key)?;
                 for (id, (x, y), callback) in capture.into_iter().rev().chain(bubble) {
-                    event.set("currentTarget", id.to_raw() as f64)?;
-                    event.set("localX", x)?;
-                    event.set("localY", y)?;
+                    event_handle.set_current(&ctx, id.to_raw(), x, y)?;
                     let mut args = match kind {
                         EventKind::DragBy | EventKind::DragEnd | EventKind::Wheel => {
                             vec![number(&ctx, delta[0]), number(&ctx, delta[1])]
@@ -209,15 +135,13 @@ impl Host {
                         EventKind::KeyUp => vec![key.unwrap_or_default().into_js(&ctx)?],
                         _ => vec![],
                     };
-                    args.push(event.clone().into_value());
+                    args.push(event.clone());
                     self.call_node_listener(&ctx, &callback, args)?;
-                    let flag = kernel::get_atom(&ctx, flags.as_value(), &stopped)?;
-                    if kernel::to_bool(&ctx, &flag)? {
+                    if event_handle.is_stopped(&ctx)? {
                         break;
                     }
                 }
-                let flag = kernel::get_atom(&ctx, flags.as_value(), &prevented)?;
-                kernel::to_bool(&ctx, &flag)
+                event_handle.is_prevented(&ctx)
             };
             match run() {
                 Ok(prevented) => Ok(prevented),
@@ -859,6 +783,7 @@ impl Host {
     }
 
     pub(in crate::player) fn forget_ids(&self, ids: &[u64]) {
+        let retired = RetiredIds::new(ids);
         for &id in ids {
             drivers::forget_node(self, engine::NodeId::from_raw(id));
         }
@@ -878,12 +803,12 @@ impl Host {
             }
             events
                 .keymaps
-                .retain(|map| !ids.contains(&map.node.to_raw()));
+                .retain(|map| !retired.contains(map.node.to_raw()));
             events
                 .scroll_thresholds
-                .retain(|_, node| !ids.contains(&node.to_raw()));
+                .retain(|_, node| !retired.contains(node.to_raw()));
         }
-        canvas::forget_nodes(self, ids);
+        canvas::forget_nodes(self, &retired);
     }
 
     pub(in crate::player) fn image_observations(&self) -> Vec<engine::session::ImageObservation> {
@@ -1182,6 +1107,22 @@ impl Host {
         self.runtime.begin_timer_turn();
     }
 
+    /// Updates the runtime monotonic clock without advancing `timer_turn` (for pre-frame input delivery).
+    pub(in crate::player) fn sync_clock_only_f64(&self, mono_ms: f64) {
+        if let Some(mono) = clamp_mono_ms(mono_ms) {
+            self.runtime.set_clock(mono);
+        }
+    }
+
+    /// Checks `mono_ms.is_finite()`, rounds via `.round().clamp(0.0, i64::MAX as f64) as i64`,
+    /// sets the runtime clock, and advances `begin_timer_turn()`.
+    pub(in crate::player) fn set_clock_f64(&self, mono_ms: f64) {
+        if let Some(mono) = clamp_mono_ms(mono_ms) {
+            self.runtime.set_clock(mono);
+        }
+        self.runtime.begin_timer_turn();
+    }
+
     fn keep_first_error(
         &self,
         ctx: &Ctx<'_>,
@@ -1230,14 +1171,18 @@ impl Host {
         if self.is_paused() {
             return Ok(());
         }
+        if !self.raf.borrow().has_active() {
+            return Ok(());
+        }
         let _budget = self.budget("raf", 0);
         let mut output = Ok(());
         let turn = self.runtime.timer_turn();
         let now_ms = self.runtime.performance_now();
         let guard = self.enter_turn();
+        self.raf.borrow_mut().begin_drain();
         let result = (|| -> Result<(), String> {
             loop {
-                let callback = poll_raf_timer(&mut self.raf.borrow_mut(), turn);
+                let callback = self.raf.borrow_mut().poll_due(turn);
                 let Some(function) = callback else {
                     break;
                 };
@@ -1253,16 +1198,16 @@ impl Host {
             }
             Ok(())
         })();
+        self.raf.borrow_mut().compact();
         guard.finish()?;
         result?;
-        self.raf.borrow_mut().retain(|timer| timer.active);
         output
     }
 
     pub(in crate::player) fn needs_frame(&self) -> bool {
         !self.is_halted()
             && !self.is_paused()
-            && (self.raf.borrow().iter().any(|timer| timer.active)
+            && (self.raf.borrow().has_active()
                 || self.runtime.due_timer_next_turn()
                 || self.has_deferred())
     }
@@ -1280,5 +1225,101 @@ impl Host {
             self.runtime.next_deadline_ms()
         };
         deadline.filter(|deadline| *deadline > self.runtime.clock_ms())
+    }
+}
+
+fn clamp_mono_ms(mono_ms: f64) -> Option<i64> {
+    if !mono_ms.is_finite() {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "mono_ms is verified finite and clamped to [0, i64::MAX] after rounding"
+    )]
+    Some(mono_ms.round().clamp(0.0, i64::MAX as f64) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JsSession;
+    use engine::session::{FrameTime, Metrics, Session};
+    use engine::text::MonoShaper;
+
+    #[test]
+    fn retired_ids_small_and_large_match() {
+        let small = [10u64, 20, 30, 40];
+        let set_small = RetiredIds::new(&small);
+        assert!(matches!(set_small, RetiredIds::Small(_)));
+        assert!(set_small.contains(20));
+        assert!(!set_small.contains(99));
+
+        let large: Vec<u64> = (1..=32).collect();
+        let set_large = RetiredIds::new(&large);
+        assert!(matches!(set_large, RetiredIds::Large(_)));
+        for id in 1..=32 {
+            assert!(set_large.contains(id));
+        }
+        assert!(!set_large.contains(0));
+        assert!(!set_large.contains(33));
+    }
+
+    #[test]
+    fn raf_queue_nested_mid_drain_cancel_and_bulk_cancel() {
+        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_sink = Rc::clone(&log);
+        let mut session = JsSession::open(
+            r#"
+            import { mount } from "impasto";
+            import { element } from "impasto:rt";
+            mount(() => element("view"));
+            let id2 = 0;
+            let id3 = 0;
+            requestAnimationFrame(() => {
+                console.log("first");
+                // Cancel a sibling queued for this same frame mid-drain.
+                cancelAnimationFrame(id2);
+                // Nested rAF must defer to the NEXT frame.
+                requestAnimationFrame(() => {
+                    console.log("nested");
+                });
+            });
+            id2 = requestAnimationFrame(() => {
+                console.log("canceled-mid-drain");
+            });
+            id3 = requestAnimationFrame(() => {
+                console.log("third");
+            });
+            // Bulk schedule + cancel 500 callbacks before first frame.
+            const bulk = [];
+            for (let i = 0; i < 500; i++) {
+                bulk.push(requestAnimationFrame(() => {
+                    console.log("bulk-" + i);
+                }));
+            }
+            for (let i = bulk.length - 1; i >= 0; i--) {
+                cancelAnimationFrame(bulk[i]);
+            }
+            // Also verify canceling an already-canceled or unknown id is a no-op.
+            cancelAnimationFrame(bulk[0]);
+            cancelAnimationFrame(999999);
+            void id3;
+            "#,
+            "raf-queue.js",
+            MonoShaper::default(),
+            Box::new(move |_, line| log_sink.borrow_mut().push(line.to_owned())),
+        )
+        .expect("open raf test session");
+        session.metrics(&Metrics::new(320.0, 240.0, 1.0));
+
+        // Frame 1: runs "first" and "third" (not "canceled-mid-drain", not "bulk-*", not "nested").
+        let _ = session.frame(FrameTime::at(16.0));
+        assert_eq!(*log.borrow(), vec!["first", "third"]);
+
+        // Frame 2: runs "nested".
+        let _ = session.frame(FrameTime::at(32.0));
+        assert_eq!(*log.borrow(), vec!["first", "third", "nested"]);
+        let faults = session.take_faults();
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
     }
 }

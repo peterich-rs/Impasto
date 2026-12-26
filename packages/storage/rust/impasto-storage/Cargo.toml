@@ -12,6 +12,7 @@ impasto.workspace = true
 mmkv-sys = { package = "impasto-mmkv-sys", version = "0.1.0", path = "../mmkv-sys" }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
+zeroize = "1"
 
 [lints]
 workspace = true

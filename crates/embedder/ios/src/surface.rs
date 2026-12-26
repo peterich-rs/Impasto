@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use embedder::{NativePtr, Presented, Surface, SurfaceId, SurfaceTarget};
+pub(crate) use embedder::RetainedLayer;
+use embedder::{NativePtr, Presented, Surface, SurfaceId, SurfaceTarget, acquire_drawable};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{msg_send, sel};
@@ -16,33 +17,23 @@ use raster::{PixelSize, Rasterizer, RawSurfaceHandle, RenderSurface, Status};
 use crate::compositor::Compositor;
 use crate::events::{Event, Events};
 
-/// A retain acquired on the UIKit thread. Only the render thread dereferences
-/// the address, and the final release is dispatched back to UIKit.
-pub(crate) struct RetainedLayer(usize);
-
-impl RetainedLayer {
-    /// The caller provides a live CAMetalLayer on its UIKit thread.
-    pub(crate) unsafe fn retain(layer: *mut c_void) -> Option<Self> {
-        // SAFETY: the C caller supplies a live CAMetalLayer.
-        unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) }
-            .map(|layer| Self(Retained::into_raw(layer).expose_provenance()))
-    }
-
-    pub(crate) fn ptr(&self) -> NativePtr {
-        NativePtr(with_exposed_provenance_mut(self.0))
-    }
+fn release_layer_on_main(address: usize) {
+    DispatchQueue::main().exec_async(move || {
+        // SAFETY: address stores exactly one retain from into_raw.
+        drop(unsafe { Retained::<CAMetalLayer>::from_raw(with_exposed_provenance_mut(address)) });
+    });
 }
 
-impl Drop for RetainedLayer {
-    fn drop(&mut self) {
-        let address = self.0;
-        DispatchQueue::main().exec_async(move || {
-            // SAFETY: address stores exactly one retain from into_raw.
-            drop(unsafe {
-                Retained::<CAMetalLayer>::from_raw(with_exposed_provenance_mut(address))
-            });
-        });
-    }
+/// Retains a live `CAMetalLayer` on the UIKit thread; final release dispatches back to UIKit.
+///
+/// # Safety
+/// The caller provides a live `CAMetalLayer` on its UIKit thread.
+pub(crate) unsafe fn retain_layer(layer: *mut c_void) -> Option<RetainedLayer> {
+    // SAFETY: the C caller supplies a live CAMetalLayer.
+    let retained = unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) }?;
+    let address = Retained::into_raw(retained).expose_provenance();
+    // SAFETY: `release_layer_on_main` balances the single retain stored in `address`.
+    Some(unsafe { RetainedLayer::from_raw(address, release_layer_on_main) })
 }
 
 #[derive(Default)]
@@ -216,15 +207,16 @@ fn acquire(
     layer: NativePtr,
     pixels: PixelSize,
 ) -> Result<Retained<ProtocolObject<dyn CAMetalDrawable>>, Status> {
-    // SAFETY: the caller owns or borrows a retained layer until acquisition returns.
-    let layer = unsafe { &*layer.0.cast::<CAMetalLayer>() };
-    layer.setAllowsNextDrawableTimeout(true);
-    let drawable = layer.nextDrawable().ok_or(Status::AcquireMiss)?;
-    let texture = drawable.texture();
-    if texture.width() != pixels.width as usize || texture.height() != pixels.height as usize {
-        return Err(Status::AcquireMiss);
-    }
-    Ok(drawable)
+    acquire_drawable(pixels, || {
+        // SAFETY: the caller owns or borrows a retained layer until acquisition returns.
+        let layer = unsafe { &*layer.0.cast::<CAMetalLayer>() };
+        layer.setAllowsNextDrawableTimeout(true);
+        let drawable = layer.nextDrawable()?;
+        let texture = drawable.texture();
+        let width = texture.width();
+        let height = texture.height();
+        Some((drawable, width, height))
+    })
 }
 
 impl Surface for MetalSurface {

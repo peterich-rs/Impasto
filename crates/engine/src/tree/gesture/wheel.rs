@@ -113,6 +113,11 @@ pub(super) fn update_rotate(tree: &mut Tree, event: PointerEvent, gestures: &mut
     match event.phase {
         Phase::Down => {
             let target = rotate_target(tree, event.x, event.y);
+            if let Some(target_id) = target {
+                tree.store
+                    .nodes
+                    .add_presence(target_id.index, super::NodePresenceFlags::HAS_INTERACTION);
+            }
             tree.interaction.pointers.touches.insert(
                 event.pointer,
                 TouchPoint {
@@ -144,6 +149,9 @@ pub(super) fn update_rotate(tree: &mut Tree, event: PointerEvent, gestures: &mut
                 let angle0 = (event.y - pa.y).atan2(event.x - pa.x);
                 let cx = (pa.x + event.x) * 0.5;
                 let cy = (pa.y + event.y) * 0.5;
+                tree.store
+                    .nodes
+                    .add_presence(target.index, super::NodePresenceFlags::HAS_INTERACTION);
                 tree.interaction.pointers.active_rotations.insert(
                     target,
                     RotateSession {

@@ -14,6 +14,144 @@ use super::resolution::{resolve, validate_specifier};
 use super::{BuildIdentity, Descriptor, Manifest, NativeBuild, SCRIPT_ABI, path_literal, write};
 use crate::{project::app::App, project::toolchain};
 
+fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn feed_str(hasher: &mut Sha256, text: &str) {
+    feed_bytes(hasher, text.as_bytes());
+}
+
+fn feed_path(hasher: &mut Sha256, path: &Path) {
+    feed_bytes(hasher, path.as_os_str().as_encoded_bytes());
+}
+
+fn feed_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            hasher.update([1u8]);
+            feed_str(hasher, text);
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+/// Deterministic 16-hex-char prefix of SHA-256 (replaces persisted `DefaultHasher` uses).
+pub(crate) fn stable_short_sha256(feed: impl FnOnce(&mut Sha256)) -> String {
+    let mut hasher = Sha256::new();
+    feed(&mut hasher);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Full 64-hex-char SHA-256 over length-prefixed canonical inputs:
+/// `impasto::VERSION`, `SCRIPT_ABI`, `target`, `active_target`, `app.flavor`, `framework`,
+/// `profiles`, `patches`, `sources`, `resolved.{platform, entries, disabled_entries, crates, rust_features}`,
+/// `app.plugins` (name, path, sub-dependencies), `app.native.path`, and `intl_locales`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "digest covers all explicit codegen inputs without hidden state"
+)]
+pub(crate) fn compute_registry_inputs_digest(
+    app: &App,
+    target: &str,
+    active_target: &str,
+    framework: &Path,
+    profiles: &str,
+    patches: &str,
+    sources: &BTreeMap<String, PathBuf>,
+    resolved: &super::Resolved,
+    intl_locales: Option<&[String]>,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    feed_str(&mut hasher, impasto::VERSION);
+    hasher.update(SCRIPT_ABI.to_le_bytes());
+    feed_str(&mut hasher, target);
+    feed_str(&mut hasher, active_target);
+    feed_opt_str(&mut hasher, app.flavor.as_deref());
+    feed_path(&mut hasher, framework);
+    feed_str(&mut hasher, profiles);
+    feed_str(&mut hasher, patches);
+
+    hasher.update((sources.len() as u64).to_le_bytes());
+    for (name, path) in sources {
+        feed_str(&mut hasher, name);
+        feed_path(&mut hasher, path);
+    }
+
+    let platform_json = serde_json::to_vec(&resolved.platform)?;
+    feed_bytes(&mut hasher, &platform_json);
+
+    hasher.update((resolved.entries.len() as u64).to_le_bytes());
+    for (specifier, path) in &resolved.entries {
+        feed_str(&mut hasher, specifier);
+        feed_path(&mut hasher, path);
+    }
+
+    hasher.update((resolved.disabled_entries.len() as u64).to_le_bytes());
+    for specifier in &resolved.disabled_entries {
+        feed_str(&mut hasher, specifier);
+    }
+
+    hasher.update((resolved.crates.len() as u64).to_le_bytes());
+    for (path, name) in &resolved.crates {
+        feed_path(&mut hasher, path);
+        feed_str(&mut hasher, name);
+    }
+
+    hasher.update((resolved.rust_features.len() as u64).to_le_bytes());
+    for (crate_name, features) in &resolved.rust_features {
+        feed_str(&mut hasher, crate_name);
+        hasher.update((features.len() as u64).to_le_bytes());
+        for feature in features {
+            feed_str(&mut hasher, feature);
+        }
+    }
+
+    hasher.update((app.plugins.len() as u64).to_le_bytes());
+    for (name, dependency) in &app.plugins {
+        feed_str(&mut hasher, name);
+        feed_path(&mut hasher, &dependency.path);
+        hasher.update((dependency.dependencies.len() as u64).to_le_bytes());
+        for sub in &dependency.dependencies {
+            feed_str(&mut hasher, sub);
+        }
+    }
+
+    match app.native.as_ref() {
+        Some(native) => {
+            hasher.update([1u8]);
+            feed_path(&mut hasher, &native.path);
+        }
+        None => hasher.update([0u8]),
+    }
+
+    match intl_locales {
+        Some(locales) => {
+            hasher.update([1u8]);
+            hasher.update((locales.len() as u64).to_le_bytes());
+            for locale in locales {
+                feed_str(&mut hasher, locale);
+            }
+        }
+        None => hasher.update([0u8]),
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     prepare_with_active_target(app, target, target, verbose)
 }
@@ -31,22 +169,24 @@ pub fn prepare_with_active_target(
     let registry = workspace.join(format!("registry-{target}"));
     let entry = workspace.join(format!("entry-{target}"));
     fs::create_dir_all(&workspace)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(glue.join("plugins.lock"))?;
-    lock.lock()?;
+    let lock = crate::project::file_lock::lock(
+        &glue.join("plugins.lock"),
+        crate::project::file_lock::LockKind::Exclusive,
+        "plugins",
+    )?;
     crate::project::sync::platform(app, target, &framework, &resolved.platform)?;
     fs::create_dir_all(registry.join("src/bin"))?;
     fs::create_dir_all(entry.join("src"))?;
     sync_workspace_lockfile(&workspace, &framework)?;
     let registry_name = format!("impasto-registry-{target}");
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hash = std::hash::DefaultHasher::new();
-    (app.root.as_path(), app.flavor.as_deref(), target).hash(&mut hash);
-    let descriptor_bin = format!("impasto-descriptors-{:016x}", hash.finish());
+    let descriptor_bin = format!(
+        "impasto-descriptors-{}",
+        stable_short_sha256(|hasher| {
+            feed_path(hasher, &app.root);
+            feed_opt_str(hasher, app.flavor.as_deref());
+            feed_str(hasher, target);
+        })
+    );
     let package = format!("impasto-app-{target}");
     let framework_manifest: toml::Value =
         toml::from_str(&fs::read_to_string(framework.join("Cargo.toml"))?)?;
@@ -55,7 +195,7 @@ pub fn prepare_with_active_target(
         .map(|profile| toml::to_string(&BTreeMap::from([("profile", profile)])))
         .transpose()?
         .unwrap_or_default();
-    if resolved
+    let intl_locales_opt = if resolved
         .crates
         .iter()
         .any(|(_, name)| name == "impasto-intl")
@@ -68,27 +208,27 @@ pub fn prepare_with_active_target(
             .entry("impasto-intl".into())
             .or_default()
             .insert("embedded-data".into());
-    }
+        Some(locales)
+    } else {
+        None
+    };
     let mut sources = resolved.installed.clone();
     sources.insert("impasto".into(), framework.join("crates/impasto"));
     for (path, _) in &resolved.crates {
         crate::plugins::local_registry::check_registry_dependencies(path, &sources)?;
     }
     let patches = crate::plugins::local_registry::configure(app, &workspace, &sources, &framework)?;
-    let signature = {
-        let mut hasher = std::hash::DefaultHasher::new();
-        sources.hash(&mut hasher);
-        resolved.rust_features.hash(&mut hasher);
-        for (name, dependency) in &app.plugins {
-            name.hash(&mut hasher);
-            dependency.dependencies.hash(&mut hasher);
-        }
-        app.native
-            .as_ref()
-            .map(|native| &native.path)
-            .hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
-    };
+    let signature = compute_registry_inputs_digest(
+        app,
+        target,
+        active_target,
+        &framework,
+        &profiles,
+        &patches,
+        &sources,
+        &resolved,
+        intl_locales_opt.as_deref(),
+    )?;
     write(&registry.join("inputs.hash"), &signature)?;
     let sdk_version = impasto::VERSION;
     let mut package_toml = format!(
@@ -125,6 +265,7 @@ pub fn prepare_with_active_target(
     let mut registry = impasto::PluginRegistrar::default();
     register(&mut registry);
     items.extend(registry.describe()?.into_iter().map(|module| serde_json::json!({{
+        "abiVersion": module.abi_version,
         "name": module.name, "specifier": module.specifier, "exports": module.exports,
         "typescript": module.typescript, "export_signatures": module.export_signatures, "crate": owner,
         "selectable_exports": module.selectable_exports
@@ -338,6 +479,14 @@ fn validate_descriptors(
     let mut used = entries.keys().map(String::as_str).collect::<BTreeSet<_>>();
     let mut names = BTreeSet::new();
     for module in modules {
+        if module.abi_version != impasto::PLUGIN_ABI_VERSION {
+            bail!(
+                "Native module {} reports plugin ABI version {}, expected {}",
+                module.specifier,
+                module.abi_version,
+                impasto::PLUGIN_ABI_VERSION,
+            );
+        }
         validate_specifier(&module.specifier)?;
         if !used.insert(&module.specifier) {
             bail!(
@@ -789,5 +938,173 @@ mod tests {
             .expect("missing generated wrapper");
         assert!(has_cfg_debug_assertions(&func.attrs));
         Ok(())
+    }
+
+    #[test]
+    fn registry_inputs_digest_is_deterministic_and_sensitive_to_all_inputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir_all(dir.path().join("src"))?;
+        fs::write(
+            dir.path().join("src/main.tsx"),
+            "export default () => null;\n",
+        )?;
+        fs::write(
+            dir.path().join("app.toml"),
+            "name = \"digest-test\"\nversion = \"0.1.0\"\ntargets = [\"macos\"]\n",
+        )?;
+        let mut app = App::load(dir.path())?;
+        let framework = PathBuf::from("/framework");
+        let sources = BTreeMap::from([("impasto".to_owned(), framework.join("crates/impasto"))]);
+        let resolved = super::super::Resolved::default();
+        let locales_a = vec!["en-US".to_owned()];
+        let locales_b = vec!["en-US".to_owned(), "ja-JP".to_owned()];
+
+        let base = compute_registry_inputs_digest(
+            &app,
+            "macos",
+            "macos",
+            &framework,
+            "[profile.release]\nlto = true\n",
+            "",
+            &sources,
+            &resolved,
+            Some(&locales_a),
+        )?;
+        assert_eq!(base.len(), 64);
+        assert_eq!(
+            base,
+            compute_registry_inputs_digest(
+                &app,
+                "macos",
+                "macos",
+                &framework,
+                "[profile.release]\nlto = true\n",
+                "",
+                &sources,
+                &resolved,
+                Some(&locales_a),
+            )?
+        );
+
+        // Changing intl_locales changes the digest.
+        let diff_locales = compute_registry_inputs_digest(
+            &app,
+            "macos",
+            "macos",
+            &framework,
+            "[profile.release]\nlto = true\n",
+            "",
+            &sources,
+            &resolved,
+            Some(&locales_b),
+        )?;
+        assert_ne!(base, diff_locales);
+
+        // Changing profiles changes the digest.
+        let diff_profiles = compute_registry_inputs_digest(
+            &app,
+            "macos",
+            "macos",
+            &framework,
+            "[profile.release]\nlto = false\n",
+            "",
+            &sources,
+            &resolved,
+            Some(&locales_a),
+        )?;
+        assert_ne!(base, diff_profiles);
+
+        // Changing app.flavor changes the digest.
+        app.flavor = Some("staging".to_owned());
+        let diff_flavor = compute_registry_inputs_digest(
+            &app,
+            "macos",
+            "macos",
+            &framework,
+            "[profile.release]\nlto = true\n",
+            "",
+            &sources,
+            &resolved,
+            Some(&locales_a),
+        )?;
+        assert_ne!(base, diff_flavor);
+        app.flavor = None;
+
+        // Changing a plugin path changes the digest.
+        app.plugins.insert(
+            "@impasto/demo".to_owned(),
+            super::super::Dependency {
+                path: PathBuf::from("/plugins/demo-a"),
+                dependencies: BTreeSet::new(),
+            },
+        );
+        let with_plugin_a = compute_registry_inputs_digest(
+            &app,
+            "macos",
+            "macos",
+            &framework,
+            "[profile.release]\nlto = true\n",
+            "",
+            &sources,
+            &resolved,
+            Some(&locales_a),
+        )?;
+        app.plugins.insert(
+            "@impasto/demo".to_owned(),
+            super::super::Dependency {
+                path: PathBuf::from("/plugins/demo-b"),
+                dependencies: BTreeSet::new(),
+            },
+        );
+        let with_plugin_b = compute_registry_inputs_digest(
+            &app,
+            "macos",
+            "macos",
+            &framework,
+            "[profile.release]\nlto = true\n",
+            "",
+            &sources,
+            &resolved,
+            Some(&locales_a),
+        )?;
+        assert_ne!(base, with_plugin_a);
+        assert_ne!(with_plugin_a, with_plugin_b);
+
+        // stable_short_sha256 is deterministic and 16 hex chars.
+        let s1 = stable_short_sha256(|h| feed_str(h, "impasto"));
+        let s2 = stable_short_sha256(|h| feed_str(h, "impasto"));
+        assert_eq!(s1.len(), 16);
+        assert_eq!(s1, s2);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_descriptors_rejects_mismatched_plugin_abi_version() {
+        let mut valid = vec![Descriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
+            name: "Demo".to_owned(),
+            specifier: "@demo/mod/native".to_owned(),
+            typescript: String::new(),
+            exports: vec!["ping".to_owned()],
+            owner: "demo".to_owned(),
+            export_abi: BTreeMap::new(),
+            export_signatures: BTreeMap::from([("ping".to_owned(), "fn()".to_owned())]),
+            selectable_exports: false,
+        }];
+        assert!(validate_descriptors(&mut valid, &BTreeMap::new()).is_ok());
+
+        let mut mismatch = vec![Descriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION + 1,
+            name: "Demo".to_owned(),
+            specifier: "@demo/mod/native".to_owned(),
+            typescript: String::new(),
+            exports: vec!["ping".to_owned()],
+            owner: "demo".to_owned(),
+            export_abi: BTreeMap::new(),
+            export_signatures: BTreeMap::new(),
+            selectable_exports: false,
+        }];
+        let err = validate_descriptors(&mut mismatch, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("plugin ABI version"));
     }
 }

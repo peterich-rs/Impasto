@@ -19,33 +19,147 @@ pub(super) mod canvas;
 mod dom;
 #[cfg(test)]
 pub(crate) use dom::{
-    test_last_reclaimed_key_slots, test_set_fail_key_edge_at, test_set_fail_stage3_diff,
-    test_take_stage3_publish_log,
+    test_last_reclaimed_key_slots, test_set_fail_key_edge_at, test_set_fail_stage_edge,
+    test_set_fail_stage3_diff, test_take_stage3_publish_log,
 };
 mod drivers;
 mod modules;
 mod protocol;
+mod routed_event;
 mod turns;
 pub(super) use canvas::{
     CanvasSession, CanvasStats, begin_shutdown, deliver_errors, finish_shutdown, paint,
 };
 pub(crate) use modules::compile_declarations;
+#[cfg(test)]
+pub(crate) use modules::declared_prop_and_gesture_names;
 
 type Saved = GcRoot;
+
+pub(super) enum RetiredIds<'a> {
+    Small(&'a [u64]),
+    Large(rustc_hash::FxHashSet<u64>),
+}
+
+impl<'a> RetiredIds<'a> {
+    const SMALL_THRESHOLD: usize = 8;
+
+    pub(super) fn new(ids: &'a [u64]) -> Self {
+        if ids.len() <= Self::SMALL_THRESHOLD {
+            Self::Small(ids)
+        } else {
+            Self::Large(ids.iter().copied().collect())
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, id: u64) -> bool {
+        match self {
+            Self::Small(slice) => slice.contains(&id),
+            Self::Large(set) => set.contains(&id),
+        }
+    }
+}
 
 pub(super) struct RafTimer {
     pub(super) id: u64,
     pub(super) eligible_turn: u64,
-    pub(super) function: GcRoot,
+    pub(super) function: Option<GcRoot>,
     pub(super) active: bool,
 }
 
-pub(super) fn poll_raf_timer(timers: &mut [RafTimer], turn: u64) -> Option<GcRoot> {
-    let timer = timers
-        .iter_mut()
-        .find(|timer| timer.active && timer.eligible_turn <= turn)?;
-    timer.active = false;
-    Some(timer.function.clone())
+#[derive(Default)]
+pub(super) struct RafQueue {
+    entries: Vec<RafTimer>,
+    by_id: rustc_hash::FxHashMap<u64, usize>,
+    scan_cursor: usize,
+    active_count: usize,
+}
+
+impl RafQueue {
+    pub(super) fn schedule(&mut self, id: u64, eligible_turn: u64, function: GcRoot) {
+        let index = self.entries.len();
+        self.entries.push(RafTimer {
+            id,
+            eligible_turn,
+            function: Some(function),
+            active: true,
+        });
+        self.by_id.insert(id, index);
+        self.active_count += 1;
+    }
+
+    pub(super) fn cancel(&mut self, id: u64) -> Option<GcRoot> {
+        let index = self.by_id.remove(&id)?;
+        let entry = self.entries.get_mut(index)?;
+        if !entry.active {
+            return None;
+        }
+        entry.active = false;
+        self.active_count -= 1;
+        let dropped = entry.function.take();
+        if self.active_count == 0 {
+            self.entries.clear();
+            self.by_id.clear();
+            self.scan_cursor = 0;
+        }
+        dropped
+    }
+
+    pub(super) fn begin_drain(&mut self) {
+        self.scan_cursor = 0;
+    }
+
+    pub(super) fn poll_due(&mut self, turn: u64) -> Option<GcRoot> {
+        while self.scan_cursor < self.entries.len() {
+            let index = self.scan_cursor;
+            self.scan_cursor += 1;
+            let entry = &mut self.entries[index];
+            if !entry.active {
+                continue;
+            }
+            if entry.eligible_turn <= turn {
+                entry.active = false;
+                self.active_count -= 1;
+                self.by_id.remove(&entry.id);
+                return entry.function.take();
+            }
+        }
+        None
+    }
+
+    pub(super) fn compact(&mut self) {
+        self.scan_cursor = 0;
+        if self.active_count == 0 {
+            self.entries.clear();
+            self.by_id.clear();
+            return;
+        }
+        if self.entries.len() == self.active_count {
+            return;
+        }
+        self.entries.retain(|entry| entry.active);
+        self.by_id.clear();
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.by_id.insert(entry.id, index);
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_active(&self) -> bool {
+        self.active_count > 0
+    }
+
+    pub(super) fn active_entries(&self) -> impl Iterator<Item = &RafTimer> {
+        self.entries.iter().filter(|timer| timer.active)
+    }
+
+    pub(super) fn clear(&mut self) -> Vec<RafTimer> {
+        self.by_id.clear();
+        self.scan_cursor = 0;
+        self.active_count = 0;
+        std::mem::take(&mut self.entries)
+    }
 }
 
 struct Keymap {
@@ -95,7 +209,7 @@ pub(in crate::player) struct Host {
     shaders: RefCell<ShaderRegistry>,
     roots: RefCell<Vec<(u64, reactive::Owner)>>,
     dom: dom::Dom,
-    raf: RefCell<Vec<RafTimer>>,
+    raf: RefCell<RafQueue>,
     wants_frame: Cell<bool>,
     halted: Cell<bool>,
     back_enabled: Cell<Option<bool>>,
@@ -122,13 +236,11 @@ impl Host {
         use javascript::runtime::{TimerKind, TimerSnapshot};
         let raf = self.raf.borrow();
         self.runtime
-            .resources_snapshot(raf.iter().filter(|timer| timer.active).map(|timer| {
-                TimerSnapshot {
-                    id: timer.id,
-                    kind: TimerKind::AnimationFrame,
-                    due_in_ms: 0,
-                    interval_ms: 0,
-                }
+            .resources_snapshot(raf.active_entries().map(|timer| TimerSnapshot {
+                id: timer.id,
+                kind: TimerKind::AnimationFrame,
+                due_in_ms: 0,
+                interval_ms: 0,
             }))
     }
 
@@ -140,7 +252,7 @@ impl Host {
         Weak::clone(&self.weak)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(in crate::player) fn pending_timeline_resolvers(&self) -> usize {
         self.dom.timeline_resolvers.borrow().len()
     }
@@ -149,7 +261,7 @@ impl Host {
         self.runtime.extension().with_current(ctx, body)
     }
 
-    #[cfg(all(test, feature = "gallery-tests"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn reactive_slots(&self) -> usize {
         self.with(|ctx| reactive::slots(&ctx).map_or(0, |(live, _)| live))
     }
@@ -243,7 +355,7 @@ impl Host {
             });
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn verify_topology(&self) {
         self.with(|ctx| dom::node::verify_topology(self, &ctx));
     }
@@ -666,7 +778,7 @@ impl JsVm {
             shaders: RefCell::default(),
             roots: RefCell::default(),
             dom: dom::Dom::default(),
-            raf: RefCell::new(Vec::new()),
+            raf: RefCell::new(RafQueue::default()),
             wants_frame: Cell::new(false),
             halted: Cell::new(false),
             back_enabled: Cell::new(None),
@@ -693,6 +805,7 @@ impl JsVm {
             reactive::set_flush_mode(&ctx, reactive::FlushMode::HostScheduled)
                 .map_err(|_| Error::Runtime)?;
             dom::install(&self.host, &ctx).map_err(|_| Error::Runtime)?;
+            routed_event::install_routed_event_class(&ctx).map_err(|_| Error::Runtime)?;
             bindings::install(&self.host, &ctx).map_err(|error| {
                 self.host.stash(&ctx, error);
                 self.host.script_error()
@@ -842,7 +955,8 @@ impl JsVm {
             dom::motion::dispose_all_timelines(&self.host, &ctx);
             finish_shutdown(&self.host);
             self.host.dom.clear(&ctx);
-            self.host.raf.borrow_mut().clear();
+            let cleared_raf = self.host.raf.borrow_mut().clear();
+            drop(cleared_raf);
             *self.host.events.borrow_mut() = EventRouter::default();
             *self.host.images.borrow_mut() = ImagePipeline::default();
             *self.host.nav.borrow_mut() = NavigationHooks::default();

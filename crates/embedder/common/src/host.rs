@@ -75,6 +75,11 @@ impl Poster {
     pub fn reload_image(&self, source: &str) {
         self.inbox.post(Command::ReloadImage(source.to_owned()));
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(inbox: Arc<Inbox>) -> Self {
+        Self { inbox }
+    }
 }
 
 struct Acks {
@@ -139,6 +144,10 @@ impl DropWait {
     /// Blocks until `id` is signalled, or until shutdown marks every ack done.
     /// Returns immediately when `id` was never armed or was already taken.
     pub fn wait(self, id: SurfaceId) {
+        self.wait_with_timeout(id, Duration::from_millis(crate::watchdog::STALL_MS));
+    }
+
+    pub(super) fn wait_with_timeout(self, id: SurfaceId, warn_after: Duration) {
         let _wait = tracing::info_span!(
             target: "impasto::render::surface",
             "surface_destroy_wait",
@@ -147,6 +156,8 @@ impl DropWait {
         )
         .entered();
         let mut state = lock(&self.acks.state);
+        let warn_deadline = Instant::now() + warn_after;
+        let mut warned = false;
         loop {
             match state.pending.get(&id).copied() {
                 Some(true) => {
@@ -155,11 +166,40 @@ impl DropWait {
                 }
                 None => return,
                 Some(false) => {
-                    state = self
-                        .acks
-                        .cv
-                        .wait(state)
-                        .unwrap_or_else(|error| error.into_inner());
+                    if !warned {
+                        let remaining = warn_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            warned = true;
+                            tracing::warn!(
+                                target: "impasto::render::surface",
+                                surface = id.0,
+                                waited_ms = u64::try_from(warn_after.as_millis()).unwrap_or(u64::MAX),
+                                "surface destroy wait exceeded stall threshold; continuing to wait for raster ack"
+                            );
+                            continue;
+                        }
+                        let (next, timeout) = self
+                            .acks
+                            .cv
+                            .wait_timeout(state, remaining)
+                            .unwrap_or_else(|error| error.into_inner());
+                        state = next;
+                        if timeout.timed_out() && state.pending.get(&id).copied() == Some(false) {
+                            warned = true;
+                            tracing::warn!(
+                                target: "impasto::render::surface",
+                                surface = id.0,
+                                waited_ms = u64::try_from(warn_after.as_millis()).unwrap_or(u64::MAX),
+                                "surface destroy wait exceeded stall threshold; continuing to wait for raster ack"
+                            );
+                        }
+                    } else {
+                        state = self
+                            .acks
+                            .cv
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
                 }
             }
         }
@@ -236,6 +276,7 @@ impl Link {
         let shell = lock(&self.shell).clone();
         if let Some(shell) = &shell {
             shell.finish_pending_handoff();
+            shell.retire_pending_handoff();
         }
         self.drain_inline();
         if let Some(shell) = shell
@@ -668,19 +709,8 @@ pub(super) struct StartupTimings {
     pub(super) surface_ready_at_ms: Option<f64>,
 }
 
-pub(crate) struct UiEngine {
-    shaper: Rc<RefCell<raster::SkiaShaper>>,
-    graphics: RasterPort,
+struct FrameLoopState {
     frames: FramePipeline,
-    inbox: Arc<Inbox>,
-    services: Box<dyn Services>,
-    session: Option<Box<dyn engine::session::Session>>,
-    registry: Arc<engine::session::ModuleRegistry>,
-    plugins: Option<crate::plugins::PluginSession>,
-    // WindowSession keeps a weak subscription to this poster.
-    _window: Arc<Poster>,
-    latest: Option<Arc<engine::scene::LayerTree>>,
-    input: Input,
     scheduler: FrameScheduler,
     vsync: Arc<dyn crate::Vsync>,
     power_source: crate::PowerSource,
@@ -689,15 +719,34 @@ pub(crate) struct UiEngine {
     interaction: Option<u64>,
     queue_placement: &'static str,
     wake: WakeTimer,
-    idle_gc: idle_gc::IdleGc,
-    busy: Arc<crate::watchdog::Busy>,
-    images: ImageState,
     compositor: CompositorState,
     surface: SurfaceState,
-    accessibility: AccessibilityState,
-    diagnostics: DiagnosticsState,
     performance_hint: Option<Arc<dyn crate::FramePerformanceHint>>,
     startup: Option<StartupTimings>,
+}
+
+struct SessionHost {
+    shaper: Rc<RefCell<raster::SkiaShaper>>,
+    services: Box<dyn Services>,
+    session: Option<Box<dyn engine::session::Session>>,
+    registry: Arc<engine::session::ModuleRegistry>,
+    plugins: Option<crate::plugins::PluginSession>,
+    // WindowSession keeps a weak subscription to this poster.
+    _window: Arc<Poster>,
+    latest: Option<Arc<engine::scene::LayerTree>>,
+    input: Input,
+    idle_gc: idle_gc::IdleGc,
+    images: ImageState,
+    accessibility: AccessibilityState,
+    diagnostics: DiagnosticsState,
+}
+
+pub(crate) struct UiEngine {
+    inbox: Arc<Inbox>,
+    graphics: RasterPort,
+    busy: Arc<crate::watchdog::Busy>,
+    loop_state: FrameLoopState,
+    host: SessionHost,
 }
 
 impl UiEngine {
@@ -740,19 +789,25 @@ impl UiEngine {
 
 impl UiEngine {
     fn cancel_vsync(&mut self) {
-        if let Some(token) = self.scheduler.cancel() {
-            self.vsync.cancel_if_token(token);
+        if let Some(token) = self.loop_state.scheduler.cancel() {
+            self.loop_state.vsync.cancel_if_token(token);
         }
     }
 }
 
 impl Drop for UiEngine {
     fn drop(&mut self) {
-        self.idle_gc.cancel();
-        self.compositor.mode.cancel(self.vsync.as_ref());
+        if let Some(service) = self.host.images.service.take() {
+            service.stop_all_animations();
+        }
+        self.host.idle_gc.cancel();
+        self.loop_state
+            .compositor
+            .mode
+            .cancel(self.loop_state.vsync.as_ref());
         self.cancel_vsync();
-        self.session.take();
-        self.plugins.take();
+        self.host.session.take();
+        self.host.plugins.take();
         self.graphics.retire();
     }
 }
@@ -790,10 +845,10 @@ impl FramePipeline {
 }
 
 fn publish_back_ownership(runtime: &mut UiEngine) {
-    if let Some(session) = runtime.session.as_mut() {
+    if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| {
             if let Some(enabled) = session.take_back_enabled() {
-                runtime.services.back_enabled(enabled);
+                runtime.host.services.back_enabled(enabled);
             }
         });
     }
@@ -803,7 +858,7 @@ pub(super) fn session_call(body: impl FnOnce()) {
     session_call_result(body);
 }
 
-fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
+pub(super) fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(value) => Some(value),
         Err(_) => {
@@ -818,10 +873,11 @@ fn on_command(
     command: Command,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
-    runtime.busy.enter(crate::command::command_tag(&command));
+    let busy = Arc::clone(&runtime.busy);
+    let busy_guard = busy.enter_guard(crate::command::command_tag(&command));
     if let Command::Deadline { ticket } = command {
         let outcome = frame_cmds::deadline(runtime, ticket, acks);
-        runtime.busy.leave();
+        drop(busy_guard);
         return match outcome {
             Some(result) => result,
             None => on_command(runtime, Command::Wake, acks),
@@ -840,9 +896,9 @@ fn on_command(
         {
             static NEXT_INTERACTION: AtomicU64 = AtomicU64::new(1);
             let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
-            runtime.interaction = Some(id);
+            runtime.loop_state.interaction = Some(id);
             tracing::event!(name: "interaction_received", target: "impasto::frame", tracing::Level::DEBUG,
-                trace_event = true, interaction = id, surface = runtime.surface.active.map(|surface| surface.0));
+                trace_event = true, interaction = id, surface = runtime.loop_state.surface.active.map(|surface| surface.0));
         }
     }
     let wake_command = matches!(command, Command::Wake);
@@ -860,19 +916,19 @@ fn on_command(
         ) {
         false
     } else {
-        runtime.compositor.epoch = runtime.compositor.epoch.wrapping_add(1);
+        runtime.loop_state.compositor.epoch = runtime.loop_state.compositor.epoch.wrapping_add(1);
         compositor_animation::stop(runtime, None)
     };
     let result = dispatch_command(runtime, command, acks);
     if interrupted
         && !wake_command
         && matches!(result, Ok(false))
-        && !runtime.input.is_paused()
-        && !runtime.scheduler.token_armed()
+        && !runtime.host.input.is_paused()
+        && !runtime.loop_state.scheduler.token_armed()
     {
         arm(runtime);
     }
-    runtime.busy.leave();
+    drop(busy_guard);
     result
 }
 
@@ -977,34 +1033,57 @@ fn next_frame_number() -> u64 {
 fn end_frame(runtime: &mut UiEngine, again: bool, stop: bool) -> bool {
     if stop {
         runtime.cancel_vsync();
-        runtime.wake.set(None);
-        runtime.idle_gc.cancel();
+        runtime.loop_state.wake.set(None);
+        runtime.host.idle_gc.cancel();
         return true;
     }
+    if runtime.host.input.is_paused() {
+        runtime.cancel_vsync();
+        let _ = runtime.loop_state.scheduler.finish(false);
+        refresh_wake(runtime);
+        return false;
+    }
     refresh_wake(runtime);
-    let armed = runtime.scheduler.armed();
-    if let Some(token) = runtime.scheduler.finish(again) {
+    let armed = runtime.loop_state.scheduler.armed();
+    if let Some(token) = runtime.loop_state.scheduler.finish(again) {
         let rate = ui_frame_rate(runtime);
-        runtime.vsync.request_frame_with_rate(token, rate);
-    } else if let Some(token) = armed.filter(|_| !runtime.scheduler.token_armed()) {
-        runtime.vsync.cancel_if_token(token);
+        runtime
+            .loop_state
+            .vsync
+            .request_frame_with_rate(token, rate);
+    } else if let Some(token) = armed.filter(|_| !runtime.loop_state.scheduler.token_armed()) {
+        runtime.loop_state.vsync.cancel_if_token(token);
     }
     false
+}
+
+fn session_wake_deadline_ms(
+    session: &mut dyn engine::session::Session,
+    has_surface_or_compositor: bool,
+) -> Option<i64> {
+    let deadline = if has_surface_or_compositor {
+        session.next_wake_ms()
+    } else {
+        session.next_script_deadline_ms()
+    };
+    deadline.map(crate::timing::ms_i64)
 }
 
 fn refresh_wake(runtime: &mut UiEngine) {
     /// Grace window before firing a background motion deadline when display frames stall.
     const OCCLUDED_MOTION_GRACE_MS: f64 = 50.0;
-    let last_vsync = runtime.last_vsync;
-    let can_arm_motion_deadline = !runtime.input.is_paused()
-        && !runtime.frames.waiting
-        && !runtime.scheduler.token_armed()
-        && runtime.compositor.generation.is_none();
-    let session_deadline = runtime.session.as_mut().and_then(|session| {
-        if runtime.input.is_paused() {
+    let last_vsync = runtime.loop_state.last_vsync;
+    let has_surface_or_compositor = runtime.loop_state.surface.active.is_some()
+        || runtime.loop_state.compositor.generation.is_some();
+    let can_arm_motion_deadline = !runtime.host.input.is_paused()
+        && !runtime.loop_state.frames.waiting
+        && !runtime.loop_state.scheduler.token_armed()
+        && runtime.loop_state.compositor.generation.is_none();
+    let session_deadline = runtime.host.session.as_mut().and_then(|session| {
+        if runtime.host.input.is_paused() {
             None
         } else {
-            let script = session.next_wake_ms().map(crate::timing::ms_i64);
+            let script = session_wake_deadline_ms(session.as_mut(), has_surface_or_compositor);
             let motion = if can_arm_motion_deadline {
                 session.next_motion_deadline_ms().map(|deadline_target_ms| {
                     let mono_deadline = match last_vsync {
@@ -1025,17 +1104,19 @@ fn refresh_wake(runtime: &mut UiEngine) {
         }
     });
     let retry = runtime
+        .loop_state
         .surface
         .present_retry_at
-        .filter(|_| !runtime.input.is_paused());
+        .filter(|_| !runtime.host.input.is_paused());
     let deadline = match (session_deadline, retry) {
         (Some(session), Some(retry)) if session < retry => Some((session, false)),
         (_, Some(retry)) => Some((retry, true)),
         (session, None) => session.map(|at| (at, false)),
     };
     runtime
+        .loop_state
         .wake
-        .set(deadline.filter(|_| !runtime.frames.waiting));
+        .set(deadline.filter(|_| !runtime.loop_state.frames.waiting));
 }
 
 struct WakeTimer {
@@ -1098,20 +1179,27 @@ impl Drop for WakeTimer {
 }
 
 fn arm(runtime: &mut UiEngine) {
-    if runtime.compositor.generation.is_none()
-        && let Some(token) = runtime.scheduler.request()
+    if runtime.host.input.is_paused() {
+        return;
+    }
+    if runtime.loop_state.compositor.generation.is_none()
+        && let Some(token) = runtime.loop_state.scheduler.request()
     {
         let rate = ui_frame_rate(runtime);
-        runtime.vsync.request_frame_with_rate(token, rate);
+        runtime
+            .loop_state
+            .vsync
+            .request_frame_with_rate(token, rate);
     }
 }
 
 pub(super) fn effective_frame_rate_policy(runtime: &UiEngine) -> engine::session::FrameRatePolicy {
-    let default_policy = match runtime.power_source {
+    let default_policy = match runtime.loop_state.power_source {
         crate::PowerSource::External => engine::session::FrameRatePolicy::High,
         crate::PowerSource::Battery => engine::session::FrameRatePolicy::Display,
     };
     runtime
+        .host
         .session
         .as_ref()
         .and_then(|session| session.explicit_frame_rate_policy())
@@ -1120,19 +1208,22 @@ pub(super) fn effective_frame_rate_policy(runtime: &UiEngine) -> engine::session
 
 fn ui_frame_rate(runtime: &mut UiEngine) -> crate::FrameRateHint {
     let policy = effective_frame_rate_policy(runtime);
-    runtime.compositor.mode.set_policy(policy);
-    let interactive = runtime.queue_placement == "ui-boot"
-        || runtime.interaction.is_some()
-        || runtime.input.has_recent_pointer_activity()
-        || runtime.compositor.animated_effects;
+    runtime.loop_state.compositor.mode.set_policy(policy);
+    let interactive = runtime.loop_state.queue_placement == "ui-boot"
+        || runtime.loop_state.interaction.is_some()
+        || runtime.host.input.has_recent_pointer_activity()
+        || runtime.loop_state.compositor.animated_effects;
     let hint = match policy {
         engine::session::FrameRatePolicy::High => crate::FrameRateHint::Interactive,
         engine::session::FrameRatePolicy::Display => crate::FrameRateHint::Display,
         engine::session::FrameRatePolicy::Adaptive => {
             if interactive {
                 crate::FrameRateHint::Interactive
-            } else if let Some(scene) = &runtime.latest {
-                let target = runtime.last_vsync.map_or(0.0, |time| time.target_ms);
+            } else if let Some(scene) = &runtime.host.latest {
+                let target = runtime
+                    .loop_state
+                    .last_vsync
+                    .map_or(0.0, |time| time.target_ms);
                 compositor_animation::frame_rate(&scene.tracks, target)
             } else {
                 crate::FrameRateHint::Display
@@ -1142,7 +1233,11 @@ fn ui_frame_rate(runtime: &mut UiEngine) -> crate::FrameRateHint {
         engine::session::FrameRatePolicy::Hz30 => crate::FrameRateHint::Hz30,
         engine::session::FrameRatePolicy::Hz24 => crate::FrameRateHint::Low,
     };
-    runtime.compositor.cadence.update_for_policy(policy, hint)
+    runtime
+        .loop_state
+        .compositor
+        .cadence
+        .update_for_policy(policy, hint)
 }
 
 fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
@@ -1155,17 +1250,17 @@ fn frame_listeners() -> Vec<Box<dyn crate::timing::FrameListener>> {
 /// Releases GPU caches and refuses acquire until a later submit rebuilds them.
 fn flush_gpu(runtime: &mut UiEngine, reason: &'static str) {
     tracing::info!(target: "impasto::render::gpu", reason, "gpu flush");
-    runtime.surface.revision = runtime.surface.revision.wrapping_add(1);
+    runtime.loop_state.surface.revision = runtime.loop_state.surface.revision.wrapping_add(1);
     runtime.graphics.post(RasterEngine::flush_gpu);
-    runtime.surface.present_retry_at = None;
-    runtime.wake.set(None);
+    runtime.loop_state.surface.present_retry_at = None;
+    runtime.loop_state.wake.set(None);
 }
 
 fn note_scale(runtime: &mut UiEngine, next: f32) {
-    if (next - runtime.surface.point_scale).abs() > f32::EPSILON {
+    if (next - runtime.loop_state.surface.point_scale).abs() > f32::EPSILON {
         runtime.graphics.post(RasterEngine::clear_installed_scene);
     }
-    runtime.surface.point_scale = next;
+    runtime.loop_state.surface.point_scale = next;
 }
 
 fn elapsed_ms(started: Instant) -> f64 {

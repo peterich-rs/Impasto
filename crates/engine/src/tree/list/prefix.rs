@@ -6,6 +6,15 @@ pub fn highest_power_of_two(n: usize) -> usize {
     n.checked_ilog2().map_or(0, |shift| 1 << shift)
 }
 
+#[inline]
+fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PrefixHeights {
     len: usize,
@@ -21,6 +30,11 @@ impl PrefixHeights {
         self.len
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn height_at(&self, index: usize) -> f32 {
         if index < self.len && self.values.is_empty() {
             return if index + 1 == self.len {
@@ -32,7 +46,7 @@ impl PrefixHeights {
         self.values.get(index).copied().unwrap_or(0.0)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rebuild(&mut self, heights: &[f32]) {
         self.rebuild_from(heights.iter().copied());
     }
@@ -41,7 +55,7 @@ impl PrefixHeights {
         self.len = heights.len();
         self.trailing_gap = 0.0;
         self.values.clear();
-        self.values.extend(heights);
+        self.values.extend(heights.map(sanitize_non_negative));
         self.reindex();
     }
 
@@ -49,7 +63,19 @@ impl PrefixHeights {
         self.reset_estimate_with_gap(count, estimate, 0.0);
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn reset_estimate_with_gap(&mut self, count: usize, estimate: f32, gap: f32) {
+        self.reset_estimate_with_gap_inner(count, estimate, gap);
+    }
+
+    #[cfg(not(feature = "test-support"))]
     pub(super) fn reset_estimate_with_gap(&mut self, count: usize, estimate: f32, gap: f32) {
+        self.reset_estimate_with_gap_inner(count, estimate, gap);
+    }
+
+    fn reset_estimate_with_gap_inner(&mut self, count: usize, estimate: f32, gap: f32) {
+        let estimate = sanitize_non_negative(estimate);
+        let gap = sanitize_non_negative(gap).min(estimate);
         self.len = count;
         self.estimate = estimate;
         self.trailing_gap = gap;
@@ -57,21 +83,48 @@ impl PrefixHeights {
         self.tree.clear();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn rebuild_estimated(
+        &mut self,
+        count: usize,
+        estimate: f32,
+        measured: impl Iterator<Item = (usize, f32)>,
+    ) {
+        self.rebuild_estimated_inner(count, estimate, measured);
+    }
+
+    #[cfg(not(feature = "test-support"))]
     pub(super) fn rebuild_estimated(
         &mut self,
         count: usize,
         estimate: f32,
         measured: impl Iterator<Item = (usize, f32)>,
     ) {
+        self.rebuild_estimated_inner(count, estimate, measured);
+    }
+
+    fn rebuild_estimated_inner(
+        &mut self,
+        count: usize,
+        estimate: f32,
+        measured: impl Iterator<Item = (usize, f32)>,
+    ) {
+        let estimate = sanitize_non_negative(estimate);
         self.reset_estimate(count, estimate);
-        let mut deviations = measured
-            .filter(|&(_, extent)| extent != estimate)
-            .peekable();
-        if deviations.peek().is_some() {
-            self.values.resize(count, estimate);
-            for (index, extent) in deviations {
-                self.values[index] = extent;
+        for (index, extent) in measured {
+            if index >= count {
+                continue;
             }
+            let sanitized = sanitize_non_negative(extent);
+            if self.values.is_empty() {
+                if sanitized == estimate {
+                    continue;
+                }
+                self.values.resize(count, estimate);
+            }
+            self.values[index] = sanitized;
+        }
+        if !self.values.is_empty() {
             self.reindex();
         }
     }
@@ -111,27 +164,56 @@ impl PrefixHeights {
         }
     }
 
-    /// Point-update the height at `index` by `delta`.
-    pub fn add(&mut self, index: usize, delta: f32) {
-        if index >= self.len || delta == 0.0 {
-            return;
+    /// Point-sets the stored extent at `index` to `height`.
+    /// Rejects `index >= self.len`, `!height.is_finite()`, or `height < 0.0` (returns `false`).
+    /// Computes `delta = f64::from(height) - f64::from(prev)` from the ground-truth `values[index]`
+    /// so `values` and `tree` can never drift; rebuilds via `reindex()` if magnitude demands.
+    pub fn set(&mut self, index: usize, height: f32) -> bool {
+        if index >= self.len || !height.is_finite() || height < 0.0 {
+            return false;
         }
         if self.values.is_empty() {
+            if self.height_at(index) == height {
+                return true;
+            }
             self.values.resize(self.len, self.estimate);
             if self.trailing_gap != 0.0
                 && let Some(last) = self.values.last_mut()
             {
-                *last -= self.trailing_gap;
+                *last = (*last - self.trailing_gap).max(0.0);
             }
             self.trailing_gap = 0.0;
             self.reindex();
         }
         let previous = self.values[index];
-        self.values[index] += delta;
-        let tree_delta = f64::from(self.values[index]) - f64::from(previous);
-        if tree_delta != 0.0 {
+        if previous == height {
+            return true;
+        }
+        self.values[index] = height;
+        let tree_delta = f64::from(height) - f64::from(previous);
+        if tree_delta.abs() > 1e12 {
+            self.reindex();
+        } else if tree_delta != 0.0 {
             self.add_delta(index, tree_delta);
         }
+        true
+    }
+
+    /// Compatibility delta wrapper: rejects `!delta.is_finite()`, otherwise delegates to
+    /// `self.set(index, (self.height_at(index) + delta).max(0.0))`.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "compatibility delta wrapper retained alongside PrefixHeights::set"
+        )
+    )]
+    pub fn add(&mut self, index: usize, delta: f32) -> bool {
+        if index >= self.len || !delta.is_finite() {
+            return false;
+        }
+        let next = (self.height_at(index) + delta).max(0.0);
+        self.set(index, next)
     }
 
     fn add_delta(&mut self, index: usize, delta: f64) {
@@ -247,5 +329,37 @@ impl PrefixHeights {
     /// An offset past the total height returns `len`.
     pub fn find_index(&self, target: f32) -> usize {
         self.find_index_f64(f64::from(target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PrefixHeights;
+
+    #[test]
+    fn non_finite_and_negative_updates_are_rejected_and_subsequent_finite_set_is_exact() {
+        let mut prefix = PrefixHeights::default();
+        prefix.rebuild(&[20.0, 30.0, 40.0, 50.0]);
+
+        assert!(!prefix.set(1, f32::NAN));
+        assert!(!prefix.set(1, f32::INFINITY));
+        assert!(!prefix.set(1, f32::NEG_INFINITY));
+        assert!(!prefix.set(1, -10.0));
+        assert!(!prefix.add(1, f32::NAN));
+        assert!(!prefix.add(1, f32::INFINITY));
+        assert!(!prefix.add(1, f32::NEG_INFINITY));
+
+        assert!(prefix.set(1, 48.0));
+
+        let mut expected = PrefixHeights::default();
+        expected.rebuild(&[20.0, 48.0, 40.0, 50.0]);
+
+        assert_eq!(prefix.total(), expected.total());
+        for i in 0..=4 {
+            assert_eq!(prefix.item_start(i), expected.item_start(i));
+        }
+        for target in [0.0, 19.0, 20.0, 67.5, 68.0, 108.0, 158.0, 200.0] {
+            assert_eq!(prefix.find_index(target), expected.find_index(target));
+        }
     }
 }

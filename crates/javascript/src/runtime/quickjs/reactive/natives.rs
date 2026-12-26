@@ -471,7 +471,7 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
                 loading_key,
                 suspended_sentinel,
                 async_errors: rustc_hash::FxHashMap::default(),
-                propagating_async_error: false,
+                propagating_async_error: None,
                 caught: Vec::new(),
                 running: 0,
             }))
@@ -487,6 +487,10 @@ pub(in crate::runtime::quickjs) unsafe fn new_graph(
 pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
     graph.free_all(JsBackend(raw));
     if let Some(e) = graph.data.error.take() {
+        // SAFETY: the graph's own value; no JS runs from here on.
+        unsafe { crate::runtime::quickjs::ffi_counters::free_value(raw, e) };
+    }
+    if let Some(e) = graph.data.propagating_async_error.take() {
         // SAFETY: the graph's own value; no JS runs from here on.
         unsafe { crate::runtime::quickjs::ffi_counters::free_value(raw, e) };
     }

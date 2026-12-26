@@ -1,5 +1,6 @@
 //! CSS values, Tailwind classes, and style resolution independent of the UI tree.
 
+mod cache;
 pub mod color;
 pub mod css;
 mod css_named;

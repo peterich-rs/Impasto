@@ -449,14 +449,85 @@ pub(super) struct RuntimeUpdate {
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
 seq_field!(RuntimeUpdate);
 
-/// Process-local diagnostics store: ring buffers shared by the UI and raster engines.
-pub struct DiagnosticsStore {
+/// Log and script-error ring buffers.
+pub(crate) struct LogStore {
+    pub(crate) logs: Mutex<Ring<LogEntry>>,
+    pub(crate) errors: Mutex<Ring<DiagError>>,
+}
+
+impl LogStore {
+    fn new() -> Self {
+        Self {
+            logs: Mutex::new(Ring::new(LOG_CAP)),
+            errors: Mutex::new(Ring::new(ERROR_CAP)),
+        }
+    }
+}
+
+/// Network request, body pool, WebSocket frame, and capture toggle state.
+pub(crate) struct NetworkStore {
+    pub(crate) network: Mutex<Ring<NetEntry>>,
+    net_bodies: Mutex<NetBodyPool>,
+    ws_frames: Mutex<Ring<WsFrame>>,
+    raw_headers: AtomicBool,
+    network_capture: AtomicBool,
+    network_readers: AtomicU64,
+}
+
+impl NetworkStore {
+    fn new() -> Self {
+        Self {
+            network: Mutex::new(Ring::new(NET_CAP)),
+            net_bodies: Mutex::default(),
+            ws_frames: Mutex::new(Ring::new(1024)),
+            raw_headers: AtomicBool::new(false),
+            network_capture: AtomicBool::new(false),
+            network_readers: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Per-frame samples, repaint/layer caches, display refresh rates, metrics, and layout report.
+pub(crate) struct FrameStore {
+    pub(crate) frames: Mutex<Ring<FrameSample>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) repaints: Mutex<Ring<RepaintUpdate>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     repaint_readers: AtomicU64,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     latest_layers: Mutex<Option<(u64, Arc<engine::scene::LayerTree>)>>,
+    profile: AtomicU8,
+    metrics: Mutex<engine::session::Metrics>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    refresh_rate: Mutex<Option<f32>>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    actual_refresh_rate: Mutex<Option<f32>>,
+    layout_report: Mutex<String>,
+}
+
+impl FrameStore {
+    fn new() -> Self {
+        Self {
+            frames: Mutex::new(Ring::new(FRAME_CAP)),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            repaints: Mutex::new(Ring::new(FRAME_CAP)),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            repaint_readers: AtomicU64::new(0),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            latest_layers: Mutex::new(None),
+            profile: AtomicU8::new(TelemetryProfile::Counters as u8),
+            metrics: Mutex::new(engine::session::Metrics::new(0.0, 0.0, 1.0)),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            refresh_rate: Mutex::new(None),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            actual_refresh_rate: Mutex::new(None),
+            layout_report: Mutex::new(r#"{"issues":[]}"#.to_owned()),
+        }
+    }
+}
+
+/// Runtime/resource sampler rings and DevTools feature flags.
+pub(crate) struct RuntimeStore {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) runtime: Mutex<Ring<RuntimeUpdate>>,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -465,33 +536,57 @@ pub struct DiagnosticsStore {
     runtime_readers: AtomicU64,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     resource_readers: AtomicU64,
-    profile: AtomicU8,
-    raw_headers: AtomicBool,
-    network_capture: AtomicBool,
-    network_readers: AtomicU64,
-    capture_phase: AtomicU8,
-    capture_gpu: AtomicBool,
-    capture: Mutex<Option<ActiveCapture>>,
-    capture_changed: Condvar,
+    flags: Mutex<DevtoolsFlags>,
+}
+
+impl RuntimeStore {
+    fn new() -> Self {
+        Self {
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            runtime: Mutex::new(Ring::new(300)),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            resources: Mutex::new(Ring::new(300)),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            runtime_readers: AtomicU64::new(0),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            resource_readers: AtomicU64::new(0),
+            flags: Mutex::new(DevtoolsFlags::default()),
+        }
+    }
+}
+
+/// Active and most-recently-completed trace capture state.
+pub(crate) struct CaptureStore {
+    phase: AtomicU8,
+    gpu: AtomicBool,
+    active: Mutex<Option<ActiveCapture>>,
+    changed: Condvar,
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    latest_capture: Mutex<Option<Arc<TraceCapture>>>,
-    pub(crate) logs: Mutex<Ring<LogEntry>>,
-    pub(crate) errors: Mutex<Ring<DiagError>>,
-    pub(crate) network: Mutex<Ring<NetEntry>>,
-    net_bodies: Mutex<NetBodyPool>,
-    ws_frames: Mutex<Ring<WsFrame>>,
-    pub(crate) frames: Mutex<Ring<FrameSample>>,
+    latest: Mutex<Option<Arc<TraceCapture>>>,
+}
+
+impl CaptureStore {
+    fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(CAPTURE_IDLE),
+            gpu: AtomicBool::new(false),
+            active: Mutex::new(None),
+            changed: Condvar::new(),
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            latest: Mutex::new(None),
+        }
+    }
+}
+
+/// Process-local diagnostics store: ring buffers shared by the UI and raster engines.
+pub struct DiagnosticsStore {
     /// Bumped by any channel so a reader can skip the whole pull.
     revision: AtomicU64,
-    flags: Mutex<DevtoolsFlags>,
-    /// Latest window metrics. The platform page reads this.
-    metrics: Mutex<engine::session::Metrics>,
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    refresh_rate: Mutex<Option<f32>>,
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    actual_refresh_rate: Mutex<Option<f32>>,
-    /// Overflow report JSON from the last frame that scanned, or `{"issues":[]}`.
-    layout_report: Mutex<String>,
+    pub(crate) log: LogStore,
+    pub(crate) net: NetworkStore,
+    pub(crate) frame: FrameStore,
+    pub(crate) rt: RuntimeStore,
+    pub(crate) capture: CaptureStore,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -509,61 +604,29 @@ impl Default for DiagnosticsStore {
 impl DiagnosticsStore {
     pub fn new() -> Self {
         Self {
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            repaints: Mutex::new(Ring::new(FRAME_CAP)),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            repaint_readers: AtomicU64::new(0),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            latest_layers: Mutex::new(None),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            runtime: Mutex::new(Ring::new(300)),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            resources: Mutex::new(Ring::new(300)),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            runtime_readers: AtomicU64::new(0),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            resource_readers: AtomicU64::new(0),
-            profile: AtomicU8::new(TelemetryProfile::Counters as u8),
-            raw_headers: AtomicBool::new(false),
-            network_capture: AtomicBool::new(false),
-            network_readers: AtomicU64::new(0),
-            capture_phase: AtomicU8::new(CAPTURE_IDLE),
-            capture_gpu: AtomicBool::new(false),
-            capture: Mutex::new(None),
-            capture_changed: Condvar::new(),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            latest_capture: Mutex::new(None),
-            logs: Mutex::new(Ring::new(LOG_CAP)),
-            errors: Mutex::new(Ring::new(ERROR_CAP)),
-            network: Mutex::new(Ring::new(NET_CAP)),
-            net_bodies: Mutex::default(),
-            ws_frames: Mutex::new(Ring::new(1024)),
-            frames: Mutex::new(Ring::new(FRAME_CAP)),
             revision: AtomicU64::new(1),
-            flags: Mutex::new(DevtoolsFlags::default()),
-            metrics: Mutex::new(engine::session::Metrics::new(0.0, 0.0, 1.0)),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            refresh_rate: Mutex::new(None),
-            #[cfg(any(debug_assertions, feature = "devtools-server"))]
-            actual_refresh_rate: Mutex::new(None),
-            layout_report: Mutex::new(r#"{"issues":[]}"#.to_owned()),
+            log: LogStore::new(),
+            net: NetworkStore::new(),
+            frame: FrameStore::new(),
+            rt: RuntimeStore::new(),
+            capture: CaptureStore::new(),
         }
     }
 
     pub fn note_metrics(&self, metrics: engine::session::Metrics) {
-        *lock(&self.metrics) = metrics;
+        *lock(&self.frame.metrics) = metrics;
     }
 
     pub fn metrics(&self) -> engine::session::Metrics {
-        *lock(&self.metrics)
+        *lock(&self.frame.metrics)
     }
 
     pub fn set_layout_report(&self, json: &str) {
-        *lock(&self.layout_report) = json.to_owned();
+        *lock(&self.frame.layout_report) = json.to_owned();
     }
 
     pub fn layout_report(&self) -> String {
-        lock(&self.layout_report).clone()
+        lock(&self.frame.layout_report).clone()
     }
 
     pub fn revision(&self) -> u64 {
@@ -575,15 +638,15 @@ impl DiagnosticsStore {
     }
 
     pub fn flags(&self) -> DevtoolsFlags {
-        *lock(&self.flags)
+        *lock(&self.rt.flags)
     }
 
     pub fn set_flags(&self, flags: DevtoolsFlags) {
-        *lock(&self.flags) = flags;
+        *lock(&self.rt.flags) = flags;
     }
 
     pub fn push_log(&self, entry: LogEntry) {
-        lock(&self.logs).push(|seq| LogEntry { seq, ..entry });
+        lock(&self.log.logs).push(|seq| LogEntry { seq, ..entry });
         self.bump();
     }
 
@@ -596,7 +659,7 @@ impl DiagnosticsStore {
         frame: Option<u64>,
     ) {
         let at = crate::timing::mono_ms();
-        lock(&self.errors).push(|seq| DiagError {
+        lock(&self.log.errors).push(|seq| DiagError {
             seq,
             at_ms: at,
             source,
@@ -608,7 +671,7 @@ impl DiagnosticsStore {
     }
 
     pub(super) fn record_net(&self, mut entry: NetEntry) {
-        lock(&self.network).push(|seq| {
+        lock(&self.net.network).push(|seq| {
             entry.seq = seq;
             entry.changed_at = seq;
             entry
@@ -617,7 +680,7 @@ impl DiagnosticsStore {
     }
 
     pub(super) fn update_net(&self, token: u64, update: impl FnOnce(&mut NetEntry)) {
-        let mut network = lock(&self.network);
+        let mut network = lock(&self.net.network);
         if let Some(index) = network.buf.iter().rposition(|entry| entry.token == token) {
             network.seq = network.seq.saturating_add(1);
             let seq = network.seq;
@@ -629,7 +692,7 @@ impl DiagnosticsStore {
     }
 
     pub(super) fn note_body(&self, token: u64, side: BodySide, body: Vec<u8>) {
-        let evicted = lock(&self.net_bodies).insert((token, side), body);
+        let evicted = lock(&self.net.net_bodies).insert((token, side), body);
         for (token, side) in evicted {
             match side {
                 BodySide::Request => {
@@ -645,11 +708,11 @@ impl DiagnosticsStore {
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn net_body(&self, token: u64, side: BodySide) -> Option<Arc<[u8]>> {
-        lock(&self.net_bodies).get((token, side))
+        lock(&self.net.net_bodies).get((token, side))
     }
 
     pub(super) fn record_ws(&self, mut frame: WsFrame, body: Option<Vec<u8>>) {
-        let mut frames = lock(&self.ws_frames);
+        let mut frames = lock(&self.net.ws_frames);
         let token = frame.token;
         let mut occurrences = 0;
         if let Some(index) = frames
@@ -684,7 +747,7 @@ impl DiagnosticsStore {
         token: u64,
         since: Option<u64>,
     ) -> devtools_protocol::ChannelUpdate<WsFrame> {
-        let frames = lock(&self.ws_frames);
+        let frames = lock(&self.net.ws_frames);
         let reset =
             since.is_none_or(|since| since < frames.discarded_through || since > frames.seq);
         devtools_protocol::ChannelUpdate {
@@ -700,55 +763,55 @@ impl DiagnosticsStore {
 
     /// Returns the current logs revision and entries newer than the supplied cursor.
     pub fn logs_since(&self, since: u64) -> (u64, Vec<LogEntry>) {
-        let ring = lock(&self.logs);
+        let ring = lock(&self.log.logs);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Returns the current errors revision and entries newer than the supplied cursor.
     pub fn errors_since(&self, since: u64) -> (u64, Vec<DiagError>) {
-        let ring = lock(&self.errors);
+        let ring = lock(&self.log.errors);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Returns the current network revision and entries newer than the supplied cursor.
     pub fn network_since(&self, since: u64) -> (u64, Vec<NetEntry>) {
-        let ring = lock(&self.network);
+        let ring = lock(&self.net.network);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Returns the current frames revision and entries newer than the supplied cursor.
     pub fn frames_since(&self, since: u64) -> (u64, Vec<FrameSample>) {
-        let ring = lock(&self.frames);
+        let ring = lock(&self.frame.frames);
         (ring.revision(), ring.tail(since).cloned().collect())
     }
 
     /// Clears the session's recorded logs and script errors.
     pub fn clear_logs(&self) {
-        lock(&self.logs).clear();
-        lock(&self.errors).clear();
+        lock(&self.log.logs).clear();
+        lock(&self.log.errors).clear();
         self.bump();
     }
 
     pub fn network_snapshot(&self) -> Vec<NetEntry> {
-        lock(&self.network).tail(0).cloned().collect()
+        lock(&self.net.network).tail(0).cloned().collect()
     }
 
     pub fn profile(&self) -> TelemetryProfile {
-        TelemetryProfile::from_u8(self.profile.load(Ordering::Relaxed))
+        TelemetryProfile::from_u8(self.frame.profile.load(Ordering::Relaxed))
     }
 
     pub fn set_profile(&self, profile: TelemetryProfile) {
         if profile != TelemetryProfile::Off {
-            let mut frames = lock(&self.frames);
+            let mut frames = lock(&self.frame.frames);
             if frames.buf.capacity() < FRAME_CAP {
                 let available = frames.buf.len();
                 frames.buf.reserve(FRAME_CAP - available);
             }
         }
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
-        let mut layers = lock(&self.latest_layers);
+        let mut layers = lock(&self.frame.latest_layers);
 
-        self.profile.store(profile as u8, Ordering::Release);
+        self.frame.profile.store(profile as u8, Ordering::Release);
 
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         if profile != TelemetryProfile::DeepInspect {
@@ -758,20 +821,20 @@ impl DiagnosticsStore {
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_refresh_rate(&self, refresh_rate: Option<f32>) {
-        *lock(&self.refresh_rate) = refresh_rate;
+        *lock(&self.frame.refresh_rate) = refresh_rate;
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_actual_refresh_rate(&self, refresh_rate: Option<f32>) {
         if refresh_rate.is_some() {
-            *lock(&self.actual_refresh_rate) = refresh_rate;
+            *lock(&self.frame.actual_refresh_rate) = refresh_rate;
         }
     }
 
     pub(super) fn refresh_rate(&self) -> Option<f32> {
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         {
-            *lock(&self.refresh_rate)
+            *lock(&self.frame.refresh_rate)
         }
         #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
         {
@@ -782,7 +845,7 @@ impl DiagnosticsStore {
     pub(super) fn actual_refresh_rate(&self) -> Option<f32> {
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         {
-            *lock(&self.actual_refresh_rate)
+            *lock(&self.frame.actual_refresh_rate)
         }
         #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
         {
@@ -792,12 +855,12 @@ impl DiagnosticsStore {
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn latest_frame(&self) -> Option<FrameSample> {
-        lock(&self.frames).buf.back().cloned()
+        lock(&self.frame.frames).buf.back().cloned()
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn frame_detail(&self, id: u64) -> Option<FrameSample> {
-        lock(&self.frames)
+        lock(&self.frame.frames)
             .buf
             .iter()
             .find(|frame| frame.number == id)
@@ -807,15 +870,15 @@ impl DiagnosticsStore {
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn repaint_reader(&self, add: bool) {
         if add {
-            self.repaint_readers.fetch_add(1, Ordering::Relaxed);
+            self.frame.repaint_readers.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.repaint_readers.fetch_sub(1, Ordering::Relaxed);
+            self.frame.repaint_readers.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn tracks_repaints(&self) -> bool {
-        self.repaint_readers.load(Ordering::Relaxed) != 0
+        self.frame.repaint_readers.load(Ordering::Relaxed) != 0
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -825,7 +888,7 @@ impl DiagnosticsStore {
         picked: Option<engine::session::PickedViewEvent>,
     ) {
         if batch.is_some() || picked.is_some() {
-            lock(&self.repaints).push(|seq| RepaintUpdate {
+            lock(&self.frame.repaints).push(|seq| RepaintUpdate {
                 seq,
                 batch: batch.map(Arc::new),
                 picked,
@@ -839,7 +902,7 @@ impl DiagnosticsStore {
         &self,
         id: u64,
     ) -> Option<Arc<engine::session::FrameRepaintBatch>> {
-        lock(&self.repaints)
+        lock(&self.frame.repaints)
             .buf
             .iter()
             .rev()
@@ -850,10 +913,10 @@ impl DiagnosticsStore {
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_layers(&self, frame: u64, tree: &Arc<engine::scene::LayerTree>) {
-        if self.profile.load(Ordering::Acquire) != TelemetryProfile::DeepInspect as u8 {
+        if self.frame.profile.load(Ordering::Acquire) != TelemetryProfile::DeepInspect as u8 {
             return;
         }
-        let mut layers = lock(&self.latest_layers);
+        let mut layers = lock(&self.frame.latest_layers);
         if self.profile() == TelemetryProfile::DeepInspect {
             *layers = Some((frame, Arc::clone(tree)));
         }
@@ -864,30 +927,30 @@ impl DiagnosticsStore {
         &self,
         frame: Option<u64>,
     ) -> Option<(u64, Arc<engine::scene::LayerTree>)> {
-        lock(&self.latest_layers)
+        lock(&self.frame.latest_layers)
             .as_ref()
             .filter(|(id, _)| frame.is_none_or(|frame| frame == *id))
             .cloned()
     }
 
     pub fn set_network_capture(&self, enabled: bool) {
-        self.network_capture.store(enabled, Ordering::Relaxed);
+        self.net.network_capture.store(enabled, Ordering::Relaxed);
     }
 
     pub fn is_network_capture_active(&self) -> bool {
-        self.network_capture.load(Ordering::Relaxed)
-            || self.network_readers.load(Ordering::Relaxed) != 0
-            || self.raw_headers.load(Ordering::Relaxed)
-            || self.capture_phase.load(Ordering::Acquire) != CAPTURE_IDLE
+        self.net.network_capture.load(Ordering::Relaxed)
+            || self.net.network_readers.load(Ordering::Relaxed) != 0
+            || self.net.raw_headers.load(Ordering::Relaxed)
+            || self.capture.phase.load(Ordering::Acquire) != CAPTURE_IDLE
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn runtime_reader(&self, channel: devtools_protocol::Channel, active: bool) {
         use devtools_protocol::Channel;
         let readers = match channel {
-            Channel::Runtime => &self.runtime_readers,
-            Channel::Resources => &self.resource_readers,
-            Channel::Network => &self.network_readers,
+            Channel::Runtime => &self.rt.runtime_readers,
+            Channel::Resources => &self.rt.resource_readers,
+            Channel::Network => &self.net.network_readers,
             _ => return,
         };
         if active {
@@ -899,22 +962,22 @@ impl DiagnosticsStore {
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn reads_runtime(&self) -> bool {
-        self.runtime_readers.load(Ordering::Relaxed) != 0
+        self.rt.runtime_readers.load(Ordering::Relaxed) != 0
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn reads_resources(&self) -> bool {
-        self.resource_readers.load(Ordering::Relaxed) != 0
+        self.rt.resource_readers.load(Ordering::Relaxed) != 0
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_runtime(&self, value: serde_json::Value) {
-        self.record_runtime(&self.runtime, value);
+        self.record_runtime(&self.rt.runtime, value);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(crate) fn note_resources(&self, value: serde_json::Value) {
-        self.record_runtime(&self.resources, value);
+        self.record_runtime(&self.rt.resources, value);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -936,7 +999,7 @@ impl DiagnosticsStore {
         if samples.is_empty() {
             return;
         }
-        let mut ring = lock(&self.resources);
+        let mut ring = lock(&self.rt.resources);
         for sample in samples {
             let value = serde_json::json!({
                 "kind": "stack", "frame_id": frame_id, "entry": sample.entry, "stack": sample.stack,
@@ -951,20 +1014,21 @@ impl DiagnosticsStore {
     }
 
     pub(crate) fn collects_frames(&self) -> bool {
-        self.profile.load(Ordering::Relaxed) != TelemetryProfile::Off as u8 || self.recording()
+        self.frame.profile.load(Ordering::Relaxed) != TelemetryProfile::Off as u8
+            || self.recording()
     }
 
     pub(crate) fn collects_gpu(&self) -> bool {
-        self.profile.load(Ordering::Relaxed) >= TelemetryProfile::GpuAndTimeline as u8
-            || (self.recording() && self.capture_gpu.load(Ordering::Relaxed))
+        self.frame.profile.load(Ordering::Relaxed) >= TelemetryProfile::GpuAndTimeline as u8
+            || (self.recording() && self.capture.gpu.load(Ordering::Relaxed))
     }
 
     pub(crate) fn set_raw_headers(&self, enabled: bool) {
-        self.raw_headers.store(enabled, Ordering::Relaxed);
+        self.net.raw_headers.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn recording(&self) -> bool {
-        self.capture_phase.load(Ordering::Acquire) == CAPTURE_RECORDING
+        self.capture.phase.load(Ordering::Acquire) == CAPTURE_RECORDING
     }
 
     pub(crate) fn begin_capture(
@@ -973,7 +1037,7 @@ impl DiagnosticsStore {
         options: CaptureOptions,
     ) -> Option<u64> {
         static NEXT_TRACE: AtomicU64 = AtomicU64::new(1);
-        let mut capture = lock(&self.capture);
+        let mut capture = lock(&self.capture.active);
         if capture.is_some() {
             return None;
         }
@@ -989,8 +1053,9 @@ impl DiagnosticsStore {
             timeline,
             in_flight: 0,
         });
-        self.capture_gpu.store(options.gpu, Ordering::Relaxed);
-        self.capture_phase
+        self.capture.gpu.store(options.gpu, Ordering::Relaxed);
+        self.capture
+            .phase
             .store(CAPTURE_RECORDING, Ordering::Release);
         Some(id)
     }
@@ -999,7 +1064,7 @@ impl DiagnosticsStore {
         if !self.recording() {
             return None;
         }
-        let mut slot = lock(&self.capture);
+        let mut slot = lock(&self.capture.active);
         let capture = slot.as_mut()?;
         if started_ns < capture.archive.started_ns || !capture.timeline.id_active() {
             return None;
@@ -1019,13 +1084,15 @@ impl DiagnosticsStore {
     }
 
     pub(super) fn take_capture(&self, id: u64) -> Option<Arc<TraceCapture>> {
-        let mut slot = lock(&self.capture);
+        let mut slot = lock(&self.capture.active);
         let capture = slot.as_ref().filter(|capture| capture.archive.id == id)?;
         let cutoff = capture.timeline.stop()?;
-        self.capture_phase
+        self.capture
+            .phase
             .store(CAPTURE_STOPPING, Ordering::Release);
         (slot, _) = self
-            .capture_changed
+            .capture
+            .changed
             .wait_timeout_while(slot, TRACE_DRAIN, |slot| {
                 slot.as_ref().is_some_and(|capture| {
                     capture.in_flight > 0 || capture.archive.pending_gpu() > 0
@@ -1033,7 +1100,7 @@ impl DiagnosticsStore {
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut capture = slot.take()?;
-        self.capture_phase.store(CAPTURE_IDLE, Ordering::Release);
+        self.capture.phase.store(CAPTURE_IDLE, Ordering::Release);
         drop(slot);
         let (spans, loss) = capture.timeline.finish(cutoff);
         capture.archive.spans = spans;
@@ -1043,7 +1110,7 @@ impl DiagnosticsStore {
         let archive = Arc::new(capture.archive);
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         {
-            let mut latest = lock(&self.latest_capture);
+            let mut latest = lock(&self.capture.latest);
             if latest.as_ref().is_none_or(|old| old.id < id) {
                 *latest = Some(Arc::clone(&archive));
             }
@@ -1053,32 +1120,32 @@ impl DiagnosticsStore {
     }
 
     pub(crate) fn cancel_capture(&self, id: u64) {
-        let mut slot = lock(&self.capture);
+        let mut slot = lock(&self.capture.active);
         if let Some(capture) = slot.as_ref().filter(|capture| capture.archive.id == id)
             && capture.timeline.stop().is_some()
         {
             capture.timeline.release();
-            self.capture_phase.store(CAPTURE_IDLE, Ordering::Release);
+            self.capture.phase.store(CAPTURE_IDLE, Ordering::Release);
             slot.take();
         }
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn latest_capture(&self) -> Option<Arc<TraceCapture>> {
-        lock(&self.latest_capture).clone()
+        lock(&self.capture.latest).clone()
     }
 
     pub fn push_frame(&self, mut sample: FrameSample) {
         {
-            let mut frames = lock(&self.frames);
+            let mut frames = lock(&self.frame.frames);
             frames.push(|seq| {
                 sample.seq = seq;
                 sample.changed_at = seq;
                 sample.clone()
             });
         }
-        if self.capture_phase.load(Ordering::Acquire) != CAPTURE_IDLE
-            && let Some(capture) = lock(&self.capture).as_mut()
+        if self.capture.phase.load(Ordering::Acquire) != CAPTURE_IDLE
+            && let Some(capture) = lock(&self.capture.active).as_mut()
             && sample.schedule.ui_start_ns >= capture.archive.started_ns
             && sample.schedule.ui_start_ns <= capture.timeline.cutoff()
         {
@@ -1108,7 +1175,7 @@ impl DiagnosticsStore {
                 false
             }
         };
-        let mut frames = lock(&self.frames);
+        let mut frames = lock(&self.frame.frames);
         let revision = frames.seq.saturating_add(1);
         if let Some(frame) = frames
             .buf
@@ -1122,8 +1189,8 @@ impl DiagnosticsStore {
             self.bump();
         }
         drop(frames);
-        if self.capture_phase.load(Ordering::Acquire) != CAPTURE_IDLE
-            && let Some(capture) = lock(&self.capture).as_mut()
+        if self.capture.phase.load(Ordering::Acquire) != CAPTURE_IDLE
+            && let Some(capture) = lock(&self.capture.active).as_mut()
             && let Some(frame) = capture
                 .archive
                 .frames
@@ -1132,14 +1199,14 @@ impl DiagnosticsStore {
                 .find(|frame| frame.number == update.sample.frame_id)
             && patch(frame)
         {
-            self.capture_changed.notify_all();
+            self.capture.changed.notify_all();
         }
     }
 }
 
 impl impasto::DiagnosticsSink for DiagnosticsStore {
     fn capture_raw_headers(&self) -> bool {
-        self.raw_headers.load(Ordering::Relaxed)
+        self.net.raw_headers.load(Ordering::Relaxed)
     }
 
     fn is_network_capture_active(&self) -> bool {
@@ -1201,11 +1268,11 @@ pub(crate) struct CaptureFrame {
 impl Drop for CaptureFrame {
     fn drop(&mut self) {
         if let Some(hub) = self.hub.upgrade()
-            && let Some(capture) = lock(&hub.capture).as_mut()
+            && let Some(capture) = lock(&hub.capture.active).as_mut()
             && capture.archive.id == self.id
         {
             capture.in_flight -= 1;
-            hub.capture_changed.notify_all();
+            hub.capture.changed.notify_all();
         }
     }
 }
@@ -1371,13 +1438,13 @@ mod tests {
             timing: None,
         };
         hub.patch_gpu_timing(patch(8));
-        assert_eq!(lock(&hub.frames).revision(), 1);
+        assert_eq!(lock(&hub.frame.frames).revision(), 1);
         hub.push_frame(FrameSample {
             number: 43,
             ..FrameSample::default()
         });
         hub.patch_gpu_timing(patch(7));
-        let frames = lock(&hub.frames);
+        let frames = lock(&hub.frame.frames);
         assert_eq!(frames.revision(), 3);
         let updated: Vec<_> = frames.tail(2).collect();
         assert_eq!(updated.len(), 1);
@@ -1401,9 +1468,9 @@ mod tests {
     fn error_entries_stay_off_the_log_channel() {
         let hub = DiagnosticsStore::new();
         hub.error("listener", "boom", Some("at f"), Some(12));
-        assert_eq!(lock(&hub.errors).revision(), 1);
-        assert_eq!(lock(&hub.logs).revision(), 0);
-        let errors = lock(&hub.errors);
+        assert_eq!(lock(&hub.log.errors).revision(), 1);
+        assert_eq!(lock(&hub.log.logs).revision(), 0);
+        let errors = lock(&hub.log.errors);
         let reported: Vec<&DiagError> = errors.tail(0).collect();
         assert_eq!(reported[0].stack.as_deref(), Some("at f"));
         assert_eq!(reported[0].frame, Some(12));
@@ -1416,14 +1483,14 @@ mod tests {
         hub.push_log(entry(0, "one"));
         hub.push_log(entry(0, "two"));
         let first = {
-            let guard = lock(&hub.logs);
+            let guard = lock(&hub.log.logs);
             let texts: Vec<String> = guard.tail(0).map(|e| e.message.clone()).collect();
             drop(guard);
             texts
         };
         assert_eq!(first, ["one", "two"]);
-        let seen = lock(&hub.logs).revision();
-        let guard = lock(&hub.logs);
+        let seen = lock(&hub.log.logs).revision();
+        let guard = lock(&hub.log.logs);
         let second: Vec<&str> = guard.tail(seen).map(|e| e.message.as_str()).collect();
         assert!(second.is_empty());
         drop(guard);
@@ -1460,7 +1527,7 @@ mod tests {
             done_ms: Some(2.0),
             ..Default::default()
         });
-        let entry = lock(&hub.network).tail(0).next().cloned().unwrap();
+        let entry = lock(&hub.net.network).tail(0).next().cloned().unwrap();
         assert_eq!(entry.seq, 1);
         assert_eq!(entry.status, Some(200));
     }

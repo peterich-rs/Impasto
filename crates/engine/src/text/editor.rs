@@ -82,8 +82,12 @@ pub enum Edit {
     Insert(String),
     /// Insert a hard line break.
     Newline,
-    /// `None` commits the open composition. `Some` replaces it.
-    Composing(Option<String>),
+    /// Start or replace the active IME composition span (empty string clears composition).
+    SetComposing(String),
+    /// Cancel and delete the active IME composition text.
+    ClearComposing,
+    /// Confirm the active IME composition text in place, clearing only the marked range.
+    CommitComposing,
     Paste(String),
     Copy,
     Cut,
@@ -176,8 +180,8 @@ impl Edit {
 #[derive(Clone, Debug)]
 pub struct TextEditor {
     value: TextEditingValue,
-    undo: Vec<TextEditingValue>,
-    redo: Vec<TextEditingValue>,
+    undo: std::collections::VecDeque<TextEditingValue>,
+    redo: std::collections::VecDeque<TextEditingValue>,
     /// Text copied by the last `Copy` or `Cut`. The host writes the pasteboard.
     clipboard: Option<String>,
     /// Horizontal anchor for a run of vertical motions.
@@ -185,6 +189,14 @@ pub struct TextEditor {
     revision: u64,
     /// UTF-16 limit. `None` does not reject. An over-limit edit is returned unchanged.
     max_length: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryPolicy {
+    None,
+    RecordAndClearRedo,
+    RecordKeepRedo,
+    Reset,
 }
 
 /// Word, caret, and hit queries used while applying one edit.
@@ -201,8 +213,8 @@ impl TextEditor {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             value: TextEditingValue::at_end(text),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: std::collections::VecDeque::new(),
+            redo: std::collections::VecDeque::new(),
             clipboard: None,
             column_x: None,
             revision: 0,
@@ -277,18 +289,34 @@ impl TextEditor {
     /// `lines` is the paragraph the text currently occupies. An empty slice
     /// falls back to grapheme steps, which is what a single unwrapped line does.
     pub fn apply_in<Q: EditQuery>(&mut self, edit: Edit, lines: &[TextLine], query: &mut Q) {
-        let saved = self.max_length.map(|_| self.clone());
-        if !self.apply_motion(&edit, lines, query) {
-            self.apply_mutation(edit, lines, query);
+        if let Some(limit) = self.max_length {
+            match edit {
+                Edit::Undo if self.undo.back().is_some_and(|v| utf16_len(&v.text) > limit) => {
+                    return;
+                }
+                Edit::Redo if self.redo.back().is_some_and(|v| utf16_len(&v.text) > limit) => {
+                    return;
+                }
+                _ => {}
+            }
         }
+        if self.apply_motion(&edit, lines, query) {
+            self.revision = self.revision.saturating_add(1);
+            return;
+        }
+        let prior_value = self.value.clone();
+        let prior_clipboard = self.clipboard.clone();
+        let prior_column_x = self.column_x;
+        let policy = self.apply_mutation_staged(edit, lines, query);
         if let Some(limit) = self.max_length
             && utf16_len(&self.value.text) > limit
         {
-            if let Some(saved) = saved {
-                *self = saved;
-            }
+            self.value = prior_value;
+            self.clipboard = prior_clipboard;
+            self.column_x = prior_column_x;
             return;
         }
+        self.commit_history(prior_value, policy);
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -352,40 +380,75 @@ impl TextEditor {
         true
     }
 
-    fn apply_mutation<Q: EditQuery>(&mut self, edit: Edit, lines: &[TextLine], query: &mut Q) {
+    fn apply_mutation_staged<Q: EditQuery>(
+        &mut self,
+        edit: Edit,
+        lines: &[TextLine],
+        query: &mut Q,
+    ) -> HistoryPolicy {
         match edit {
             Edit::Backspace => {
-                self.checkpoint();
                 self.delete_backward();
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::ForwardDelete => {
-                self.checkpoint();
                 self.delete_forward();
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Insert(text) => {
                 self.commit_composing();
-                self.checkpoint();
                 self.insert(&text);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Newline => {
                 self.commit_composing();
-                self.checkpoint();
                 self.insert("\n");
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Paste(text) => {
                 self.commit_composing();
-                self.checkpoint();
                 self.insert(&text);
+                HistoryPolicy::RecordAndClearRedo
             }
-            Edit::Composing(next) => self.set_composing(next),
-            Edit::Copy => self.copy(),
+            Edit::SetComposing(next) => {
+                if next.is_empty() {
+                    self.delete_composing_text();
+                    HistoryPolicy::None
+                } else {
+                    let started = self.value.composing.is_none();
+                    self.set_composing(next);
+                    if started {
+                        HistoryPolicy::RecordAndClearRedo
+                    } else {
+                        HistoryPolicy::None
+                    }
+                }
+            }
+            Edit::ClearComposing => {
+                self.delete_composing_text();
+                HistoryPolicy::None
+            }
+            Edit::CommitComposing => {
+                self.commit_composing();
+                HistoryPolicy::None
+            }
+            Edit::Copy => {
+                self.copy();
+                HistoryPolicy::None
+            }
             Edit::Cut => {
                 self.copy();
-                self.checkpoint();
                 self.delete_selection();
+                HistoryPolicy::RecordAndClearRedo
             }
-            Edit::Undo => self.undo(),
-            Edit::Redo => self.redo(),
+            Edit::Undo => {
+                self.undo();
+                HistoryPolicy::None
+            }
+            Edit::Redo => {
+                self.redo();
+                HistoryPolicy::None
+            }
             Edit::SelectAll => {
                 let end = utf16_len(&self.value.text);
                 self.value.selection = TextSelection {
@@ -395,13 +458,13 @@ impl TextEditor {
                 };
                 self.value.composing = None;
                 self.column_x = None;
+                HistoryPolicy::None
             }
             Edit::Load(text) => {
-                self.undo.clear();
-                self.redo.clear();
                 self.value = TextEditingValue::at_end(text);
                 self.clipboard = None;
                 self.column_x = None;
+                HistoryPolicy::Reset
             }
             Edit::SetValue(mut value) => {
                 let bounds = grapheme_bounds(&value.text);
@@ -418,11 +481,9 @@ impl TextEditor {
                     });
                 self.value = value;
                 self.column_x = None;
+                HistoryPolicy::None
             }
             Edit::Replace { text, record_undo } => {
-                if record_undo {
-                    self.checkpoint();
-                }
                 let bounds = grapheme_bounds(&text);
                 let limit = bounds.last().copied().unwrap_or(0);
                 self.value.text = text;
@@ -436,25 +497,29 @@ impl TextEditor {
                     *range = start..end;
                 }
                 self.column_x = None;
+                if record_undo {
+                    HistoryPolicy::RecordKeepRedo
+                } else {
+                    HistoryPolicy::None
+                }
             }
             Edit::DeleteWordBackward => {
-                self.checkpoint();
                 self.delete_word(query, -1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteWordForward => {
-                self.checkpoint();
                 self.delete_word(query, 1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteToLineStart => {
-                self.checkpoint();
                 self.delete_to_line_edge(lines, -1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteToLineEnd => {
-                self.checkpoint();
                 self.delete_to_line_edge(lines, 1);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::DeleteRange { start, end } => {
-                self.checkpoint();
                 let bounds = grapheme_bounds(&self.value.text);
                 let limit = bounds.last().copied().unwrap_or(0);
                 self.value.selection = TextSelection {
@@ -463,17 +528,19 @@ impl TextEditor {
                     affinity: Affinity::Downstream,
                 };
                 self.delete_selection();
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::Commit(text) => {
-                self.checkpoint();
                 self.delete_composing_text();
                 self.insert(&text);
+                HistoryPolicy::RecordAndClearRedo
             }
             Edit::SetSelection { start, end } => {
                 let bounds = grapheme_bounds(&self.value.text);
                 let boundary = |unit| bounds[bounds.partition_point(|bound| *bound <= unit) - 1];
                 self.place(boundary(start), Affinity::Downstream, false);
                 self.place(boundary(end), Affinity::Downstream, true);
+                HistoryPolicy::None
             }
             Edit::Left
             | Edit::Right
@@ -496,28 +563,50 @@ impl TextEditor {
             | Edit::ExtendDocumentStart
             | Edit::ExtendDocumentEnd
             | Edit::SetCaret(_)
-            | Edit::ExtendCaret(_) => {}
+            | Edit::ExtendCaret(_) => HistoryPolicy::None,
         }
     }
 
-    fn checkpoint(&mut self) {
-        self.undo.push(self.value.clone());
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
+    fn commit_history(&mut self, mut prior: TextEditingValue, policy: HistoryPolicy) {
+        match policy {
+            HistoryPolicy::None => {}
+            HistoryPolicy::RecordAndClearRedo => {
+                let changed = self.value.text != prior.text
+                    || (prior.composing.is_none() && self.value.composing.is_some());
+                if changed {
+                    prior.composing = None;
+                    self.undo.push_back(prior);
+                    if self.undo.len() > UNDO_LIMIT {
+                        self.undo.pop_front();
+                    }
+                    self.redo.clear();
+                }
+            }
+            HistoryPolicy::RecordKeepRedo => {
+                if self.value.text != prior.text {
+                    self.undo.push_back(prior);
+                    if self.undo.len() > UNDO_LIMIT {
+                        self.undo.pop_front();
+                    }
+                }
+            }
+            HistoryPolicy::Reset => {
+                self.undo.clear();
+                self.redo.clear();
+            }
         }
-        self.redo.clear();
     }
 
     fn step_history(
         value: &mut TextEditingValue,
         column_x: &mut Option<f32>,
-        from: &mut Vec<TextEditingValue>,
-        to: &mut Vec<TextEditingValue>,
+        from: &mut std::collections::VecDeque<TextEditingValue>,
+        to: &mut std::collections::VecDeque<TextEditingValue>,
     ) {
-        let Some(previous) = from.pop() else {
+        let Some(previous) = from.pop_back() else {
             return;
         };
-        to.push(std::mem::replace(value, previous));
+        to.push_back(std::mem::replace(value, previous));
         *column_x = None;
     }
 
@@ -760,12 +849,9 @@ impl TextEditor {
         self.value.selection = TextSelection::collapsed(start);
     }
 
-    fn set_composing(&mut self, next: Option<String>) {
-        if self.value.composing.is_none() && next.is_some() {
-            self.checkpoint();
-            if !self.value.selection.is_collapsed() {
-                self.delete_selection();
-            }
+    fn set_composing(&mut self, extra: String) {
+        if self.value.composing.is_none() && !self.value.selection.is_collapsed() {
+            self.delete_selection();
         }
         if let Some(range) = self.value.composing.take() {
             let (start, end) = if range.start <= range.end {
@@ -776,9 +862,6 @@ impl TextEditor {
             self.value.text = delete_utf16(&self.value.text, start, end);
             self.value.selection = TextSelection::collapsed(start);
         }
-        let Some(extra) = next else {
-            return;
-        };
         let at = self.value.selection.extent;
         let (next_text, actual_at) = insert_utf16_snapped(&self.value.text, at, &extra);
         self.value.text = next_text;
@@ -1000,547 +1083,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grapheme_index_splits_an_emoji_from_ascii() {
-        let text = "😀a";
-        assert_eq!(grapheme_count(text), 2);
-        assert_eq!(grapheme_index(text, 0), 0);
-        assert_eq!(grapheme_index(text, 1), 0);
-        assert_eq!(grapheme_index(text, 2), 1);
-        assert_eq!(grapheme_unit(text, 1), 2);
-    }
-
-    #[test]
-    fn emoji_and_combining_marks_move_as_one_cluster() {
-        let mut editor = TextEditor::new("a👨‍👩‍👧‍👦e\u{0301}");
-        editor.apply(Edit::Left);
-        assert_eq!(editor.value().selection.extent, utf16_len("a👨‍👩‍👧‍👦"));
-        editor.apply(Edit::Left);
-        assert_eq!(editor.value().selection.extent, utf16_len("a"));
-        editor.apply(Edit::Left);
-        assert_eq!(editor.value().selection, TextSelection::collapsed(0));
-        editor.apply(Edit::Right);
-        assert_eq!(editor.value().selection.extent, utf16_len("a"));
-    }
-
-    #[test]
-    fn backspace_removes_one_grapheme() {
-        let mut editor = TextEditor::new("a👨‍👩‍👧‍👦");
-        editor.apply(Edit::Backspace);
-        assert_eq!(editor.value().text, "a");
-        editor.apply(Edit::Backspace);
-        assert_eq!(editor.value().text, "");
-    }
-
-    #[test]
-    fn undo_restores_the_deleted_cluster() {
-        let mut editor = TextEditor::new("a👨‍👩‍👧‍👦");
-        editor.apply(Edit::Backspace);
-        editor.apply(Edit::Undo);
-        assert_eq!(editor.value().text, "a👨‍👩‍👧‍👦");
-        editor.apply(Edit::Redo);
-        assert_eq!(editor.value().text, "a");
-    }
-
-    #[test]
-    fn forward_delete_and_newline_and_extend() {
-        let mut editor = TextEditor::new("ab");
-        editor.apply(Edit::Left);
-        editor.apply(Edit::ForwardDelete);
-        assert_eq!(editor.value().text, "a");
-        editor.apply(Edit::Newline);
-        assert_eq!(editor.value().text, "a\n");
-        editor.apply(Edit::DocumentStart);
-        editor.apply(Edit::ExtendDocumentEnd);
-        assert_eq!(editor.value().selection.base, 0);
-        assert_eq!(editor.value().selection.extent, 2);
-        editor.apply(Edit::Backspace);
-        assert_eq!(editor.value().text, "");
-    }
-
-    #[test]
-    fn shift_left_extends_and_word_backspace_removes_the_word() {
-        let mut editor = TextEditor::new("hello world");
-        editor.apply(Edit::ExtendWordLeft);
-        assert_eq!(editor.value().selection.extent, utf16_len("hello "));
-        editor.apply(Edit::DeleteWordBackward);
-        assert_eq!(editor.value().text, "hello ");
-    }
-
-    #[test]
-    fn every_edit_moves_or_changes_the_value_predictably() {
-        struct Case {
-            start: &'static str,
-            caret: u32,
-            base: Option<u32>,
-            edit: Edit,
-            text: &'static str,
-            expect_base: u32,
-            expect_extent: u32,
-        }
-        let cases = [
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Left,
-                text: "hello world",
-                expect_base: 10,
-                expect_extent: 10,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Right,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendLeft,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 10,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendRight,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Backspace,
-                text: "hello worl",
-                expect_base: 10,
-                expect_extent: 10,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ForwardDelete,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Insert("!".into()),
-                text: "hello world!",
-                expect_base: 12,
-                expect_extent: 12,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Newline,
-                text: "hello world\n",
-                expect_base: 12,
-                expect_extent: 12,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Paste("!".into()),
-                text: "hello world!",
-                expect_base: 12,
-                expect_extent: 12,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Composing(Some("x".into())),
-                text: "hello worldx",
-                expect_base: 12,
-                expect_extent: 12,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Composing(None),
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "ab",
-                caret: 2,
-                base: Some(0),
-                edit: Edit::Copy,
-                text: "ab",
-                expect_base: 0,
-                expect_extent: 2,
-            },
-            Case {
-                start: "ab",
-                caret: 2,
-                base: Some(0),
-                edit: Edit::Cut,
-                text: "",
-                expect_base: 0,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Undo,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Redo,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::SelectAll,
-                text: "hello world",
-                expect_base: 0,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Load("ab".into()),
-                text: "ab",
-                expect_base: 2,
-                expect_extent: 2,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::SetCaret(0),
-                text: "hello world",
-                expect_base: 0,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendCaret(0),
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::WordLeft,
-                text: "hello world",
-                expect_base: 6,
-                expect_extent: 6,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::WordRight,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendWordLeft,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 6,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendWordRight,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::LineStart,
-                text: "hello world",
-                expect_base: 0,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 0,
-                base: None,
-                edit: Edit::LineEnd,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendLineStart,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 0,
-                base: None,
-                edit: Edit::ExtendLineEnd,
-                text: "hello world",
-                expect_base: 0,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::DocumentStart,
-                text: "hello world",
-                expect_base: 0,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 0,
-                base: None,
-                edit: Edit::DocumentEnd,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendDocumentStart,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 0,
-                base: None,
-                edit: Edit::ExtendDocumentEnd,
-                text: "hello world",
-                expect_base: 0,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Up,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Down,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendUp,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::ExtendDown,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::DeleteWordBackward,
-                text: "hello ",
-                expect_base: 6,
-                expect_extent: 6,
-            },
-            Case {
-                start: "hello world",
-                caret: 0,
-                base: None,
-                edit: Edit::DeleteWordForward,
-                text: " world",
-                expect_base: 0,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::DeleteToLineStart,
-                text: "hello world",
-                expect_base: 11,
-                expect_extent: 11,
-            },
-            Case {
-                start: "hello world",
-                caret: 0,
-                base: None,
-                edit: Edit::DeleteToLineEnd,
-                text: "hello world",
-                expect_base: 0,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::DeleteRange { start: 0, end: 6 },
-                text: "world",
-                expect_base: 0,
-                expect_extent: 0,
-            },
-            Case {
-                start: "hello world",
-                caret: 11,
-                base: None,
-                edit: Edit::Commit("!".into()),
-                text: "hello world!",
-                expect_base: 12,
-                expect_extent: 12,
-            },
-        ];
-        for case in cases {
-            let mut editor = TextEditor::new(case.start);
-            editor.apply(Edit::SetCaret(case.caret));
-            if let Some(base) = case.base {
-                editor.apply(Edit::SetCaret(base));
-                editor.apply(Edit::ExtendCaret(case.caret));
-            }
-            editor.apply(case.edit.clone());
-            assert_eq!(editor.value().text, case.text, "text after {:?}", case.edit);
-            assert_eq!(
-                editor.value().selection.base,
-                case.expect_base,
-                "base after {:?}",
-                case.edit
-            );
-            assert_eq!(
-                editor.value().selection.extent,
-                case.expect_extent,
-                "extent after {:?}",
-                case.edit
-            );
-        }
-        let mut selected = TextEditor::new("ab");
-        selected.apply(Edit::SetCaret(0));
-        selected.apply(Edit::ExtendCaret(2));
-        selected.apply(Edit::Copy);
-        assert_eq!(selected.clipboard(), Some("ab"));
-        let mut undo = TextEditor::new("ab");
-        undo.apply(Edit::Backspace);
-        undo.apply(Edit::Undo);
-        assert_eq!(undo.value().text, "ab");
-        undo.apply(Edit::Redo);
-        assert_eq!(undo.value().text, "a");
-    }
-
-    #[test]
-    fn max_length_rejects_without_touching_undo() {
-        let mut editor = TextEditor::new("ab");
-        editor.set_max_length(Some(2));
-        editor.apply(Edit::Insert("c".into()));
-        assert_eq!(editor.value().text, "ab");
-        editor.apply(Edit::Undo);
-        assert_eq!(editor.value().text, "ab");
-        editor.apply(Edit::Replace {
-            text: "z".into(),
-            record_undo: false,
-        });
-        assert_eq!(editor.value().text, "z");
-        editor.apply(Edit::Undo);
-        assert_eq!(editor.value().text, "z");
-    }
-
-    #[test]
-    fn word_left_and_delete_word_backward_step_by_grapheme() {
-        let mut moving = TextEditor::new("😀 b");
-        moving.apply(Edit::SetCaret(2));
-        moving.apply(Edit::WordLeft);
-        assert_eq!(moving.value().selection.extent, 0);
-
-        let mut deleting = TextEditor::new("😀 b");
-        deleting.apply(Edit::SetCaret(2));
-        deleting.apply(Edit::DeleteWordBackward);
-        assert_eq!(deleting.value().text, " b");
-        assert_eq!(deleting.value().selection.extent, 0);
-    }
-
-    #[test]
-    fn replace_keeping_composition_emoji_keeps_typing_order() {
-        let mut editor = TextEditor::new("a");
-        assert!(editor.replace_keeping_composition("😀".to_owned()));
-        assert_eq!(editor.value().selection.extent, 2);
-        editor.apply(Edit::Insert("x".to_owned()));
-        editor.apply(Edit::Insert("y".to_owned()));
-        editor.apply(Edit::Insert("z".to_owned()));
-        assert_eq!(editor.value().text, "😀xyz");
-
-        // Even if a mid-surrogate caret slips in via raw state, insert derives `end` from the snapped position.
+    fn raw_mid_surrogate_selection_snaps_on_insert() {
         let mut mid = TextEditor::new("😀");
         mid.value.selection = TextSelection::collapsed(1);
         mid.apply(Edit::Insert("x".to_owned()));
         mid.apply(Edit::Insert("y".to_owned()));
         mid.apply(Edit::Insert("z".to_owned()));
         assert_eq!(mid.value().text, "😀xyz");
-    }
-
-    #[test]
-    fn set_caret_and_delete_range_snap_mid_surrogate_offsets() {
-        let mut editor = TextEditor::new("😀a");
-        editor.apply(Edit::SetCaret(1));
-        assert_eq!(editor.value().selection.extent, 0);
-        editor.apply(Edit::ExtendCaret(1));
-        assert_eq!(editor.value().selection.extent, 0);
-        editor.apply(Edit::DeleteRange { start: 1, end: 3 });
-        assert_eq!(editor.value().text, "");
     }
 }

@@ -10,8 +10,13 @@ import androidx.webkit.*
 import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
 import dev.impasto.host.PlatformViewFactory
+import java.net.URI
+import java.util.Collections
 import java.util.UUID
+import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 private const val namespace = "@impasto/webview"
@@ -46,120 +51,317 @@ private fun allowedOrigin(value: String): String {
     return requireNotNull(origin(uri)) { "Invalid origin" }
 }
 
+internal class WebViewFailure(val code: String, override val message: String) :
+    RuntimeException(message)
+
+internal data class NavigationRuleSpec(
+    val scheme: String?,
+    val hostPattern: String?,
+    val action: String,
+)
+
+internal object WebViewPolicy {
+    val defaultAllowedSchemes = setOf("http", "https")
+    val forbiddenLoadSchemes = setOf("javascript", "file", "content")
+
+    fun validateLoadUrl(rawUrl: String, rules: List<NavigationRuleSpec>) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) {
+            throw WebViewFailure("invalid-argument", "URL cannot be empty")
+        }
+        val parsed =
+            try {
+                URI(trimmed)
+            } catch (_: Exception) {
+                throw WebViewFailure("invalid-argument", "Malformed URL: $rawUrl")
+            }
+        val scheme = parsed.scheme?.lowercase()
+        if (scheme.isNullOrEmpty()) {
+            throw WebViewFailure("invalid-argument", "URL must include a scheme")
+        }
+        if (scheme in forbiddenLoadSchemes) {
+            throw WebViewFailure("invalid-argument", "URL scheme '$scheme' is not allowed")
+        }
+        val host = parsed.host?.lowercase()
+        if (scheme in defaultAllowedSchemes) {
+            return
+        }
+        val explicitlyAllowed =
+            rules.any { rule ->
+                rule.action == "allow" &&
+                    rule.scheme != null &&
+                    rule.scheme.equals(scheme, ignoreCase = true) &&
+                    matchesHostPattern(rule.hostPattern, host)
+            }
+        if (!explicitlyAllowed) {
+            throw WebViewFailure(
+                "invalid-argument",
+                "URL scheme '$scheme' is not permitted by navigationRules",
+            )
+        }
+    }
+
+    fun validateBaseUrl(rawUrl: String?) {
+        if (rawUrl.isNullOrBlank()) return
+        val parsed =
+            try {
+                URI(rawUrl.trim())
+            } catch (_: Exception) {
+                throw WebViewFailure("invalid-argument", "Malformed baseUrl")
+            }
+        val scheme = parsed.scheme?.lowercase()
+        if (scheme == null || scheme !in defaultAllowedSchemes) {
+            throw WebViewFailure(
+                "invalid-argument",
+                "baseUrl scheme '${scheme ?: ""}' is not allowed",
+            )
+        }
+    }
+
+    fun matchesHostPattern(hostPattern: String?, actualHost: String?): Boolean {
+        val pattern = hostPattern?.lowercase() ?: return true
+        return pattern == actualHost ||
+            (pattern.startsWith("*.") && actualHost?.endsWith(pattern.drop(1)) == true)
+    }
+
+    fun resolveSessionProfile(
+        incognito: Boolean,
+        multiProfileSupported: Boolean,
+        allocatePrivateProfile: () -> String = { "impasto-private-${UUID.randomUUID()}" },
+    ): String? {
+        if (!incognito) return null
+        if (!multiProfileSupported) {
+            throw WebViewFailure("unsupported", "Isolated WebView profiles are unavailable")
+        }
+        return allocatePrivateProfile()
+    }
+
+    fun shouldBlockSharedClear(
+        activeHostCount: Int,
+        totalActiveOrdinarySessions: Int,
+        localOrdinarySessionCount: Int,
+    ): Boolean {
+        return activeHostCount > 1 || totalActiveOrdinarySessions > localOrdinarySessionCount
+    }
+}
+
 object WebViewPlugin {
+    private val activeHosts = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<ImpastoHost, Boolean>()))
+    private val totalActiveOrdinarySessions = AtomicInteger(0)
+
+    internal fun dispatchGuarded(
+        fail: (code: String, message: String) -> Unit,
+        block: () -> Unit,
+    ) {
+        try {
+            block()
+        } catch (e: WebViewFailure) {
+            fail(e.code, e.message)
+        } catch (e: JSONException) {
+            fail("invalid-argument", e.message ?: "Invalid JSON payload")
+        } catch (e: IllegalArgumentException) {
+            fail("invalid-argument", e.message ?: "Invalid argument")
+        } catch (e: IllegalStateException) {
+            fail("closed", e.message ?: "WebView is unavailable")
+        } catch (e: RuntimeException) {
+            fail("platform", e.message ?: "WebView operation failed")
+        }
+    }
+
+    private fun dispatchGuarded(request: ImpastoNativeRequest, block: () -> Unit) {
+        dispatchGuarded({ code, message -> request.fail(code, message) }, block)
+    }
+
+    private fun clearSharedDataGuarded(
+        host: ImpastoHost,
+        sessions: Map<Long, Session>,
+        scope: String,
+        request: ImpastoNativeRequest,
+    ) {
+        val activeOrdinaryViews = sessions.values.filter { !it.isIncognito }
+        if (
+            WebViewPolicy.shouldBlockSharedClear(
+                activeHostCount = activeHosts.size,
+                totalActiveOrdinarySessions = totalActiveOrdinarySessions.get(),
+                localOrdinarySessionCount = activeOrdinaryViews.size,
+            )
+        ) {
+            request.fail(
+                "busy",
+                "Cannot clear shared WebView data while other windows are active",
+            )
+            return
+        }
+
+        val cookieManager = CookieManager.getInstance()
+        val webStorage = WebStorage.getInstance()
+        if (scope != "cookies") {
+            if (activeOrdinaryViews.isNotEmpty()) {
+                activeOrdinaryViews.forEach { it.view.clearCache(true) }
+            } else {
+                val temporary = WebView(host.activity)
+                try {
+                    temporary.clearCache(true)
+                } finally {
+                    temporary.destroy()
+                }
+            }
+        }
+
+        if (scope == "all") webStorage.deleteAllData()
+        if (scope != "cache") {
+            cookieManager.removeAllCookies { request.resolve() }
+        } else {
+            request.resolve()
+        }
+    }
+
     fun register(host: ImpastoHost) {
         val sessions = mutableMapOf<Long, Session>()
         var next = 0L
+        activeHosts.add(host)
+
         host.registerNativePlugin(
             namespace,
             detach = {
+                val closedOrdinaryCount = sessions.values.count { !it.isIncognito }
                 sessions.values.forEach(Session::close)
                 sessions.clear()
+                totalActiveOrdinarySessions.addAndGet(-closedOrdinaryCount)
+                activeHosts.remove(host)
                 null
             },
         ) { request ->
-            val input = JSONObject(request.payload)
-            if (request.operation.startsWith("@impasto/events/")) {
-                val id = input.optString("topic").removePrefix("$namespace/events-").toLongOrNull()
-                sessions[id]?.listen(request.operation.endsWith("/start"))
-                request.resolve()
-                return@registerNativePlugin
-            }
-            val action = request.operation.removePrefix("$namespace/")
-            when (action) {
-                "create" -> {
-                    if (
-                        input.optBoolean("incognito") &&
-                            !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-                    ) {
-                        request.fail("unsupported", "Isolated WebView profiles are unavailable")
-                        return@registerNativePlugin
-                    }
-                    val session = Session(host, ++next, input)
-                    try {
-                        session.install()
-                        sessions[next] = session
-                        val result =
-                            JSONObject()
-                                .fields("id" to next, "bridgeAvailable" to session.bridgeAvailable)
-                        if (!request.resolveJson(result)) {
-                            sessions.remove(next)
-                            session.close()
-                        }
-                    } catch (e: RuntimeException) {
-                        session.close()
-                        request.fail(e.message ?: "WebView setup failed")
-                    }
+            dispatchGuarded(request) {
+                val input = JSONObject(request.payload)
+                if (request.operation.startsWith("@impasto/events/")) {
+                    val id =
+                        input.optString("topic").removePrefix("$namespace/events-").toLongOrNull()
+                    sessions[id]?.listen(request.operation.endsWith("/start"))
+                    request.resolve()
+                    return@dispatchGuarded
                 }
-                "getCookies" -> {
-                    val url = input.getString("url")
-                    val cookies = JSONArray()
-                    CookieManager.getInstance().getCookie(url)?.split(';')?.forEach {
-                        val pair = it.trim().split('=', limit = 2)
-                        if (pair.size == 2)
-                            cookies.put(
-                                JSONObject()
-                                    .fields("url" to url, "name" to pair[0], "value" to pair[1])
+                val action = request.operation.removePrefix("$namespace/")
+                when (action) {
+                    "create" -> {
+                        val privateProfile =
+                            WebViewPolicy.resolveSessionProfile(
+                                incognito = input.optBoolean("incognito"),
+                                multiProfileSupported =
+                                    WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE),
                             )
-                    }
-                    request.resolveJson(cookies)
-                }
-                "setCookie" -> {
-                    val name = input.getString("name")
-                    val value = input.getString("value")
-                    require(
-                        name.isNotBlank() &&
-                            name.none { it in "=;\r\n" } &&
-                            value.none { it in ";\r\n" }
-                    )
-                    val cookie = buildString {
-                        append("$name=$value")
-                        for (key in listOf("domain", "path")) input.text(key)?.let {
-                            require(it.none { c -> c in ";\r\n" })
-                            append("; $key=$it")
-                        }
-                        if (input.optBoolean("secure")) append("; Secure")
-                        if (input.optBoolean("httpOnly")) append("; HttpOnly")
-                    }
-                    CookieManager.getInstance().setCookie(input.getString("url"), cookie) { ok ->
-                        if (ok) request.resolve() else request.fail("Cookie was rejected")
-                    }
-                }
-                "clearData" -> {
-                    val scope = input.getString("scope")
-                    if (scope != "cookies") {
-                        val temporary = WebView(host.activity)
+                        val session = Session(host, ++next, input, privateProfile)
                         try {
-                            temporary.clearCache(true)
-                        } finally {
-                            temporary.destroy()
+                            session.install()
+                            sessions[next] = session
+                            if (!session.isIncognito) {
+                                totalActiveOrdinarySessions.incrementAndGet()
+                            }
+                            val result =
+                                JSONObject()
+                                    .fields(
+                                        "id" to next,
+                                        "bridgeAvailable" to session.bridgeAvailable,
+                                    )
+                            if (!request.resolveJson(result)) {
+                                sessions.remove(next)
+                                if (!session.isIncognito) {
+                                    totalActiveOrdinarySessions.decrementAndGet()
+                                }
+                                session.close()
+                            }
+                        } catch (e: RuntimeException) {
+                            session.close()
+                            throw e
                         }
                     }
-                    if (scope == "all") WebStorage.getInstance().deleteAllData()
-                    if (scope != "cache")
-                        CookieManager.getInstance().removeAllCookies { request.resolve() }
-                    else request.resolve()
-                }
-                else -> {
-                    val id = input.getLong("id")
-                    val session = sessions[id]
-                    if (session == null) request.fail("closed", "WebView closed")
-                    else if (action == "dispose") {
-                        sessions.remove(id)
-                        session.close()
-                        request.resolve()
-                    } else
-                        session.handle(action, input.optJSONObject("args") ?: JSONObject(), request)
+                    "getCookies" -> {
+                        val url = input.getString("url")
+                        WebViewPolicy.validateLoadUrl(url, emptyList())
+                        val cookies = JSONArray()
+                        CookieManager.getInstance().getCookie(url)?.split(';')?.forEach {
+                            val pair = it.trim().split('=', limit = 2)
+                            if (pair.size == 2)
+                                cookies.put(
+                                    JSONObject()
+                                        .fields("url" to url, "name" to pair[0], "value" to pair[1])
+                                )
+                        }
+                        request.resolveJson(cookies)
+                    }
+                    "setCookie" -> {
+                        val url = input.getString("url")
+                        WebViewPolicy.validateLoadUrl(url, emptyList())
+                        val name = input.getString("name")
+                        val value = input.getString("value")
+                        require(
+                            name.isNotBlank() &&
+                                name.none { it in "=;\r\n" } &&
+                                value.none { it in ";\r\n" }
+                        )
+                        val cookie = buildString {
+                            append("$name=$value")
+                            for (key in listOf("domain", "path")) input.text(key)?.let {
+                                require(it.none { c -> c in ";\r\n" })
+                                append("; $key=$it")
+                            }
+                            if (input.optBoolean("secure")) append("; Secure")
+                            if (input.optBoolean("httpOnly")) append("; HttpOnly")
+                        }
+                        CookieManager.getInstance().setCookie(url, cookie) { ok ->
+                            if (ok) request.resolve()
+                            else request.fail("invalid-argument", "Cookie was rejected")
+                        }
+                    }
+                    "clearData" -> {
+                        val scope = input.getString("scope")
+                        if (scope !in setOf("cookies", "cache", "all")) {
+                            throw WebViewFailure("invalid-argument", "Invalid clearData scope: $scope")
+                        }
+                        clearSharedDataGuarded(host, sessions, scope, request)
+                    }
+                    else -> {
+                        val id = input.getLong("id")
+                        val session = sessions[id]
+                        if (session == null) {
+                            request.fail("closed", "WebView closed")
+                        } else if (action == "dispose") {
+                            sessions.remove(id)
+                            if (!session.isIncognito) {
+                                totalActiveOrdinarySessions.decrementAndGet()
+                            }
+                            session.close()
+                            request.resolve()
+                        } else {
+                            session.handle(
+                                action,
+                                input.optJSONObject("args") ?: JSONObject(),
+                                request,
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
-    private class Session(val host: ImpastoHost, val id: Long, val options: JSONObject) {
+    private class Session(
+        val host: ImpastoHost,
+        val id: Long,
+        val options: JSONObject,
+        val privateProfile: String?,
+    ) {
         val origins = options.optJSONArray("allowedOrigins").strings().map(::allowedOrigin).toSet()
         val rules = options.optJSONArray("navigationRules").objects()
-        val profile =
-            if (options.optBoolean("incognito")) "impasto-private-${UUID.randomUUID()}" else null
+        val ruleSpecs =
+            rules.map {
+                NavigationRuleSpec(
+                    scheme = it.text("scheme"),
+                    hostPattern = it.text("hostPattern"),
+                    action = it.getString("action"),
+                )
+            }
+        val isIncognito = privateProfile != null
         val view = WebView(host.activity)
         val kind = "impasto.webview.$id"
         private var registered = false
@@ -189,9 +391,14 @@ object WebViewPlugin {
             else if (queued.size < 64) queued.addLast(event)
         }
 
+        private fun validateLoadUri(rawUrl: String): Uri {
+            WebViewPolicy.validateLoadUrl(rawUrl, ruleSpecs)
+            return Uri.parse(rawUrl.trim())
+        }
+
         @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
         fun install() {
-            profile?.let { WebViewCompat.setProfile(view, it) }
+            privateProfile?.let { WebViewCompat.setProfile(view, it) }
             view.settings.javaScriptEnabled = options.optBoolean("javascriptEnabled", true)
             view.settings.allowFileAccess = false
             view.settings.allowContentAccess = false
@@ -225,8 +432,15 @@ object WebViewPlugin {
                     ): Boolean {
                         if (req.isForMainFrame) invalidateDecision()
                         val uri = req.url
+                        val scheme = uri.scheme?.lowercase()
+                        if (scheme in WebViewPolicy.forbiddenLoadSchemes) {
+                            return true
+                        }
                         rule(uri)?.let {
                             return it != "allow"
+                        }
+                        if (scheme !in WebViewPolicy.defaultAllowedSchemes) {
+                            return true
                         }
                         if (
                             !NavigationDecisions.canDefer(
@@ -295,31 +509,37 @@ object WebViewPlugin {
                             )
                     }
                 }
-            registered = host.view.registerPlatformView(kind, object : PlatformViewFactory {
-                override fun create(context: android.content.Context) = view
-                override fun prefersSceneCompositing() = options.text("androidComposition") == "scene"
-            })
+            registered =
+                host.view.registerPlatformView(
+                    kind,
+                    object : PlatformViewFactory {
+                        override fun create(context: android.content.Context) = view
+
+                        override fun prefersSceneCompositing() =
+                            options.text("androidComposition") == "scene"
+                    },
+                )
             check(registered)
-            options.text("initialUrl")?.let { if (accept(it)) view.loadUrl(it) }
+            options.text("initialUrl")?.let {
+                val uri = validateLoadUri(it)
+                if (accept(uri)) view.loadUrl(uri.toString())
+            }
         }
 
         private fun rule(uri: Uri): String? {
             val rule =
                 rules.firstOrNull {
                     val scheme = it.text("scheme")
-                    val host = it.text("hostPattern")?.lowercase()
                     val actual = uri.host?.lowercase()
                     (scheme == null || scheme.equals(uri.scheme, ignoreCase = true)) &&
-                        (host == null ||
-                            host == actual ||
-                            (host.startsWith("*.") && actual?.endsWith(host.drop(1)) == true))
+                        WebViewPolicy.matchesHostPattern(it.text("hostPattern"), actual)
                 } ?: return null
             val action = rule.getString("action")
             if (action == "intercept") emit("intercept", "url" to uri.toString())
             return action
         }
 
-        private fun accept(url: String) = rule(Uri.parse(url)).let { it == null || it == "allow" }
+        private fun accept(uri: Uri) = rule(uri).let { it == null || it == "allow" }
 
         fun invalidateDecision() = decisions.cancel()
 
@@ -330,7 +550,7 @@ object WebViewPlugin {
             if (bridgeAvailable) WebViewCompat.removeWebMessageListener(view, "impastoBridge")
             view.stopLoading()
             view.destroy()
-            profile?.let { ProfileStore.getInstance().deleteProfile(it) }
+            privateProfile?.let { ProfileStore.getInstance().deleteProfile(it) }
         }
 
         fun handle(action: String, args: JSONObject, request: ImpastoNativeRequest) {
@@ -339,16 +559,19 @@ object WebViewPlugin {
                 "loadUrl" -> {
                     invalidateDecision()
                     val url = args.getString("url")
+                    val uri = validateLoadUri(url)
                     val headers =
                         args.optJSONArray("headers").objects().associate {
                             it.getString("name") to it.getString("value")
                         }
-                    if (accept(url)) view.loadUrl(url, headers)
+                    if (accept(uri)) view.loadUrl(uri.toString(), headers)
                 }
                 "loadHtml" -> {
                     invalidateDecision()
+                    val baseUrl = args.text("baseUrl")
+                    WebViewPolicy.validateBaseUrl(baseUrl)
                     view.loadDataWithBaseURL(
-                        args.text("baseUrl"),
+                        baseUrl,
                         args.getString("html"),
                         "text/html",
                         "UTF-8",
@@ -392,7 +615,7 @@ object WebViewPlugin {
                     )
                 }
                 else -> {
-                    request.fail("Unknown WebView operation")
+                    request.fail("invalid-argument", "Unknown WebView operation")
                     return
                 }
             }

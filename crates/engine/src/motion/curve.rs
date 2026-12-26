@@ -100,6 +100,13 @@ impl Simulation for Tween {
     }
 
     fn done(&self, t_ms: f64) -> bool {
+        if !t_ms.is_finite()
+            || !self.duration_ms.is_finite()
+            || !self.from.is_finite()
+            || !self.to.is_finite()
+        {
+            return true;
+        }
         t_ms >= self.duration_ms
     }
 
@@ -169,6 +176,9 @@ impl MotionCurve {
                 damping,
                 threshold,
             } => {
+                if !elapsed_ms.is_finite() || elapsed_ms >= Spring::MAX_DURATION_MS {
+                    return (if target.is_finite() { target } else { 0.0 }, true);
+                }
                 let spring = Spring {
                     x0,
                     v0,
@@ -178,7 +188,13 @@ impl MotionCurve {
                     threshold,
                 };
                 let (x, v) = super::spring_sample(&spring, crate::cast::f32_from_f64(elapsed_ms));
-                (x, spring_is_at_rest(x, v, target, threshold))
+                let done = spring_is_at_rest(x, v, target, threshold);
+                let out_x = if done || !x.is_finite() {
+                    if target.is_finite() { target } else { 0.0 }
+                } else {
+                    x
+                };
+                (out_x, done)
             }
             Self::Tween {
                 from,
@@ -223,7 +239,7 @@ impl MotionCurve {
                 // Friction's stop test is strict and operates in f32.
                 f64::from(tau_ms) * f64::from(v0.abs().max(0.02) / 0.02).ln() + 1.0
             }
-            Self::Spring { .. } => 30_000.0,
+            Self::Spring { .. } => Spring::MAX_DURATION_MS,
             Self::Tween { duration_ms, .. } => duration_ms,
             Self::Decay {
                 v0,

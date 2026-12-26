@@ -181,6 +181,7 @@ struct Configured {
     #[cfg(target_os = "ios")]
     transport: Arc<dyn wire::HttpClient>,
     cookies: Option<Arc<options::CookieJar>>,
+    _cookie_lifecycle: Option<impasto::Subscription>,
     #[cfg(target_os = "ios")]
     pins: Option<Arc<options::Pins>>,
 }
@@ -451,16 +452,20 @@ impl HttpPlugin {
                 #[cfg(not(target_os = "ios"))]
                 let transport: Transport =
                     Arc::new(OpenWireClient::with_config(config.proxy.as_ref(), pins)?);
-                let cookies = config
-                    .cookie_jar
-                    .map(|options| options::CookieJar::new(&ctx, options))
-                    .transpose()?;
+                let (cookies, _cookie_lifecycle) = match config.cookie_jar {
+                    Some(options) => {
+                        let (jar, sub) = options::CookieJar::new(&ctx, options)?;
+                        (Some(jar), sub)
+                    }
+                    None => (None, None),
+                };
                 if cancel.is_cancelled() {
                     return Err(options::error("canceled", "AbortError"));
                 }
                 let state = Arc::new(Configured {
                     transport,
                     cookies,
+                    _cookie_lifecycle,
                     #[cfg(target_os = "ios")]
                     pins,
                 });

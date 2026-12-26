@@ -117,7 +117,8 @@ pub(super) fn edit_event(edit: Edit, shift: bool) -> Option<EditEvent> {
             EditEvent::Edit(engine::text::Edit::DeleteRange { start, end })
         }
         Edit::Insert(text) => EditEvent::Edit(engine::text::Edit::Insert(text)),
-        Edit::Composing(text) => EditEvent::Composing(text),
+        Edit::SetComposing(text) => EditEvent::SetComposing(text),
+        Edit::ClearComposing => EditEvent::ClearComposing,
     })
 }
 

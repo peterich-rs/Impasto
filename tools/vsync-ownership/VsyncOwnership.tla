@@ -101,6 +101,7 @@ TypeOK ==
     /\ bootState \in [bound: BOOLEAN, queuedReady: BOOLEAN, pendingAck: BOOLEAN]
     /\ hostClock \in [surfaceReady: BOOLEAN,
                       hostTok: AllToks,
+                      primedByTouch: BOOLEAN,
                       asyncTok: AllToks,
                       asyncIsCancel: BOOLEAN,
                       asyncFresh: BOOLEAN]
@@ -109,6 +110,7 @@ EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
 InitialBoot == [bound |-> FALSE, queuedReady |-> FALSE, pendingAck |-> FALSE]
 InitialHostClock == [surfaceReady |-> TRUE,
                      hostTok |-> NONE,
+                     primedByTouch |-> FALSE,
                      asyncTok |-> NONE,
                      asyncIsCancel |-> FALSE,
                      asyncFresh |-> FALSE]
@@ -336,7 +338,15 @@ UiHandleFrame ==
                             rasterUiFrames, rasterCompQueue >>
            ELSE
                \* Accept t (schedArmed := NONE, schedInFlight := TRUE), then run on_frame -> end_frame
-               \/ /\ (uiPaused \/ ~uiSurfaceOpen \/ uiFramesInFlight >= 1)
+               \/ /\ uiPaused
+                  /\ schedNext' = schedNext
+                  /\ schedArmed' = NONE
+                  /\ schedInFlight' = FALSE
+                  /\ schedPending' = FALSE
+                  /\ vsyncPending' = vsyncPending
+                  /\ UNCHANGED << uiFramesInFlight, rasterUiFrames >>
+               \/ /\ ~uiPaused
+                  /\ (~uiSurfaceOpen \/ uiFramesInFlight >= 1)
                   /\ CanEndFrameFromInFlight(NONE, schedPending, FALSE)
                   /\ LET ef == EndFrameFromInFlight(NONE, schedPending, vsyncPending, FALSE) IN
                      /\ schedNext' = ef.next
@@ -524,16 +534,22 @@ UiDidRetireSurface ==
     /\ inboxRetire
     /\ inboxRetire' = FALSE
     /\ IF uiSurfaceOpen THEN
-           LET cv == CancelUiVsyncStep(vsyncPending) IN
+           LET st == StopCompositorStep(vsyncPending)
+               cv == CancelUiVsyncStep(st.vsync)
+           IN
            /\ uiSurfaceOpen' = FALSE
+           /\ uiCompGen' = st.uiGen
+           /\ compExpected' = st.expected
+           /\ compActiveGen' = st.activeGen
            /\ schedArmed' = cv.armed
            /\ schedPending' = cv.pending
            /\ vsyncPending' = cv.vsync
        ELSE
-           UNCHANGED << uiSurfaceOpen, schedArmed, schedPending, vsyncPending >>
+           UNCHANGED << uiSurfaceOpen, uiCompGen, compExpected, compActiveGen,
+                        schedArmed, schedPending, vsyncPending >>
     /\ UNCHANGED << vsyncInFlight, schedNext, schedInFlight,
-                    uiCompGen, uiFramesInFlight, uiPaused,
-                    compExpected, compNext, compActiveGen,
+                    uiFramesInFlight, uiPaused,
+                    compNext,
                     rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
                     inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
                     inboxCompletions, inboxOpen,
@@ -564,12 +580,15 @@ RasterOpenSurface ==
 UiApplySurfaceOpened ==
     /\ inboxOpen
     /\ inboxOpen' = FALSE
-    /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
-    /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
-       /\ schedNext' = armRes.next
-       /\ schedArmed' = armRes.armed
-       /\ schedPending' = armRes.pending
-       /\ vsyncPending' = armRes.vsync
+    /\ IF ~uiPaused THEN
+           /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
+           /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
+              /\ schedNext' = armRes.next
+              /\ schedArmed' = armRes.armed
+              /\ schedPending' = armRes.pending
+              /\ vsyncPending' = armRes.vsync
+       ELSE
+           UNCHANGED << schedNext, schedArmed, schedPending, vsyncPending >>
     /\ uiSurfaceOpen' = TRUE
     /\ UNCHANGED << vsyncInFlight, schedInFlight,
                     uiCompGen, uiFramesInFlight, uiPaused,
@@ -936,6 +955,7 @@ HostDeliverAsync ==
     /\ hostClock' = IF hostClock.asyncFresh
                     THEN [hostClock EXCEPT
                               !.hostTok = IF hostClock.asyncIsCancel THEN NONE ELSE hostClock.asyncTok,
+                              !.primedByTouch = IF hostClock.asyncIsCancel THEN FALSE ELSE hostClock.primedByTouch,
                               !.asyncTok = NONE,
                               !.asyncIsCancel = FALSE,
                               !.asyncFresh = FALSE]
@@ -945,6 +965,14 @@ HostDeliverAsync ==
                               !.asyncFresh = FALSE]
     /\ UNCHANGED << coreVars, prefetch, motionDeadline, bootState >>
 
+\* Main-thread touch input primes Choreographer ahead of Rust's async Handler message
+\* (Android ImpastoView.kt -> FrameScheduler.primeTouch()).
+HostPrimeTouch ==
+    /\ hostClock.surfaceReady
+    /\ ~hostClock.primedByTouch
+    /\ hostClock' = [hostClock EXCEPT !.primedByTouch = TRUE]
+    /\ UNCHANGED << coreVars, prefetch, motionDeadline, bootState >>
+
 \* Host surface becomes nil (retireSurface) or rebinds its display-link/Choreographer.
 \* `hostTok` and `asyncTok` are preserved across both transitions.
 HostSurfaceToggle ==
@@ -952,7 +980,9 @@ HostSurfaceToggle ==
     /\ UNCHANGED << coreVars, prefetch, motionDeadline, bootState >>
 
 \* Synchronize hostClock with a CoreNext transition on `vsyncPending`.
-\* - Pop (vsyncPending -> NONE while vsyncInFlight changes): host clock fired and consumed its token.
+\* - Pop (vsyncPending -> NONE while vsyncInFlight changes): host clock fired and consumed its token;
+\*   returning `consumedOrder` from `nativeOnVsync` advances `latestOrder` in `FrameScheduler.deliver()`,
+\*   invalidating any stale queued async `onMain { frames.update(oldOrder, pending) }` message (`asyncFresh = FALSE`).
 \* - No change to vsyncPending: hostClock unchanged.
 \* - Change to vsyncPending (request or cancel): either delivered inline on main thread
 \*   (superseding any queued async message by marking asyncFresh = FALSE) or queued asynchronously
@@ -961,10 +991,14 @@ HostSyncInline ==
     IF vsyncPending' = vsyncPending THEN
         hostClock
     ELSE IF vsyncPending' = NONE /\ vsyncInFlight' = vsyncPending THEN
-        [hostClock EXCEPT !.hostTok = NONE]
+        [hostClock EXCEPT
+             !.hostTok = NONE,
+             !.primedByTouch = FALSE,
+             !.asyncFresh = FALSE]
     ELSE
         [hostClock EXCEPT
              !.hostTok = vsyncPending',
+             !.primedByTouch = IF vsyncPending' = NONE THEN FALSE ELSE hostClock.primedByTouch,
              !.asyncFresh = FALSE]
 
 HostSyncAsync ==
@@ -983,11 +1017,12 @@ Next ==
     \/ (BootBindInbox /\ UNCHANGED hostClock)
     \/ PostBindRequestRetire
     \/ HostDeliverAsync
+    \/ HostPrimeTouch
     \/ HostSurfaceToggle
     \/ /\ bootState.bound
        /\ CoreNext
        /\ (vsyncPending' = NONE /\ vsyncInFlight' = vsyncPending) =>
-              hostClock.hostTok = vsyncPending
+              (hostClock.hostTok = vsyncPending \/ hostClock.primedByTouch)
        /\ bootState' = [
               bootState EXCEPT
                   !.queuedReady = IF rasterSurfaceOpen' THEN FALSE ELSE @,

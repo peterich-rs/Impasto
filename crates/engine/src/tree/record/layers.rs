@@ -8,8 +8,8 @@ use super::{
     positive_sigma,
 };
 use crate::scene::{
-    BackdropMaterial, BlendMode, ColorMatrix, Command, CompositorTransform, CornerShape,
-    DropShadow, MAX_SHADER_UNIFORM_BYTES, ScrollTargetProp, ScrollValue,
+    BackdropMaterial, BlendMode, ColorMatrix, Command, CommandAction, CompositorTransform,
+    CornerShape, DropShadow, MAX_SHADER_UNIFORM_BYTES, ScrollTargetProp, ScrollValue,
 };
 
 #[derive(Clone, Copy)]
@@ -79,7 +79,11 @@ pub(super) fn resolve_clip_inset(
     (bounds, corners)
 }
 
-fn resolve_clip_shape(shape: &style::effects::ClipShape, w: f32, h: f32) -> ClipPathCmd {
+fn resolve_clip_shape(
+    compiled: &crate::tree::node::CompiledClipPath,
+    w: f32,
+    h: f32,
+) -> ClipPathCmd {
     use style::effects::{ClipRadius, ClipShape};
     let empty_inset = || ClipPathCmd::Inset {
         bounds: [0.0, 0.0, 0.0, 0.0],
@@ -88,7 +92,7 @@ fn resolve_clip_shape(shape: &style::effects::ClipShape, w: f32, h: f32) -> Clip
             curve: 2.0,
         },
     };
-    match shape {
+    match &compiled.shape {
         ClipShape::Inset(inset) => {
             let (bounds, corners) = resolve_clip_inset(inset, 0.0, 0.0, w, h);
             ClipPathCmd::Inset { bounds, corners }
@@ -178,14 +182,16 @@ fn resolve_clip_shape(shape: &style::effects::ClipShape, w: f32, h: f32) -> Clip
             crate::canvas::path_to_scene(&path, rule)
                 .map_or_else(empty_inset, |path| ClipPathCmd::Path { path })
         }
-        ClipShape::Path { even_odd, data } => {
-            let path = crate::canvas::Path2D::from_svg(data);
+        ClipShape::Path { even_odd, .. } => {
             let rule = if *even_odd {
                 crate::canvas::FillRule::EvenOdd
             } else {
                 crate::canvas::FillRule::NonZero
             };
-            crate::canvas::path_to_scene(&path, rule)
+            compiled
+                .parsed_svg
+                .as_deref()
+                .and_then(|path| crate::canvas::path_to_scene(path, rule))
                 .map_or_else(empty_inset, |path| ClipPathCmd::Path { path })
         }
     }
@@ -219,30 +225,42 @@ struct LayerPaint {
     track_base: CompositorTransform,
 }
 
+fn push_flat_scope(out: &mut FlatList<'_>, pushed: &mut usize, cmd: Command) {
+    if matches!(cmd.classify_scope(), CommandAction::Push(_)) {
+        *pushed += 1;
+        out.push(cmd);
+    }
+}
+
 impl LayerPaint {
     fn push_flat_effects(&self, out: &mut FlatList<'_>) -> usize {
         let [w, h] = self.size;
         let mut pushed = 0;
         if let Some((matrix, backface_hidden)) = self.flat_transform_matrix {
-            pushed += 1;
-            out.push(Command::PushTransformMatrix {
-                matrix,
-                backface_hidden,
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushTransformMatrix {
+                    matrix,
+                    backface_hidden,
+                },
+            );
         } else if let Some(transform) = self.flat_transform {
-            pushed += 1;
-            out.push(Command::PushTransform {
-                translate_x: transform.translate_x,
-                translate_y: transform.translate_y,
-                rotate_rad: transform.rotate_rad,
-                scale_x: transform.scale_x,
-                scale_y: transform.scale_y,
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushTransform {
+                    translate_x: transform.translate_x,
+                    translate_y: transform.translate_y,
+                    rotate_rad: transform.rotate_rad,
+                    scale_x: transform.scale_x,
+                    scale_y: transform.scale_y,
+                },
+            );
         }
         if let Some(cmd) = self.clip_path_cmd.as_ref() {
-            pushed += 1;
-            match cmd {
-                ClipPathCmd::Inset { bounds, corners } => out.push(Command::PushClipPath {
+            let clip_cmd = match cmd {
+                ClipPathCmd::Inset { bounds, corners } => Command::PushClipPath {
                     bounds: [
                         self.at.0 + bounds[0],
                         self.at.1 + bounds[1],
@@ -250,75 +268,98 @@ impl LayerPaint {
                         bounds[3],
                     ],
                     corners: *corners,
-                }),
-                ClipPathCmd::Path { path } => out.push(Command::PushPathClip {
+                },
+                ClipPathCmd::Path { path } => Command::PushPathClip {
                     origin: [self.at.0, self.at.1],
                     path: path.clone(),
-                }),
-            }
+                },
+            };
+            push_flat_scope(out, &mut pushed, clip_cmd);
         }
         if let Some(alpha) = self.flat_opacity {
-            pushed += 1;
-            out.push(Command::PushOpacity {
-                x: self.at.0,
-                y: self.at.1,
-                w,
-                h,
-                alpha,
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushOpacity {
+                    x: self.at.0,
+                    y: self.at.1,
+                    w,
+                    h,
+                    alpha,
+                },
+            );
         }
         if let Some(mode) = self.blend {
-            pushed += 1;
-            out.push(Command::PushBlend {
-                x: self.at.0,
-                y: self.at.1,
-                w,
-                h,
-                mode,
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushBlend {
+                    x: self.at.0,
+                    y: self.at.1,
+                    w,
+                    h,
+                    mode,
+                },
+            );
         }
         if !self.mask_images.is_empty() {
-            pushed += 1;
-            out.push(Command::PushMask {
-                bounds: [self.at.0, self.at.1, w, h],
-                gradients: Arc::clone(&self.mask_images),
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushMask {
+                    bounds: [self.at.0, self.at.1, w, h],
+                    gradients: Arc::clone(&self.mask_images),
+                },
+            );
         }
         if let Some(sigma) = self.backdrop {
-            pushed += 1;
-            out.push(Command::PushBackdropBlur {
-                x: self.at.0,
-                y: self.at.1,
-                w,
-                h,
-                sigma,
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushBackdropBlur {
+                    x: self.at.0,
+                    y: self.at.1,
+                    w,
+                    h,
+                    sigma,
+                },
+            );
         }
         if let Some(matrix) = &self.color_filter {
-            pushed += 1;
-            out.push(Command::PushColorFilter {
-                matrix: Arc::clone(matrix),
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushColorFilter {
+                    bounds: (matrix[3][4].abs() <= 1e-6).then_some([self.at.0, self.at.1, w, h]),
+                    matrix: Arc::clone(matrix),
+                },
+            );
         }
         if let Some(shadows) = &self.drop_shadows {
-            pushed += 1;
-            out.push(Command::PushDropShadow {
-                x: self.at.0,
-                y: self.at.1,
-                w,
-                h,
-                shadows: Arc::clone(shadows),
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushDropShadow {
+                    x: self.at.0,
+                    y: self.at.1,
+                    w,
+                    h,
+                    shadows: Arc::clone(shadows),
+                },
+            );
         }
         if let Some(sigma) = self.blur {
-            pushed += 1;
-            out.push(Command::PushBlur {
-                x: self.at.0,
-                y: self.at.1,
-                w,
-                h,
-                sigma,
-            });
+            push_flat_scope(
+                out,
+                &mut pushed,
+                Command::PushBlur {
+                    x: self.at.0,
+                    y: self.at.1,
+                    w,
+                    h,
+                    sigma,
+                },
+            );
         }
         pushed
     }
@@ -510,12 +551,15 @@ pub(super) fn emit_layer(
             },
         );
         pushed += 1;
-        flat_pushed += 1;
-        out.push(Command::PushBackdropMaterial {
-            bounds: [at.0, at.1, w, h],
-            corners,
-            material: Arc::clone(material),
-        });
+        push_flat_scope(
+            out,
+            &mut flat_pushed,
+            Command::PushBackdropMaterial {
+                bounds: [at.0, at.1, w, h],
+                corners,
+                material: Arc::clone(material),
+            },
+        );
     }
     if let Some(color) = fill {
         let layer = super::pictures::note_layer(
@@ -576,12 +620,12 @@ pub(super) fn emit_layer(
         super::pictures::emit_platform_view(tree, id, abs);
     }
     if effect.clip || effect.scroll {
-        flat_pushed += 1;
-        out.push(if effect.scroll {
+        let clip_cmd = if effect.scroll {
             Command::clip([at.0, at.1, w, h], 0.0, None)
         } else {
             Command::clip([at.0, at.1, w, h], radius, corners)
-        });
+        };
+        push_flat_scope(out, &mut flat_pushed, clip_cmd);
     }
     super::pictures::close_run(tree);
     let next_scroll = if effect.scroll {
@@ -740,7 +784,7 @@ fn layer_paint(
     let blend = node.blend();
     let blend = (blend != BlendMode::SrcOver).then_some(blend);
     let clip_path_cmd = node
-        .clip_shape()
+        .compiled_clip_path()
         .map(|shape| resolve_clip_shape(shape, w, h));
     let mask_images = node.mask_images();
     let parent_perspective = super::retained::parent_perspective(tree, id, parent_abs);
@@ -933,6 +977,7 @@ fn push_effect_layers(tree: &mut Tree, node: NodeId, paint: &LayerPaint) -> usiz
             tree,
             node,
             crate::scene::LayerKind::ColorFilter {
+                bounds: (matrix[3][4].abs() <= 1e-6).then_some([abs.0, abs.1, w, h]),
                 matrix: Arc::clone(matrix),
             },
         );

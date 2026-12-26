@@ -6,8 +6,8 @@ mod secure;
 use std::path::{Path, PathBuf};
 
 use impasto::os::NativePlugin;
-use impasto::{Bytes, PluginContext, PluginInitError, PluginRegistrar};
-use mmkv_sys::MmkvStore;
+use impasto::{Bytes, PluginContext, PluginInitError, PluginRegistrar, Runtime};
+use mmkv_sys::{MmkvStore, StoreConfig};
 
 pub use kv::{OpenStorageOptions, StorageError, StorageHandle};
 pub use secure::{OpenSecureStorageOptions, SecureAccessible, SecureOptions, SecureWriteOptions};
@@ -21,6 +21,7 @@ struct StoragePlugin {
     root: Option<PathBuf>,
     secure_root: Option<PathBuf>,
     platform: NativePlugin,
+    runtime: Runtime,
 }
 
 impl StoragePlugin {
@@ -30,6 +31,7 @@ impl StoragePlugin {
             root: data_dir.as_deref().map(|dir| dir.join("mmkv")),
             secure_root: data_dir.as_deref().map(|dir| dir.join("mmkv-secure")),
             platform: NativePlugin::new(ctx, "@impasto/storage"),
+            runtime: ctx.runtime().clone(),
         })
     }
 
@@ -65,14 +67,15 @@ impl StoragePlugin {
         let id = secure::normalize_store_id(options.id.as_deref())?;
         let secure_root = self.secure_root()?.to_path_buf();
         let key = secure::get_or_create_master_key(&self.platform, &id, &options).await?;
-        StorageHandle::open_in(
-            &secure_root,
-            Some(OpenStorageOptions {
-                id: Some(id),
-                encryption_key: Some(Bytes(key)),
-                aes256: Some(true),
-            }),
-        )
+        let config = StoreConfig {
+            id: Some(id),
+            encryption_key: Some(key),
+            aes256: true,
+        };
+        self.runtime
+            .spawn_blocking(move || StorageHandle::open_with_config(&secure_root, config))
+            .await
+            .map_err(|err| StorageError::new("platform", err.to_string()))?
     }
 
     #[impasto::method(resource)]
@@ -151,6 +154,7 @@ pub fn register(registrar: &mut PluginRegistrar) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use impasto::ImpastoError as _;
 
     #[test]
     fn storage_handle_sync_async_and_delete_lifecycle() {
@@ -190,10 +194,7 @@ mod tests {
 
         assert!(MmkvStore::remove_storage(dir.path(), "app").is_err());
         handle.close_store().unwrap();
-        assert!(matches!(
-            handle.get_string("token"),
-            Err(StorageError { code: "closed", .. })
-        ));
+        assert_eq!(handle.get_string("token").unwrap_err().code(), "closed");
         assert!(MmkvStore::remove_storage(dir.path(), "app").unwrap());
     }
 
@@ -205,13 +206,10 @@ mod tests {
         );
         assert_eq!(secure::normalize_store_id(Some("vault")).unwrap(), "vault");
         for bad in ["", ".", "..", "a/b", "a\\b", "a..b"] {
-            assert!(matches!(
-                secure::normalize_store_id(Some(bad)),
-                Err(StorageError {
-                    code: "invalid-argument",
-                    ..
-                })
-            ));
+            assert_eq!(
+                secure::normalize_store_id(Some(bad)).unwrap_err().code(),
+                "invalid-argument"
+            );
         }
 
         let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -220,14 +218,16 @@ mod tests {
         assert_eq!(decoded[0], 0);
         assert_eq!(decoded[31], 31);
 
-        assert!(matches!(
-            secure::decode_hex_key("abcd", 32),
-            Err(StorageError { code: "crypt", .. })
-        ));
-        assert!(matches!(
-            secure::decode_hex_key(&"zz".repeat(32), 32),
-            Err(StorageError { code: "crypt", .. })
-        ));
+        assert_eq!(
+            secure::decode_hex_key("abcd", 32).unwrap_err().code(),
+            "crypt"
+        );
+        assert_eq!(
+            secure::decode_hex_key(&"zz".repeat(32), 32)
+                .unwrap_err()
+                .code(),
+            "crypt"
+        );
     }
 
     #[test]

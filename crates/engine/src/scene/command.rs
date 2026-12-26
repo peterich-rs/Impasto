@@ -119,7 +119,11 @@ pub enum Command {
         sigma: f32,
     },
     /// Filters the composited subtree until the next pop.
+    ///
+    /// `bounds` is `Some([x, y, w, h])` when the color matrix does not tint transparent
+    /// pixels (`matrix[3][4].abs() <= 1e-6`), allowing a bounded `saveLayer`.
     PushColorFilter {
+        bounds: Option<[f32; 4]>,
         matrix: Arc<ColorMatrix>,
     },
     /// Applies filter drop shadows to the composited subtree until the next pop.
@@ -230,7 +234,210 @@ impl RectPaint {
     }
 }
 
+/// Normalized scope pushed onto the display command stack by a `Push*` [`Command`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CommandScope<'a> {
+    Clip {
+        bounds: [f32; 4],
+        radius: f32,
+        corners: Option<CornerShape>,
+    },
+    ClipPath {
+        bounds: [f32; 4],
+        corners: CornerShape,
+    },
+    PathClip {
+        origin: [f32; 2],
+        path: &'a CanvasPath,
+    },
+    Opacity {
+        bounds: [f32; 4],
+        alpha: u8,
+    },
+    Transform {
+        translate_x: f32,
+        translate_y: f32,
+        rotate_rad: f32,
+        scale_x: f32,
+        scale_y: f32,
+    },
+    TransformMatrix {
+        matrix: &'a [f32; 16],
+        backface_hidden: bool,
+    },
+    /// Only produced when `sigma.is_finite() && sigma > 0.0`.
+    Blur {
+        bounds: [f32; 4],
+        sigma: f32,
+    },
+    ColorFilter {
+        bounds: Option<[f32; 4]>,
+        matrix: &'a Arc<ColorMatrix>,
+    },
+    DropShadow {
+        bounds: [f32; 4],
+        shadows: &'a Arc<[DropShadow]>,
+    },
+    BackdropBlur {
+        bounds: [f32; 4],
+        sigma: f32,
+    },
+    BackdropMaterial {
+        bounds: [f32; 4],
+        corners: Option<CornerShape>,
+        material: &'a Arc<BackdropMaterial>,
+    },
+    /// Only produced when `mode != BlendMode::SrcOver`.
+    Blend {
+        bounds: [f32; 4],
+        mode: BlendMode,
+    },
+    Mask {
+        bounds: [f32; 4],
+        gradients: &'a Arc<[Gradient]>,
+    },
+}
+
+/// Classification of one [`Command`] with respect to the display scope stack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CommandAction<'a> {
+    /// Pushes a scope that consumes a matching [`Command::Pop`].
+    Push(CommandScope<'a>),
+    /// Non-positive/non-finite blur or `SrcOver` blend: pushes nothing and consumes no pop.
+    NoopPush,
+    /// Closes the most recently pushed scope.
+    Pop,
+    /// Leaf drawing operation that leaves the scope stack unchanged.
+    Draw(&'a Command),
+}
+
 impl Command {
+    /// Single source of truth for classifying how a command interacts with the display scope stack.
+    #[must_use]
+    pub fn classify_scope(&self) -> CommandAction<'_> {
+        match self {
+            Self::PushClip {
+                x,
+                y,
+                w,
+                h,
+                corner_radius,
+            } => CommandAction::Push(CommandScope::Clip {
+                bounds: [*x, *y, *w, *h],
+                radius: *corner_radius,
+                corners: None,
+            }),
+            Self::PushCornerClip { bounds, corners } => CommandAction::Push(CommandScope::Clip {
+                bounds: *bounds,
+                radius: 0.0,
+                corners: Some(*corners),
+            }),
+            Self::PushClipPath { bounds, corners } => CommandAction::Push(CommandScope::ClipPath {
+                bounds: *bounds,
+                corners: *corners,
+            }),
+            Self::PushPathClip { origin, path } => CommandAction::Push(CommandScope::PathClip {
+                origin: *origin,
+                path,
+            }),
+            Self::PushOpacity { x, y, w, h, alpha } => CommandAction::Push(CommandScope::Opacity {
+                bounds: [*x, *y, *w, *h],
+                alpha: *alpha,
+            }),
+            Self::PushTransform {
+                translate_x,
+                translate_y,
+                rotate_rad,
+                scale_x,
+                scale_y,
+            } => CommandAction::Push(CommandScope::Transform {
+                translate_x: *translate_x,
+                translate_y: *translate_y,
+                rotate_rad: *rotate_rad,
+                scale_x: *scale_x,
+                scale_y: *scale_y,
+            }),
+            Self::PushTransformMatrix {
+                matrix,
+                backface_hidden,
+            } => CommandAction::Push(CommandScope::TransformMatrix {
+                matrix,
+                backface_hidden: *backface_hidden,
+            }),
+            Self::PushBlur { x, y, w, h, sigma } => {
+                if sigma.is_finite() && *sigma > 0.0 {
+                    CommandAction::Push(CommandScope::Blur {
+                        bounds: [*x, *y, *w, *h],
+                        sigma: *sigma,
+                    })
+                } else {
+                    CommandAction::NoopPush
+                }
+            }
+            Self::PushColorFilter { bounds, matrix } => {
+                CommandAction::Push(CommandScope::ColorFilter {
+                    bounds: *bounds,
+                    matrix,
+                })
+            }
+            Self::PushDropShadow {
+                x,
+                y,
+                w,
+                h,
+                shadows,
+            } => CommandAction::Push(CommandScope::DropShadow {
+                bounds: [*x, *y, *w, *h],
+                shadows,
+            }),
+            Self::PushBackdropBlur { x, y, w, h, sigma } => {
+                CommandAction::Push(CommandScope::BackdropBlur {
+                    bounds: [*x, *y, *w, *h],
+                    sigma: *sigma,
+                })
+            }
+            Self::PushBackdropMaterial {
+                bounds,
+                corners,
+                material,
+            } => CommandAction::Push(CommandScope::BackdropMaterial {
+                bounds: *bounds,
+                corners: *corners,
+                material,
+            }),
+            Self::PushBlend { x, y, w, h, mode } => {
+                if *mode != BlendMode::SrcOver {
+                    CommandAction::Push(CommandScope::Blend {
+                        bounds: [*x, *y, *w, *h],
+                        mode: *mode,
+                    })
+                } else {
+                    CommandAction::NoopPush
+                }
+            }
+            Self::PushMask { bounds, gradients } => CommandAction::Push(CommandScope::Mask {
+                bounds: *bounds,
+                gradients,
+            }),
+            Self::Pop => CommandAction::Pop,
+            Self::Fill { .. }
+            | Self::Rect { .. }
+            | Self::ShapedRect { .. }
+            | Self::BorderRect { .. }
+            | Self::Text { .. }
+            | Self::Image { .. }
+            | Self::Canvas { .. }
+            | Self::ShaderEffect { .. } => CommandAction::Draw(self),
+        }
+    }
+
+    /// Single source of truth for the command-stream stack invariant:
+    /// returns `true` iff executing this command pushes a scope that consumes a matching [`Command::Pop`].
+    #[must_use]
+    pub fn pushes_scope(&self) -> bool {
+        matches!(self.classify_scope(), CommandAction::Push(_))
+    }
+
     pub fn clip(bounds: [f32; 4], radius: f32, corners: Option<CornerShape>) -> Self {
         if let Some(corners) = corners {
             Self::PushCornerClip { bounds, corners }
@@ -267,6 +474,80 @@ mod tests {
             commands: vec![Command::Pop],
         };
         assert_eq!(list.commands, vec![Command::Pop]);
+    }
+
+    #[test]
+    fn classify_scope_matches_pushes_scope_and_noop_rules() {
+        use super::{CommandAction, CommandScope};
+        use crate::scene::BlendMode;
+
+        let noop_blur = Command::PushBlur {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            sigma: 0.0,
+        };
+        assert_eq!(noop_blur.classify_scope(), CommandAction::NoopPush);
+        assert!(!noop_blur.pushes_scope());
+
+        let nan_blur = Command::PushBlur {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            sigma: f32::NAN,
+        };
+        assert_eq!(nan_blur.classify_scope(), CommandAction::NoopPush);
+        assert!(!nan_blur.pushes_scope());
+
+        let valid_blur = Command::PushBlur {
+            x: 1.0,
+            y: 2.0,
+            w: 10.0,
+            h: 20.0,
+            sigma: 3.0,
+        };
+        assert_eq!(
+            valid_blur.classify_scope(),
+            CommandAction::Push(CommandScope::Blur {
+                bounds: [1.0, 2.0, 10.0, 20.0],
+                sigma: 3.0,
+            })
+        );
+        assert!(valid_blur.pushes_scope());
+
+        let noop_blend = Command::PushBlend {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            mode: BlendMode::SrcOver,
+        };
+        assert_eq!(noop_blend.classify_scope(), CommandAction::NoopPush);
+        assert!(!noop_blend.pushes_scope());
+
+        let mul_blend = Command::PushBlend {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            mode: BlendMode::Multiply,
+        };
+        assert_eq!(
+            mul_blend.classify_scope(),
+            CommandAction::Push(CommandScope::Blend {
+                bounds: [0.0, 0.0, 10.0, 10.0],
+                mode: BlendMode::Multiply,
+            })
+        );
+        assert!(mul_blend.pushes_scope());
+
+        assert_eq!(Command::Pop.classify_scope(), CommandAction::Pop);
+        let fill = Command::Fill {
+            color: [0, 0, 0, 255],
+        };
+        assert!(matches!(fill.classify_scope(), CommandAction::Draw(_)));
     }
 
     fn bits(paint: &SpanPaint) -> u64 {

@@ -1,6 +1,5 @@
 //! Conservative frame-to-frame damage in logical points and physical pixels.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::scene::{
@@ -36,7 +35,7 @@ pub(crate) enum LogicalDamage {
 pub const PARTIAL_REDRAW_MAX_FRACTION: f64 = 0.55;
 
 /// Extra safety margin (scene points) added to filter kernels and clips for AA coverage.
-const FILTER_AA_PAD: f32 = 2.0;
+pub(crate) const FILTER_AA_PAD: f32 = 2.0;
 
 /// Conservative refraction sampling margin (scene points) for `iBackdrop` runtime shaders.
 pub(crate) const SHADER_BACKDROP_MARGIN: f32 = 32.0;
@@ -261,15 +260,15 @@ impl LayerBoundsCache {
 
 /// 2D affine matrix `[a, b, c, d, tx, ty]` mapping `(x, y) -> (a*x + c*y + tx, b*x + d*y + ty)`.
 #[derive(Clone, Copy, Debug)]
-enum Affine2D {
+pub(crate) enum Affine2D {
     Finite([f32; 6]),
     Complex,
 }
 
 impl Affine2D {
-    const IDENTITY: Self = Self::Finite([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    pub(crate) const IDENTITY: Self = Self::Finite([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
-    fn translate(self, dx: f32, dy: f32) -> Self {
+    pub(crate) fn translate(self, dx: f32, dy: f32) -> Self {
         if !dx.is_finite() || !dy.is_finite() {
             return Self::Complex;
         }
@@ -281,7 +280,7 @@ impl Affine2D {
         }
     }
 
-    fn concat(self, other: Self) -> Self {
+    pub(crate) fn concat(self, other: Self) -> Self {
         match (self, other) {
             (
                 Self::Finite([a1, b1, c1, d1, tx1, ty1]),
@@ -305,7 +304,7 @@ impl Affine2D {
         }
     }
 
-    fn from_transform(tx: f32, ty: f32, rotate_rad: f32, sx: f32, sy: f32) -> Self {
+    pub(crate) fn from_transform(tx: f32, ty: f32, rotate_rad: f32, sx: f32, sy: f32) -> Self {
         if ![tx, ty, rotate_rad, sx, sy].iter().all(|v| v.is_finite()) {
             return Self::Complex;
         }
@@ -314,7 +313,7 @@ impl Affine2D {
         Self::Finite([cos * sx, sin * sx, -sin * sy, cos * sy, tx, ty])
     }
 
-    fn from_m44(m: &[f32; 16]) -> Self {
+    pub(crate) fn from_m44(m: &[f32; 16]) -> Self {
         if !m.iter().all(|v| v.is_finite()) {
             return Self::Complex;
         }
@@ -329,7 +328,7 @@ impl Affine2D {
         Self::Finite([m[0], m[1], m[4], m[5], m[12], m[13]])
     }
 
-    fn map_bounds(self, bounds: PaintBounds) -> PaintBounds {
+    pub(crate) fn map_bounds(self, bounds: PaintBounds) -> PaintBounds {
         match (self, bounds) {
             (_, PaintBounds::Empty) => PaintBounds::Empty,
             (_, PaintBounds::Unbounded) | (Self::Complex, _) => PaintBounds::Unbounded,
@@ -370,9 +369,9 @@ impl Affine2D {
     }
 }
 
-fn layer_ref<'a>(
+pub(crate) fn layer_ref<'a>(
     tree: &'a LayerTree,
-    overrides: &'a HashMap<LayerId, Layer>,
+    overrides: &'a FxHashMap<LayerId, Layer>,
     id: LayerId,
 ) -> Option<&'a Layer> {
     overrides
@@ -380,7 +379,7 @@ fn layer_ref<'a>(
         .or_else(|| tree.layers.get(id.0 as usize))
 }
 
-fn picture_ref<'a>(
+pub(crate) fn picture_ref<'a>(
     tree: &'a LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
     id: PictureId,
@@ -395,32 +394,52 @@ fn picture_ref<'a>(
 pub(crate) fn compute_layer_bounds(
     tree: &LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
 ) -> LayerBoundsCache {
-    let mut cache = LayerBoundsCache {
-        world_bounds: vec![PaintBounds::Empty; tree.layers.len()],
-        occluded_clips: vec![0; tree.layers.len()],
-        backdrops: Vec::new(),
-        has_unbounded_backdrop: false,
-        animated_shaders: Vec::new(),
-        texture_consumers: FxHashMap::default(),
-        has_unbounded_dynamic: false,
-    };
-    if tree.layers.is_empty() {
-        return cache;
+    let mut cache = LayerBoundsCache::default();
+    let mut shader_reads_backdrop = FxHashMap::default();
+    let mut animated_shader_ids = FxHashSet::default();
+    for s in tree.shader_programs.iter() {
+        let (reads_backdrop, uses_time) = crate::runtime_effect::shader_effect_flags(s);
+        shader_reads_backdrop.insert(s.id, reads_backdrop);
+        if uses_time {
+            animated_shader_ids.insert(s.id);
+        }
     }
+    compute_layer_bounds_into(
+        tree,
+        picture_index,
+        overrides,
+        &shader_reads_backdrop,
+        &animated_shader_ids,
+        &mut cache,
+    );
+    cache
+}
 
-    let shader_reads_backdrop: FxHashMap<ShaderProgramId, bool> = tree
-        .shader_programs
-        .iter()
-        .map(|s| (s.id, s.source.contains("iBackdrop")))
-        .collect();
-    let animated_shader_ids: FxHashSet<ShaderProgramId> = tree
-        .shader_programs
-        .iter()
-        .filter(|s| s.animated || s.source.contains("iTime"))
-        .map(|s| s.id)
-        .collect();
+/// Recomputes world-space subtree bounds in place into `cache`, reusing existing vector capacities.
+pub(crate) fn compute_layer_bounds_into(
+    tree: &LayerTree,
+    picture_index: &FxHashMap<PictureId, usize>,
+    overrides: &FxHashMap<LayerId, Layer>,
+    shader_reads_backdrop: &FxHashMap<ShaderProgramId, bool>,
+    animated_shader_ids: &FxHashSet<ShaderProgramId>,
+    cache: &mut LayerBoundsCache,
+) {
+    cache.world_bounds.clear();
+    cache
+        .world_bounds
+        .resize(tree.layers.len(), PaintBounds::Empty);
+    cache.occluded_clips.clear();
+    cache.occluded_clips.resize(tree.layers.len(), 0);
+    cache.backdrops.clear();
+    cache.has_unbounded_backdrop = false;
+    cache.animated_shaders.clear();
+    cache.texture_consumers.clear();
+    cache.has_unbounded_dynamic = false;
+    if tree.layers.is_empty() {
+        return;
+    }
 
     let mut current = Some(tree.root);
     let mut visited = 0usize;
@@ -433,17 +452,16 @@ pub(crate) fn compute_layer_bounds(
             tree,
             picture_index,
             overrides,
-            &shader_reads_backdrop,
-            &animated_shader_ids,
+            shader_reads_backdrop,
+            animated_shader_ids,
             id,
             Affine2D::IDENTITY,
             PaintBounds::Unbounded,
-            &mut cache,
+            cache,
             0,
         );
         current = layer_ref(tree, overrides, id).and_then(|l| l.next);
     }
-    cache
 }
 
 #[expect(
@@ -453,7 +471,7 @@ pub(crate) fn compute_layer_bounds(
 fn compute_subtree_bounds(
     tree: &LayerTree,
     picture_index: &FxHashMap<PictureId, usize>,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     shader_reads_backdrop: &FxHashMap<ShaderProgramId, bool>,
     animated_shader_ids: &FxHashSet<ShaderProgramId>,
     id: LayerId,
@@ -524,7 +542,7 @@ fn compute_subtree_bounds(
         {
             (ctm, PaintBounds::Unbounded)
         }
-        LayerKind::ColorFilter { matrix }
+        LayerKind::ColorFilter { matrix, .. }
             if matrix[3][4].abs() > 1e-6 && !matches!(active_clip_world, PaintBounds::Empty) =>
         {
             (ctm, PaintBounds::Unbounded)
@@ -674,7 +692,7 @@ fn compute_subtree_bounds(
         LayerKind::DropShadow { shadows, .. } => {
             expand_world_bounds_by_drop_shadows(children_bounds, shadows, ctm)
         }
-        LayerKind::ColorFilter { matrix } => {
+        LayerKind::ColorFilter { matrix, .. } => {
             // Non-zero alpha translation in a 4x5 color matrix tints transparent pixels everywhere.
             if matrix[3][4].abs() > 1e-6 {
                 PaintBounds::Unbounded
@@ -709,7 +727,7 @@ fn compute_subtree_bounds(
 /// Clips whose rectangle is empty. Playback counts each one as an occluded sibling
 /// and does not visit its children. Non-finite clips stay unbounded and are counted
 /// when the clip layer itself is visited.
-fn clip_rect_is_empty(kind: &LayerKind) -> bool {
+pub(crate) fn clip_rect_is_empty(kind: &LayerKind) -> bool {
     match kind {
         LayerKind::Clip { x, y, w, h, .. } => {
             matches!(PaintBounds::from_rect([*x, *y, *w, *h]), PaintBounds::Empty)
@@ -721,9 +739,9 @@ fn clip_rect_is_empty(kind: &LayerKind) -> bool {
     }
 }
 
-fn occluded_clips_in_subtree(
+pub(crate) fn occluded_clips_in_subtree(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     layer: &Layer,
     cache: &LayerBoundsCache,
 ) -> u32 {
@@ -750,7 +768,11 @@ fn occluded_clips_in_subtree(
     sum
 }
 
-fn expand_world_bounds_by_blur(bounds: PaintBounds, sigma: f32, ctm: Affine2D) -> PaintBounds {
+pub(crate) fn expand_world_bounds_by_blur(
+    bounds: PaintBounds,
+    sigma: f32,
+    ctm: Affine2D,
+) -> PaintBounds {
     if matches!(bounds, PaintBounds::Empty) {
         return PaintBounds::Empty;
     }
@@ -764,7 +786,7 @@ fn expand_world_bounds_by_blur(bounds: PaintBounds, sigma: f32, ctm: Affine2D) -
     bounds.expand(margin)
 }
 
-fn expand_world_bounds_by_drop_shadows(
+pub(crate) fn expand_world_bounds_by_drop_shadows(
     bounds: PaintBounds,
     shadows: &[DropShadow],
     ctm: Affine2D,
@@ -851,182 +873,61 @@ fn collect_picture_effects_and_dynamic(
 
     for cmd in pic.commands().iter() {
         let cur = *ctm_stack.last().unwrap_or(&pic_ctm);
-        match cmd {
-            Command::PushTransform {
-                translate_x,
-                translate_y,
-                rotate_rad,
-                scale_x,
-                scale_y,
-            } => {
-                ctm_stack.push(cur.concat(Affine2D::from_transform(
-                    *translate_x,
-                    *translate_y,
-                    *rotate_rad,
-                    *scale_x,
-                    *scale_y,
-                )));
-                filter_stack.push(false);
-            }
-            Command::PushTransformMatrix { matrix, .. } => {
-                ctm_stack.push(cur.concat(Affine2D::from_m44(matrix)));
-                filter_stack.push(false);
-            }
-            Command::PushClip { .. }
-            | Command::PushCornerClip { .. }
-            | Command::PushClipPath { .. }
-            | Command::PushPathClip { .. }
-            | Command::PushOpacity { .. }
-            | Command::PushMask { .. } => {
-                ctm_stack.push(cur);
-                filter_stack.push(false);
-            }
-            Command::PushColorFilter { matrix } => {
-                let is_filter = matrix[3][4].abs() > 1e-6;
-                ctm_stack.push(cur);
-                filter_stack.push(is_filter);
-                if is_filter {
-                    filter_depth = filter_depth.saturating_add(1);
+        match cmd.classify_scope() {
+            engine::scene::CommandAction::NoopPush => {}
+            engine::scene::CommandAction::Push(scope) => match scope {
+                engine::scene::CommandScope::Transform {
+                    translate_x,
+                    translate_y,
+                    rotate_rad,
+                    scale_x,
+                    scale_y,
+                } => {
+                    ctm_stack.push(cur.concat(Affine2D::from_transform(
+                        translate_x,
+                        translate_y,
+                        rotate_rad,
+                        scale_x,
+                        scale_y,
+                    )));
+                    filter_stack.push(false);
                 }
-            }
-            Command::PushDropShadow { shadows, .. } => {
-                let is_filter = !shadows.is_empty();
-                ctm_stack.push(cur);
-                filter_stack.push(is_filter);
-                if is_filter {
-                    filter_depth = filter_depth.saturating_add(1);
+                engine::scene::CommandScope::TransformMatrix { matrix, .. } => {
+                    ctm_stack.push(cur.concat(Affine2D::from_m44(matrix)));
+                    filter_stack.push(false);
                 }
-            }
-            Command::PushBlur { sigma, .. } => {
-                if sigma.is_finite() && *sigma > 0.0 {
+                engine::scene::CommandScope::Clip { .. }
+                | engine::scene::CommandScope::ClipPath { .. }
+                | engine::scene::CommandScope::PathClip { .. }
+                | engine::scene::CommandScope::Opacity { .. }
+                | engine::scene::CommandScope::Mask { .. }
+                | engine::scene::CommandScope::Blend { .. } => {
+                    ctm_stack.push(cur);
+                    filter_stack.push(false);
+                }
+                engine::scene::CommandScope::ColorFilter { matrix, .. } => {
+                    let is_filter = matrix[3][4].abs() > 1e-6;
+                    ctm_stack.push(cur);
+                    filter_stack.push(is_filter);
+                    if is_filter {
+                        filter_depth = filter_depth.saturating_add(1);
+                    }
+                }
+                engine::scene::CommandScope::DropShadow { shadows, .. } => {
+                    let is_filter = !shadows.is_empty();
+                    ctm_stack.push(cur);
+                    filter_stack.push(is_filter);
+                    if is_filter {
+                        filter_depth = filter_depth.saturating_add(1);
+                    }
+                }
+                engine::scene::CommandScope::Blur { .. } => {
                     ctm_stack.push(cur);
                     filter_stack.push(true);
                     filter_depth = filter_depth.saturating_add(1);
                 }
-            }
-            Command::PushBlend { mode, .. } => {
-                if *mode != engine::scene::BlendMode::SrcOver {
-                    ctm_stack.push(cur);
-                    filter_stack.push(false);
-                }
-            }
-            Command::PushBackdropBlur { x, y, w, h, sigma } => {
-                let local = PaintBounds::from_rect([*x, *y, *w, *h]);
-                let output = if filter_depth > 0 {
-                    pic_world_bounds
-                } else {
-                    cur.map_bounds(local)
-                        .expand(FILTER_AA_PAD)
-                        .intersect(active_clip_world)
-                };
-                if sigma.is_finite() && *sigma > 0.0 && !matches!(output, PaintBounds::Empty) {
-                    let margin = (*sigma * 3.0).ceil() + FILTER_AA_PAD;
-                    let input = cur.map_bounds(local.expand(margin));
-                    if matches!(output, PaintBounds::Unbounded)
-                        || matches!(input, PaintBounds::Unbounded)
-                    {
-                        cache.has_unbounded_backdrop = true;
-                    } else {
-                        cache.backdrops.push(BackdropRegion {
-                            layer: layer_id,
-                            output_bounds: output,
-                            input_sample_bounds: input,
-                        });
-                    }
-                }
-                ctm_stack.push(cur);
-                filter_stack.push(false);
-            }
-            Command::PushBackdropMaterial {
-                bounds, material, ..
-            } => {
-                let local = PaintBounds::from_rect(*bounds);
-                let output = if filter_depth > 0 {
-                    pic_world_bounds
-                } else {
-                    cur.map_bounds(local)
-                        .expand(FILTER_AA_PAD)
-                        .intersect(active_clip_world)
-                };
-                if material.is_valid() && !matches!(output, PaintBounds::Empty) {
-                    let margin = if material.sigma > 0.0 {
-                        (material.sigma * 3.0).ceil() + FILTER_AA_PAD
-                    } else {
-                        FILTER_AA_PAD
-                    };
-                    let input = cur.map_bounds(local.expand(margin));
-                    if matches!(output, PaintBounds::Unbounded)
-                        || matches!(input, PaintBounds::Unbounded)
-                    {
-                        cache.has_unbounded_backdrop = true;
-                    } else {
-                        cache.backdrops.push(BackdropRegion {
-                            layer: layer_id,
-                            output_bounds: output,
-                            input_sample_bounds: input,
-                        });
-                    }
-                }
-                ctm_stack.push(cur);
-                filter_stack.push(false);
-            }
-            Command::Pop => {
-                if ctm_stack.len() > 1 {
-                    let _ = ctm_stack.pop();
-                    if filter_stack.pop().unwrap_or(false) {
-                        filter_depth = filter_depth.saturating_sub(1);
-                    }
-                }
-            }
-            Command::Image {
-                x, y, w, h, source, ..
-            } => {
-                let region_bounds = command_dynamic_bounds(
-                    [*x, *y, *w, *h],
-                    cur,
-                    active_clip_world,
-                    filter_depth,
-                    pic_world_bounds,
-                );
-                register_texture_consumer(cache, Arc::clone(source), layer_id, region_bounds);
-            }
-            Command::Canvas { list, .. } => {
-                for image_ref in list.images() {
-                    register_texture_consumer(
-                        cache,
-                        Arc::clone(&image_ref.source),
-                        layer_id,
-                        pic_world_bounds,
-                    );
-                }
-            }
-            Command::ShaderEffect {
-                bounds,
-                shader,
-                textures,
-                ..
-            } => {
-                let region_bounds = command_dynamic_bounds(
-                    *bounds,
-                    cur,
-                    active_clip_world,
-                    filter_depth,
-                    pic_world_bounds,
-                );
-                let mut reads_backdrop =
-                    shader_reads_backdrop.get(shader).copied().unwrap_or(false);
-                for tex in textures.iter() {
-                    if tex.as_ref() == engine::scene::BACKDROP_TEXTURE {
-                        reads_backdrop = true;
-                    } else {
-                        register_texture_consumer(cache, Arc::clone(tex), layer_id, region_bounds);
-                    }
-                }
-                if animated_shader_ids.contains(shader) {
-                    register_animated_shader(cache, layer_id, region_bounds);
-                }
-                if reads_backdrop {
-                    let local = PaintBounds::from_rect(*bounds);
+                engine::scene::CommandScope::BackdropBlur { bounds, sigma } => {
+                    let local = PaintBounds::from_rect(bounds);
                     let output = if filter_depth > 0 {
                         pic_world_bounds
                     } else {
@@ -1034,31 +935,197 @@ fn collect_picture_effects_and_dynamic(
                             .expand(FILTER_AA_PAD)
                             .intersect(active_clip_world)
                     };
-                    let input =
-                        cur.map_bounds(local.expand(SHADER_BACKDROP_MARGIN + FILTER_AA_PAD));
-                    if matches!(output, PaintBounds::Unbounded)
-                        || matches!(input, PaintBounds::Unbounded)
-                    {
-                        cache.has_unbounded_backdrop = true;
-                    } else if !matches!(output, PaintBounds::Empty) {
-                        cache.backdrops.push(BackdropRegion {
-                            layer: layer_id,
-                            output_bounds: output,
-                            input_sample_bounds: input.union(output),
-                        });
+                    if sigma.is_finite() && sigma > 0.0 && !matches!(output, PaintBounds::Empty) {
+                        let margin = (sigma * 3.0).ceil() + FILTER_AA_PAD;
+                        let input = cur.map_bounds(local.expand(margin));
+                        if matches!(output, PaintBounds::Unbounded)
+                            || matches!(input, PaintBounds::Unbounded)
+                        {
+                            cache.has_unbounded_backdrop = true;
+                        } else {
+                            cache.backdrops.push(BackdropRegion {
+                                layer: layer_id,
+                                output_bounds: output,
+                                input_sample_bounds: input,
+                            });
+                        }
+                    }
+                    ctm_stack.push(cur);
+                    filter_stack.push(false);
+                }
+                engine::scene::CommandScope::BackdropMaterial {
+                    bounds, material, ..
+                } => {
+                    let local = PaintBounds::from_rect(bounds);
+                    let output = if filter_depth > 0 {
+                        pic_world_bounds
+                    } else {
+                        cur.map_bounds(local)
+                            .expand(FILTER_AA_PAD)
+                            .intersect(active_clip_world)
+                    };
+                    if material.is_valid() && !matches!(output, PaintBounds::Empty) {
+                        let margin = if material.sigma > 0.0 {
+                            (material.sigma * 3.0).ceil() + FILTER_AA_PAD
+                        } else {
+                            FILTER_AA_PAD
+                        };
+                        let input = cur.map_bounds(local.expand(margin));
+                        if matches!(output, PaintBounds::Unbounded)
+                            || matches!(input, PaintBounds::Unbounded)
+                        {
+                            cache.has_unbounded_backdrop = true;
+                        } else {
+                            cache.backdrops.push(BackdropRegion {
+                                layer: layer_id,
+                                output_bounds: output,
+                                input_sample_bounds: input,
+                            });
+                        }
+                    }
+                    ctm_stack.push(cur);
+                    filter_stack.push(false);
+                }
+            },
+            engine::scene::CommandAction::Pop => {
+                if ctm_stack.len() > 1 {
+                    let _ = ctm_stack.pop();
+                    if filter_stack.pop().unwrap_or(false) {
+                        filter_depth = filter_depth.saturating_sub(1);
                     }
                 }
             }
-            _ => {}
+            engine::scene::CommandAction::Draw(draw) => match draw {
+                Command::Image {
+                    x, y, w, h, source, ..
+                } => {
+                    let region_bounds = command_dynamic_bounds(
+                        [*x, *y, *w, *h],
+                        cur,
+                        active_clip_world,
+                        filter_depth,
+                        pic_world_bounds,
+                    );
+                    register_texture_consumer(cache, Arc::clone(source), layer_id, region_bounds);
+                }
+                Command::Canvas { list, .. } => {
+                    for image_ref in list.images() {
+                        register_texture_consumer(
+                            cache,
+                            Arc::clone(&image_ref.source),
+                            layer_id,
+                            pic_world_bounds,
+                        );
+                    }
+                }
+                Command::ShaderEffect {
+                    bounds,
+                    shader,
+                    textures,
+                    ..
+                } => {
+                    let region_bounds = command_dynamic_bounds(
+                        *bounds,
+                        cur,
+                        active_clip_world,
+                        filter_depth,
+                        pic_world_bounds,
+                    );
+                    let mut reads_backdrop =
+                        shader_reads_backdrop.get(shader).copied().unwrap_or(false);
+                    for tex in textures.iter() {
+                        if tex.as_ref() == engine::scene::BACKDROP_TEXTURE {
+                            reads_backdrop = true;
+                        } else {
+                            register_texture_consumer(
+                                cache,
+                                Arc::clone(tex),
+                                layer_id,
+                                region_bounds,
+                            );
+                        }
+                    }
+                    if animated_shader_ids.contains(shader) {
+                        register_animated_shader(cache, layer_id, region_bounds);
+                    }
+                    if reads_backdrop {
+                        let local = PaintBounds::from_rect(*bounds);
+                        let output = if filter_depth > 0 {
+                            pic_world_bounds
+                        } else {
+                            cur.map_bounds(local)
+                                .expand(FILTER_AA_PAD)
+                                .intersect(active_clip_world)
+                        };
+                        let input =
+                            cur.map_bounds(local.expand(SHADER_BACKDROP_MARGIN + FILTER_AA_PAD));
+                        if matches!(output, PaintBounds::Unbounded)
+                            || matches!(input, PaintBounds::Unbounded)
+                        {
+                            cache.has_unbounded_backdrop = true;
+                        } else if !matches!(output, PaintBounds::Empty) {
+                            cache.backdrops.push(BackdropRegion {
+                                layer: layer_id,
+                                output_bounds: output,
+                                input_sample_bounds: input.union(output),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
         }
     }
 }
 
+fn ancestor_incoming_ctm(
+    tree: &LayerTree,
+    overrides: &FxHashMap<LayerId, Layer>,
+    target: LayerId,
+) -> Affine2D {
+    let mut chain = [LayerId(0); 64];
+    let mut len = 0usize;
+    let mut cur = layer_ref(tree, overrides, target).and_then(|l| l.parent);
+    while let Some(id) = cur {
+        if len >= chain.len() {
+            return Affine2D::Complex;
+        }
+        chain[len] = id;
+        len += 1;
+        cur = layer_ref(tree, overrides, id).and_then(|l| l.parent);
+    }
+    let mut ctm = Affine2D::IDENTITY;
+    for &id in chain[..len].iter().rev() {
+        let Some(layer) = layer_ref(tree, overrides, id) else {
+            return Affine2D::Complex;
+        };
+        ctm = match &layer.kind {
+            LayerKind::Offset { x, y } => ctm.translate(*x, *y),
+            LayerKind::Transform {
+                translate_x,
+                translate_y,
+                rotate_rad,
+                scale_x,
+                scale_y,
+            } => ctm.concat(Affine2D::from_transform(
+                *translate_x,
+                *translate_y,
+                *rotate_rad,
+                *scale_x,
+                *scale_y,
+            )),
+            LayerKind::TransformMatrix { matrix, .. } => ctm.concat(Affine2D::from_m44(matrix)),
+            _ => ctm,
+        };
+    }
+    ctm
+}
+
 /// Propagates a layer's world-space damage upward through any ancestor `Blur`, `DropShadow`,
 /// `ColorFilter`, or clip layers so filter halos and clipped bounds are respected.
-fn propagate_through_ancestors(
+pub(crate) fn propagate_through_ancestors(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds_cache: &LayerBoundsCache,
     start: LayerId,
     mut damage: PaintBounds,
@@ -1080,18 +1147,19 @@ fn propagate_through_ancestors(
             LayerKind::Opacity { alpha: 0, .. } => return PaintBounds::Empty,
             LayerKind::Blur { sigma, .. } => {
                 if sigma.is_finite() && *sigma > 0.0 {
-                    // Ancestor blur reads and writes up to 3*sigma around the changed child;
-                    // conservatively union with the ancestor's full precomputed world bounds
-                    // (which already accounts for any scale/transform on the ancestor).
-                    damage = damage.union(bounds_cache.layer_bounds(ancestor_id));
+                    let ctm = ancestor_incoming_ctm(tree, overrides, ancestor_id);
+                    damage = expand_world_bounds_by_blur(damage, *sigma, ctm)
+                        .intersect(bounds_cache.layer_bounds(ancestor_id));
                 }
             }
             LayerKind::DropShadow { shadows, .. } => {
                 if !shadows.is_empty() {
-                    damage = damage.union(bounds_cache.layer_bounds(ancestor_id));
+                    let ctm = ancestor_incoming_ctm(tree, overrides, ancestor_id);
+                    damage = expand_world_bounds_by_drop_shadows(damage, shadows, ctm)
+                        .intersect(bounds_cache.layer_bounds(ancestor_id));
                 }
             }
-            LayerKind::ColorFilter { matrix } => {
+            LayerKind::ColorFilter { matrix, .. } => {
                 if matrix[3][4].abs() > 1e-6 {
                     return PaintBounds::Unbounded;
                 }
@@ -1118,11 +1186,12 @@ fn bounds_intersect(a: PaintBounds, b: PaintBounds) -> bool {
 /// Propagates damage across all backdrop-reading layers in `new_bounds` until a fixed point,
 /// ensuring any backdrop whose `input_sample_bounds` intersects damage is fully rebuilt along
 /// with its underlying input region (and any ancestor filters above that backdrop).
-fn propagate_backdrops_fixed_point(
+pub(crate) fn propagate_backdrops_fixed_point_scratch(
     new_tree: &LayerTree,
-    new_overrides: &HashMap<LayerId, Layer>,
+    new_overrides: &FxHashMap<LayerId, Layer>,
     new_bounds: &LayerBoundsCache,
     mut damage: PaintBounds,
+    visited: &mut Vec<bool>,
 ) -> (LogicalDamage, FullRedrawReason) {
     if matches!(damage, PaintBounds::Empty) {
         return (LogicalDamage::Empty, FullRedrawReason::None);
@@ -1135,7 +1204,8 @@ fn propagate_backdrops_fixed_point(
     }
 
     if !new_bounds.backdrops.is_empty() {
-        let mut visited = vec![false; new_bounds.backdrops.len()];
+        visited.clear();
+        visited.resize(new_bounds.backdrops.len(), false);
         loop {
             let mut grew = false;
             for (idx, bd) in new_bounds.backdrops.iter().enumerate() {
@@ -1181,10 +1251,26 @@ fn propagate_backdrops_fixed_point(
     }
 }
 
+fn propagate_backdrops_fixed_point(
+    new_tree: &LayerTree,
+    new_overrides: &FxHashMap<LayerId, Layer>,
+    new_bounds: &LayerBoundsCache,
+    damage: PaintBounds,
+) -> (LogicalDamage, FullRedrawReason) {
+    let mut visited = Vec::new();
+    propagate_backdrops_fixed_point_scratch(
+        new_tree,
+        new_overrides,
+        new_bounds,
+        damage,
+        &mut visited,
+    )
+}
+
 /// Computes conservative logical-space damage for all animated shaders in `bounds`.
 pub(crate) fn compute_animated_shader_damage(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds: &LayerBoundsCache,
 ) -> (LogicalDamage, FullRedrawReason) {
     if bounds.animated_shaders.is_empty() {
@@ -1205,7 +1291,7 @@ pub(crate) fn compute_animated_shader_damage(
 /// Computes conservative logical-space damage for all consumers of `sources`.
 pub(crate) fn compute_texture_damage_bounds(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds: &LayerBoundsCache,
     sources: &FxHashSet<Arc<str>>,
 ) -> PaintBounds {
@@ -1233,7 +1319,7 @@ pub(crate) fn compute_texture_damage_bounds(
 )]
 pub(crate) fn merge_and_propagate_logical_damage(
     tree: &LayerTree,
-    overrides: &HashMap<LayerId, Layer>,
+    overrides: &FxHashMap<LayerId, Layer>,
     bounds: &LayerBoundsCache,
     a: LogicalDamage,
     a_reason: FullRedrawReason,
@@ -1278,11 +1364,11 @@ pub(crate) fn merge_and_propagate_logical_damage(
 pub(crate) fn compute_scene_damage(
     old_tree: &LayerTree,
     old_bounds: &LayerBoundsCache,
-    old_overrides: &HashMap<LayerId, Layer>,
-    old_uniform_overrides: &HashMap<LayerId, Vec<(u8, f32)>>,
+    old_overrides: &FxHashMap<LayerId, Layer>,
+    old_uniform_overrides: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     new_tree: &LayerTree,
     new_bounds: &LayerBoundsCache,
-    new_overrides: &HashMap<LayerId, Layer>,
+    new_overrides: &FxHashMap<LayerId, Layer>,
     delta: &SceneDelta,
 ) -> (LogicalDamage, FullRedrawReason) {
     if delta.base_epoch != old_tree.epoch {
@@ -1393,14 +1479,15 @@ pub(crate) fn compute_scene_damage(
 }
 
 /// Computes conservative logical-space damage when compositor track overrides change on the same tree.
+#[cfg(test)]
 pub(crate) fn compute_compositor_override_damage(
     tree: &LayerTree,
     old_bounds: &LayerBoundsCache,
-    old_overrides: &HashMap<LayerId, Layer>,
-    old_uniforms: &HashMap<LayerId, Vec<(u8, f32)>>,
+    old_overrides: &FxHashMap<LayerId, Layer>,
+    old_uniforms: &FxHashMap<LayerId, Vec<(u8, f32)>>,
     new_bounds: &LayerBoundsCache,
-    new_overrides: &HashMap<LayerId, Layer>,
-    new_uniforms: &HashMap<LayerId, Vec<(u8, f32)>>,
+    new_overrides: &FxHashMap<LayerId, Layer>,
+    new_uniforms: &FxHashMap<LayerId, Vec<(u8, f32)>>,
 ) -> (LogicalDamage, FullRedrawReason) {
     let mut damage = PaintBounds::Empty;
 
@@ -1542,12 +1629,12 @@ mod tests {
         ];
 
         let pic_index = FxHashMap::default();
-        let empty = HashMap::new();
-        let empty_u = HashMap::new();
+        let empty = FxHashMap::default();
+        let empty_u = FxHashMap::default();
         let base_bounds = compute_layer_bounds(&tree, &pic_index, &empty);
 
         // 1. Paint radius override dirties paint bounds.
-        let mut paint_ov = HashMap::new();
+        let mut paint_ov = FxHashMap::default();
         let mut updated_paint = tree.layers[1].clone();
         if let LayerKind::Paint(ref mut slot) = updated_paint.kind {
             slot.radius = 20.0;
@@ -1568,7 +1655,7 @@ mod tests {
         );
 
         // 2. Clip corner_radius override dirties clipped child bounds.
-        let mut clip_ov = HashMap::new();
+        let mut clip_ov = FxHashMap::default();
         let mut updated_clip = tree.layers[0].clone();
         if let LayerKind::Clip {
             ref mut corner_radius,
@@ -1593,7 +1680,7 @@ mod tests {
         );
 
         // 3. CornerClip radii override dirties squircle bounds.
-        let mut cc_ov = HashMap::new();
+        let mut cc_ov = FxHashMap::default();
         let mut updated_cc = tree.layers[2].clone();
         if let LayerKind::CornerClip {
             ref mut corners, ..

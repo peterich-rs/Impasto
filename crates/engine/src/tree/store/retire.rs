@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::Error;
 use crate::geometry::MAX_GENERATION;
-use crate::tree::node::SlotIdx;
+use crate::tree::node::{NodePresenceFlags, SlotIdx};
 use crate::tree::{Discarded, Gesture, NodeId, Tree};
 
 pub(super) fn discontinue_interaction(tree: &mut Tree, child: NodeId) -> Vec<Gesture> {
@@ -13,9 +13,11 @@ pub(super) fn discontinue_interaction(tree: &mut Tree, child: NodeId) -> Vec<Ges
 }
 
 pub(super) fn drop_scopes_under(tree: &mut Tree, root: NodeId) {
-    tree.interaction
-        .scopes
-        .retain(|&scope| !tree.store.nodes.contains(root, scope));
+    if !tree.interaction.scopes.is_empty() {
+        tree.interaction
+            .scopes
+            .retain(|&scope| !tree.store.nodes.contains(root, scope));
+    }
 }
 
 /// Retires `id` and every descendant. The caller guarantees `id` has no parent.
@@ -29,25 +31,48 @@ pub(super) fn discard(tree: &mut Tree, id: NodeId) -> Result<Discarded, Error> {
         return Err(Error::NotAChild);
     }
     let was_root = tree.store.root == Some(id);
-    tree.store.pending_discard.retain(|pending| *pending != id);
+    tree.store.unqueue_pending_discard(id);
     drop_scopes_under(tree, id);
     let gestures = tree.blur_contained(id);
     tree.drop_routes_in(id);
     if tree.node(id)?.has_layout() {
         tree.release_taffy(id)?;
     }
-    let mut ids = Vec::new();
-    tree.retire_postorder(id, &mut ids)?;
-    for id in &ids {
-        tree.store.list_child_order.remove(id);
-        tree.store.list_separators.remove(id);
-        tree.style.remove_container(id);
-        tree.constraints.forget(*id);
-        tree.debug.test_ids.remove(id);
-        tree.store.platform_views.remove(id);
-        tree.semantics.remove_autofill_node(id);
-        tree.interaction.remove_discarded_node(id);
-        tree.motion.retire_node(*id);
+    let mut retired = Vec::new();
+    tree.retire_postorder(id, &mut retired)?;
+    let has_list_order = !tree.store.list_child_order.is_empty();
+    let has_list_seps = !tree.store.list_separators.is_empty();
+    let has_containers = tree.style.has_containers();
+    let has_test_ids = !tree.debug.test_ids.is_empty();
+    let has_platform_views = !tree.store.platform_views.is_empty();
+    let mut ids = Vec::with_capacity(retired.len());
+    for (id, flags) in retired {
+        ids.push(id);
+        if has_list_order && tree.store.list_child_order.remove(&id).is_some() {
+            tree.store.nodes.invalidate_euler();
+        }
+        if has_list_seps {
+            tree.store.list_separators.remove(&id);
+        }
+        if has_containers {
+            tree.style.remove_container(&id);
+        }
+        if flags.contains(NodePresenceFlags::HAS_CONSTRAINT) {
+            tree.constraints.forget(id);
+        }
+        if has_test_ids {
+            tree.debug.test_ids.remove(&id);
+        }
+        if has_platform_views && tree.store.platform_views.remove(&id) {
+            tree.store.nodes.invalidate_euler();
+        }
+        tree.semantics.remove_autofill_node(&id);
+        if flags.contains(NodePresenceFlags::HAS_INTERACTION) {
+            tree.interaction.remove_discarded_node(&id);
+        }
+        if flags.contains(NodePresenceFlags::HAS_MOTION) {
+            tree.motion.retire_node(id);
+        }
     }
     if was_root {
         tree.layout.laid_out = false;
@@ -68,7 +93,7 @@ pub(super) fn has_pending_discard(tree: &Tree) -> bool {
 /// A child inserted before this call is left in place. Ids already retired
 /// by an earlier [`Tree::discard`] are skipped.
 pub(super) fn discard_detached(tree: &mut Tree) -> Discarded {
-    let pending = std::mem::take(&mut tree.store.pending_discard);
+    let pending = tree.store.take_pending_discard();
     let mut ids = Vec::new();
     let mut gestures = Vec::new();
     for id in pending {
@@ -91,14 +116,14 @@ pub(super) fn discard_detached(tree: &mut Tree) -> Discarded {
 /// Queues a parentless non-root node for retirement unless it is inserted again.
 pub(super) fn discard_if_unattached(tree: &mut Tree, id: NodeId) {
     if tree.store.root != Some(id) && tree.node(id).is_ok_and(|node| node.parent().is_none()) {
-        tree.store.pending_discard.push(id);
+        tree.store.queue_pending_discard(id);
     }
 }
 
 pub(super) fn retire_postorder(
     tree: &mut Tree,
     id: NodeId,
-    retired: &mut Vec<NodeId>,
+    retired: &mut Vec<(NodeId, NodePresenceFlags)>,
 ) -> Result<(), Error> {
     let mut child = tree.node(id)?.first_child();
     while let Some(current) = child {
@@ -106,15 +131,15 @@ pub(super) fn retire_postorder(
         tree.retire_postorder(current, retired)?;
         child = next;
     }
-    retired.push(id);
-    tree.retire(id.index);
+    let flags = tree.retire(id.index);
+    retired.push((id, flags));
     Ok(())
 }
 
 /// Drops whatever occupies `index` and recycles it until the generation cap.
-pub(super) fn retire(tree: &mut Tree, index: u32) {
+pub(super) fn retire(tree: &mut Tree, index: u32) -> NodePresenceFlags {
     let Some(idx) = SlotIdx::try_from_index(index) else {
-        return;
+        return NodePresenceFlags::empty();
     };
     let Some(generation) = tree
         .store
@@ -124,9 +149,10 @@ pub(super) fn retire(tree: &mut Tree, index: u32) {
         .filter(|slot| slot.is_live())
         .map(|slot| slot.generation)
     else {
-        return;
+        return NodePresenceFlags::empty();
     };
     let id = NodeId { index, generation };
+    let flags = tree.store.nodes.presence(index);
     tree.style.remove_group(&id);
     if let Some(tracker) = tree.debug.repaint.as_mut() {
         tracker.retire(index);
@@ -149,16 +175,24 @@ pub(super) fn retire(tree: &mut Tree, index: u32) {
         tree.store.root = None;
     }
     tree.drop_style(index);
-    tree.store.inline_objects.remove(&id);
-    crate::tree::shader::remove_shader_effect(tree, id);
+    if !tree.store.inline_objects.is_empty() {
+        tree.store.inline_objects.remove(&id);
+    }
+    if !tree.scene.shader_effects.is_empty() {
+        crate::tree::shader::remove_shader_effect(tree, id);
+    }
     crate::tree::record::forget_retained_rect(tree, id);
-    crate::tree::scroll::forget_scroll_rules(tree, id);
+    if flags.contains(NodePresenceFlags::HAS_SCROLL_RULE) {
+        crate::tree::scroll::forget_scroll_rules(tree, id);
+    }
     tree.scene.retire_node(id);
-    tree.interaction.retire_slot(id, index);
+    if flags.contains(NodePresenceFlags::HAS_INTERACTION) {
+        tree.interaction.retire_slot(id, index);
+    }
     tree.layout.arena.release_slot(idx);
     tree.store.nodes.clear_slot(idx);
     if generation >= MAX_GENERATION {
-        return;
+        return flags;
     }
     let next_gen = generation + 1;
     tree.store.nodes.topo[idx.slot()].generation = next_gen;
@@ -166,4 +200,5 @@ pub(super) fn retire(tree: &mut Tree, index: u32) {
         index,
         generation: next_gen,
     });
+    flags
 }

@@ -44,6 +44,8 @@ impl MethodExec for RtExec {
 pub fn settle_factory(inbox: Arc<Inbox>) -> Arc<dyn Fn(u64) -> Settle + Send + Sync> {
     Arc::new(move |token| {
         let inbox = Arc::clone(&inbox);
-        Settle::new(move |result| inbox.post(Command::Io(IoEvent::Plugin { token, result })))
+        Settle::new(move |result| {
+            inbox.post(Command::Io(IoEvent::Plugin { token, result }));
+        })
     })
 }

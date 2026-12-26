@@ -1,6 +1,6 @@
 //! Picks motions whose source state can sleep until a compositor handoff.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use crate::motion::{AnimProp, MotionCurve};
 use crate::scene::{
@@ -343,7 +343,7 @@ impl CompositorCtx<'_> {
             AnimProp::Opacity => (
                 layers.opacity?,
                 CompositorProp::Opacity,
-                Some([0.0, 255.0]),
+                Some([0.0, 1.0]),
                 None,
             ),
             AnimProp::ScrollX | AnimProp::ScrollY => {
@@ -698,37 +698,61 @@ impl CompositorCtx<'_> {
 
     pub(in crate::tree) fn platform_view_conflict(&self) -> Option<(NodeId, NodeId)> {
         let root = self.store.root?;
+        if self.store.platform_views.is_empty()
+            || (self.motion.motions.is_empty()
+                && self.motion.graph_engine.timelines.is_empty()
+                && self.motion.graph_engine.scroll_values.is_empty())
+        {
+            return None;
+        }
+        let vp_origin = self.viewport.origin();
+        let vp_size = self.viewport.viewport().unwrap_or((0.0, 0.0));
+        let layout_epoch = self
+            .layout
+            .geometry_epoch
+            .wrapping_mul(31)
+            .wrapping_add(self.scene.canvas_geometry_epoch)
+            .rotate_left(7)
+            ^ (u64::from(vp_origin.0.to_bits()) | (u64::from(vp_origin.1.to_bits()) << 32))
+            ^ (u64::from(vp_size.0.to_bits()) | (u64::from(vp_size.1.to_bits()) << 32))
+                .rotate_left(19);
+        let key = super::record::PvConflictKey {
+            structure_epoch: self.store.structure_epoch,
+            euler_version: self.store.nodes.euler_version(),
+            motion_epoch: self.motion.conflict_epoch(),
+            layout_epoch,
+        };
+        if let Some((cached_key, cached_result)) = self.scene.cached_pv_conflict.get()
+            && cached_key == key
+        {
+            return cached_result;
+        }
+        let result = self.compute_platform_view_conflict(root);
+        self.scene.cached_pv_conflict.set(Some((key, result)));
+        result
+    }
+
+    fn compute_platform_view_conflict(&self, _root: NodeId) -> Option<(NodeId, NodeId)> {
         let mut graph_targets = self.motion.graph_engine.active_binding_nodes();
         for n in self.motion.graph_engine.scroll_binding_nodes() {
             if !graph_targets.contains(&n) {
                 graph_targets.push(n);
             }
         }
-        if self.store.platform_views.is_empty()
-            || (self.motion.motions.is_empty() && graph_targets.is_empty())
-        {
+        if self.motion.motions.is_empty() && graph_targets.is_empty() {
             return None;
         }
-        let mut order = HashMap::new();
-        let mut views = Vec::new();
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            order.insert(id, order.len());
-            if self.store.platform_views.contains(&id) {
-                views.push(id);
-            }
-            if let Some(children) = super::store::ordered_children(self.store, id, true) {
-                pending.extend(children);
-            } else if let Some(order) = self.store.list_child_order.get(&id) {
-                pending.extend(order.iter().rev().copied());
-            } else if let Some(node) = self.get(id) {
-                let mut child = node.last_child();
-                while let Some(id) = child {
-                    pending.push(id);
-                    child = self.get(id).and_then(|node| node.prev());
-                }
-            }
+        self.store.ensure_euler();
+        let mut views: Vec<(u32, NodeId)> = self
+            .store
+            .platform_views
+            .iter()
+            .filter_map(|&pv| self.store.euler_tin(pv).map(|tin| (tin, pv)))
+            .collect();
+        if views.is_empty() {
+            return None;
         }
+        views.sort_unstable_by_key(|&(tin, _)| tin);
         let targets: Vec<_> = self
             .motion
             .motions
@@ -739,16 +763,16 @@ impl CompositorCtx<'_> {
             })
             .chain(graph_targets.into_iter().map(|node| (node, false, node)))
             .collect();
-        for view in views {
+        for (view_rank, view) in views {
             let clip = self.hit_ctx().visible_scene_rect(view).ok();
             for &(target, scroll, source) in &targets {
-                let Some(&rank) = order.get(&target) else {
+                let Some(rank) = self.store.euler_tin(target) else {
                     continue;
                 };
                 if self.store.nodes.contains(target, view) {
                     return Some((view, source));
                 }
-                if rank <= order[&view] || clip.is_some_and(|rect| rect.w <= 0.0 || rect.h <= 0.0) {
+                if rank <= view_rank || clip.is_some_and(|rect| rect.w <= 0.0 || rect.h <= 0.0) {
                     continue;
                 }
                 let envelope = self.conservative_motion_bounds(target, scroll, &targets);
@@ -1107,7 +1131,7 @@ mod tests {
         tree.add_child(root, child)?;
         tree.set_transition_snapshot(root, true)?;
         tree.tick_motions(100.0);
-        for (prop, to) in [(AnimProp::Opacity, 250.0), (AnimProp::TranslateY, 12.0)] {
+        for (prop, to) in [(AnimProp::Opacity, 0.95), (AnimProp::TranslateY, 12.0)] {
             tree.animate(
                 root,
                 prop,
@@ -1778,7 +1802,7 @@ mod platform_conflicts {
         tree.set_transition_snapshot(scroll, true)?;
         tree.set_rect_observation(child, ObservationMask::FULL_LAYOUT)?;
         tree.set_rect_observation(scroll, ObservationMask::FULL_LAYOUT)?;
-        animate(&mut tree, scroll, AnimProp::Opacity, 128.0);
+        animate(&mut tree, scroll, AnimProp::Opacity, 0.5);
         tree.record_layers()?;
         tree.clear_paint();
         let scene = tree.layer_tree();
@@ -2012,7 +2036,6 @@ mod platform_conflicts {
             BoxShadow, ColorStop, CompositorProgramRunner, CompositorProp, Gradient, LayerKind,
             apply_compositor_programs,
         };
-        use std::collections::HashMap;
 
         // (a) Filled + clipped node emits dual Paint + Clip ProgramBindings and matches UI.
         let mut tree = Tree::new(MonoShaper::default());
@@ -2067,8 +2090,8 @@ mod platform_conflicts {
         let mut runner = CompositorProgramRunner::new(&scene.programs[0]);
         let sample = runner.sample(100.0).expect("mid-flight radius sample");
         assert!((sample.binding_values[0] - 14.0).abs() < 1e-3);
-        let mut overrides = HashMap::new();
-        let mut uniforms = HashMap::new();
+        let mut overrides = rustc_hash::FxHashMap::default();
+        let mut uniforms = rustc_hash::FxHashMap::default();
         assert!(apply_compositor_programs(
             &scene.layers,
             &scene.programs,
@@ -2185,8 +2208,8 @@ mod platform_conflicts {
         assert_eq!(sq_scene.programs.len(), 1);
         assert_eq!(sq_scene.programs[0].bindings.len(), 2);
         let sq_sample = sq_scene.programs[0].sample(100.0).expect("squircle sample");
-        let mut sq_overrides = HashMap::new();
-        let mut sq_uniforms = HashMap::new();
+        let mut sq_overrides = rustc_hash::FxHashMap::default();
+        let mut sq_uniforms = rustc_hash::FxHashMap::default();
         assert!(apply_compositor_programs(
             &sq_scene.layers,
             &sq_scene.programs,

@@ -4,6 +4,95 @@ use crate::text::MonoShaper;
 use crate::tree::Tree;
 
 #[test]
+fn scroll_zero_blur_omits_flat_push_blur_but_preserves_compositor_layer_anchor()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
+    tree.set_viewport(0.0, 0.0, 120.0, 80.0)?;
+    tree.set_size(viewport, 120.0, 80.0)?;
+    let content = tree.column(0.0)?;
+    let card = tree.sized(120.0, 160.0)?;
+    tree.set_class_str(card, "bg-blue-500")?;
+    tree.add_child(viewport, content)?;
+    tree.add_child(content, card)?;
+    tree.add_scroll_binding(
+        viewport,
+        ScrollSource::Y,
+        card,
+        ScrollTargetProp::BlurSigma,
+        ScrollCurve::Linear {
+            factor: 0.1,
+            offset: 0.0,
+            maximum: Some(12.0),
+        },
+    )?;
+    tree.layout()?;
+    tree.record_layers()?;
+
+    // Layer tree MUST preserve the zero-sigma Blur anchor so scroll-driven BlurSigma
+    // compositor tracks can bind to `layers.blur`.
+    let layer_tree = tree.layer_tree();
+    assert!(
+        layer_tree.layers.iter().any(|layer| matches!(
+            layer.kind,
+            crate::scene::LayerKind::Blur { sigma, .. } if sigma == 0.0
+        )),
+        "push_effect_layers must retain zero-sigma Blur anchor for scroll BlurSigma bindings"
+    );
+
+    // Flat command stream MUST omit no-op PushBlur(0.0) and maintain exact push/pop balance.
+    let draw_list = tree.record()?;
+    let mut depth: isize = 0;
+    for cmd in &draw_list.commands {
+        assert!(
+            !matches!(cmd, crate::scene::Command::PushBlur { sigma, .. } if !sigma.is_finite() || *sigma <= 0.0),
+            "Tree::record() must not emit non-positive PushBlur: {cmd:?}"
+        );
+        if cmd.pushes_scope() {
+            depth += 1;
+        } else if matches!(cmd, crate::scene::Command::Pop) {
+            depth -= 1;
+            assert!(depth >= 0, "flat command stream popped below zero");
+        }
+    }
+    assert_eq!(depth, 0, "flat command stream ended with unbalanced stack");
+    Ok(())
+}
+
+#[test]
+fn stale_retained_patch_references_fall_back_to_full_record_without_panicking()
+-> Result<(), crate::Error> {
+    let mut tree = Tree::new(MonoShaper::new());
+    let root = tree.column(0.0)?;
+    let box_node = tree.sized(60.0, 40.0)?;
+    tree.set_class_str(box_node, "bg-red-500")?;
+    tree.add_child(root, box_node)?;
+    let stale_node = tree.sized(10.0, 10.0)?;
+    tree.add_child(root, stale_node)?;
+    tree.remove(root, stale_node)?;
+    tree.set_viewport(0.0, 0.0, 120.0, 120.0)?;
+    tree.layout()?;
+    tree.record_layers()?;
+
+    // 1. Stale NodeId in picture_patches triggers invalidation + full record fallback.
+    tree.scene.retained.picture_patches.insert(stale_node);
+    tree.scene.needs_paint = true;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()?;
+
+    // 2. Out-of-bounds LayerId in pending triggers invalidation + full record fallback.
+    tree.scene.retained.pending.insert(
+        crate::scene::LayerId(u32::MAX),
+        crate::scene::LayerKind::Offset { x: 1.0, y: 2.0 },
+    );
+    tree.scene.needs_paint = true;
+    tree.record_layers()?;
+    assert!(tree.layer_record_visits() > 0);
+    tree.assert_full_scene_matches()
+}
+
+#[test]
 fn scroll_offset_only_moves_layers_and_refreshes_hidden_image_demand() -> Result<(), crate::Error> {
     let mut tree = Tree::new(MonoShaper::new());
     let viewport = tree.scroll_with(ScrollAxis::Vertical)?;
@@ -1037,7 +1126,6 @@ fn parallel_timeline_shared_derived_matches_ui_and_raster() -> Result<(), crate:
 fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), crate::Error> {
     use crate::motion::{AnimProp, RestThreshold, StartPolicy, TimelineSpec};
     use crate::scene::{CompositorProgramRunner, LayerKind, apply_compositor_programs};
-    use std::collections::HashMap;
 
     let mut tree = Tree::new(MonoShaper::new());
     tree.set_viewport(0.0, 0.0, 200.0, 80.0)?;
@@ -1095,16 +1183,18 @@ fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), cr
     let wrap_layer = scene
         .programs
         .iter()
-        .flat_map(|p| p.bindings.iter())
-        .find(|b| b.value == sx)
+        .flat_map(|p| p.bindings.iter().map(move |b| (p, b)))
+        .find(|(p, b)| p.graph.original_id(b.value) == sx)
         .expect("pill_wrap binding")
+        .1
         .layer;
     let body_layer = scene
         .programs
         .iter()
-        .flat_map(|p| p.bindings.iter())
-        .find(|b| b.value == w_scale)
+        .flat_map(|p| p.bindings.iter().map(move |b| (p, b)))
+        .find(|(p, b)| p.graph.original_id(b.value) == w_scale)
         .expect("pill_body binding")
+        .1
         .layer;
     assert_ne!(wrap_layer, body_layer);
 
@@ -1119,8 +1209,8 @@ fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), cr
             .iter_mut()
             .map(|r| r.sample(t).expect("runner sample"))
             .collect();
-        let mut overrides = HashMap::new();
-        let mut shader_uniforms = HashMap::new();
+        let mut overrides = rustc_hash::FxHashMap::default();
+        let mut shader_uniforms = rustc_hash::FxHashMap::default();
         assert!(apply_compositor_programs(
             &scene.layers,
             &scene.programs,

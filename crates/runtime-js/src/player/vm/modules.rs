@@ -11,6 +11,14 @@ pub(crate) fn compile_declarations() -> [(&'static str, &'static [&'static str])
     impasto_api::MODULES
 }
 
+#[cfg(test)]
+pub(crate) fn declared_prop_and_gesture_names() -> (&'static [&'static str], Vec<&'static str>) {
+    (
+        protocol::PropId::ALL_NAMES,
+        bindings::GESTURES.iter().map(|&(name, _)| name).collect(),
+    )
+}
+
 fn evaluate_exports<'js>(
     module: &[&str],
     ctx: &Ctx<'js>,

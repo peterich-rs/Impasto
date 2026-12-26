@@ -11,11 +11,6 @@ pub struct CleanReport {
     pub removed: Vec<PathBuf>,
 }
 
-pub fn clean() -> Result<()> {
-    let app = crate::project::app::App::current()?;
-    clean_in(&app.root)
-}
-
 pub fn clean_in(root: &Path) -> Result<()> {
     clean_in_with_force(root, false).map(|_| ())
 }

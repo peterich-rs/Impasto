@@ -7,10 +7,12 @@ mod android_vulkan;
 mod canvas2d;
 mod color;
 mod damage;
+mod damage_incremental;
 mod fonts;
 mod geometry;
 mod gpu_view;
 mod inline_image;
+mod lru;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod metal;
 mod picture_cache;
@@ -29,14 +31,15 @@ mod textures;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::scene::{
-    CompositorProgramRunner, CompositorScrollProgramRunner, Layer, LayerId, LayerTree, PictureId,
+    CompositorProgramRunner, CompositorSample, CompositorScrollProgramRunner, Layer, LayerId,
+    LayerTree, PictureId, TransformAccumulator,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -48,7 +51,9 @@ pub(crate) use submit::{GpuBackend, configure_context_options, configure_direct_
 
 pub use damage::{DamageRect, PARTIAL_REDRAW_MAX_FRACTION};
 pub use fonts::{FontLibrary, ShapeStats};
-pub use gpu_view::{GpuContext, GpuViewError, GpuViewFormat, GpuViewId, GpuViewProducer};
+pub use gpu_view::{
+    GpuContext, GpuViewError, GpuViewFormat, GpuViewFrame, GpuViewId, GpuViewProducer,
+};
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use metal::{MetalOffscreenTarget, MetalSliceBatch};
 pub use pipeline_cache::PipelineCacheStats;
@@ -242,9 +247,23 @@ pub(crate) enum TextureDamage {
     Unknown,
 }
 
+/// Reusable scratch buffers for zero-allocation 120Hz compositor track & program ticks.
+#[derive(Default)]
+pub(crate) struct CompositorScratch {
+    pub(crate) last_target_ms: f64,
+    pub(crate) samples: Vec<CompositorSample>,
+    pub(crate) transforms: TransformAccumulator,
+    pub(crate) prev_overrides: FxHashMap<LayerId, Layer>,
+    pub(crate) prev_uniforms: FxHashMap<LayerId, Vec<(u8, f32)>>,
+    pub(crate) dirty_roots: Vec<LayerId>,
+    pub(crate) dirty_uniforms: Vec<LayerId>,
+    pub(crate) backdrop_visited: Vec<bool>,
+}
+
 pub(crate) struct Frame {
     pub(crate) tree: Arc<LayerTree>,
     pub(crate) picture_index: FxHashMap<PictureId, usize>,
+    pub(crate) static_meta: damage_incremental::StaticSceneMeta,
     pub(crate) bounds: damage::LayerBoundsCache,
     pub(crate) scale: f32,
     pub(crate) views: Arc<[u64]>,
@@ -258,10 +277,11 @@ pub(crate) struct Frame {
     pub(crate) logical_damage: damage::LogicalDamage,
     pub(crate) damage: DamageRect,
     pub(crate) full_redraw_reason: FullRedrawReason,
-    pub(crate) compositor_overrides: HashMap<LayerId, Layer>,
-    pub(crate) shader_uniform_overrides: HashMap<LayerId, Vec<(u8, f32)>>,
+    pub(crate) compositor_overrides: FxHashMap<LayerId, Layer>,
+    pub(crate) shader_uniform_overrides: FxHashMap<LayerId, Vec<(u8, f32)>>,
     pub(crate) program_runners: Vec<CompositorProgramRunner>,
     pub(crate) scroll_program_runners: Vec<CompositorScrollProgramRunner>,
+    pub(crate) compositor_scratch: CompositorScratch,
 }
 
 pub struct Rasterizer {
@@ -720,12 +740,37 @@ impl Rasterizer {
         #[cfg(target_os = "android")]
         {
             // SAFETY: caller guarantees the buffer lifetime, GPU-sampleable usage, and lease.
-            unsafe { self.import_android_vulkan_texture(buffer, size, Box::new(release)) }
+            unsafe { self.import_android_vulkan_texture(buffer, None, size, Box::new(release)) }
         }
         #[cfg(not(target_os = "android"))]
         {
             let _ = (buffer, size, release);
             Ok(None)
+        }
+    }
+
+    /// Imports an Android hardware buffer frame with an optional producer sync fence fd
+    /// waited asynchronously on the GPU via `VK_KHR_external_semaphore_fd`.
+    ///
+    /// # Safety
+    ///
+    /// The buffer must remain live, GPU-sampleable and exclusively leased
+    /// from the producer until `release` runs.
+    #[cfg(target_os = "android")]
+    #[expect(
+        unsafe_code,
+        reason = "retains the Android hardware buffer import contract with sync fence"
+    )]
+    pub unsafe fn import_android_texture_fenced(
+        &self,
+        buffer: NonNull<c_void>,
+        acquire_fence: Option<std::os::fd::OwnedFd>,
+        size: PixelSize,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<Option<GpuImage>, Status> {
+        // SAFETY: caller guarantees the buffer lifetime, GPU-sampleable usage, and lease.
+        unsafe {
+            self.import_android_vulkan_texture(buffer, acquire_fence, size, Box::new(release))
         }
     }
 }

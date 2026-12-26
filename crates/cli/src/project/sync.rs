@@ -33,24 +33,24 @@ pub(crate) fn android_has_generated_manifest(app: &App, inputs: &Platform) -> bo
         || app.branding.has_launch_color()
 }
 
-pub fn run_with_policy(
+pub fn run_with_policy_in(
+    root: &Path,
     platform: Option<&str>,
     flavor: Option<&str>,
     mode: crate::workflow::plan::BuildMode,
     policy: crate::workflow::request::ResolutionPolicy,
 ) -> Result<()> {
     crate::workflow::assemble::ensure_not_in_assemble("sync")?;
-    let root = std::env::current_dir()?;
     if !root.join("app.toml").is_file() && root.join("plugin.toml").is_file() {
         anyhow::ensure!(flavor.is_none(), "--flavor applies only to applications");
         return sync_with_options(
-            &App::for_plugin_with_policy(root, policy)?,
+            &App::for_plugin_with_policy(root.to_path_buf(), policy)?,
             platform,
             mode,
             policy,
         );
     }
-    let app = App::current_flavor_with_policy(flavor, policy)?;
+    let app = App::in_dir_flavor_with_policy(root, flavor, policy)?;
     crate::project::create::scaffold(&app)?;
     sync_with_options(&app, platform, mode, policy)
 }

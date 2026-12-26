@@ -85,7 +85,7 @@ fn since_arg(args: &[PluginValue]) -> u64 {
 
 fn logs_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
-    let guard = hub.logs.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = hub.log.logs.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
         .tail(since)
         .map(|entry| {
@@ -108,7 +108,7 @@ fn logs_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginVa
 
 fn errors_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
-    let guard = hub.errors.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = hub.log.errors.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
         .tail(since)
         .map(|entry| {
@@ -137,7 +137,7 @@ fn errors_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<Plugin
 
 fn network_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let since = since_arg(args);
-    let guard = hub.network.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = hub.net.network.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
         .tail(since)
         .map(|entry| {
@@ -245,7 +245,7 @@ fn frames_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<Plugin
     let since = since_arg(args);
     let refresh_rate = hub.refresh_rate();
     let actual_refresh_rate = hub.actual_refresh_rate();
-    let guard = hub.frames.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = hub.frame.frames.lock().unwrap_or_else(|p| p.into_inner());
     let entries: Vec<PluginValue> = guard
         .tail(since)
         .map(|frame| {
@@ -410,6 +410,7 @@ fn frames_channel(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<Plugin
 fn gpu_timing(hub: &DiagnosticsStore, args: &[PluginValue]) -> Result<PluginValue, String> {
     let number = since_arg(args);
     let timing = hub
+        .frame
         .frames
         .lock()
         .unwrap_or_else(|p| p.into_inner())

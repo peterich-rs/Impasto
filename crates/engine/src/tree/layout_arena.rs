@@ -91,37 +91,31 @@ pub(super) struct InlineChildren {
     pub(super) measured: Arc<[InlineBoxKey]>,
 }
 
-pub(super) struct LayoutNodeState {
-    pub(super) unrounded: Layout,
-    pub(super) rounded: Layout,
-    pub(super) rounded_epoch: u64,
-    pub(super) cache: Option<Box<Cache>>,
-    pub(super) needs_baseline: bool,
-    pub(super) child_placement_pending: bool,
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct LayoutSlotFlags: u8 {
+        const OCCUPIED                = 1 << 0;
+        const NEEDS_BASELINE          = 1 << 1;
+        const CHILD_PLACEMENT_PENDING = 1 << 2;
+    }
 }
 
-impl LayoutNodeState {
-    fn new() -> Self {
-        Self {
-            unrounded: Layout::with_order(0),
-            rounded: Layout::with_order(0),
-            rounded_epoch: 0,
-            cache: None,
-            needs_baseline: false,
-            child_placement_pending: false,
-        }
+fn grow_to<T: Clone>(vec: &mut Vec<T>, new_len: usize, fill: T) {
+    if new_len > vec.capacity() {
+        let cap = vec.capacity();
+        let target = new_len.max(cap.saturating_add((cap >> 2).max(64)));
+        vec.reserve_exact(target - vec.len());
     }
-
-    pub(super) fn clear_cache(&mut self) {
-        if let Some(cache) = self.cache.as_deref_mut() {
-            cache.clear();
-        }
-    }
+    vec.resize(new_len, fill);
 }
 
 #[derive(Default)]
 pub(super) struct LayoutArena {
-    pub(super) states: Vec<Option<Box<LayoutNodeState>>>,
+    pub(super) unrounded: Vec<Layout>,
+    pub(super) rounded: Vec<Layout>,
+    pub(super) rounded_epochs: Vec<u64>,
+    pub(super) slot_flags: Vec<LayoutSlotFlags>,
+    pub(super) caches: FxHashMap<SlotIdx, Box<Cache>>,
     pub(super) queries: FxHashMap<SlotIdx, Box<BoundaryQueries>>,
     pub(super) hoisted: FxHashMap<SlotIdx, Vec<SlotIdx>>,
     pub(super) containing: FxHashMap<SlotIdx, SlotIdx>,
@@ -130,7 +124,6 @@ pub(super) struct LayoutArena {
     pub(super) inline_owner: FxHashMap<SlotIdx, SlotIdx>,
     pub(super) baseline: FxHashMap<SlotIdx, f32>,
     pub(super) last_available: FxHashMap<SlotIdx, Size<AvailableSpace>>,
-    hoisted_count: u32,
     had_inline: bool,
     // Count in reverse depth order during replay so a boundary sees the
     // results of any changed boundaries inside it.
@@ -151,16 +144,19 @@ pub(super) struct LayoutArena {
 impl LayoutArena {
     #[cfg(test)]
     pub(super) fn memory_stats(&self) -> (usize, usize, usize, usize, usize, usize) {
-        let vec_cap = self.states.capacity() * size_of::<Option<Box<LayoutNodeState>>>();
-        let mut live = 0usize;
-        let mut live_caches = 0usize;
-        for entry in self.states.iter().flatten() {
-            live += 1;
-            if entry.cache.is_some() {
-                live_caches += 1;
-            }
-        }
-        let state_bytes = live * size_of::<LayoutNodeState>() + live_caches * size_of::<Cache>();
+        let vec_cap = self.unrounded.capacity() * size_of::<Layout>()
+            + self.rounded.capacity() * size_of::<Layout>()
+            + self.rounded_epochs.capacity() * size_of::<u64>()
+            + self.slot_flags.capacity() * size_of::<LayoutSlotFlags>();
+        let live = self
+            .slot_flags
+            .iter()
+            .filter(|f| f.contains(LayoutSlotFlags::OCCUPIED))
+            .count();
+        let live_caches = self.caches.len();
+        let cache_bytes = self.caches.capacity()
+            * (size_of::<SlotIdx>() + size_of::<Box<Cache>>() + 1)
+            + live_caches * size_of::<Cache>();
         let query_bytes = self.queries.capacity()
             * (size_of::<SlotIdx>() + size_of::<Box<BoundaryQueries>>() + 1)
             + self.queries.len() * size_of::<BoundaryQueries>()
@@ -186,31 +182,56 @@ impl LayoutArena {
             + self.baseline.capacity() * (size_of::<SlotIdx>() + size_of::<f32>() + 1)
             + self.last_available.capacity()
                 * (size_of::<SlotIdx>() + size_of::<Size<AvailableSpace>>() + 1);
-        let extra = state_bytes + query_bytes + hoisted_bytes + details_bytes + inline_bytes;
+        let extra = cache_bytes + query_bytes + hoisted_bytes + details_bytes + inline_bytes;
+        let per_slot_sz = size_of::<Layout>() * 2 + size_of::<u64>() + size_of::<LayoutSlotFlags>();
         (
             live,
             live_caches,
-            size_of::<LayoutNodeState>(),
+            per_slot_sz,
             size_of::<Cache>(),
             vec_cap,
             extra,
         )
     }
 
+    #[inline]
+    pub(super) fn is_occupied(&self, idx: SlotIdx) -> bool {
+        self.slot_flags
+            .get(idx.slot())
+            .is_some_and(|flags| flags.contains(LayoutSlotFlags::OCCUPIED))
+    }
+
+    #[inline]
+    pub(super) fn clear_cache(&mut self, idx: SlotIdx) {
+        if let Some(cache) = self.caches.get_mut(&idx) {
+            cache.clear();
+        }
+    }
+
     pub(super) fn ensure_slot(&mut self, idx: SlotIdx) {
         let slot = idx.slot();
-        if slot >= self.states.len() {
-            self.states.resize_with(slot + 1, || None);
+        if slot >= self.slot_flags.len() {
+            let new_len = slot + 1;
+            grow_to(&mut self.unrounded, new_len, Layout::with_order(0));
+            grow_to(&mut self.rounded, new_len, Layout::with_order(0));
+            grow_to(&mut self.rounded_epochs, new_len, 0);
+            grow_to(&mut self.slot_flags, new_len, LayoutSlotFlags::empty());
         }
-        if self.states[slot].is_none() {
-            self.states[slot] = Some(Box::new(LayoutNodeState::new()));
+        if !self.slot_flags[slot].contains(LayoutSlotFlags::OCCUPIED) {
+            self.unrounded[slot] = Layout::with_order(0);
+            self.rounded[slot] = Layout::with_order(0);
+            self.rounded_epochs[slot] = 0;
+            self.slot_flags[slot] = LayoutSlotFlags::OCCUPIED;
         }
     }
 
     pub(super) fn release_slot(&mut self, idx: SlotIdx) {
-        if let Some(entry) = self.states.get_mut(idx.slot()) {
-            *entry = None;
+        let slot = idx.slot();
+        if let Some(flags) = self.slot_flags.get_mut(slot) {
+            *flags = LayoutSlotFlags::empty();
+            self.rounded_epochs[slot] = 0;
         }
+        self.caches.remove(&idx);
         self.queries.remove(&idx);
         self.details.remove(&idx);
         self.last_available.remove(&idx);
@@ -237,26 +258,15 @@ impl LayoutArena {
             for child in hoisted_children {
                 if self.containing.get(&child) == Some(&idx) {
                     self.containing.remove(&child);
-                    self.hoisted_count -= 1;
                 }
             }
         }
     }
 
-    #[inline]
-    pub(super) fn state(&self, idx: SlotIdx) -> Option<&LayoutNodeState> {
-        self.states.get(idx.slot())?.as_deref()
-    }
-
-    #[inline]
-    pub(super) fn state_mut(&mut self, idx: SlotIdx) -> Option<&mut LayoutNodeState> {
-        self.states.get_mut(idx.slot())?.as_deref_mut()
-    }
-
     pub(super) fn layout(&self, idx: SlotIdx) -> Result<&Layout, Error> {
-        self.state(idx)
-            .map(|state| &state.rounded)
-            .ok_or(crate::LayoutError::InvalidNode(idx.index()).into())
+        self.is_occupied(idx)
+            .then(|| &self.rounded[idx.slot()])
+            .ok_or_else(|| crate::LayoutError::InvalidNode(idx.index()).into())
     }
 
     pub(super) fn hoisted_owner(&self, nodes: &NodeArena, idx: SlotIdx) -> Option<NodeId> {
@@ -313,17 +323,19 @@ impl LayoutArena {
             self.begin_layout();
         }
         let epoch = self.rounded_epoch;
-        if let Some(state) = self.state_mut(idx) {
-            state.rounded_epoch = state.rounded_epoch.max(epoch);
+        if self.is_occupied(idx) {
+            let slot = idx.slot();
+            self.rounded_epochs[slot] = self.rounded_epochs[slot].max(epoch);
         }
         let descendant = epoch | DESCENDANT_ROUNDED;
         let mut parent = self.layout_parent(topo, idx);
         while let Some(p_idx) = parent {
-            if let Some(state) = self.state_mut(p_idx) {
-                if state.rounded_epoch == descendant {
+            if self.is_occupied(p_idx) {
+                let p_slot = p_idx.slot();
+                if self.rounded_epochs[p_slot] == descendant {
                     break;
                 }
-                state.rounded_epoch = descendant;
+                self.rounded_epochs[p_slot] = descendant;
             }
             parent = self.layout_parent(topo, p_idx);
         }
@@ -331,7 +343,6 @@ impl LayoutArena {
 
     pub(super) fn detach_from_containing(&mut self, child: SlotIdx) -> Option<SlotIdx> {
         let containing = self.containing.remove(&child)?;
-        self.hoisted_count -= 1;
         if let Some(list) = self.hoisted.get_mut(&containing) {
             list.retain(|&id| id != child);
             if list.is_empty() {
@@ -349,7 +360,7 @@ impl LayoutArena {
         root: SlotIdx,
         origin: SlotIdx,
     ) {
-        if self.hoisted_count == 0 {
+        if self.containing.is_empty() {
             return;
         }
         let mut subtree = FxHashSet::default();
@@ -381,7 +392,7 @@ impl LayoutArena {
             }
         }
         for owner in to_invalidate {
-            if self.state(owner).is_some() {
+            if self.is_occupied(owner) {
                 self.invalidate(nodes, owner, origin, "structure");
             }
         }
@@ -432,8 +443,8 @@ impl LayoutArena {
         let detach = old_containing.is_some()
             && (!matches!(style.position, Position::Absolute | Position::Fixed)
                 || style.display == Display::None);
-        if let Some(state) = self.state_mut(idx) {
-            state.clear_cache();
+        if self.is_occupied(idx) {
+            self.clear_cache(idx);
         }
         self.queries.remove(&idx);
         if detach {
@@ -486,8 +497,8 @@ impl LayoutArena {
         cause: &'static str,
     ) {
         loop {
-            if let Some(state) = self.state_mut(idx) {
-                state.clear_cache();
+            if self.is_occupied(idx) {
+                self.clear_cache(idx);
             }
             if nodes.topo[idx.slot()]
                 .flags()
@@ -513,8 +524,8 @@ impl LayoutArena {
         cause: &'static str,
     ) {
         loop {
-            if let Some(state) = self.state_mut(idx) {
-                state.clear_cache();
+            if self.is_occupied(idx) {
+                self.clear_cache(idx);
             }
             if nodes.topo[idx.slot()]
                 .flags()
@@ -714,46 +725,41 @@ impl LayoutArena {
     pub(super) fn begin_layout(&mut self) {
         self.rounded_epoch = self.rounded_epoch.wrapping_add(2);
         if self.rounded_epoch == 0 {
-            for state in self.states.iter_mut().flatten() {
-                state.rounded_epoch = 0;
-            }
+            self.rounded_epochs.fill(0);
             self.rounded_epoch = 2;
         }
     }
 
     pub(super) fn subtree_changed(&self, idx: SlotIdx) -> bool {
         self.rounded_epoch != 0
-            && self
-                .state(idx)
-                .is_some_and(|state| state.rounded_epoch >= self.rounded_epoch)
+            && self.is_occupied(idx)
+            && self.rounded_epochs[idx.slot()] >= self.rounded_epoch
     }
 
     pub(super) fn children_need_placement(&self, idx: SlotIdx) -> bool {
-        let Some(state) = self.state(idx) else {
+        if !self.is_occupied(idx) {
             return false;
-        };
-        state.child_placement_pending
-            || state.rounded_epoch == (self.rounded_epoch | DESCENDANT_ROUNDED)
+        }
+        let slot = idx.slot();
+        self.slot_flags[slot].contains(LayoutSlotFlags::CHILD_PLACEMENT_PENDING)
+            || self.rounded_epochs[slot] == (self.rounded_epoch | DESCENDANT_ROUNDED)
     }
 
     pub(super) fn set_child_placement_pending(&mut self, idx: SlotIdx, pending: bool) {
-        if let Some(state) = self.state_mut(idx) {
-            state.child_placement_pending = pending;
+        if self.is_occupied(idx) {
+            self.slot_flags[idx.slot()].set(LayoutSlotFlags::CHILD_PLACEMENT_PENDING, pending);
         }
     }
 
     pub(super) fn can_probe_text(&self, nodes: &NodeArena, idx: SlotIdx) -> bool {
-        let Some(state) = self.state(idx) else {
+        if !self.is_occupied(idx) {
             return false;
-        };
+        }
         let Some(bq) = self.queries.get(&idx) else {
             return false;
         };
         self.root_dirty.is_none()
-            && state
-                .cache
-                .as_deref()
-                .is_some_and(|cache| !cache.is_empty())
+            && self.caches.get(&idx).is_some_and(|cache| !cache.is_empty())
             && nodes.topo[idx.slot()].flow_child_count == 0
             && bq.latest_layout.is_some()
             && bq.queries.complete
@@ -771,9 +777,10 @@ impl LayoutArena {
             &[InlineBoxKey],
         ) -> LayoutOutput,
     ) -> bool {
-        let Some(state) = self.state(idx) else {
+        if !self.is_occupied(idx) {
             return false;
-        };
+        }
+        let needs_baseline = self.slot_flags[idx.slot()].contains(LayoutSlotFlags::NEEDS_BASELINE);
         let Some(bq) = self.queries.get(&idx) else {
             return false;
         };
@@ -788,7 +795,7 @@ impl LayoutArena {
             {
                 return true;
             }
-            let mut current = measure(*input, measure_idx, style, state.needs_baseline, &[]);
+            let mut current = measure(*input, measure_idx, style, needs_baseline, &[]);
             if input.run_mode == RunMode::PerformLayout
                 && current.scrollable_overflow_rect.is_reversed()
                     == previous.scrollable_overflow_rect.is_reversed()
@@ -894,9 +901,11 @@ impl LayoutArena {
             .copied()
             .or_else(|| topo[current.slot()].parent)
         {
-            let point = self
-                .state(parent)
-                .map_or(Point::ZERO, |s| s.unrounded.location);
+            let point = if self.is_occupied(parent) {
+                self.unrounded[parent.slot()].location
+            } else {
+                Point::ZERO
+            };
             if let Some(slot) = ancestors.get_mut(len) {
                 *slot = point;
                 len += 1;
@@ -971,8 +980,8 @@ impl LayoutArena {
         let rp = reads_parent(style);
         nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_W, rp.width);
         nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_H, rp.height);
-        if let Some(state) = self.state_mut(idx) {
-            state.clear_cache();
+        if self.is_occupied(idx) {
+            self.clear_cache(idx);
         }
         Some((original, orig_w, orig_h))
     }
@@ -987,8 +996,8 @@ impl LayoutArena {
             nodes.styles[idx.slot()] = style;
             nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_W, orig_w);
             nodes.topo[idx.slot()].set_flag(TopoFlags::READS_PARENT_H, orig_h);
-            if let Some(state) = self.state_mut(idx) {
-                state.clear_cache();
+            if self.is_occupied(idx) {
+                self.clear_cache(idx);
             }
         }
         self.forget_parent_input(idx);

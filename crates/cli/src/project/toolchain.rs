@@ -153,11 +153,27 @@ thread_local! {
     static OFFLINE_MODE: Cell<bool> = const { Cell::new(false) };
 }
 
+struct TlsBoolGuard {
+    key: &'static std::thread::LocalKey<Cell<bool>>,
+    previous: bool,
+}
+
+impl TlsBoolGuard {
+    fn enter(key: &'static std::thread::LocalKey<Cell<bool>>, value: bool) -> Self {
+        let previous = key.replace(value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for TlsBoolGuard {
+    fn drop(&mut self) {
+        self.key.set(self.previous);
+    }
+}
+
 pub(crate) fn with_build_diagnostics<T>(build: impl FnOnce() -> T) -> T {
-    let previous = BUILD_DIAGNOSTICS.replace(true);
-    let result = build();
-    BUILD_DIAGNOSTICS.set(previous);
-    result
+    let _guard = TlsBoolGuard::enter(&BUILD_DIAGNOSTICS, true);
+    build()
 }
 
 pub(crate) fn with_network_policy<T>(
@@ -165,10 +181,8 @@ pub(crate) fn with_network_policy<T>(
     run_fn: impl FnOnce() -> T,
 ) -> T {
     let offline = network == crate::workflow::request::NetworkPolicy::Offline;
-    let previous = OFFLINE_MODE.replace(offline);
-    let result = run_fn();
-    OFFLINE_MODE.set(previous);
-    result
+    let _guard = TlsBoolGuard::enter(&OFFLINE_MODE, offline);
+    run_fn()
 }
 
 pub(crate) fn is_offline() -> bool {
@@ -293,5 +307,35 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "out-line");
         assert_eq!(String::from_utf8_lossy(&output.stderr), "err-line");
         Ok(())
+    }
+
+    #[test]
+    fn tls_bool_guards_restore_flags_on_panic_unwind() {
+        assert!(!BUILD_DIAGNOSTICS.get());
+        assert!(!OFFLINE_MODE.get());
+
+        let diag_panic = std::panic::catch_unwind(|| {
+            with_build_diagnostics(|| {
+                assert!(BUILD_DIAGNOSTICS.get());
+                panic!("simulated diagnostics panic");
+            });
+        });
+        assert!(diag_panic.is_err());
+        assert!(
+            !BUILD_DIAGNOSTICS.get(),
+            "BUILD_DIAGNOSTICS must restore on panic unwind"
+        );
+
+        let offline_panic = std::panic::catch_unwind(|| {
+            with_network_policy(crate::workflow::request::NetworkPolicy::Offline, || {
+                assert!(OFFLINE_MODE.get());
+                panic!("simulated network policy panic");
+            });
+        });
+        assert!(offline_panic.is_err());
+        assert!(
+            !OFFLINE_MODE.get(),
+            "OFFLINE_MODE must restore on panic unwind"
+        );
     }
 }

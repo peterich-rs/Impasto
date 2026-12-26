@@ -1,13 +1,28 @@
 //! Compiled Skia `RuntimeEffect` caching, uniform reflection, and failure diagnostics.
 
 use engine::scene::{ShaderProgram, ShaderProgramId};
-use rustc_hash::FxHashMap;
 use skia_safe::RuntimeEffect;
 use skia_safe::runtime_effect::{ChildType, uniform};
 
-pub(crate) const BUILTIN_RESOLUTION: &str = "iResolution";
-pub(crate) const BUILTIN_TIME: &str = "iTime";
-pub(crate) const BUILTIN_BACKDROP: &str = "iBackdrop";
+use crate::lru::IndexedLru;
+
+pub(crate) use shader::{BUILTIN_BACKDROP, BUILTIN_RESOLUTION, BUILTIN_TIME};
+
+/// Reflects `(reads_backdrop, uses_time)` from the canonical `impasto-shader` parser instead of
+/// substring sniffing on raw SkSL source.
+pub(crate) fn shader_effect_flags(program: &ShaderProgram) -> (bool, bool) {
+    match shader::reflect_effect(
+        program.source.as_ref(),
+        engine::scene::MAX_SHADER_SOURCE_BYTES,
+        Some(engine::scene::MAX_SHADER_UNIFORM_BYTES),
+    ) {
+        Ok(contract) => (
+            contract.reads_backdrop,
+            program.animated || contract.uses_time,
+        ),
+        Err(_) => (false, program.animated),
+    }
+}
 
 /// A shader rejected before it can affect the enclosing frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,9 +42,9 @@ pub(crate) struct UserUniformSlot {
 pub(crate) struct CompiledEffect {
     pub(crate) effect: RuntimeEffect,
     pub(crate) has_resolution: bool,
-    pub(crate) has_time: bool,
+    pub(crate) uses_time: bool,
+    pub(crate) reads_backdrop: bool,
     pub(crate) user_uniforms: Vec<UserUniformSlot>,
-    pub(crate) backdrop_child: Option<String>,
     pub(crate) texture_children: Vec<String>,
 }
 
@@ -40,9 +55,16 @@ enum CachedEffect {
 
 const MAX_CACHED_EFFECTS: usize = 64;
 
-#[derive(Default)]
 pub(crate) struct RuntimeEffectCache {
-    entries: FxHashMap<ShaderProgramId, CachedEffect>,
+    entries: IndexedLru<ShaderProgramId, CachedEffect>,
+}
+
+impl Default for RuntimeEffectCache {
+    fn default() -> Self {
+        Self {
+            entries: IndexedLru::new(MAX_CACHED_EFFECTS, usize::MAX),
+        }
+    }
 }
 
 impl RuntimeEffectCache {
@@ -50,24 +72,23 @@ impl RuntimeEffectCache {
         &mut self,
         program: &ShaderProgram,
     ) -> Result<&CompiledEffect, &str> {
-        let entry = self.entries.entry(program.id).or_insert_with(|| {
-            match compile_program(program.source.as_ref()) {
+        if !self.entries.contains_key(&program.id) {
+            let compiled = match compile_program(program.source.as_ref()) {
                 Ok(compiled) => CachedEffect::Compiled(compiled),
                 Err(reason) => CachedEffect::Failed(reason),
-            }
-        });
-        match entry {
-            CachedEffect::Compiled(compiled) => Ok(compiled),
-            CachedEffect::Failed(reason) => Err(reason.as_str()),
+            };
+            let _ = self.entries.insert(program.id, compiled, 1, |_, _| {});
+        }
+        match self.entries.get(&program.id) {
+            Some(CachedEffect::Compiled(compiled)) => Ok(compiled),
+            Some(CachedEffect::Failed(reason)) => Err(reason.as_str()),
+            None => Err("runtime effect cache rejected compiled shader"),
         }
     }
 
     pub(crate) fn trim(&mut self) {
         self.entries
             .retain(|_, entry| matches!(entry, CachedEffect::Compiled(_)));
-        if self.entries.len() > MAX_CACHED_EFFECTS {
-            self.entries.clear();
-        }
     }
 }
 
@@ -75,7 +96,7 @@ fn compile_program(source: &str) -> Result<CompiledEffect, String> {
     let effect = RuntimeEffect::make_for_shader(source, None)?;
 
     let mut has_resolution = false;
-    let mut has_time = false;
+    let mut uses_time = false;
     let mut user_uniforms = Vec::new();
     let mut slot_cursor = 0usize;
 
@@ -95,7 +116,7 @@ fn compile_program(source: &str) -> Result<CompiledEffect, String> {
                 if u.ty() != uniform::Type::Float {
                     return Err(format!("built-in `{BUILTIN_TIME}` must be float"));
                 }
-                has_time = true;
+                uses_time = true;
             }
             _ => {
                 let components = match u.ty() {
@@ -127,7 +148,7 @@ fn compile_program(source: &str) -> Result<CompiledEffect, String> {
         }
     }
 
-    let mut backdrop_child = None;
+    let mut reads_backdrop = false;
     let mut texture_children = Vec::new();
     for child in effect.children() {
         let name = child.name();
@@ -137,7 +158,7 @@ fn compile_program(source: &str) -> Result<CompiledEffect, String> {
             ));
         }
         if name == BUILTIN_BACKDROP {
-            backdrop_child = Some(name.to_owned());
+            reads_backdrop = true;
         } else {
             texture_children.push(name.to_owned());
         }
@@ -146,16 +167,33 @@ fn compile_program(source: &str) -> Result<CompiledEffect, String> {
     Ok(CompiledEffect {
         effect,
         has_resolution,
-        has_time,
+        uses_time,
+        reads_backdrop,
         user_uniforms,
-        backdrop_child,
         texture_children,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    #[test]
+    fn shader_effect_flags_ignores_comments_and_prefixed_uniform_names() {
+        let program = ShaderProgram {
+            id: ShaderProgramId(1),
+            source: Arc::from(
+                "// iBackdrop iTime\nuniform float iBackdropOffset;\nhalf4 main(float2 coord) { return half4(iBackdropOffset); }",
+            ),
+            animated: false,
+        };
+        assert_eq!(shader_effect_flags(&program), (false, false));
+        let compiled = compile_program(program.source.as_ref()).unwrap();
+        assert!(!compiled.reads_backdrop);
+        assert!(!compiled.uses_time);
+    }
 
     #[test]
     fn skia_retains_unused_declared_uniforms_in_declaration_order() {

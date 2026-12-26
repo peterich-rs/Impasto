@@ -27,27 +27,16 @@ pub enum NotificationFeedbackType {
 }
 
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "haptics")]
-struct HapticsError {
-    code: &'static str,
-    message: String,
+#[impasto(scope = "haptics", codes("host-unavailable"), fallback = "platform")]
+enum HapticsError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    InvalidArgument(String),
 }
 
 impl HapticsError {
     fn invalid(message: &str) -> Self {
-        Self {
-            code: "invalid-argument",
-            message: message.into(),
-        }
-    }
-}
-
-impl From<NativePluginError> for HapticsError {
-    fn from(value: NativePluginError) -> Self {
-        Self {
-            code: value.map_code(&["host-unavailable"], "platform"),
-            message: value.message,
-        }
+        Self::InvalidArgument(message.into())
     }
 }
 

@@ -1,8 +1,9 @@
 //! Native module resources stay on the runtime owner thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
 
 use rquickjs::class::Trace;
 use rquickjs::function::{Rest, This};
@@ -16,7 +17,7 @@ use super::codec::{decode_args_with, encode};
 
 #[derive(Default)]
 pub(crate) struct ResourceTable {
-    entries: RefCell<HashMap<u64, Rc<RefCell<Entry>>>>,
+    entries: RefCell<FxHashMap<u64, Rc<RefCell<Entry>>>>,
     pending_removals: Cell<Vec<u64>>,
 }
 

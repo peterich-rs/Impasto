@@ -3,8 +3,8 @@ use super::{
     ActiveDraw, Array, CanvasComposite, CanvasError, ClassBuilder, Ctx, FromJs, GcRoot, Gradient,
     Inner, IntoJs, LineCap, LineJoin, Object, PaintLabel, Pattern, PatternRepeat, Rc, Recorder,
     TextAlign, TextBaseline, TextDirection, TypedArray, Value, Weak, cloned_gradient, cloned_path,
-    cloned_pattern, closed_error, host_from_ctx, is_path, js, js_string, numbers, optional_bool,
-    raise, rule_at, spawn_gradient, spawn_pattern,
+    cloned_pattern, closed_error, host_from_ctx, is_path, js, numbers, optional_bool, raise,
+    rule_at, spawn_gradient, spawn_pattern, with_js_str,
 };
 
 enum DrawTarget {
@@ -18,8 +18,62 @@ pub(super) struct DrawContext {
     scratch_f64: std::cell::Cell<Vec<f64>>,
 }
 
+macro_rules! canvas_accessors {
+    ($builder:expr, $(
+        $name:literal => view(|$a:ident| $get:expr, $set:ident)
+    ),+ $(,)?) => {{
+        let mut b = $builder;
+        $(
+            b = b.accessor(
+                $name,
+                |ctx, inst| {
+                    inst.borrow(ctx, |d, _| d.view(ctx, |$a| $get))?
+                        .into_js(ctx)
+                },
+                |ctx, inst, v| inst.borrow(ctx, |d, _| d.$set(ctx, v)),
+            );
+        )+
+        b
+    }};
+}
+
+macro_rules! canvas_void_methods {
+    (
+        $builder:expr,
+        zero: [ $( $zero_name:literal => $zero_fn:ident ),* $(,)? ],
+        args: [ $( $args_name:literal => $args_fn:ident ),* $(,)? ],
+        typed_f64: [ $( $ta_name:literal => $ta_fn:ident ),* $(,)? ] $(,)?
+    ) => {{
+        let mut b = $builder;
+        $(
+            b = b.method($zero_name, |ctx, inst, _| {
+                inst.borrow(ctx, |d, _| d.$zero_fn(ctx))?;
+                Ok(Value::new_undefined(ctx.clone()))
+            });
+        )*
+        $(
+            b = b.method($args_name, |ctx, inst, args| {
+                inst.borrow(ctx, |d, _| d.$args_fn(ctx, args))?;
+                Ok(Value::new_undefined(ctx.clone()))
+            });
+        )*
+        $(
+            b = b.method($ta_name, |ctx, inst, args| {
+                let arg = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let values = TypedArray::<f64>::from_js(ctx, arg)?;
+                inst.borrow(ctx, |d, _| d.$ta_fn(ctx, values))?;
+                Ok(Value::new_undefined(ctx.clone()))
+            });
+        )*
+        b
+    }};
+}
+
 pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
-    ClassBuilder::<DrawContext>::new("CanvasRenderingContext2D")
+    let builder = ClassBuilder::<DrawContext>::new("CanvasRenderingContext2D")
         .getter("canvas", |ctx, inst| {
             inst.borrow(ctx, |d, _| d.get_canvas(ctx).map(Object::into_value))
         })
@@ -34,272 +88,82 @@ pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
             |ctx, inst, v| inst.borrow(ctx, |d, _| d.assign_style(ctx, v, true)),
         )
         .accessor(
-            "lineWidth",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.line_width()))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_width(ctx, v)),
-        )
-        .accessor(
-            "lineCap",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| cap_name(a.recorder.author().cap).to_owned())
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_cap(ctx, v)),
-        )
-        .accessor(
-            "lineJoin",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| join_name(a.recorder.author().join).to_owned())
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_join(ctx, v)),
-        )
-        .accessor(
-            "miterLimit",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.author().miter_limit))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_miter_limit(ctx, v)),
-        )
-        .accessor(
-            "globalAlpha",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.global_alpha()))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_global_alpha(ctx, v)),
-        )
-        .accessor(
-            "globalCompositeOperation",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| {
-                        composite_name(a.recorder.author().composite).to_owned()
-                    })
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_composite(ctx, v)),
-        )
-        .accessor(
-            "lineDashOffset",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.author().dash_offset))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_line_dash_offset(ctx, v)),
-        )
-        .accessor(
             "font",
             |ctx, inst| {
                 inst.borrow(ctx, |d, _| d.view(ctx, |a| a.labels.font.clone()))?
                     .restore(ctx)
             },
             |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_font(ctx, v)),
-        )
-        .accessor(
-            "textAlign",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| align_name(a.recorder.author().align).to_owned())
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_text_align(ctx, v)),
-        )
-        .accessor(
-            "textBaseline",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| {
-                        baseline_name(a.recorder.author().baseline).to_owned()
-                    })
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_text_baseline(ctx, v)),
-        )
-        .accessor(
-            "direction",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| {
-                    d.view(ctx, |a| {
-                        direction_name(a.recorder.author().direction).to_owned()
-                    })
-                })?
-                .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_direction(ctx, v)),
-        )
-        .accessor(
-            "imageSmoothingEnabled",
-            |ctx, inst| {
-                inst.borrow(ctx, |d, _| d.view(ctx, |a| a.recorder.author().smoothing))?
-                    .into_js(ctx)
-            },
-            |ctx, inst, v| inst.borrow(ctx, |d, _| d.set_smoothing(ctx, v)),
-        )
-        .method("save", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.save(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("restore", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.restore(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("beginPath", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.begin_path(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("closePath", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.close_path(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("moveTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.move_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("lineTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.line_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("polyline", |ctx, inst, args| {
-            let arg = args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let points = TypedArray::<f64>::from_js(ctx, arg)?;
-            inst.borrow(ctx, |d, _| d.polyline(ctx, points))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("lineSegments", |ctx, inst, args| {
-            let arg = args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let points = TypedArray::<f64>::from_js(ctx, arg)?;
-            inst.borrow(ctx, |d, _| d.line_segments(ctx, points))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("fillRects", |ctx, inst, args| {
-            let arg = args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let rects = TypedArray::<f64>::from_js(ctx, arg)?;
-            inst.borrow(ctx, |d, _| d.fill_rects(ctx, rects))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("quadraticCurveTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.quadratic_curve_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("bezierCurveTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.bezier_curve_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("arcTo", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.arc_to(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("rect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("roundRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.round_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("arc", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.arc(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("ellipse", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.ellipse(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("translate", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.translate(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("rotate", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.rotate(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("scale", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.scale(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("transform", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.transform(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("setTransform", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.set_transform(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("resetTransform", |ctx, inst, _| {
-            inst.borrow(ctx, |d, _| d.reset_transform(ctx))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
+        );
+
+    let builder = canvas_accessors!(
+        builder,
+        "lineWidth" => view(|a| a.recorder.line_width(), set_line_width),
+        "lineCap" => view(|a| cap_name(a.recorder.author().cap), set_line_cap),
+        "lineJoin" => view(|a| join_name(a.recorder.author().join), set_line_join),
+        "miterLimit" => view(|a| a.recorder.author().miter_limit, set_miter_limit),
+        "globalAlpha" => view(|a| a.recorder.global_alpha(), set_global_alpha),
+        "globalCompositeOperation" => view(|a| composite_name(a.recorder.author().composite), set_composite),
+        "lineDashOffset" => view(|a| a.recorder.author().dash_offset, set_line_dash_offset),
+        "textAlign" => view(|a| align_name(a.recorder.author().align), set_text_align),
+        "textBaseline" => view(|a| baseline_name(a.recorder.author().baseline), set_text_baseline),
+        "direction" => view(|a| direction_name(a.recorder.author().direction), set_direction),
+        "imageSmoothingEnabled" => view(|a| a.recorder.author().smoothing, set_smoothing),
+    );
+
+    let builder = canvas_void_methods!(
+        builder,
+        zero: [
+            "save" => save,
+            "restore" => restore,
+            "beginPath" => begin_path,
+            "closePath" => close_path,
+            "resetTransform" => reset_transform,
+        ],
+        args: [
+            "moveTo" => move_to,
+            "lineTo" => line_to,
+            "quadraticCurveTo" => quadratic_curve_to,
+            "bezierCurveTo" => bezier_curve_to,
+            "arcTo" => arc_to,
+            "rect" => rect,
+            "roundRect" => round_rect,
+            "arc" => arc,
+            "ellipse" => ellipse,
+            "translate" => translate,
+            "rotate" => rotate,
+            "scale" => scale,
+            "transform" => transform,
+            "setTransform" => set_transform,
+            "setLineDash" => set_line_dash,
+            "fill" => fill,
+            "stroke" => stroke,
+            "clip" => clip,
+            "fillRect" => fill_rect,
+            "strokeRect" => stroke_rect,
+            "clearRect" => clear_rect,
+            "fillText" => fill_text,
+            "strokeText" => stroke_text,
+            "drawImage" => draw_image,
+        ],
+        typed_f64: [
+            "polyline" => polyline,
+            "lineSegments" => line_segments,
+            "fillRects" => fill_rects,
+        ],
+    );
+
+    builder
         .method("getTransform", |ctx, inst, _| {
             inst.borrow(ctx, |d, _| d.get_transform(ctx).map(Object::into_value))
         })
-        .method("setLineDash", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.set_line_dash(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
         .method("getLineDash", |ctx, inst, _| {
             inst.borrow(ctx, |d, _| d.get_line_dash(ctx).map(Array::into_value))
-        })
-        .method("fill", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.fill(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("stroke", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.stroke(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("clip", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.clip(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("fillRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.fill_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("strokeRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.stroke_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("clearRect", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.clear_rect(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("fillText", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.fill_text(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
-        })
-        .method("strokeText", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.stroke_text(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
         })
         .method("measureText", |ctx, inst, args| {
             inst.borrow(ctx, |d, _| {
                 d.measure_text(ctx, args).map(Object::into_value)
             })
-        })
-        .method("drawImage", |ctx, inst, args| {
-            inst.borrow(ctx, |d, _| d.draw_image(ctx, args))?;
-            Ok(Value::new_undefined(ctx.clone()))
         })
         .method("createLinearGradient", |ctx, inst, args| {
             inst.borrow(ctx, |d, _| d.create_linear_gradient(ctx, args))
@@ -417,20 +281,36 @@ impl DrawContext {
     }
 
     fn assign_style<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>, stroke: bool) -> js::Result<()> {
-        let old = if let Some(text) = js_string(&value) {
-            let authored = PaintLabel::Authored(GcRoot::new(ctx, value)?);
-            self.edit(ctx, |active| {
-                let label = if stroke {
-                    let before = active.recorder.stroke_color();
-                    active.recorder.set_stroke_style(&text);
-                    (before != active.recorder.stroke_color()).then_some(&mut active.labels.stroke)
-                } else {
-                    let before = active.recorder.fill_color();
-                    active.recorder.set_fill_style(&text);
-                    (before != active.recorder.fill_color()).then_some(&mut active.labels.fill)
-                };
-                Ok(label.map(|label| std::mem::replace(label, authored)))
+        let old = if value.is_string() {
+            let changed = with_js_str(ctx, &value, |text| {
+                self.edit(ctx, |active| {
+                    let changed = if stroke {
+                        let before = active.recorder.stroke_color();
+                        active.recorder.set_stroke_style(text);
+                        before != active.recorder.stroke_color()
+                    } else {
+                        let before = active.recorder.fill_color();
+                        active.recorder.set_fill_style(text);
+                        before != active.recorder.fill_color()
+                    };
+                    Ok(changed)
+                })
             })?
+            .transpose()?
+            .unwrap_or(false);
+            if changed {
+                let authored = PaintLabel::Authored(GcRoot::new(ctx, value)?);
+                self.edit(ctx, |active| {
+                    let label = if stroke {
+                        &mut active.labels.stroke
+                    } else {
+                        &mut active.labels.fill
+                    };
+                    Ok(Some(std::mem::replace(label, authored)))
+                })?
+            } else {
+                None
+            }
         } else if let Some(gradient) = cloned_gradient(ctx, &value) {
             let authored = PaintLabel::Authored(GcRoot::new(ctx, value)?);
             self.edit(ctx, |active| {
@@ -483,7 +363,7 @@ impl DrawContext {
     }
 
     fn set_line_cap<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<()> {
-        let Some(cap) = js_string(&value).and_then(|text| parse_cap(&text)) else {
+        let Some(cap) = with_js_str(ctx, &value, parse_cap)?.flatten() else {
             return Ok(());
         };
         self.edit(ctx, |active| {
@@ -493,7 +373,7 @@ impl DrawContext {
     }
 
     fn set_line_join<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<()> {
-        let Some(join) = js_string(&value).and_then(|text| parse_join(&text)) else {
+        let Some(join) = with_js_str(ctx, &value, parse_join)?.flatten() else {
             return Ok(());
         };
         self.edit(ctx, |active| {
@@ -523,7 +403,7 @@ impl DrawContext {
     }
 
     fn set_composite<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<()> {
-        let Some(composite) = js_string(&value).and_then(|text| parse_composite(&text)) else {
+        let Some(composite) = with_js_str(ctx, &value, parse_composite)?.flatten() else {
             return Ok(());
         };
         self.edit(ctx, |active| {
@@ -543,22 +423,32 @@ impl DrawContext {
     }
 
     fn set_font<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<()> {
-        let Some(text) = js_string(&value) else {
+        if !value.is_string() {
             return Ok(());
+        }
+        let changed = with_js_str(ctx, &value, |text| {
+            self.edit(ctx, |active| {
+                let before = active.recorder.font().clone();
+                active.recorder.set_font(text);
+                Ok(active.recorder.font() != &before)
+            })
+        })?
+        .transpose()?
+        .unwrap_or(false);
+        let old = if changed {
+            let authored = PaintLabel::Authored(GcRoot::new(ctx, value)?);
+            self.edit(ctx, |active| {
+                Ok(Some(std::mem::replace(&mut active.labels.font, authored)))
+            })?
+        } else {
+            None
         };
-        let authored = PaintLabel::Authored(GcRoot::new(ctx, value)?);
-        let old = self.edit(ctx, |active| {
-            let before = active.recorder.font().clone();
-            active.recorder.set_font(&text);
-            Ok((active.recorder.font() != &before)
-                .then(|| std::mem::replace(&mut active.labels.font, authored)))
-        })?;
         drop(old);
         Ok(())
     }
 
     fn set_text_align<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<()> {
-        let Some(align) = js_string(&value).and_then(|text| parse_align(&text)) else {
+        let Some(align) = with_js_str(ctx, &value, parse_align)?.flatten() else {
             return Ok(());
         };
         self.edit(ctx, |active| {
@@ -568,7 +458,7 @@ impl DrawContext {
     }
 
     fn set_text_baseline<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<()> {
-        let Some(baseline) = js_string(&value).and_then(|text| parse_baseline(&text)) else {
+        let Some(baseline) = with_js_str(ctx, &value, parse_baseline)?.flatten() else {
             return Ok(());
         };
         self.edit(ctx, |active| {
@@ -578,7 +468,7 @@ impl DrawContext {
     }
 
     fn set_direction<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<()> {
-        let Some(direction) = js_string(&value).and_then(|text| parse_direction(&text)) else {
+        let Some(direction) = with_js_str(ctx, &value, parse_direction)?.flatten() else {
             return Ok(());
         };
         self.edit(ctx, |active| {
@@ -828,10 +718,10 @@ impl DrawContext {
                     &CanvasError::argument("fill", "expected a path"),
                 ));
             };
-            let rule = rule_at(args, 1, "fill").map_err(|error| raise(ctx, &error))?;
+            let rule = rule_at(ctx, args, 1, "fill")?;
             self.edit(ctx, |active| active.recorder.fill_path(&path, rule))
         } else {
-            let rule = rule_at(args, 0, "fill").map_err(|error| raise(ctx, &error))?;
+            let rule = rule_at(ctx, args, 0, "fill")?;
             self.edit(ctx, |active| active.recorder.fill(rule))
         }
     }
@@ -863,10 +753,10 @@ impl DrawContext {
                     &CanvasError::argument("clip", "expected a path"),
                 ));
             };
-            let rule = rule_at(args, 1, "clip").map_err(|error| raise(ctx, &error))?;
+            let rule = rule_at(ctx, args, 1, "clip")?;
             self.edit(ctx, |active| active.recorder.clip_path(&path, rule))
         } else {
-            let rule = rule_at(args, 0, "clip").map_err(|error| raise(ctx, &error))?;
+            let rule = rule_at(ctx, args, 0, "clip")?;
             self.edit(ctx, |active| active.recorder.clip(rule))
         }
     }
@@ -913,7 +803,7 @@ impl DrawContext {
         api: &'static str,
         stroke: bool,
     ) -> js::Result<()> {
-        let Some(text) = args.first().and_then(js_string) else {
+        let Some(first) = args.first().filter(|v| v.is_string()) else {
             return Err(raise(ctx, &CanvasError::argument(api, "expected a string")));
         };
         let nums = numbers::<2>(&args[1..], api).map_err(|error| raise(ctx, &error))?;
@@ -927,21 +817,23 @@ impl DrawContext {
                     .map_err(|error| raise(ctx, &error))?,
             ),
         };
-        self.edit(ctx, |active| {
-            if stroke {
-                active
-                    .recorder
-                    .stroke_text(&text, nums[0], nums[1], max_width)
-            } else {
-                active
-                    .recorder
-                    .fill_text(&text, nums[0], nums[1], max_width)
-            }
-        })
+        with_js_str(ctx, first, |text| {
+            self.edit(ctx, |active| {
+                if stroke {
+                    active
+                        .recorder
+                        .stroke_text(text, nums[0], nums[1], max_width)
+                } else {
+                    active.recorder.fill_text(text, nums[0], nums[1], max_width)
+                }
+            })
+        })?
+        .transpose()?
+        .ok_or_else(|| raise(ctx, &CanvasError::argument(api, "expected a string")))
     }
 
     fn measure_text<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js::Result<Object<'js>> {
-        let Some(text) = args.first().and_then(js_string) else {
+        let Some(first) = args.first().filter(|v| v.is_string()) else {
             return Err(raise(
                 ctx,
                 &CanvasError::argument("measureText", "expected a string"),
@@ -951,12 +843,20 @@ impl DrawContext {
             (active.recorder.font().clone(), active.recorder.text_rtl())
         })?;
         let host = host_from_ctx(ctx)?;
-        let metrics = host
-            .inner()
-            .tree
-            .borrow_mut()
-            .canvas_text_metrics(&text, &font, rtl)
-            .map_err(|error| raise(ctx, &error))?;
+        let metrics = with_js_str(ctx, first, |text| {
+            host.inner()
+                .tree
+                .borrow_mut()
+                .canvas_text_metrics(text, &font, rtl)
+                .map_err(|error| raise(ctx, &error))
+        })?
+        .transpose()?
+        .ok_or_else(|| {
+            raise(
+                ctx,
+                &CanvasError::argument("measureText", "expected a string"),
+            )
+        })?;
         let object = Object::new(ctx.clone())?;
         object.set("width", metrics.width)?;
         object.set("fontBoundingBoxAscent", metrics.font_bounding_box_ascent)?;
@@ -965,17 +865,34 @@ impl DrawContext {
     }
 
     fn draw_image<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js::Result<()> {
-        let Some(source) = args.first().and_then(|v| image_source_of(ctx, v)) else {
+        let Some(first) = args.first() else {
             return Err(raise(
                 ctx,
                 &CanvasError::argument("drawImage", "expected a source"),
             ));
         };
-        let parsed = parse_image(args, &source).map_err(|error| raise(ctx, &error))?;
-        self.edit(ctx, |active| {
-            active
-                .recorder
-                .draw_image(&source, parsed.src, parsed.x, parsed.y, parsed.w, parsed.h)
+        if let Some(source) = cloned_offscreen_id(ctx, first) {
+            let parsed = parse_image(args, &source).map_err(|error| raise(ctx, &error))?;
+            return self.edit(ctx, |active| {
+                active
+                    .recorder
+                    .draw_image(&source, parsed.src, parsed.x, parsed.y, parsed.w, parsed.h)
+            });
+        }
+        with_js_str(ctx, first, |source| {
+            let parsed = parse_image(args, source).map_err(|error| raise(ctx, &error))?;
+            self.edit(ctx, |active| {
+                active
+                    .recorder
+                    .draw_image(source, parsed.src, parsed.x, parsed.y, parsed.w, parsed.h)
+            })
+        })?
+        .transpose()?
+        .ok_or_else(|| {
+            raise(
+                ctx,
+                &CanvasError::argument("drawImage", "expected a source"),
+            )
         })
     }
 
@@ -989,18 +906,20 @@ impl DrawContext {
         let repeat = match args.get(1) {
             None => PatternRepeat::Repeat,
             Some(v) if v.is_undefined() || v.is_null() => PatternRepeat::Repeat,
-            Some(v) => match js_string(v).as_deref() {
-                Some("" | "repeat") => PatternRepeat::Repeat,
-                Some("repeat-x") => PatternRepeat::RepeatX,
-                Some("repeat-y") => PatternRepeat::RepeatY,
-                Some("no-repeat") => PatternRepeat::NoRepeat,
-                _ => {
-                    return Err(raise(
-                        ctx,
-                        &CanvasError::argument("createPattern", "invalid repetition"),
-                    ));
-                }
-            },
+            Some(v) => with_js_str(ctx, v, |text| match text {
+                "" | "repeat" => Some(PatternRepeat::Repeat),
+                "repeat-x" => Some(PatternRepeat::RepeatX),
+                "repeat-y" => Some(PatternRepeat::RepeatY),
+                "no-repeat" => Some(PatternRepeat::NoRepeat),
+                _ => None,
+            })?
+            .flatten()
+            .ok_or_else(|| {
+                raise(
+                    ctx,
+                    &CanvasError::argument("createPattern", "invalid repetition"),
+                )
+            })?,
         };
         self.edit(ctx, |_| Ok(()))?;
         spawn_pattern(ctx, Pattern::new(source, repeat))
@@ -1054,7 +973,7 @@ impl DrawContext {
             };
             let nums =
                 numbers::<2>(&args[1..], "isPointInPath").map_err(|error| raise(ctx, &error))?;
-            let rule = rule_at(args, 3, "isPointInPath").map_err(|error| raise(ctx, &error))?;
+            let rule = rule_at(ctx, args, 3, "isPointInPath")?;
             self.view(ctx, |active| {
                 active
                     .recorder
@@ -1062,7 +981,7 @@ impl DrawContext {
             })
         } else {
             let nums = numbers::<2>(args, "isPointInPath").map_err(|error| raise(ctx, &error))?;
-            let rule = rule_at(args, 2, "isPointInPath").map_err(|error| raise(ctx, &error))?;
+            let rule = rule_at(ctx, args, 2, "isPointInPath")?;
             self.view(ctx, |active| {
                 active.recorder.is_point_in_path(nums[0], nums[1], rule)
             })
@@ -1306,7 +1225,8 @@ fn parse_direction(text: &str) -> Option<TextDirection> {
 }
 
 pub(super) fn image_source_of(ctx: &Ctx<'_>, value: &Value<'_>) -> Option<String> {
-    cloned_offscreen_id(ctx, value).or_else(|| js_string(value))
+    cloned_offscreen_id(ctx, value)
+        .or_else(|| with_js_str(ctx, value, str::to_owned).ok().flatten())
 }
 
 pub(super) fn matrix_of(value: &Value<'_>) -> Option<[f64; 6]> {

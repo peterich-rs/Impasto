@@ -111,6 +111,23 @@ impl Column {
         };
         Ok(Self(encode(value, mode)))
     }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        fn value_bytes(value: &PluginValue) -> usize {
+            match value {
+                PluginValue::Null | PluginValue::Bool(_) | PluginValue::F64(_) => 16,
+                PluginValue::Str(s) => s.len().saturating_add(16),
+                PluginValue::Bytes(b) => b.len().saturating_add(16),
+                PluginValue::List(items) => items
+                    .iter()
+                    .fold(16usize, |acc, item| acc.saturating_add(value_bytes(item))),
+                PluginValue::Map(entries) => entries.iter().fold(16usize, |acc, (k, v)| {
+                    acc.saturating_add(k.len()).saturating_add(value_bytes(v))
+                }),
+            }
+        }
+        value_bytes(&self.0)
+    }
 }
 
 impl FromPluginValue for Column {

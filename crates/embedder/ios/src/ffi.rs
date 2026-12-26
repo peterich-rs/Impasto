@@ -1,13 +1,15 @@
 //! Thin C ABI boundary exporting the 41 `impasto_ios_*` functions declared in `include/impasto_ios.h`.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use embedder::{
-    BootError, Command, FrameToken, Lifecycle, PowerSource, SurfaceId, SurfaceTarget, WindowSession,
+    BootError, Command, FrameToken, Lifecycle, PowerSource, SurfaceId, SurfaceTarget,
+    WindowSession, c_str_to_string as string, external_texture_source as external_source,
+    ffi_guard, ffi_guard_with,
 };
 use engine::input::{
     Button, Buttons, Modifiers, PenSample, Phase, PointerEvent, PointerHistory, PointerId,
@@ -27,8 +29,8 @@ use crate::host::{
     ImpastoIOSHost, ImpastoIOSWindowGroup, metrics, register_host, remove_host, with_host,
 };
 use crate::input::{named_key, pointer_point, utf16_boundary};
-use crate::surface::RetainedLayer;
-use crate::textures::{TextureOwner, external_source, metal_texture_import};
+use crate::surface::retain_layer;
+use crate::textures::{TextureOwner, metal_texture_import};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -36,26 +38,6 @@ pub struct ImpastoIOSPointerPoint {
     x: f32,
     y: f32,
     seconds: f64,
-}
-
-fn ffi_guard<T: Default>(work: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default()
-}
-
-fn ffi_guard_with<T>(default: T, work: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(default)
-}
-
-/// Copy a caller-owned C string before returning to the platform.
-unsafe fn string(text: *const c_char) -> Option<String> {
-    if text.is_null() {
-        return None;
-    }
-    // SAFETY: the caller keeps the NUL-terminated string valid for this call.
-    unsafe { CStr::from_ptr(text) }
-        .to_str()
-        .ok()
-        .map(str::to_owned)
 }
 
 unsafe fn copy_text(text: *const u8, length: usize) -> Option<String> {
@@ -345,7 +327,7 @@ pub unsafe extern "C" fn impasto_ios_compositor_layers(
                 .iter()
                 .map(|layer| {
                     // SAFETY: the platform passes live layer references.
-                    unsafe { RetainedLayer::retain(layer.cast_mut()) }.map(Arc::new)
+                    unsafe { retain_layer(layer.cast_mut()) }.map(Arc::new)
                 })
                 .collect::<Option<Vec<_>>>()
         });
@@ -473,7 +455,7 @@ pub unsafe extern "C" fn impasto_ios_attach(
             return 0;
         };
         // SAFETY: the caller owns a live CAMetalLayer for the entire call.
-        let Some(retained) = (unsafe { RetainedLayer::retain(metal_layer) }) else {
+        let Some(retained) = (unsafe { retain_layer(metal_layer) }) else {
             return 0;
         };
         let id = SurfaceId::fresh();

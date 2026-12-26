@@ -25,11 +25,12 @@ use skia_safe::{
 use std::hash::BuildHasher as _;
 
 use crate::fonts::{FontLibrary, ShapeStats};
+use crate::lru::IndexedLru;
 
 mod cache;
 use cache::{
     CANVAS_MAX_TEXT, CachedCanvas, CachedParagraph, CachedProbe, ContentKey, ExtractedLines,
-    IndexedLru, MAX_CACHEABLE_TEXT, MAX_CANVAS_ENTRIES, MAX_FROZEN_BYTES, MAX_FROZEN_ENTRIES,
+    MAX_CACHEABLE_TEXT, MAX_CANVAS_ENTRIES, MAX_FROZEN_BYTES, MAX_FROZEN_ENTRIES,
     MAX_PENDING_PARAGRAPHS, MAX_PROBE_ENTRIES, PendingParagraph, ProbeMetrics,
     UnwrappedFrozenEntry, UnwrappedProbeEntry, approx_metrics_bytes, remove_unwrapped_frozen,
     remove_unwrapped_probe,
@@ -61,13 +62,13 @@ pub struct SkiaShaper {
     typeface_face_cache: FxHashMap<u32, Arc<FontFaceId>>,
     /// Reusable scratch buffer for `font.get_bounds` during `freeze_paragraph`.
     scratch_glyph_boxes: Vec<skia_safe::Rect>,
-    metrics_cache: IndexedLru<CachedParagraph>,
-    probe_cache: IndexedLru<CachedProbe>,
+    metrics_cache: IndexedLru<u64, CachedParagraph>,
+    probe_cache: IndexedLru<u64, CachedProbe>,
     unwrapped_probe: FxHashMap<u64, UnwrappedProbeEntry>,
     unwrapped_frozen: FxHashMap<u64, UnwrappedFrozenEntry>,
     pending_slot: Option<PendingParagraph>,
     pending_ring: VecDeque<PendingParagraph>,
-    canvas_cache: IndexedLru<CachedCanvas>,
+    canvas_cache: IndexedLru<u64, CachedCanvas>,
     stats: ShapeStats,
     #[cfg(test)]
     sync_count: u32,
@@ -105,8 +106,9 @@ impl SkiaShaper {
         std::mem::take(&mut self.stats)
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_pending_paragraphs(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn has_pending_paragraphs(&self) -> bool {
         self.pending_slot.is_some() || !self.pending_ring.is_empty()
     }
 
@@ -356,7 +358,7 @@ impl SkiaShaper {
             return None;
         }
         let hash = metrics_hash(revision, key);
-        if let Some(entry) = self.probe_cache.get(hash)
+        if let Some(entry) = self.probe_cache.get(&hash)
             && entry.revision == revision
             && entry.key == *key
         {
@@ -379,11 +381,11 @@ impl SkiaShaper {
         {
             let mh = entry.metrics_hash;
             let min_w = entry.probe.min_intrinsic_width;
-            self.probe_cache.touch(mh);
+            self.probe_cache.touch(&mh);
             return Some(min_w);
         }
         let hash = metrics_hash(revision, key);
-        if let Some(entry) = self.probe_cache.get(hash)
+        if let Some(entry) = self.probe_cache.get(&hash)
             && entry.revision == revision
             && entry.key == *key
             && entry.probe.min_intrinsic_width.is_finite()
@@ -393,6 +395,45 @@ impl SkiaShaper {
         None
     }
 
+    /// Reuses a pending laid-out `Paragraph` from `pending_slot`/`pending_ring` (or builds
+    /// and stashes one) for interactive text queries (`caret_at_point`, `caret_at_unit`,
+    /// `selection_rects`, `word_range`) so back-to-back queries avoid duplicate paragraph builds.
+    fn with_laid_out_paragraph<R>(
+        &mut self,
+        key: &MetricsKey,
+        f: impl FnOnce(&Paragraph) -> R,
+    ) -> R {
+        self.sync_fonts();
+        let revision = self.synced_revision;
+        let content = ContentKey::from_metrics(key);
+        let target_width = effective_layout_width(&key.style, f32::from_bits(key.max_width));
+        let pending = if let Some(mut p) = self.take_pending_matching(revision, &content) {
+            self.stats.note_pending_paragraph_hit();
+            if target_width.to_bits() != p.laid_out_width_bits {
+                p.paragraph.layout(target_width);
+                self.stats.note_layout();
+                p.laid_out_width_bits = target_width.to_bits();
+                p.extracted = None;
+                p.probe = None;
+            }
+            p
+        } else {
+            let (paragraph, span_ranges, layout_width) = self.build_paragraph(key);
+            PendingParagraph {
+                revision,
+                content,
+                laid_out_width_bits: layout_width.to_bits(),
+                paragraph,
+                span_ranges,
+                probe: None,
+                extracted: None,
+            }
+        };
+        let result = f(&pending.paragraph);
+        self.stash_pending(pending);
+        result
+    }
+
     fn take_or_build_pending(&mut self, key: &MetricsKey, content: &ContentKey) -> PendingReused {
         self.sync_fonts();
         let revision = self.synced_revision;
@@ -400,26 +441,29 @@ impl SkiaShaper {
         if let Some(mut pending) = self.take_pending_matching(revision, content) {
             self.stats.note_pending_paragraph_hit();
             let old_width = f32::from_bits(pending.laid_out_width_bits);
-            if target_width.to_bits() != pending.laid_out_width_bits
-                && !engine::text::can_reuse_frozen(
-                    &key.style,
-                    pending.probe.single_unwrapped,
-                    pending.probe.raw_width,
-                    old_width,
-                    target_width,
-                )
-            {
+            let can_skip_relayout = target_width.to_bits() == pending.laid_out_width_bits
+                || pending.probe.is_some_and(|probe| {
+                    engine::text::can_reuse_frozen(
+                        &key.style,
+                        probe.single_unwrapped,
+                        probe.raw_width,
+                        old_width,
+                        target_width,
+                    )
+                });
+            if !can_skip_relayout {
                 pending.paragraph.layout(target_width);
                 self.stats.note_layout();
                 pending.laid_out_width_bits = target_width.to_bits();
                 pending.extracted = None;
+                pending.probe = None;
             }
             return PendingReused {
                 paragraph: pending.paragraph,
                 span_ranges: pending.span_ranges,
                 reused_pending: true,
                 extracted: pending.extracted,
-                probe: Some(pending.probe),
+                probe: pending.probe,
             };
         }
         let (paragraph, span_ranges, _) = self.build_paragraph(key);
@@ -556,14 +600,16 @@ impl SkiaShaper {
             if let Some(mut pending) = self.take_pending_matching(revision, content) {
                 self.stats.note_pending_paragraph_hit();
                 let old_width = f32::from_bits(pending.laid_out_width_bits);
-                if target_width.to_bits() != pending.laid_out_width_bits
-                    && !engine::text::can_reuse_measurement(
-                        pending.probe.single_unwrapped,
-                        pending.probe.raw_width,
-                        old_width,
-                        target_width,
-                    )
-                {
+                let can_skip = target_width.to_bits() == pending.laid_out_width_bits
+                    || pending.probe.is_some_and(|probe| {
+                        engine::text::can_reuse_measurement(
+                            probe.single_unwrapped,
+                            probe.raw_width,
+                            old_width,
+                            target_width,
+                        )
+                    });
+                if !can_skip {
                     pending.paragraph.layout(target_width);
                     self.stats.note_layout();
                     pending.laid_out_width_bits = target_width.to_bits();
@@ -594,7 +640,7 @@ impl SkiaShaper {
             laid_out_width_bits: layout_width.to_bits(),
             paragraph,
             span_ranges,
-            probe,
+            probe: Some(probe),
             extracted,
         });
         probe
@@ -1339,17 +1385,17 @@ impl Shaper for SkiaShaper {
         let hash = metrics_hash(revision, key);
         if self
             .metrics_cache
-            .peek(hash)
+            .peek(&hash)
             .is_some_and(|entry| entry.revision == revision && entry.key == *key)
         {
-            self.metrics_cache.touch(hash);
+            self.metrics_cache.touch(&hash);
         }
         if self
             .probe_cache
-            .peek(hash)
+            .peek(&hash)
             .is_some_and(|entry| entry.revision == revision && entry.key == *key)
         {
-            self.probe_cache.touch(hash);
+            self.probe_cache.touch(&hash);
         }
     }
 
@@ -1381,7 +1427,7 @@ impl Shaper for SkiaShaper {
         let cacheable = key.text.len() <= MAX_CACHEABLE_TEXT;
         if cacheable {
             let hash = metrics_hash(revision, key);
-            if let Some(entry) = self.metrics_cache.get(hash)
+            if let Some(entry) = self.metrics_cache.get(&hash)
                 && entry.revision == revision
                 && entry.key == *key
             {
@@ -1410,7 +1456,7 @@ impl Shaper for SkiaShaper {
             {
                 let metrics = Arc::clone(&entry.metrics);
                 let mh = entry.metrics_hash;
-                self.metrics_cache.touch(mh);
+                self.metrics_cache.touch(&mh);
                 self.stats.note_freeze(true);
                 self.stats.note_frozen_cross_width_hit();
                 return metrics;
@@ -1449,7 +1495,7 @@ impl Shaper for SkiaShaper {
         let cacheable = key.text.len() <= MAX_CACHEABLE_TEXT;
         if cacheable {
             let hash = metrics_hash(revision, key);
-            if let Some(entry) = self.metrics_cache.get(hash)
+            if let Some(entry) = self.metrics_cache.get(&hash)
                 && entry.revision == revision
                 && entry.key == *key
             {
@@ -1486,7 +1532,7 @@ impl Shaper for SkiaShaper {
                     entry.probe.single_unwrapped,
                 );
                 let mh = entry.metrics_hash;
-                self.probe_cache.touch(mh);
+                self.probe_cache.touch(&mh);
                 self.stats.note_shape(true);
                 self.stats.note_probe_cross_width_hit();
                 return result;
@@ -1511,7 +1557,7 @@ impl Shaper for SkiaShaper {
                     entry.metrics.single_unwrapped,
                 );
                 let mh = entry.metrics_hash;
-                self.metrics_cache.touch(mh);
+                self.metrics_cache.touch(&mh);
                 self.stats.note_shape(true);
                 self.stats.note_probe_cross_width_hit();
                 return result;
@@ -1560,7 +1606,7 @@ impl Shaper for SkiaShaper {
         let (size, baseline, single_unwrapped) = self.measure_size_probe(key);
         if key.text.len() <= MAX_CACHEABLE_TEXT {
             let hash = metrics_hash(revision, key);
-            if let Some(entry) = self.probe_cache.get_mut(hash)
+            if let Some(entry) = self.probe_cache.get_mut(&hash)
                 && entry.revision == revision
                 && entry.key == *key
             {
@@ -1649,61 +1695,70 @@ impl Shaper for SkiaShaper {
             })
             .unwrap_or(&metrics.lines[metrics.lines.len() - 1]);
 
-        let (paragraph, _, _) = self.build_paragraph(key);
         let clamped_unit = unit.clamp(line.start, line.end);
         let unit_usize = clamped_unit as usize;
+        let line_start = line.start;
+        let line_end = line.end;
+        let line_x = line.x;
+        let line_y = line.y;
+        let line_w = line.w;
+        let line_h = line.h;
 
-        let x = if clamped_unit == line.start {
+        let x = if clamped_unit == line_start {
             if key.style.direction_rtl {
-                line.x + line.w
+                line_x + line_w
             } else {
-                line.x
-            }
-        } else if clamped_unit >= line.end {
-            let boxes = paragraph.get_rects_for_range(
-                unit_usize.saturating_sub(1)..unit_usize,
-                RectHeightStyle::Tight,
-                RectWidthStyle::Tight,
-            );
-            if let Some(tb) = boxes.last() {
-                if tb.direct == SkTextDirection::RTL {
-                    tb.rect.left
-                } else {
-                    tb.rect.right
-                }
-            } else if key.style.direction_rtl {
-                line.x
-            } else {
-                line.x + line.w
+                line_x
             }
         } else {
-            let boxes = paragraph.get_rects_for_range(
-                unit_usize..unit_usize.saturating_add(1),
-                RectHeightStyle::Tight,
-                RectWidthStyle::Tight,
-            );
-            if let Some(tb) = boxes.first() {
-                if tb.direct == SkTextDirection::RTL {
-                    tb.rect.right
+            self.with_laid_out_paragraph(key, |paragraph| {
+                if clamped_unit >= line_end {
+                    let boxes = paragraph.get_rects_for_range(
+                        unit_usize.saturating_sub(1)..unit_usize,
+                        RectHeightStyle::Tight,
+                        RectWidthStyle::Tight,
+                    );
+                    if let Some(tb) = boxes.last() {
+                        if tb.direct == SkTextDirection::RTL {
+                            tb.rect.left
+                        } else {
+                            tb.rect.right
+                        }
+                    } else if key.style.direction_rtl {
+                        line_x
+                    } else {
+                        line_x + line_w
+                    }
                 } else {
-                    tb.rect.left
+                    let boxes = paragraph.get_rects_for_range(
+                        unit_usize..unit_usize.saturating_add(1),
+                        RectHeightStyle::Tight,
+                        RectWidthStyle::Tight,
+                    );
+                    if let Some(tb) = boxes.first() {
+                        if tb.direct == SkTextDirection::RTL {
+                            tb.rect.right
+                        } else {
+                            tb.rect.left
+                        }
+                    } else {
+                        let prev_boxes = paragraph.get_rects_for_range(
+                            unit_usize.saturating_sub(1)..unit_usize,
+                            RectHeightStyle::Tight,
+                            RectWidthStyle::Tight,
+                        );
+                        prev_boxes.last().map_or(line_x, |tb| tb.rect.right)
+                    }
                 }
-            } else {
-                let prev_boxes = paragraph.get_rects_for_range(
-                    unit_usize.saturating_sub(1)..unit_usize,
-                    RectHeightStyle::Tight,
-                    RectWidthStyle::Tight,
-                );
-                prev_boxes.last().map_or(line.x, |tb| tb.rect.right)
-            }
+            })
         };
 
         Caret {
             unit: clamped_unit,
             x,
-            y: line.y,
+            y: line_y,
             w: 1.0,
-            h: line.h.max(font_size * 1.2),
+            h: line_h.max(font_size * 1.2),
             affinity,
         }
     }
@@ -1712,9 +1767,10 @@ impl Shaper for SkiaShaper {
         if key.text.is_empty() {
             return self.caret_at_unit(key, 0, Affinity::Downstream);
         }
-        let (paragraph, _, _) = self.build_paragraph(key);
-        let PositionWithAffinity { position, affinity } =
-            paragraph.get_glyph_position_at_coordinate((x, y));
+        let PositionWithAffinity { position, affinity } = self
+            .with_laid_out_paragraph(key, |paragraph| {
+                paragraph.get_glyph_position_at_coordinate((x, y))
+            });
         let unit = u32::try_from(position.max(0))
             .unwrap_or(0)
             .min(utf16_len(&key.text));
@@ -1732,12 +1788,13 @@ impl Shaper for SkiaShaper {
         if start >= end || key.text.is_empty() {
             return Vec::new();
         }
-        let (paragraph, _, _) = self.build_paragraph(key);
-        let boxes = paragraph.get_rects_for_range(
-            (start as usize)..(end as usize),
-            RectHeightStyle::Max,
-            RectWidthStyle::Tight,
-        );
+        let boxes = self.with_laid_out_paragraph(key, |paragraph| {
+            paragraph.get_rects_for_range(
+                (start as usize)..(end as usize),
+                RectHeightStyle::Max,
+                RectWidthStyle::Tight,
+            )
+        });
         boxes
             .into_iter()
             .filter_map(|tb| {
@@ -1759,8 +1816,8 @@ impl Shaper for SkiaShaper {
         }
         let max_unit = utf16_len(&key.text);
         let clamped = unit.min(max_unit);
-        let (paragraph, _, _) = self.build_paragraph(key);
-        let range = paragraph.get_word_boundary(clamped);
+        let range =
+            self.with_laid_out_paragraph(key, |paragraph| paragraph.get_word_boundary(clamped));
         (
             u32::try_from(range.start).unwrap_or(0).min(max_unit),
             u32::try_from(range.end).unwrap_or(max_unit).min(max_unit),
@@ -1792,7 +1849,7 @@ impl Shaper for SkiaShaper {
         let cacheable = text.len() <= CANVAS_MAX_TEXT;
         if cacheable {
             let hash = canvas_hash(revision, text, style, size_bits);
-            if let Some(entry) = self.canvas_cache.get(hash)
+            if let Some(entry) = self.canvas_cache.get(&hash)
                 && entry.revision == revision
                 && entry.font_size_bits == size_bits
                 && entry.text.as_ref() == text
@@ -2372,5 +2429,38 @@ mod tests {
         let stats = shaper.take_shape_stats();
         assert_eq!(stats.pending_paragraph_hits, 120);
         assert_eq!(stats.built, 120);
+    }
+
+    #[test]
+    fn caret_and_selection_queries_reuse_pending_paragraph_without_rebuilding() {
+        let mut shaper = test_shaper();
+        let style = Arc::new(TextStyle::default());
+        let key = metrics_key(
+            Arc::from("Hello world from Impasto"),
+            style,
+            &[],
+            16.0,
+            240.0,
+        );
+        let _ = shaper.metrics(&key);
+        let _ = shaper.take_shape_stats();
+
+        let caret = shaper.caret_at_point(&key, 48.0, 8.0);
+        assert!(caret.unit > 0);
+        let rects = shaper.selection_rects(&key, 0, caret.unit);
+        assert!(!rects.is_empty());
+        let (ws, we) = shaper.word_range(&key, caret.unit);
+        assert!(we >= ws);
+
+        let stats = shaper.take_shape_stats();
+        assert_eq!(
+            stats.built, 1,
+            "caret_at_point + caret_at_unit + selection_rects + word_range should build paragraph only once"
+        );
+        assert!(
+            stats.pending_paragraph_hits >= 3,
+            "expected >= 3 pending paragraph hits, got {}",
+            stats.pending_paragraph_hits
+        );
     }
 }

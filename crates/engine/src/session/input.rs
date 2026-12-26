@@ -273,14 +273,19 @@ pub enum BackGesture {
 
 /// One edit delivered to the focused control.
 ///
-/// `Text` is committed characters. `Composing(None)` ends an IME composition.
+/// `Text` is committed characters. `SetComposing` / `ClearComposing` / `CommitComposing` manage IME composition.
 /// The session routes the event; it does not edit a string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Key(KeyPress),
     KeyUp(KeyPress),
     Text(String),
-    Composing(Option<String>),
+    /// Start or replace the active IME composition span (empty string clears composition).
+    SetComposing(String),
+    /// Cancel and delete the active IME composition text.
+    ClearComposing,
+    /// Confirm the active IME composition text in place, clearing only the marked range.
+    CommitComposing,
     /// The system back key, after the keyboard has been dismissed.
     Back,
     Copy,

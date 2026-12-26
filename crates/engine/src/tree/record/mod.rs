@@ -33,8 +33,8 @@ pub(in crate::tree) use retained::{
     queue_picture_patch, queue_scroll_patch, update_clip_path_slot, update_clip_radius,
     update_opacity_slot, update_retained_rect, update_transform_slot, uses_retained_rect,
 };
-pub(in crate::tree) use state::SceneState;
 use state::{FlatList, PaintClip, RecordAt, RunScope, SubtreeLayers, SweepFrame};
+pub(in crate::tree) use state::{PvConflictKey, SceneState};
 
 impl Tree {
     pub fn canvas_geometry_epoch(&self) -> u64 {
@@ -472,8 +472,9 @@ impl Tree {
         self.scene.layer_record_visits
     }
 
-    #[cfg(test)]
-    pub(crate) fn picture_cache_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn picture_cache_len(&self) -> usize {
         self.scene.picture_cache_len()
     }
 

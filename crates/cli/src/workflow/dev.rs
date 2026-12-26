@@ -696,7 +696,7 @@ pub(crate) fn run(
         let started = Instant::now();
         let result = if tier.is_some_and(|tier| tier >= Tier::NativeRust) {
             let launch = (|| {
-                let updated = App::current_flavor(app.flavor.as_deref())?;
+                let updated = App::load_flavor(&app.root, app.flavor.as_deref())?;
                 if let Some(mut previous) = live.child.take() {
                     previous.terminate();
                 }

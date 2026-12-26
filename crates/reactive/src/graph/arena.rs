@@ -312,7 +312,7 @@ impl<H: Backend> Graph<H> {
 
     fn has_dirty_upstream(&self, root: u32) -> bool {
         let mut stack = Vec::new();
-        let mut visited = std::collections::HashSet::new();
+        let mut visited = rustc_hash::FxHashSet::default();
         self.edges
             .for_each_confirmed_source(self.nodes.as_slice(), root, |src| {
                 if visited.insert(src) {

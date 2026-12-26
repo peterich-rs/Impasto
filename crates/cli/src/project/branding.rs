@@ -223,8 +223,8 @@ fn opaque_png(path: &Path, icon: &RgbaImage, size: u32, background: Rgba<u8>) ->
 }
 
 /// Synchronizes launcher icons and launch colors directly into editable native platform projects.
-pub(crate) fn sync_native(options: SyncNativeOptions) -> Result<()> {
-    let app = App::current()?;
+pub(crate) fn sync_native(root: &Path, options: SyncNativeOptions) -> Result<()> {
+    let app = App::in_dir(root)?;
     let icon_path = options
         .icon
         .or_else(|| app.branding.source().map(Path::to_path_buf))

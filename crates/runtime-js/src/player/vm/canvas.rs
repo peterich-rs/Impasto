@@ -248,8 +248,15 @@ fn mark_interrupted(ctx: &Ctx<'_>) {
     }
 }
 
-fn js_string(value: &Value<'_>) -> Option<String> {
-    value.as_string().and_then(|text| text.to_string().ok())
+pub(super) fn with_js_str<R>(
+    ctx: &Ctx<'_>,
+    value: &Value<'_>,
+    f: impl FnOnce(&str) -> R,
+) -> js::Result<Option<R>> {
+    if !value.is_string() {
+        return Ok(None);
+    }
+    super::kernel::with_string(ctx, value, f).map(Some)
 }
 
 fn numbers<const N: usize>(args: &[Value<'_>], api: &'static str) -> Result<[f64; N], CanvasError> {
@@ -275,18 +282,25 @@ fn optional_bool(value: Option<&Value<'_>>, api: &'static str) -> Result<bool, C
     }
 }
 
-fn rule_at(args: &[Value<'_>], index: usize, api: &'static str) -> Result<FillRule, CanvasError> {
+fn rule_at(
+    ctx: &Ctx<'_>,
+    args: &[Value<'_>],
+    index: usize,
+    api: &'static str,
+) -> js::Result<FillRule> {
     let Some(value) = args.get(index) else {
         return Ok(FillRule::NonZero);
     };
     if value.is_undefined() || value.is_null() {
         return Ok(FillRule::NonZero);
     }
-    match js_string(value).as_deref() {
-        Some("nonzero") => Ok(FillRule::NonZero),
-        Some("evenodd") => Ok(FillRule::EvenOdd),
-        _ => Err(CanvasError::argument(api, "invalid fill rule")),
-    }
+    with_js_str(ctx, value, |text| match text {
+        "nonzero" => Some(FillRule::NonZero),
+        "evenodd" => Some(FillRule::EvenOdd),
+        _ => None,
+    })?
+    .flatten()
+    .ok_or_else(|| raise(ctx, &CanvasError::argument(api, "invalid fill rule")))
 }
 
 fn is_thenable(value: &Value<'_>) -> bool {
@@ -1004,7 +1018,7 @@ pub(in crate::player) fn finish_shutdown(host: &Host) {
     }
 }
 
-pub(super) fn forget_nodes(host: &Host, ids: &[u64]) {
+pub(super) fn forget_nodes(host: &Host, ids: &super::RetiredIds<'_>) {
     let inner = host.inner();
     let matched: Vec<(u32, u32)> = {
         let session = inner.canvas.borrow();
@@ -1013,7 +1027,7 @@ pub(super) fn forget_nodes(host: &Host, ids: &[u64]) {
             .iter()
             .enumerate()
             .filter_map(|(index, binding)| {
-                if binding.alive && ids.contains(&binding.node) {
+                if binding.alive && ids.contains(binding.node) {
                     u32::try_from(index)
                         .ok()
                         .map(|index| (index, binding.generation))
@@ -1181,6 +1195,39 @@ pub(super) fn install_exports<'js>(ctx: &Ctx<'js>, core: &Object<'js>) -> js::Re
     core.set("bindCanvas", function)
 }
 
+struct OwnerGuard<'a, 'js> {
+    ctx: &'a Ctx<'js>,
+    owner: Option<reactive::Owner>,
+}
+
+impl<'a, 'js> OwnerGuard<'a, 'js> {
+    fn new(ctx: &'a Ctx<'js>, owner: Option<reactive::Owner>) -> Self {
+        Self { ctx, owner }
+    }
+
+    fn disarm(&mut self) -> Option<reactive::Owner> {
+        self.owner.take()
+    }
+}
+
+impl Drop for OwnerGuard<'_, '_> {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let saved = self.ctx.has_exception().then(|| self.ctx.catch());
+        if reactive::is_owner_live(self.ctx, owner)
+            && reactive::dispose_owner(self.ctx, owner).is_err()
+            && self.ctx.has_exception()
+        {
+            drop(self.ctx.catch());
+        }
+        if let Some(exc) = saved {
+            drop(self.ctx.throw(exc));
+        }
+    }
+}
+
 pub(super) fn bind_canvas<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -1247,24 +1294,9 @@ pub(super) fn bind_canvas<'js>(
     let revision = reactive::signal(ctx, &0.0_f64.into_js(ctx)?)?;
     let parent = reactive::owner_handle(ctx)?;
     let (owner, result) = reactive::with_root(ctx, || reactive::paint_effect(ctx, &paint_fn))?;
+    let mut owner_guard = OwnerGuard::new(ctx, owner);
     result?;
-    if let (Some(owner), Some(parent)) = (owner, parent) {
-        let cleanup = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
-            let host = host_from_ctx(&ctx)?;
-            host.with_current(&ctx, || release_binding(&host, index, generation));
-            Ok::<_, js::Error>(())
-        })?;
-        reactive::with_owner(ctx, parent, || reactive::on_cleanup(ctx, &cleanup))??;
-        reactive::dispose_with(ctx, owner, parent)?;
-    }
-    {
-        let mut session = host.inner().canvas.borrow_mut();
-        let binding = &mut session.bindings[binding_index(index)];
-        binding.revision = Some(GcRoot::new(ctx, revision)?);
-        binding.owner = owner;
-        binding.draw = Some(draw_saved);
-        binding.on_error = error_saved;
-    }
+    let revision_root = GcRoot::new(ctx, revision)?;
     let controller = ClassToken::<Controller>::of(ctx)?.instantiate(
         ctx,
         Controller {
@@ -1273,11 +1305,23 @@ pub(super) fn bind_canvas<'js>(
             released: Cell::new(false),
         },
     )?;
+    if let (Some(owner_id), Some(parent)) = (owner_guard.owner, parent) {
+        let cleanup = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+            let host = host_from_ctx(&ctx)?;
+            host.with_current(&ctx, || release_binding(&host, index, generation));
+            Ok::<_, js::Error>(())
+        })?;
+        reactive::with_owner(ctx, parent, || reactive::on_cleanup(ctx, &cleanup))??;
+        reactive::dispose_with(ctx, owner_id, parent)?;
+    }
     {
         let mut session = host.inner().canvas.borrow_mut();
-        if let Some(binding) = session.bindings.get_mut(binding_index(index)) {
-            binding.alive = true;
-        }
+        let binding = &mut session.bindings[binding_index(index)];
+        binding.revision = Some(revision_root);
+        binding.owner = owner_guard.disarm();
+        binding.draw = Some(draw_saved);
+        binding.on_error = error_saved;
+        binding.alive = true;
     }
     guard.keep = true;
     Ok(controller)

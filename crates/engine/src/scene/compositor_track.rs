@@ -1,9 +1,11 @@
 //! Time-based layer updates and snapshots exchanged by the UI and raster queues.
 
-use crate::motion::MotionCurve;
+use crate::motion::{AnimChannel, MotionCurve, TransformField, opacity_to_alpha_u8};
 
 use super::{Layer, LayerId, LayerKind, ScrollBinding, ScrollValue};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 /// Why an active motion must be updated by the UI queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +67,8 @@ pub type CompositorEligibility = Result<(), CompositorBlockReason>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompositorTrackId(pub u64);
 
-/// Scalar property written by a compositor track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Scalar property written by a compositor track (validated subset of [`AnimChannel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompositorProp {
     TranslateX,
     TranslateY,
@@ -87,12 +89,41 @@ pub enum CompositorProp {
 }
 
 impl CompositorProp {
+    #[inline]
+    pub const fn channel(self) -> AnimChannel {
+        match self {
+            Self::TranslateX => AnimChannel::Transform(TransformField::TranslateX),
+            Self::TranslateY => AnimChannel::Transform(TransformField::TranslateY),
+            Self::Rotate => AnimChannel::Transform(TransformField::Rotate),
+            Self::Scale => AnimChannel::Transform(TransformField::Scale),
+            Self::ScaleX => AnimChannel::Transform(TransformField::ScaleX),
+            Self::ScaleY => AnimChannel::Transform(TransformField::ScaleY),
+            Self::Opacity => AnimChannel::Opacity,
+            Self::ScrollX => AnimChannel::ScrollX,
+            Self::ScrollY => AnimChannel::ScrollY,
+            Self::OverscrollX => AnimChannel::OverscrollX,
+            Self::OverscrollY => AnimChannel::OverscrollY,
+            Self::ShaderUniform(slot) => AnimChannel::ShaderUniform(slot),
+            Self::BackgroundColor => AnimChannel::BackgroundColor,
+            Self::BorderColor => AnimChannel::BorderColor,
+            Self::BorderRadius => AnimChannel::BorderRadius,
+        }
+    }
+
+    #[inline]
+    pub const fn transform_field(self) -> Option<TransformField> {
+        self.channel().transform_field()
+    }
+
     /// Scroll tracks carry untransformed content offsets in scene points.
-    pub fn is_scroll(self) -> bool {
-        matches!(
-            self,
-            Self::ScrollX | Self::ScrollY | Self::OverscrollX | Self::OverscrollY
-        )
+    #[inline]
+    pub const fn is_scroll(self) -> bool {
+        self.channel().is_scroll()
+    }
+
+    #[inline]
+    pub const fn conflicts(self, other: Self) -> bool {
+        self.channel().conflicts(other.channel())
     }
 }
 
@@ -106,6 +137,18 @@ pub struct CompositorTransform {
 }
 
 impl CompositorTransform {
+    #[inline]
+    pub fn set_field(&mut self, field: TransformField, value: f32) {
+        match field {
+            TransformField::TranslateX => self.translate[0] = value,
+            TransformField::TranslateY => self.translate[1] = value,
+            TransformField::Rotate => self.rotate_rad = value,
+            TransformField::Scale => self.scale = [value, value],
+            TransformField::ScaleX => self.scale[0] = value,
+            TransformField::ScaleY => self.scale[1] = value,
+        }
+    }
+
     pub(crate) fn placed(self) -> [f32; 2] {
         let Some([px, py]) = self.pivot else {
             return self.translate;
@@ -334,57 +377,150 @@ pub fn apply_compositor_samples(
     true
 }
 
-/// Copies and samples only layers addressed by the tracks and their scroll bindings.
-pub fn compositor_layer_samples(
+/// Reusable multi-channel transform override accumulator shared by compositor tracks,
+/// scroll bindings, and off-thread animation programs (zero steady-state allocations).
+#[derive(Default)]
+pub struct TransformAccumulator {
+    layers: FxHashMap<LayerId, CompositorTransform>,
+}
+
+impl TransformAccumulator {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.layers.clear();
+    }
+
+    #[inline]
+    pub fn apply(
+        &mut self,
+        layer_id: LayerId,
+        base: CompositorTransform,
+        existing_override: Option<&LayerKind>,
+        field: TransformField,
+        value: f32,
+    ) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let transform = self.layers.entry(layer_id).or_insert_with(|| {
+            existing_override
+                .and_then(|kind| match *kind {
+                    LayerKind::Transform {
+                        translate_x,
+                        translate_y,
+                        rotate_rad,
+                        scale_x,
+                        scale_y,
+                    } => Some(CompositorTransform::from_placed(
+                        base.pivot,
+                        [translate_x, translate_y],
+                        rotate_rad,
+                        [scale_x, scale_y],
+                    )),
+                    _ => None,
+                })
+                .unwrap_or(base)
+        });
+        transform.set_field(field, value);
+        true
+    }
+
+    pub fn flush(
+        &mut self,
+        base_layers: &[Layer],
+        overrides: &mut FxHashMap<LayerId, Layer>,
+    ) -> bool {
+        for (&layer_id, &transform) in &self.layers {
+            let Some(base_layer) = base_layers.get(layer_id.0 as usize) else {
+                return false;
+            };
+            let layer = overrides
+                .entry(layer_id)
+                .or_insert_with(|| base_layer.clone());
+            if !write_transform(&mut layer.kind, transform) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Copies and samples only layers addressed by the tracks and their scroll bindings into
+/// reusable caller scratch maps (zero allocations once capacities warm up).
+pub fn compositor_layer_samples_into(
     layers: &[Layer],
     tracks: &[CompositorTrack],
     samples: &[CompositorSample],
-) -> Option<HashMap<LayerId, Layer>> {
+    overrides: &mut FxHashMap<LayerId, Layer>,
+    transforms: &mut TransformAccumulator,
+) -> bool {
     fn touched<'a>(
-        overrides: &'a mut HashMap<LayerId, Layer>,
+        overrides: &'a mut FxHashMap<LayerId, Layer>,
         layers: &[Layer],
         id: LayerId,
     ) -> Option<&'a mut Layer> {
         let layer = layers.get(id.0 as usize)?;
         Some(overrides.entry(id).or_insert_with(|| layer.clone()))
     }
+    overrides.clear();
+    transforms.clear();
     if tracks.len() != samples.len()
         || tracks
             .iter()
             .zip(samples)
             .any(|(track, sample)| track.id != sample.id)
     {
-        return None;
+        return false;
     }
-    let mut overrides = HashMap::new();
     let mut start = 0;
     for group in tracks.chunk_by(|left, right| left.layer == right.layer) {
-        let layer = touched(&mut overrides, layers, group[0].layer)?;
+        let Some(layer) = touched(overrides, layers, group[0].layer) else {
+            return false;
+        };
         let end = start + group.len();
         if !apply_layer(&mut layer.kind, group, &samples[start..end]) {
-            return None;
+            return false;
         }
         start = end;
     }
-    let mut transforms = HashMap::new();
     for (track, sample) in tracks.iter().zip(samples) {
         for binding in track.scroll_bindings.iter() {
             let value = binding.prop.evaluate(&binding.curve, sample.value);
-            let layer = touched(&mut overrides, layers, binding.layer)?;
-            if let (Some(base), ScrollValue::Scalar(value)) = (binding.transform, value) {
-                let transform = transforms.entry(binding.layer).or_insert(base);
-                binding.prop.apply_transform(transform, value);
-            } else if !binding.apply(&mut layer.kind, value) {
-                return None;
+            if let (Some(base), Some(field), ScrollValue::Scalar(value)) =
+                (binding.transform, binding.prop.transform_field(), value)
+            {
+                if !transforms.apply(
+                    binding.layer,
+                    base,
+                    overrides.get(&binding.layer).map(|l| &l.kind),
+                    field,
+                    value,
+                ) {
+                    return false;
+                }
+            } else {
+                let Some(layer) = touched(overrides, layers, binding.layer) else {
+                    return false;
+                };
+                if !binding.apply(&mut layer.kind, value) {
+                    return false;
+                }
             }
         }
     }
-    for (id, transform) in transforms {
-        if !write_transform(&mut overrides.get_mut(&id)?.kind, transform) {
-            return None;
-        }
-    }
-    Some(overrides)
+    transforms.flush(layers, overrides)
+}
+
+/// Copies and samples only layers addressed by the tracks and their scroll bindings.
+pub fn compositor_layer_samples(
+    layers: &[Layer],
+    tracks: &[CompositorTrack],
+    samples: &[CompositorSample],
+) -> Option<FxHashMap<LayerId, Layer>> {
+    let mut overrides = FxHashMap::default();
+    let mut transforms = TransformAccumulator::default();
+    compositor_layer_samples_into(layers, tracks, samples, &mut overrides, &mut transforms)
+        .then_some(overrides)
 }
 
 fn write_transform(kind: &mut LayerKind, transform: CompositorTransform) -> bool {
@@ -453,22 +589,17 @@ fn apply_layer(
                 pivot: None,
             });
             for (track, sample) in tracks.iter().zip(samples) {
-                match track.prop {
-                    CompositorProp::TranslateX => transform.translate[0] = sample.value,
-                    CompositorProp::TranslateY => transform.translate[1] = sample.value,
-                    CompositorProp::Rotate => transform.rotate_rad = sample.value,
-                    CompositorProp::Scale => transform.scale = [sample.value; 2],
-                    CompositorProp::ScaleX => transform.scale[0] = sample.value,
-                    CompositorProp::ScaleY => transform.scale[1] = sample.value,
-                    _ => return false,
-                }
+                let Some(field) = track.prop.transform_field() else {
+                    return false;
+                };
+                transform.set_field(field, sample.value);
             }
             return write_transform(kind, transform);
         }
         LayerKind::Opacity { alpha, .. }
             if tracks.len() == 1 && tracks[0].prop == CompositorProp::Opacity =>
         {
-            *alpha = compositor_alpha(samples[0].value);
+            *alpha = opacity_to_alpha_u8(samples[0].value);
         }
         LayerKind::Offset { x, y } => {
             for (track, sample) in tracks.iter().zip(samples) {
@@ -532,15 +663,6 @@ fn apply_layer(
         _ => return false,
     }
     true
-}
-
-pub(crate) fn compositor_alpha(value: f32) -> u8 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the rounded alpha is clamped to the byte range"
-    )]
-    let alpha = value.round().clamp(0.0, 255.0) as u8;
-    alpha
 }
 
 #[cfg(test)]

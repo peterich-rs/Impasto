@@ -517,8 +517,8 @@ fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
     let mut text_cache = playback::TextPlaybackCache::default();
     let mut shadows = playback::ShadowCache::default();
     let mut pic_cache = crate::picture_cache::PictureCache::default();
-    let empty_overrides = std::collections::HashMap::new();
-    let empty_uniforms = std::collections::HashMap::new();
+    let empty_overrides = rustc_hash::FxHashMap::default();
+    let empty_uniforms = rustc_hash::FxHashMap::default();
 
     let tree_a = build_scene(1, [40, 210, 130, 255]);
     let idx_a = crate::build_picture_index(&tree_a);
@@ -921,4 +921,167 @@ fn metal_gpu_timing_captures_skia_render_and_blit_passes() {
             .any(|p| p.kind == GpuPassKind::Copy && p.duration_us > 0.0),
         "expected timed Copy pass from blit CB: {timing:?}"
     );
+}
+
+#[test]
+fn metal_present_retries_cleanly_after_acquire_miss_and_guards_external_leases() {
+    use engine::scene::{Command, ContentMode, Layer, LayerId, LayerTree, Picture, PictureId};
+    use objc2_core_foundation::CGSize;
+    use objc2_quartz_core::CAMetalLayer;
+
+    let Ok(mut raster) = Rasterizer::create(
+        crate::RasterOptions {
+            backend: Some(RasterBackend::Metal),
+            ..Default::default()
+        },
+        FontLibrary::default(),
+    ) else {
+        panic!("create rasterizer");
+    };
+    raster.enable_gpu_timing();
+
+    let layer = CAMetalLayer::new();
+    let pixels = PixelSize::new(64, 64);
+    let raw_layer = NonNull::from(&*layer).cast::<std::ffi::c_void>();
+    #[expect(unsafe_code, reason = "attaching live local CAMetalLayer in unit test")]
+    // SAFETY: `layer` is retained on this stack frame and outlives `surface`.
+    let Ok(mut surface) = (unsafe {
+        raster.create_surface(
+            crate::RawSurfaceHandle::CoreAnimationLayer(raw_layer),
+            pixels,
+        )
+    }) else {
+        return;
+    };
+
+    let build_scene = |epoch: u64, color: [u8; 4], ext_src: Option<&str>| {
+        let pid = PictureId(1);
+        let mut cmds = vec![Command::Fill { color }];
+        if let Some(src) = ext_src {
+            cmds.push(Command::Image {
+                x: 4.0,
+                y: 4.0,
+                w: 16.0,
+                h: 16.0,
+                source: Arc::from(src),
+                mode: ContentMode::Fill,
+                natural_size: None,
+                tint: None,
+                required: true,
+            });
+        }
+        Arc::new(LayerTree {
+            layers: vec![Layer {
+                kind: engine::scene::LayerKind::Picture { picture: pid },
+                parent: None,
+                first_child: None,
+                next: None,
+            }],
+            pictures: vec![Arc::new(Picture::new(
+                pid,
+                epoch,
+                (0.0, 0.0),
+                Arc::from(cmds),
+            ))],
+            root: LayerId(0),
+            epoch,
+            ..LayerTree::empty()
+        })
+    };
+
+    // Frame 1: initial full render and presentation succeeds.
+    assert!(
+        raster
+            .submit_shared_layers(build_scene(1, [20, 40, 80, 255], None), 1.0, |_| None)
+            .is_ok()
+    );
+    assert_eq!(raster.present_metal(&mut surface, pixels), Ok(()));
+    assert_eq!(raster.submit_stats().damage, DamageRect::Full);
+    assert!(raster.submit_stats().submit_done.is_some());
+
+    // Install an external Metal texture for Frame 2.
+    let src_tex = {
+        let device = raster.device.as_ref().expect("device");
+        let gpu = device.gpu.borrow();
+        let Some(crate::GpuBackend::Metal(m)) = gpu.as_ref() else {
+            panic!("expected Metal backend");
+        };
+        make_metal_texture(
+            &m.device,
+            MTLPixelFormat::BGRA8Unorm,
+            8,
+            8,
+            MTLTextureUsage::ShaderRead,
+        )
+    };
+    let released = Arc::new(AtomicBool::new(false));
+    let released_flag = Arc::clone(&released);
+    #[expect(unsafe_code, reason = "importing live local MTLTexture in unit test")]
+    // SAFETY: `src_tex` stays alive across test and `released_flag` tracks retirement.
+    let imported = unsafe {
+        raster.import_metal_texture(Retained::as_ptr(&src_tex).cast(), [8, 8], move || {
+            released_flag.store(true, Ordering::Release);
+        })
+    }
+    .expect("import metal texture");
+    raster.install_uploaded("ext://cam-retry", &imported);
+    drop(imported);
+
+    // Submit Frame 2 sampling the external texture.
+    assert!(
+        raster
+            .submit_shared_layers(
+                build_scene(2, [200, 60, 40, 255], Some("ext://cam-retry")),
+                1.0,
+                |_| None
+            )
+            .is_ok()
+    );
+
+    // Force an `AcquireMiss` by mutating `CAMetalLayer.drawableSize` out-of-band so
+    // `nextDrawable()` yields a mismatched 32x32 texture while `configured_size` is 64x64.
+    layer.setDrawableSize(CGSize::new(32.0, 32.0));
+    raster.begin_gpu_frame(Some(2));
+    assert_eq!(
+        raster.present_metal(&mut surface, pixels),
+        Err(crate::Status::AcquireMiss)
+    );
+    // External lease is still installed and no uncompleted GPU work references it.
+    assert!(!released.load(Ordering::Acquire));
+
+    // Restore matching drawable size and retry `present_metal` WITHOUT submitting a new scene:
+    // the retry MUST NOT skip as empty damage; it must render, blit, and present Frame 2.
+    layer.setDrawableSize(CGSize::new(64.0, 64.0));
+    raster.begin_gpu_frame(Some(3));
+    assert_eq!(raster.present_metal(&mut surface, pixels), Ok(()));
+    assert_eq!(raster.submit_stats().damage, DamageRect::Full);
+    assert!(
+        raster.submit_stats().submit_done.is_some(),
+        "retry after AcquireMiss must actually present the updated backing"
+    );
+
+    // Also verify `needs_present` forces presentation even when backing revision already matches.
+    if let Some(crate::surface::SurfaceBackend::Metal(ms)) = &mut surface.backend
+        && let Some(b) = ms.backing.as_mut()
+    {
+        b.needs_present = true;
+    }
+    assert_eq!(raster.present_metal(&mut surface, pixels), Ok(()));
+    assert!(
+        raster.submit_stats().submit_done.is_some(),
+        "unpresented valid backing must still blit and present on retry"
+    );
+
+    // Once presented, an unchanged subsequent retry takes the empty-damage skip.
+    assert_eq!(raster.present_metal(&mut surface, pixels), Ok(()));
+    assert_eq!(raster.submit_stats().damage, DamageRect::Empty);
+    assert!(raster.submit_stats().submit_done.is_none());
+
+    // Evict external texture and wait for async Metal completion to retire the lease cleanly.
+    raster.forget_texture("ext://cam-retry");
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while raster.poll_retired_leases() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(released.load(Ordering::Acquire));
 }

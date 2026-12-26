@@ -75,7 +75,7 @@ pub(crate) fn record(sink: &dyn DiagnosticsSink, id: u64, url: &str, event: &Web
             (!reason.is_empty()).then(|| format!("{code} {reason}")),
         ),
         WebSocketEvent::Error(error) => {
-            emit(sink, id, url, "in", "error", &[], Some(error.clone()))
+            emit(sink, id, url, "in", "error", &[], Some(error.to_string()))
         }
     }
 }

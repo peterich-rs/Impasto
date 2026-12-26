@@ -402,6 +402,7 @@ targets = ["android"]
             TargetPlatform::Android,
         )?;
         let base_module = BuildDescriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
             name: "Audio".to_owned(),
             specifier: "@impasto/audio/native".to_owned(),
             package_id: PackageId("@impasto/audio".to_owned()),

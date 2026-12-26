@@ -40,28 +40,35 @@ pub(super) fn deadline(
     ticket: u64,
     acks: &Arc<Acks>,
 ) -> Option<Result<bool, BootError>> {
-    let Some(present_retry) = runtime.wake.accept(ticket) else {
+    let Some(present_retry) = runtime.loop_state.wake.accept(ticket) else {
         return Some(Ok(false));
     };
+    if runtime.host.input.is_paused() {
+        return Some(Ok(false));
+    }
     if !present_retry
-        && let Some(generation) = runtime.compositor.generation
-        && runtime.compositor.mode.running()
-        && let Some(session) = runtime.session.as_mut()
+        && let Some(generation) = runtime.loop_state.compositor.generation
+        && runtime.loop_state.compositor.mode.running()
+        && let Some(session) = runtime.host.session.as_mut()
     {
-        let now = runtime.wake.runner.monotonic_ms();
+        let now = runtime.loop_state.wake.runner.monotonic_ms();
         let invalidation =
             session_call_result(|| session.advance_script_deadline(crate::timing::ms_i64(now)));
         let policy = effective_frame_rate_policy(runtime);
-        runtime.compositor.mode.set_policy(policy);
+        runtime.loop_state.compositor.mode.set_policy(policy);
         match invalidation {
             Some(ScriptInvalidation::Unchanged) => {
                 refresh_wake(runtime);
                 return Some(Ok(false));
             }
             Some(ScriptInvalidation::Content)
-                if runtime.compositor.mode.prepare_content(generation) =>
+                if runtime
+                    .loop_state
+                    .compositor
+                    .mode
+                    .prepare_content(generation) =>
             {
-                let time = wake_time(now, runtime.last_vsync);
+                let time = wake_time(now, runtime.loop_state.last_vsync);
                 return Some(on_frame(runtime, time, false, Some(generation), acks));
             }
             _ => {}
@@ -76,9 +83,9 @@ fn prefetch_compositor_window(
     time: FrameTime,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
-    if runtime.compositor.generation == Some(generation)
-        && runtime.compositor.mode.running()
-        && !runtime.input.is_paused()
+    if runtime.loop_state.compositor.generation == Some(generation)
+        && runtime.loop_state.compositor.mode.running()
+        && !runtime.host.input.is_paused()
     {
         on_frame(runtime, time, false, Some(generation), acks)
     } else {
@@ -93,15 +100,15 @@ fn commit_compositor_state(
     time: Option<FrameTime>,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
-    if runtime.compositor.generation != Some(generation) {
+    if runtime.loop_state.compositor.generation != Some(generation) {
         return Ok(false);
     }
     compositor_animation::stop(runtime, snapshot);
-    if runtime.input.is_paused() {
+    if runtime.host.input.is_paused() {
         return Ok(false);
     }
     if let Some(time) = time
-        && let Some(token) = runtime.scheduler.request()
+        && let Some(token) = runtime.loop_state.scheduler.request()
     {
         return frame(runtime, token, time, acks);
     }
@@ -110,10 +117,10 @@ fn commit_compositor_state(
 }
 
 fn wake(runtime: &mut UiEngine, acks: &Arc<Acks>) -> Result<bool, BootError> {
-    if runtime.input.is_paused() {
+    if runtime.host.input.is_paused() {
         return Ok(false);
     }
-    if runtime.scheduler.busy() {
+    if runtime.loop_state.scheduler.busy() {
         skipped_frame("wake_coalesced");
         arm(runtime);
         return Ok(false);
@@ -121,39 +128,54 @@ fn wake(runtime: &mut UiEngine, acks: &Arc<Acks>) -> Result<bool, BootError> {
     // A posted vsync already owns the next frame. Stealing it without `accept`
     // used to cancel that callback and leave the scheduler holding a token the
     // platform can never echo, so later `arm` calls freeze until resume.
-    if runtime.scheduler.token_armed() {
+    if runtime.loop_state.scheduler.token_armed() {
         skipped_frame("wake_coalesced");
         return Ok(false);
     }
-    let now = runtime.wake.runner.monotonic_ms();
-    if runtime.surface.active.is_none() && runtime.compositor.generation.is_none() {
-        // Window is occluded/surface-less while runtime remains active: settle elapsed
-        // finite motions directly without firing rAF, onFrame, layout, or GPU submission.
-        let time = wake_time(now, runtime.last_vsync);
-        if let Some(session) = runtime.session.as_mut() {
-            let _ = session.advance_motion_deadline(time);
+    let now = runtime.loop_state.wake.runner.monotonic_ms();
+    if runtime.loop_state.surface.active.is_none()
+        && runtime.loop_state.compositor.generation.is_none()
+    {
+        // Window is occluded/surface-less while runtime remains active: advance due script
+        // timers and settle elapsed finite motions directly without firing rAF, onFrame,
+        // layout, or GPU submission.
+        let time = wake_time(now, runtime.loop_state.last_vsync);
+        let mono_ms = crate::timing::ms_i64(now);
+        let invalidated = runtime.host.session.as_mut().and_then(|session| {
+            session_call_result(|| {
+                let script = session.advance_script_deadline(mono_ms);
+                let _ = session.advance_motion_deadline(time);
+                script
+            })
+        });
+        if matches!(
+            invalidated,
+            Some(ScriptInvalidation::Content | ScriptInvalidation::Ui)
+        ) {
+            runtime.loop_state.surface.raster_dirty = true;
         }
         refresh_wake(runtime);
         return Ok(false);
     }
-    if (runtime.interaction.is_some() || runtime.input.has_pointer_activity())
-        && runtime.surface.active.is_some()
+    if (runtime.loop_state.interaction.is_some() || runtime.host.input.has_pointer_activity())
+        && runtime.loop_state.surface.active.is_some()
         && runtime
+            .loop_state
             .last_vsync
             .is_some_and(|last| now >= last.mono_ms && now - last.mono_ms <= last.interval_ms)
     {
         arm(runtime);
         return Ok(false);
     }
-    let Some(token) = runtime.scheduler.request() else {
+    let Some(token) = runtime.loop_state.scheduler.request() else {
         return Ok(false);
     };
-    if !runtime.scheduler.accept(token) {
+    if !runtime.loop_state.scheduler.accept(token) {
         return Ok(false);
     }
     on_frame(
         runtime,
-        wake_time(now, runtime.last_vsync),
+        wake_time(now, runtime.loop_state.last_vsync),
         false,
         None,
         acks,
@@ -184,14 +206,15 @@ fn frame(
     time: FrameTime,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
-    if !runtime.scheduler.accept(token) {
+    if !runtime.loop_state.scheduler.accept(token) {
         skipped_frame("stale_vsync");
         return Ok(false);
     }
     runtime
+        .host
         .diagnostics
         .note_actual_refresh_rate(crate::snapped_refresh_rate(time.interval_ms));
-    runtime.last_vsync = Some(time);
+    runtime.loop_state.last_vsync = Some(time);
     on_frame(runtime, time, true, None, acks)
 }
 

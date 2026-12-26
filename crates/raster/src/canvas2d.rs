@@ -16,6 +16,7 @@ use skia_safe::{
 use crate::color::{build_gradient_stops, srgb_u8_with_alpha};
 use crate::fonts::FontLibrary;
 use crate::geometry::{RectShape, matrix_from_affine, rect_from_array};
+use crate::lru::IndexedLru;
 use crate::playback::{TextPlaybackCache, draw_shaped_paragraph_with_paint};
 use crate::{GpuImage, RenderStats};
 
@@ -62,15 +63,25 @@ pub(crate) fn build_canvas_path(path: &CanvasPath) -> Path {
 
 const MAX_CACHED_PATHS: usize = 512;
 
-/// LRU cache mapping `CanvasPath::cache_key` to immutable Skia [`Path`] instances.
-#[derive(Default)]
+/// O(1) LRU cache mapping `CanvasPath::cache_key` to immutable Skia [`Path`] instances.
 pub(crate) struct SkPathCache {
-    entries: FxHashMap<u64, (u64, Path)>,
-    tick: u64,
+    entries: IndexedLru<u64, Path>,
     #[cfg(test)]
     hits: u64,
     #[cfg(test)]
     misses: u64,
+}
+
+impl Default for SkPathCache {
+    fn default() -> Self {
+        Self {
+            entries: IndexedLru::new(MAX_CACHED_PATHS, usize::MAX),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
 }
 
 impl SkPathCache {
@@ -82,10 +93,7 @@ impl SkPathCache {
             }
             return build_canvas_path(path);
         }
-        self.tick = self.tick.wrapping_add(1);
-        let stamp = self.tick;
-        if let Some((used, cached)) = self.entries.get_mut(&path.cache_key) {
-            *used = stamp;
+        if let Some(cached) = self.entries.get(&path.cache_key) {
             #[cfg(test)]
             {
                 self.hits = self.hits.saturating_add(1);
@@ -96,13 +104,10 @@ impl SkPathCache {
         {
             self.misses = self.misses.saturating_add(1);
         }
-        if self.entries.len() >= MAX_CACHED_PATHS
-            && let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (u, _))| *u)
-        {
-            self.entries.remove(&oldest_key);
-        }
         let built = build_canvas_path(path);
-        self.entries.insert(path.cache_key, (stamp, built.clone()));
+        let _ = self
+            .entries
+            .insert(path.cache_key, built.clone(), 1, |_, _| {});
         built
     }
 

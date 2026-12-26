@@ -1036,6 +1036,210 @@ def check_vsync_tla_spec_integrity(root: Path) -> None:
                 )
 
 
+TEST_FILE_LINE_RATCHET: dict[str, int] = {
+    "crates/reactive/src/tests.rs": 5527,
+    "crates/style/src/tailwind/tests.rs": 2660,
+    "crates/javascript/tests/reactive_gc.rs": 2554,
+    "crates/raster/src/tests/phase2_partial.rs": 2193,
+    "crates/embedder/common/src/host/tests.rs": 2089,
+}
+
+THREAD_LOCAL_BASELINE_ALLOWLIST: dict[str, int] = {
+    "crates/cli/src/project/toolchain.rs": 1,
+    "crates/embedder/common/src/diagnostics/system_trace.rs": 1,
+    "crates/embedder/common/src/diagnostics/timeline.rs": 1,
+    "crates/embedder/common/src/task_runner.rs": 1,
+    "crates/embedder/macos/src/app/power.rs": 1,
+    "crates/embedder/macos/src/vsync.rs": 1,
+    "crates/javascript/src/runtime/quickjs/ffi_counters.rs": 1,
+    "crates/javascript/src/runtime/quickjs/opaque.rs": 1,
+    "crates/testing/src/lib.rs": 1,
+}
+
+RUST_FN_HEADER = re.compile(
+    r"(?:^|\n)[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:default[ \t]+)?(?:const[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?(?:extern[ \t]+(?:\"[^\"]*\"[ \t]+)?)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+THREAD_LOCAL_MACRO = re.compile(r"\bthread_local!")
+AD_HOC_PATH_REGISTRY_STATIC = re.compile(
+    r"\bstatic\b[^;]*\b(?:HashMap|BTreeMap)\s*<\s*(?:std::path::)?PathBuf\b",
+    re.S,
+)
+
+
+def _is_test_rs_file(rel: str) -> bool:
+    parts = Path(rel).parts
+    return (
+        "tests" in parts
+        or rel.endswith("_test.rs")
+        or rel.endswith("/tests.rs")
+        or rel.endswith("\\tests.rs")
+    )
+
+
+def _scan_fn_line_counts(text: str) -> list[tuple[int, str, int]]:
+    """Return `(body_lines, fn_name, start_line)` for each `fn` body in `text`."""
+    masked = _mask_non_code(text)
+    results: list[tuple[int, str, int]] = []
+    n = len(masked)
+    for match in RUST_FN_HEADER.finditer(masked):
+        fn_name = match.group(1)
+        idx = match.end()
+        paren_depth = 0
+        angle_depth = 0
+        body_open = -1
+        while idx < n:
+            ch = masked[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif ch == "<" and paren_depth == 0:
+                angle_depth += 1
+            elif ch == ">" and paren_depth == 0 and angle_depth > 0:
+                angle_depth -= 1
+            elif ch == ";" and paren_depth == 0 and angle_depth == 0:
+                break
+            elif ch == "{" and paren_depth == 0 and angle_depth == 0:
+                body_open = idx
+                break
+            idx += 1
+        if body_open == -1:
+            continue
+        body_close = _find_matching(masked, body_open, "{", "}")
+        if body_close == -1:
+            continue
+        start_line = text.count("\n", 0, match.start(1)) + 1
+        end_line = text.count("\n", 0, body_close) + 1
+        line_count = end_line - start_line + 1
+        results.append((line_count, fn_name, start_line))
+    return results
+
+
+def check_function_line_budgets(
+    root: Path,
+    working_files: list[str],
+    prod_fn_warn_ceiling: int = 150,
+    test_file_ceiling: int = 2000,
+    test_file_ratchet: dict[str, int] | None = None,
+) -> list[tuple[int, str, str, int]]:
+    """Warn on production functions over `prod_fn_warn_ceiling` and enforce test file line ceilings."""
+    ratchet = TEST_FILE_LINE_RATCHET if test_file_ratchet is None else test_file_ratchet
+    warnings: list[tuple[int, str, str, int]] = []
+    test_violations: list[str] = []
+    seen_ratchet: set[str] = set()
+
+    for rel in sorted(working_files):
+        if not rel.endswith(".rs") or not rel.startswith(("crates/", "packages/")):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(errors="ignore")
+        if _is_test_rs_file(rel):
+            line_count = len(text.splitlines())
+            if rel in ratchet:
+                seen_ratchet.add(rel)
+                allowed = ratchet[rel]
+                if line_count > allowed:
+                    test_violations.append(
+                        f"{rel}: {line_count} lines exceeds frozen test ratchet ceiling {allowed}"
+                    )
+            elif line_count > test_file_ceiling:
+                test_violations.append(
+                    f"{rel}: {line_count} lines exceeds test file ceiling {test_file_ceiling}"
+                )
+        else:
+            stripped = _strip_cfg_test_blocks(text)
+            for fn_lines, fn_name, start_line in _scan_fn_line_counts(stripped):
+                if fn_lines > prod_fn_warn_ceiling:
+                    warnings.append((fn_lines, rel, fn_name, start_line))
+
+    for stale in sorted(set(ratchet) - seen_ratchet):
+        test_violations.append(
+            f"stale TEST_FILE_LINE_RATCHET entry (file missing or moved): {stale}"
+        )
+
+    if test_violations:
+        raise SystemExit(
+            "Test file line budget violated:\n"
+            + "\n".join(f"  - {item}" for item in test_violations)
+        )
+
+    warnings.sort(reverse=True)
+    return warnings
+
+
+def check_no_new_thread_locals(
+    root: Path,
+    working_files: list[str],
+    allowlist: dict[str, int] | None = None,
+) -> None:
+    """Enforce exact ratchet counts for production `thread_local!` declarations."""
+    expected = THREAD_LOCAL_BASELINE_ALLOWLIST if allowlist is None else allowlist
+    observed: dict[str, int] = {}
+
+    for rel in sorted(working_files):
+        if not rel.endswith(".rs") or not rel.startswith(("crates/", "packages/")):
+            continue
+        if _is_test_rs_file(rel):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        stripped = _strip_cfg_test_blocks(path.read_text(errors="ignore"))
+        masked = _mask_non_code(stripped)
+        count = len(THREAD_LOCAL_MACRO.findall(masked))
+        if count > 0:
+            observed[rel] = count
+
+    violations: list[str] = []
+    for rel, count in sorted(observed.items()):
+        allowed = expected.get(rel, 0)
+        if count > allowed:
+            violations.append(
+                f"{rel}: found {count} production `thread_local!` declaration(s), allowed {allowed}"
+            )
+    for rel, allowed in sorted(expected.items()):
+        actual = observed.get(rel, 0)
+        if actual < allowed:
+            violations.append(
+                f"stale THREAD_LOCAL_BASELINE_ALLOWLIST entry for {rel}: allowed {allowed}, found {actual} (tighten allowlist)"
+            )
+
+    if violations:
+        raise SystemExit(
+            "Production thread_local! ratchet violated:\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+
+def check_no_ad_hoc_package_path_registries(root: Path, working_files: list[str]) -> None:
+    """Forbid ad-hoc static PathBuf-keyed maps in `packages/**/src/**/*.rs` (use CanonicalPathRegistry)."""
+    violations: list[str] = []
+    for rel in sorted(working_files):
+        if not rel.endswith(".rs") or not rel.startswith("packages/"):
+            continue
+        parts = Path(rel).parts
+        if "src" not in parts or _is_test_rs_file(rel):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        stripped = _strip_cfg_test_blocks(path.read_text(errors="ignore"))
+        masked = _mask_non_code(stripped)
+        for match in AD_HOC_PATH_REGISTRY_STATIC.finditer(masked):
+            line = stripped.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{rel}:{line}: ad-hoc static PathBuf map is forbidden; use `impasto::CanonicalPathRegistry`"
+            )
+
+    if violations:
+        raise SystemExit(
+            "Ad-hoc package path registry detected:\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+
 def dependencies(package, *features, default_features=False):
     flags = [] if default_features else ["--no-default-features"]
     cmd = ["cargo", "tree", "--locked"]
@@ -1055,6 +1259,18 @@ def dependencies(package, *features, default_features=False):
     ])
     output = subprocess.check_output(cmd, cwd=ROOT, text=True)
     return {line.split()[0] for line in output.splitlines() if line.strip()} - {package}
+
+
+def verify_plugin_workspace_membership(
+    workspace_root: Path,
+    workspace_crates: set[Path],
+) -> None:
+    for _plugin_dir, manifest in discover_plugin_rust_projects(workspace_root):
+        resolved_manifest = manifest.resolve()
+        if resolved_manifest not in workspace_crates:
+            raise SystemExit(
+                f"{manifest.relative_to(workspace_root)} is missing from the workspace"
+            )
 
 
 def main():
@@ -1146,10 +1362,9 @@ def main():
     packages_meta = json.loads(metadata_raw)["packages"]
     crates = {Path(p["manifest_path"]).resolve(): p["name"] for p in packages_meta}
 
+    verify_plugin_workspace_membership(ROOT, set(crates.keys()))
     for plugin_dir, manifest in discover_plugin_rust_projects(ROOT):
         resolved_manifest = manifest.resolve()
-        if resolved_manifest not in crates:
-            raise SystemExit(f"{manifest.relative_to(root)} is missing from the workspace")
         name = crates[resolved_manifest]
         if forbidden := {
             dep
@@ -1214,15 +1429,28 @@ def main():
     impl_tree_count = check_impl_tree_budget(ROOT)
     check_embedder_images_boundary(ROOT)
     top_files = check_non_test_file_line_budget(ROOT, working_files)
+    fn_warnings = check_function_line_budgets(ROOT, working_files)
+    check_no_new_thread_locals(ROOT, working_files)
+    check_no_ad_hoc_package_path_registries(ROOT, working_files)
     check_vsync_token_api(ROOT)
     check_vsync_tla_spec_integrity(ROOT)
     check_markdown_links(ROOT, working_files)
+
+    if fn_warnings:
+        top_fns = ", ".join(
+            f"{rel}:{line} {name} ({count}L)" for count, rel, name, line in fn_warnings[:5]
+        )
+        print(
+            f"Warning: {len(fn_warnings)} production function(s) exceed 150-line soft budget "
+            f"(non-blocking). Largest: {top_fns}."
+        )
 
     top_summary = ", ".join(f"{rel} ({lines})" for lines, rel in top_files)
     print(
         "Impasto API, JavaScript host, standalone runtime, reactive, style, engine "
         f"(impl Tree: {impl_tree_count}/12), raster, embedder (images boundary), "
-        "plugin boundaries, workspace lints, file line budgets, Vsync token API, and doc links passed. "
+        "plugin boundaries, workspace lints, file/test line budgets, thread_local! ratchet, "
+        "package path registries, Vsync token API, and doc links passed. "
         f"Largest non-test files: {top_summary}."
     )
 

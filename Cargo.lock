@@ -2739,6 +2739,7 @@ dependencies = [
  "bitflags",
  "impasto-api",
  "impasto-bundler",
+ "impasto-engine",
  "impasto-javascript",
  "impasto-style",
  "kurbo",
@@ -2913,8 +2914,10 @@ dependencies = [
  "cc",
  "cxx",
  "cxx-build",
+ "impasto",
  "link-cplusplus",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -2951,6 +2954,8 @@ dependencies = [
  "image-webp",
  "impasto",
  "impasto-engine",
+ "impasto-raster",
+ "impasto-shader",
  "libloading",
  "objc2",
  "objc2-core-foundation",
@@ -2982,6 +2987,7 @@ dependencies = [
  "impasto-bundler",
  "impasto-engine",
  "impasto-javascript",
+ "impasto-runtime-js",
  "impasto-style",
  "kurbo",
  "rustc-hash",
@@ -3027,6 +3033,7 @@ dependencies = [
  "impasto-mmkv-sys",
  "serde",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

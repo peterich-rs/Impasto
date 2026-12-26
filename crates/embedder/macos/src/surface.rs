@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use objc2::rc::Retained;
 
-use embedder::{Presented, Surface, SurfaceTarget};
+use embedder::{Presented, RetainedLayer, Surface, SurfaceTarget};
 use raster::{PixelSize, Rasterizer, RawSurfaceHandle, RenderSurface, Status};
 
-use crate::compositor::Layer;
+use crate::compositor::retain_layer;
 use crate::pixels::write_rgba_png;
 
 pub struct MetalSurface {
     surface: RenderSurface,
-    layer: Layer,
+    layer: RetainedLayer,
     compositor: Option<Arc<crate::compositor::Compositor>>,
     dump: Option<PathBuf>,
     exit_code: Arc<AtomicI32>,
@@ -31,8 +31,7 @@ impl MetalSurface {
     ) -> Result<Self, Status> {
         let layer = NonNull::new(target.layer.0).ok_or(Status::SurfaceLost)?;
         // SAFETY: SurfaceReady lends a live layer until raster takes ownership.
-        let retained =
-            unsafe { Layer::retain(layer.as_ptr().cast()) }.ok_or(Status::SurfaceLost)?;
+        let retained = unsafe { retain_layer(layer.as_ptr().cast()) }.ok_or(Status::SurfaceLost)?;
         // SAFETY: the retained layer outlives the render surface.
         let surface = unsafe {
             raster.create_surface(RawSurfaceHandle::CoreAnimationLayer(layer), target.pixels)
@@ -80,8 +79,8 @@ impl Surface for MetalSurface {
                 return Ok(Presented::Continue);
             };
             let now = std::time::Instant::now();
-            let drawables = std::iter::once(self.layer.ptr())
-                .chain(layers.iter().map(|l| l.ptr()))
+            let drawables = std::iter::once(self.layer.raw_ptr())
+                .chain(layers.iter().map(|l| l.raw_ptr()))
                 .map(|layer| {
                     // SAFETY: the root surface or layers vector retains each CAMetalLayer.
                     unsafe { crate::compositor::acquire(layer, pixels) }

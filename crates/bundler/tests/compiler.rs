@@ -365,11 +365,16 @@ fn ignores_classes_on_locally_shadowed_primitive_names() {
 
 #[cfg(feature = "bundle")]
 mod linker {
-    use impasto_bundler::{BundleOptions, PluginManifest, WatchLinker, bundle};
+    use impasto_bundler::{
+        BundleOptions, ModuleCache, PluginManifest, WatchLinker, bundle, bundle_with_cache,
+    };
     use std::{
         fs,
         path::{Path, PathBuf},
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     struct App(PathBuf);
@@ -633,6 +638,146 @@ mod linker {
                 .any(|warning| warning.contains("unknown-before")),
             "{:?}",
             output.warnings
+        );
+    }
+
+    #[test]
+    fn watch_linker_stays_incremental_across_syntax_error_and_fix() {
+        let app = App::new();
+        let main = app.write(
+            "src/main.tsx",
+            r#"
+            import { Text, mount } from "impasto";
+            import { label } from "./label";
+            mount(() => <Text>{label}</Text>);
+            "#,
+        );
+        let label = app.write("src/label.ts", "export const label = 'ok-1';");
+        let options = || BundleOptions {
+            hot: true,
+            ..app.options()
+        };
+        let mut linker = WatchLinker::default();
+        let first = linker.bundle(options()).expect("initial link");
+        assert_eq!(linker.rebuild_count(), 1);
+        assert!(first.code.contains("ok-1"));
+
+        // Introduce a syntax error in `src/label.ts`.
+        app.write("src/label.ts", "export const label = ;");
+        linker.set_changes(Some(vec![label]));
+        let err = linker.bundle(options());
+        assert!(err.is_err(), "broken syntax must fail linking");
+        assert_eq!(
+            linker.rebuild_count(),
+            1,
+            "WatchLinker must NOT rebuild on syntax error"
+        );
+
+        // Fix the syntax error and edit `main.tsx` as well; recovery stays incremental!
+        app.write("src/label.ts", "export const label = 'ok-2';");
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { Text, mount } from "impasto";
+            import { label } from "./label";
+            mount(() => <Text>{label + "!"}</Text>);
+            "#,
+        );
+        linker.set_changes(Some(vec![main]));
+        let recovered = linker
+            .bundle(options())
+            .expect("incremental recovery after syntax fix");
+        assert_eq!(
+            linker.rebuild_count(),
+            1,
+            "WatchLinker must stay incremental across syntax error -> fix"
+        );
+        assert!(recovered.code.contains("ok-2"), "{}", recovered.code);
+    }
+
+    #[test]
+    fn hot_module_cache_reuses_compiled_modules_and_metadata() {
+        let app = App::new();
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { Text, mount } from "impasto";
+            import { Badge } from "./badge";
+            mount(() => <Text><Badge /></Text>);
+            "#,
+        );
+        app.write(
+            "src/badge.tsx",
+            r#"
+            import { View } from "impasto";
+            export function Badge() { return <View class="flex p-2" />; }
+            "#,
+        );
+        let cache = ModuleCache::default();
+        let opts = || BundleOptions {
+            hot: true,
+            ..app.options()
+        };
+        let first = bundle_with_cache(opts(), Some(&cache)).expect("first hot bundle");
+        assert_eq!(cache.hits(), 0);
+        let second = bundle_with_cache(opts(), Some(&cache)).expect("second hot bundle");
+        assert!(
+            cache.hits() >= 2,
+            "expected hot ModuleCache hits >= 2, got {}",
+            cache.hits()
+        );
+        assert_eq!(first.code, second.code);
+    }
+
+    #[test]
+    fn bundle_options_custom_tailwind_theme_accepts_custom_classes() {
+        let app = App::new();
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { View, mount } from "impasto";
+            mount(() => <View class="bg-fern tablet:rounded-card" />);
+            "#,
+        );
+        // Without a custom theme, `bg-fern` and `tablet:rounded-card` produce warnings.
+        let default_bundle = bundle(app.options()).expect("default bundle");
+        assert!(
+            default_bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("bg-fern")),
+            "expected unknown class warning without custom theme: {:?}",
+            default_bundle.warnings
+        );
+
+        // With `BundleOptions.tailwind_theme`, custom theme classes produce zero warnings!
+        let custom_theme = Arc::new(
+            style::tailwind::Theme::from_css(
+                "@theme { --color-fern: oklch(0.6 0.12 145); --radius-card: 0.75rem; --breakpoint-tablet: 40rem; }",
+            )
+            .expect("parse custom theme"),
+        );
+        let custom_bundle = bundle(BundleOptions {
+            tailwind_theme: Some(custom_theme),
+            ..app.options()
+        })
+        .expect("custom theme bundle");
+        assert!(
+            custom_bundle.warnings.is_empty(),
+            "unexpected warnings with custom theme: {:?}",
+            custom_bundle.warnings
+        );
+
+        // Automatic discovery from `theme.css` in app root also works when `tailwind_theme` is None.
+        app.write(
+            "theme.css",
+            "@theme { --color-fern: oklch(0.6 0.12 145); --radius-card: 0.75rem; --breakpoint-tablet: 40rem; }",
+        );
+        let discovered = bundle(app.options()).expect("auto-discovered theme.css bundle");
+        assert!(
+            discovered.warnings.is_empty(),
+            "unexpected warnings with theme.css: {:?}",
+            discovered.warnings
         );
     }
 }

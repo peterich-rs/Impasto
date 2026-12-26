@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use rquickjs::class::Trace;
 use rquickjs::function::{Constructor, Opt, This};
@@ -136,7 +137,7 @@ pub(super) fn structured_clone<'js>(
     Opt(options): Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
     let native = intrinsics(&ctx)?;
-    let mut transfer = HashSet::new();
+    let mut transfer = FxHashSet::default();
     if let Some(options) = options.filter(|value| !super::web::is_nullish(value)) {
         let options = options
             .as_object()
@@ -181,7 +182,7 @@ pub(super) fn structured_clone<'js>(
     let mut state = CloneState {
         ctx: &ctx,
         native: &native,
-        seen: HashMap::new(),
+        seen: FxHashMap::default(),
     };
     let cloned = state.value(value, 0)?;
     let attached = transfer
@@ -202,7 +203,7 @@ pub(super) fn structured_clone<'js>(
 struct CloneState<'a, 'js> {
     ctx: &'a Ctx<'js>,
     native: &'a Object<'js>,
-    seen: HashMap<Value<'js>, Value<'js>>,
+    seen: FxHashMap<Value<'js>, Value<'js>>,
 }
 
 impl<'js> CloneState<'_, 'js> {

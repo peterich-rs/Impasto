@@ -1,7 +1,7 @@
 //! Permission-aware location samples and geographic calculations.
 
 use futures_core::Stream as _;
-use impasto::os::{NativeEventChannel, NativePlugin, NativePluginError};
+use impasto::os::{NativePlugin, NativePluginError};
 use impasto::{
     CancelToken, ImpastoError, ImpastoType, IntoPluginValue, PluginContext, PluginInitError,
     PluginRegistrar, TypedSink,
@@ -89,34 +89,31 @@ enum PermissionScope {
 }
 
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "geolocator")]
-struct LocationError(&'static str, String);
+#[impasto(
+    scope = "geolocator",
+    codes(
+        "timeout",
+        "cancelled",
+        "service-disabled",
+        "permission-denied",
+        "host-unavailable",
+        "position-unavailable",
+    ),
+    fallback = "platform"
+)]
+enum LocationError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    Custom(&'static str, String),
+}
 impl LocationError {
     fn new(code: &'static str, message: &str) -> Self {
-        Self(code, message.to_owned())
-    }
-}
-impl From<NativePluginError> for LocationError {
-    fn from(error: NativePluginError) -> Self {
-        Self(
-            error.map_code(
-                &[
-                    "timeout",
-                    "cancelled",
-                    "service-disabled",
-                    "permission-denied",
-                    "host-unavailable",
-                    "position-unavailable",
-                ],
-                "platform",
-            ),
-            error.message,
-        )
+        Self::Custom(code, message.to_owned())
     }
 }
 
 fn permission_error(error: impasto_permissions::PermissionError) -> LocationError {
-    LocationError("platform", error.to_string())
+    LocationError::Custom("platform", error.to_string())
 }
 
 async fn authorize(ctx: &PluginContext, background: bool, ask: bool) -> Result<(), LocationError> {
@@ -242,17 +239,10 @@ impl Geolocator {
     ) -> Result<(), LocationError> {
         let watch = async {
             prepare.await?;
-            let channel = self.ctx.extension::<NativeEventChannel>().ok_or_else(|| {
-                LocationError::new(
-                    "host-unavailable",
-                    "Location requires a native event channel",
-                )
-            })?;
             let mut events = pin!(
-                channel
-                    .subscribe_latest(format!("@impasto/geolocator/{topic}"), parameters, 8)
-                    .await
-                    .map_err(|error| LocationError("platform", error.to_string()))?
+                self.platform
+                    .subscribe_latest_with_params(topic, parameters, 8)
+                    .await?
             );
             while let Some(item) = poll_fn(|context| events.as_mut().poll_next(context)).await {
                 let result = serde_json::from_str(&item).map_err(|_| {

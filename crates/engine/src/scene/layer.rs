@@ -217,7 +217,7 @@ pub struct LayerTree {
     pub programs: Arc<[super::CompositorProgram]>,
     pub scroll_programs: Arc<[super::CompositorScrollProgram]>,
     pub shader_uniforms:
-        HashMap<LayerId, [Option<f32>; super::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>()]>,
+        FxHashMap<LayerId, [Option<f32>; super::MAX_SHADER_UNIFORM_BYTES / size_of::<f32>()]>,
     pub root: LayerId,
     pub epoch: u64,
     /// Programs in the session that recorded this tree.
@@ -243,7 +243,7 @@ impl LayerTree {
             tracks: Arc::default(),
             programs: Arc::default(),
             scroll_programs: Arc::default(),
-            shader_uniforms: HashMap::new(),
+            shader_uniforms: FxHashMap::default(),
             root: LayerId(0),
             epoch: 0,
             shader_programs: Arc::from([]),
@@ -290,7 +290,7 @@ impl LayerTree {
     }
 
     /// Returns an `O(1)` lookup table mapping [`PictureId`] to its index in `self.pictures`.
-    pub fn picture_index(&self) -> HashMap<PictureId, usize> {
+    pub fn picture_index(&self) -> FxHashMap<PictureId, usize> {
         self.pictures
             .iter()
             .enumerate()
@@ -513,6 +513,7 @@ pub enum LayerKind {
         sigma: f32,
     },
     ColorFilter {
+        bounds: Option<[f32; 4]>,
         matrix: Arc<ColorMatrix>,
     },
     DropShadow {
@@ -646,20 +647,272 @@ fn rect_with_shadows_bounds(
     out
 }
 
-fn compute_picture_meta(commands: &[Command], images: &[(Arc<str>, bool)]) -> PictureCacheMeta {
-    enum ScopeKind {
-        Plain,
-        Clip(PaintBounds),
-        Translate(f32, f32),
-        Blur(f32),
-        DropShadow(Arc<[DropShadow]>),
-        Complex,
-    }
-    struct ScopeFrame {
-        kind: ScopeKind,
-        bounds: PaintBounds,
-    }
+enum MetaScopeKind {
+    Plain,
+    Clip(PaintBounds),
+    Translate(f32, f32),
+    Blur(f32),
+    DropShadow(Arc<[DropShadow]>),
+    Complex,
+}
 
+struct MetaScopeFrame {
+    kind: MetaScopeKind,
+    bounds: PaintBounds,
+}
+
+fn command_draw_bounds_and_cost(cmd: &Command, flags: &mut PictureFlags) -> (PaintBounds, u32) {
+    match cmd {
+        Command::Fill { .. } => {
+            flags.insert(PictureFlags::UNBOUNDED);
+            (PaintBounds::Unbounded, 1)
+        }
+        Command::Rect {
+            x,
+            y,
+            w,
+            h,
+            stroke_width,
+            shadow,
+            box_shadows,
+            ..
+        } => {
+            let bounds =
+                rect_with_shadows_bounds([*x, *y, *w, *h], *stroke_width, *shadow, box_shadows);
+            let cost = if shadow.is_some() || !box_shadows.is_empty() {
+                6
+            } else {
+                1
+            };
+            (bounds, cost)
+        }
+        Command::ShapedRect { bounds, paint, .. } => {
+            let rect_bounds = rect_with_shadows_bounds(
+                *bounds,
+                paint.stroke_width,
+                paint.shadow,
+                &paint.box_shadows,
+            );
+            let cost = if paint.shadow.is_some() || !paint.box_shadows.is_empty() {
+                6
+            } else {
+                1
+            };
+            (rect_bounds, cost)
+        }
+        Command::BorderRect {
+            bounds, borders, ..
+        } => {
+            let max_w = borders.widths.iter().copied().fold(0.0_f32, f32::max);
+            let pad = if max_w.is_finite() {
+                max_w.max(0.0) * 0.5 + 1.0
+            } else {
+                f32::INFINITY
+            };
+            (PaintBounds::from_rect(*bounds).expand(pad), 1)
+        }
+        Command::Text {
+            x,
+            y,
+            shaped,
+            shadow,
+            ..
+        } => {
+            flags.insert(PictureFlags::HAS_TEXT);
+            let mut bounds = PaintBounds::Empty;
+            if let Some(para) = shaped
+                && !para.is_empty()
+            {
+                let base = para.ink_bounds.translate(*x, *y);
+                bounds = base;
+                if let Some(sh) = shadow
+                    && sh.color[3] > 0
+                {
+                    let blur = if sh.blur_sigma.is_finite() {
+                        (sh.blur_sigma.max(0.0) * 3.0).ceil() + 1.0
+                    } else {
+                        f32::INFINITY
+                    };
+                    bounds = bounds.union(base.translate(sh.offset[0], sh.offset[1]).expand(blur));
+                }
+            }
+            (bounds, 4)
+        }
+        Command::Image {
+            x, y, w, h, source, ..
+        } => {
+            flags.insert(PictureFlags::HAS_IMAGES);
+            if source.starts_with(image::GPU_VIEW_TEXTURE_PREFIX)
+                || source.starts_with(image::EXTERNAL_TEXTURE_PREFIX)
+                || source.starts_with(image::OFFSCREEN_TEXTURE_PREFIX)
+            {
+                flags.insert(PictureFlags::HAS_DYNAMIC_TEXTURE);
+            }
+            (PaintBounds::from_rect([*x, *y, *w, *h]), 2)
+        }
+        Command::Canvas {
+            x,
+            y,
+            width,
+            height,
+            list,
+        } => {
+            if list.ops().iter().any(|op| matches!(op, CanvasOp::Text(_))) {
+                flags.insert(PictureFlags::HAS_TEXT);
+            }
+            if list.ops().iter().any(|op| matches!(op, CanvasOp::Image(_))) {
+                flags.insert(PictureFlags::HAS_IMAGES);
+            }
+            (PaintBounds::from_rect([*x, *y, *width, *height]), 6)
+        }
+        Command::ShaderEffect {
+            bounds, textures, ..
+        } => {
+            flags.insert(PictureFlags::HAS_SHADER);
+            if textures
+                .iter()
+                .any(|tex| tex.as_ref() == super::BACKDROP_TEXTURE)
+            {
+                flags.insert(PictureFlags::READS_BACKDROP);
+            }
+            (PaintBounds::from_rect(*bounds), 8)
+        }
+        _ => (PaintBounds::Empty, 0),
+    }
+}
+
+fn push_meta_scope(
+    scope: super::CommandScope<'_>,
+    flags: &mut PictureFlags,
+    cost: &mut u32,
+) -> MetaScopeFrame {
+    use super::CommandScope;
+    match scope {
+        CommandScope::Clip { bounds, .. } | CommandScope::ClipPath { bounds, .. } => {
+            MetaScopeFrame {
+                kind: MetaScopeKind::Clip(PaintBounds::from_rect(bounds)),
+                bounds: PaintBounds::Empty,
+            }
+        }
+        CommandScope::PathClip { .. } => MetaScopeFrame {
+            kind: MetaScopeKind::Plain,
+            bounds: PaintBounds::Empty,
+        },
+        CommandScope::Opacity { .. } | CommandScope::ColorFilter { .. } => {
+            *cost = cost.saturating_add(2);
+            MetaScopeFrame {
+                kind: MetaScopeKind::Plain,
+                bounds: PaintBounds::Empty,
+            }
+        }
+        CommandScope::Mask { bounds, .. } => {
+            *cost = cost.saturating_add(3);
+            MetaScopeFrame {
+                kind: MetaScopeKind::Clip(PaintBounds::from_rect(bounds)),
+                bounds: PaintBounds::Empty,
+            }
+        }
+        CommandScope::Transform {
+            translate_x,
+            translate_y,
+            rotate_rad,
+            scale_x,
+            scale_y,
+        } => {
+            let is_pure_translate = rotate_rad.abs() < 1e-6
+                && (scale_x - 1.0).abs() < 1e-6
+                && (scale_y - 1.0).abs() < 1e-6
+                && translate_x.is_finite()
+                && translate_y.is_finite();
+            if is_pure_translate {
+                MetaScopeFrame {
+                    kind: MetaScopeKind::Translate(translate_x, translate_y),
+                    bounds: PaintBounds::Empty,
+                }
+            } else {
+                flags.insert(PictureFlags::HAS_COMPLEX_TRANSFORM);
+                MetaScopeFrame {
+                    kind: MetaScopeKind::Complex,
+                    bounds: PaintBounds::Empty,
+                }
+            }
+        }
+        CommandScope::TransformMatrix { .. } => {
+            flags.insert(PictureFlags::HAS_COMPLEX_TRANSFORM);
+            MetaScopeFrame {
+                kind: MetaScopeKind::Complex,
+                bounds: PaintBounds::Empty,
+            }
+        }
+        CommandScope::Blur { sigma, .. } => {
+            *cost = cost.saturating_add(5);
+            MetaScopeFrame {
+                kind: MetaScopeKind::Blur(sigma),
+                bounds: PaintBounds::Empty,
+            }
+        }
+        CommandScope::DropShadow { shadows, .. } => {
+            *cost = cost.saturating_add(5);
+            MetaScopeFrame {
+                kind: MetaScopeKind::DropShadow(Arc::clone(shadows)),
+                bounds: PaintBounds::Empty,
+            }
+        }
+        CommandScope::BackdropBlur { bounds, .. }
+        | CommandScope::BackdropMaterial { bounds, .. } => {
+            flags.insert(PictureFlags::READS_BACKDROP);
+            *cost = cost.saturating_add(8);
+            let rect = PaintBounds::from_rect(bounds);
+            MetaScopeFrame {
+                kind: MetaScopeKind::Clip(rect),
+                bounds: rect,
+            }
+        }
+        CommandScope::Blend { .. } => {
+            flags.insert(PictureFlags::HAS_NON_SRCOVER_BLEND);
+            *cost = cost.saturating_add(2);
+            MetaScopeFrame {
+                kind: MetaScopeKind::Plain,
+                bounds: PaintBounds::Empty,
+            }
+        }
+    }
+}
+
+fn pop_meta_scope(frame: MetaScopeFrame) -> PaintBounds {
+    match frame.kind {
+        MetaScopeKind::Plain => frame.bounds,
+        MetaScopeKind::Clip(clip) => frame.bounds.intersect(clip),
+        MetaScopeKind::Translate(tx, ty) => frame.bounds.translate(tx, ty),
+        MetaScopeKind::Blur(sigma) => frame.bounds.expand((sigma * 3.0).ceil() + 1.0),
+        MetaScopeKind::DropShadow(shadows) => {
+            let mut out = frame.bounds;
+            for sh in shadows.iter() {
+                if sh.color[3] == 0 {
+                    continue;
+                }
+                let blur = if sh.blur_sigma.is_finite() {
+                    (sh.blur_sigma.max(0.0) * 3.0).ceil() + 1.0
+                } else {
+                    f32::INFINITY
+                };
+                out = out.union(
+                    frame
+                        .bounds
+                        .translate(sh.offset[0], sh.offset[1])
+                        .expand(blur),
+                );
+            }
+            out
+        }
+        MetaScopeKind::Complex => match frame.bounds {
+            PaintBounds::Empty => PaintBounds::Empty,
+            _ => PaintBounds::Unbounded,
+        },
+    }
+}
+
+fn compute_picture_meta(commands: &[Command], images: &[(Arc<str>, bool)]) -> PictureCacheMeta {
     let mut flags = PictureFlags::empty();
     let mut cost = 0u32;
     if !images.is_empty() {
@@ -674,293 +927,29 @@ fn compute_picture_meta(commands: &[Command], images: &[(Arc<str>, bool)]) -> Pi
         }
     }
 
-    let mut stack = vec![ScopeFrame {
-        kind: ScopeKind::Plain,
+    let mut stack = vec![MetaScopeFrame {
+        kind: MetaScopeKind::Plain,
         bounds: PaintBounds::Empty,
     }];
 
     for cmd in commands {
-        match cmd {
-            Command::Fill { .. } => {
-                flags.insert(PictureFlags::UNBOUNDED);
-                cost = cost.saturating_add(1);
+        match cmd.classify_scope() {
+            super::CommandAction::Draw(draw) => {
+                let (bounds, draw_cost) = command_draw_bounds_and_cost(draw, &mut flags);
+                cost = cost.saturating_add(draw_cost);
                 if let Some(top) = stack.last_mut() {
-                    top.bounds = PaintBounds::Unbounded;
+                    top.bounds = top.bounds.union(bounds);
                 }
             }
-            Command::Rect {
-                x,
-                y,
-                w,
-                h,
-                stroke_width,
-                shadow,
-                box_shadows,
-                ..
-            } => {
-                let b =
-                    rect_with_shadows_bounds([*x, *y, *w, *h], *stroke_width, *shadow, box_shadows);
-                cost = cost.saturating_add(if shadow.is_some() || !box_shadows.is_empty() {
-                    6
-                } else {
-                    1
-                });
-                if let Some(top) = stack.last_mut() {
-                    top.bounds = top.bounds.union(b);
-                }
+            super::CommandAction::Push(scope) => {
+                stack.push(push_meta_scope(scope, &mut flags, &mut cost));
             }
-            Command::ShapedRect { bounds, paint, .. } => {
-                let b = rect_with_shadows_bounds(
-                    *bounds,
-                    paint.stroke_width,
-                    paint.shadow,
-                    &paint.box_shadows,
-                );
-                cost = cost.saturating_add(
-                    if paint.shadow.is_some() || !paint.box_shadows.is_empty() {
-                        6
-                    } else {
-                        1
-                    },
-                );
-                if let Some(top) = stack.last_mut() {
-                    top.bounds = top.bounds.union(b);
-                }
-            }
-            Command::BorderRect {
-                bounds, borders, ..
-            } => {
-                let max_w = borders.widths.iter().copied().fold(0.0_f32, f32::max);
-                let b = PaintBounds::from_rect(*bounds).expand(if max_w.is_finite() {
-                    max_w.max(0.0) * 0.5 + 1.0
-                } else {
-                    f32::INFINITY
-                });
-                cost = cost.saturating_add(1);
-                if let Some(top) = stack.last_mut() {
-                    top.bounds = top.bounds.union(b);
-                }
-            }
-            Command::Text {
-                x,
-                y,
-                shaped,
-                shadow,
-                ..
-            } => {
-                flags.insert(PictureFlags::HAS_TEXT);
-                cost = cost.saturating_add(4);
-                if let Some(para) = shaped
-                    && !para.is_empty()
-                {
-                    let base = para.ink_bounds.translate(*x, *y);
-                    let mut b = base;
-                    if let Some(sh) = shadow
-                        && sh.color[3] > 0
-                    {
-                        let blur = if sh.blur_sigma.is_finite() {
-                            (sh.blur_sigma.max(0.0) * 3.0).ceil() + 1.0
-                        } else {
-                            f32::INFINITY
-                        };
-                        b = b.union(base.translate(sh.offset[0], sh.offset[1]).expand(blur));
-                    }
-                    if let Some(top) = stack.last_mut() {
-                        top.bounds = top.bounds.union(b);
-                    }
-                }
-            }
-            Command::Image {
-                x, y, w, h, source, ..
-            } => {
-                flags.insert(PictureFlags::HAS_IMAGES);
-                if source.starts_with(image::GPU_VIEW_TEXTURE_PREFIX)
-                    || source.starts_with(image::EXTERNAL_TEXTURE_PREFIX)
-                    || source.starts_with(image::OFFSCREEN_TEXTURE_PREFIX)
-                {
-                    flags.insert(PictureFlags::HAS_DYNAMIC_TEXTURE);
-                }
-                cost = cost.saturating_add(2);
-                if let Some(top) = stack.last_mut() {
-                    top.bounds = top.bounds.union(PaintBounds::from_rect([*x, *y, *w, *h]));
-                }
-            }
-            Command::Canvas {
-                x,
-                y,
-                width,
-                height,
-                list,
-            } => {
-                cost = cost.saturating_add(6);
-                if list.ops().iter().any(|op| matches!(op, CanvasOp::Text(_))) {
-                    flags.insert(PictureFlags::HAS_TEXT);
-                }
-                if list.ops().iter().any(|op| matches!(op, CanvasOp::Image(_))) {
-                    flags.insert(PictureFlags::HAS_IMAGES);
-                }
-                if let Some(top) = stack.last_mut() {
-                    top.bounds = top
-                        .bounds
-                        .union(PaintBounds::from_rect([*x, *y, *width, *height]));
-                }
-            }
-            Command::ShaderEffect {
-                bounds, textures, ..
-            } => {
-                flags.insert(PictureFlags::HAS_SHADER);
-                if textures
-                    .iter()
-                    .any(|tex| tex.as_ref() == super::BACKDROP_TEXTURE)
-                {
-                    flags.insert(PictureFlags::READS_BACKDROP);
-                }
-                cost = cost.saturating_add(8);
-                if let Some(top) = stack.last_mut() {
-                    top.bounds = top.bounds.union(PaintBounds::from_rect(*bounds));
-                }
-            }
-            Command::PushClip { x, y, w, h, .. } => {
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Clip(PaintBounds::from_rect([*x, *y, *w, *h])),
-                    bounds: PaintBounds::Empty,
-                });
-            }
-            Command::PushCornerClip { bounds, .. } | Command::PushClipPath { bounds, .. } => {
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Clip(PaintBounds::from_rect(*bounds)),
-                    bounds: PaintBounds::Empty,
-                });
-            }
-            Command::PushPathClip { .. } => {
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Plain,
-                    bounds: PaintBounds::Empty,
-                });
-            }
-            Command::PushOpacity { .. } | Command::PushColorFilter { .. } => {
-                cost = cost.saturating_add(2);
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Plain,
-                    bounds: PaintBounds::Empty,
-                });
-            }
-            Command::PushMask { bounds, .. } => {
-                cost = cost.saturating_add(3);
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Clip(PaintBounds::from_rect(*bounds)),
-                    bounds: PaintBounds::Empty,
-                });
-            }
-            Command::PushTransform {
-                translate_x,
-                translate_y,
-                rotate_rad,
-                scale_x,
-                scale_y,
-            } => {
-                let is_pure_translate = rotate_rad.abs() < 1e-6
-                    && (*scale_x - 1.0).abs() < 1e-6
-                    && (*scale_y - 1.0).abs() < 1e-6
-                    && translate_x.is_finite()
-                    && translate_y.is_finite();
-                if is_pure_translate {
-                    stack.push(ScopeFrame {
-                        kind: ScopeKind::Translate(*translate_x, *translate_y),
-                        bounds: PaintBounds::Empty,
-                    });
-                } else {
-                    flags.insert(PictureFlags::HAS_COMPLEX_TRANSFORM);
-                    stack.push(ScopeFrame {
-                        kind: ScopeKind::Complex,
-                        bounds: PaintBounds::Empty,
-                    });
-                }
-            }
-            Command::PushTransformMatrix { .. } => {
-                flags.insert(PictureFlags::HAS_COMPLEX_TRANSFORM);
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Complex,
-                    bounds: PaintBounds::Empty,
-                });
-            }
-            Command::PushBlur { sigma, .. } => {
-                if sigma.is_finite() && *sigma > 0.0 {
-                    cost = cost.saturating_add(5);
-                    stack.push(ScopeFrame {
-                        kind: ScopeKind::Blur(*sigma),
-                        bounds: PaintBounds::Empty,
-                    });
-                }
-            }
-            Command::PushDropShadow { shadows, .. } => {
-                cost = cost.saturating_add(5);
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::DropShadow(Arc::clone(shadows)),
-                    bounds: PaintBounds::Empty,
-                });
-            }
-            Command::PushBackdropBlur { x, y, w, h, .. } => {
-                flags.insert(PictureFlags::READS_BACKDROP);
-                cost = cost.saturating_add(8);
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Clip(PaintBounds::from_rect([*x, *y, *w, *h])),
-                    bounds: PaintBounds::from_rect([*x, *y, *w, *h]),
-                });
-            }
-            Command::PushBackdropMaterial { bounds, .. } => {
-                flags.insert(PictureFlags::READS_BACKDROP);
-                cost = cost.saturating_add(8);
-                let rect = PaintBounds::from_rect(*bounds);
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Clip(rect),
-                    bounds: rect,
-                });
-            }
-            Command::PushBlend { mode, .. } => {
-                if *mode != BlendMode::SrcOver {
-                    flags.insert(PictureFlags::HAS_NON_SRCOVER_BLEND);
-                    cost = cost.saturating_add(2);
-                    stack.push(ScopeFrame {
-                        kind: ScopeKind::Plain,
-                        bounds: PaintBounds::Empty,
-                    });
-                }
-            }
-            Command::Pop => {
+            super::CommandAction::NoopPush => {}
+            super::CommandAction::Pop => {
                 if stack.len() > 1
                     && let Some(frame) = stack.pop()
                 {
-                    let resolved = match frame.kind {
-                        ScopeKind::Plain => frame.bounds,
-                        ScopeKind::Clip(clip) => frame.bounds.intersect(clip),
-                        ScopeKind::Translate(tx, ty) => frame.bounds.translate(tx, ty),
-                        ScopeKind::Blur(sigma) => frame.bounds.expand((sigma * 3.0).ceil() + 1.0),
-                        ScopeKind::DropShadow(shadows) => {
-                            let mut out = frame.bounds;
-                            for sh in shadows.iter() {
-                                if sh.color[3] == 0 {
-                                    continue;
-                                }
-                                let blur = if sh.blur_sigma.is_finite() {
-                                    (sh.blur_sigma.max(0.0) * 3.0).ceil() + 1.0
-                                } else {
-                                    f32::INFINITY
-                                };
-                                out = out.union(
-                                    frame
-                                        .bounds
-                                        .translate(sh.offset[0], sh.offset[1])
-                                        .expand(blur),
-                                );
-                            }
-                            out
-                        }
-                        ScopeKind::Complex => match frame.bounds {
-                            PaintBounds::Empty => PaintBounds::Empty,
-                            _ => PaintBounds::Unbounded,
-                        },
-                    };
+                    let resolved = pop_meta_scope(frame);
                     if let Some(parent) = stack.last_mut() {
                         parent.bounds = parent.bounds.union(resolved);
                     }
