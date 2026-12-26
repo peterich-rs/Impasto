@@ -45,10 +45,9 @@ impl Busy {
             .tag
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = tag;
-        self.since_ms.store(
-            crate::timing::ms_i64(crate::timing::mono_ms()) as u64,
-            Ordering::Release,
-        );
+        // `0` is the idle sentinel, so clamp active timestamps to `>= 1`.
+        let since_ms = crate::timing::ms_i64(crate::timing::mono_ms()).max(1) as u64;
+        self.since_ms.store(since_ms, Ordering::Release);
     }
 
     pub(crate) fn enter_guard(&self, tag: &'static str) -> BusyGuard<'_> {
@@ -90,7 +89,7 @@ pub(crate) fn spawn(
                 break;
             };
             let since = state.since_ms.load(Ordering::Acquire);
-            let now = crate::timing::ms_i64(crate::timing::mono_ms()) as u64;
+            let now = crate::timing::ms_i64(crate::timing::mono_ms()).max(1) as u64;
             let armed = state.armed.load(Ordering::Acquire);
             if !stalled(armed, since, now) {
                 if state.reported.swap(false, Ordering::AcqRel) {

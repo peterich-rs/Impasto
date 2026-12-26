@@ -75,13 +75,6 @@ pub(crate) struct DrawableDamageHistory<K: Copy + Eq> {
     presented: Vec<(K, u64)>,
 }
 
-#[cfg_attr(
-    not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
-    expect(
-        dead_code,
-        reason = "per-drawable blit history is used by GPU window present backends and tests"
-    )
-)]
 impl<K: Copy + Eq> Default for DrawableDamageHistory<K> {
     fn default() -> Self {
         Self::new()
