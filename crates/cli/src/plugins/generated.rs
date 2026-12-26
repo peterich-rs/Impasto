@@ -265,6 +265,7 @@ pub fn prepare_with_active_target(
     let mut registry = impasto::PluginRegistrar::default();
     register(&mut registry);
     items.extend(registry.describe()?.into_iter().map(|module| serde_json::json!({{
+        "abiVersion": module.abi_version,
         "name": module.name, "specifier": module.specifier, "exports": module.exports,
         "typescript": module.typescript, "export_signatures": module.export_signatures, "crate": owner,
         "selectable_exports": module.selectable_exports
@@ -478,6 +479,14 @@ fn validate_descriptors(
     let mut used = entries.keys().map(String::as_str).collect::<BTreeSet<_>>();
     let mut names = BTreeSet::new();
     for module in modules {
+        if module.abi_version != impasto::PLUGIN_ABI_VERSION {
+            bail!(
+                "Native module {} reports plugin ABI version {}, expected {}",
+                module.specifier,
+                module.abi_version,
+                impasto::PLUGIN_ABI_VERSION,
+            );
+        }
         validate_specifier(&module.specifier)?;
         if !used.insert(&module.specifier) {
             bail!(
@@ -1067,5 +1076,35 @@ mod tests {
         assert_eq!(s1.len(), 16);
         assert_eq!(s1, s2);
         Ok(())
+    }
+
+    #[test]
+    fn validate_descriptors_rejects_mismatched_plugin_abi_version() {
+        let mut valid = vec![Descriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
+            name: "Demo".to_owned(),
+            specifier: "@demo/mod/native".to_owned(),
+            typescript: String::new(),
+            exports: vec!["ping".to_owned()],
+            owner: "demo".to_owned(),
+            export_abi: BTreeMap::new(),
+            export_signatures: BTreeMap::from([("ping".to_owned(), "fn()".to_owned())]),
+            selectable_exports: false,
+        }];
+        assert!(validate_descriptors(&mut valid, &BTreeMap::new()).is_ok());
+
+        let mut mismatch = vec![Descriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION + 1,
+            name: "Demo".to_owned(),
+            specifier: "@demo/mod/native".to_owned(),
+            typescript: String::new(),
+            exports: vec!["ping".to_owned()],
+            owner: "demo".to_owned(),
+            export_abi: BTreeMap::new(),
+            export_signatures: BTreeMap::new(),
+            selectable_exports: false,
+        }];
+        let err = validate_descriptors(&mut mismatch, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("plugin ABI version"));
     }
 }

@@ -131,11 +131,28 @@ struct PickedMedia {
 }
 
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "image-picker")]
-struct MediaError(&'static str, String);
+#[impasto(
+    scope = "image-picker",
+    codes(
+        "permission-denied",
+        "camera-unavailable",
+        "unsupported-media",
+        "not-supported",
+        "cancelled",
+        "busy",
+        "outside-scope",
+        "host-unavailable",
+    ),
+    fallback = "io"
+)]
+enum MediaError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    Custom(&'static str, String),
+}
 impl MediaError {
     fn new(code: &'static str, message: &str) -> Self {
-        Self(code, message.to_owned())
+        Self::Custom(code, message.to_owned())
     }
     fn io() -> Self {
         Self::new("io", "Media could not be imported")
@@ -144,26 +161,6 @@ impl MediaError {
         Self::new(
             "unsupported-media",
             "Unsupported media format or dimensions",
-        )
-    }
-}
-impl From<NativePluginError> for MediaError {
-    fn from(error: NativePluginError) -> Self {
-        Self(
-            error.map_code(
-                &[
-                    "permission-denied",
-                    "camera-unavailable",
-                    "unsupported-media",
-                    "not-supported",
-                    "cancelled",
-                    "busy",
-                    "outside-scope",
-                    "host-unavailable",
-                ],
-                "io",
-            ),
-            error.message,
         )
     }
 }

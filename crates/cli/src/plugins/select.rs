@@ -534,6 +534,7 @@ mod tests {
         selectable_exports: bool,
     ) -> BuildDescriptor {
         BuildDescriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
             name: name.to_owned(),
             specifier: specifier.to_owned(),
             package_id: PackageId(pkg.to_owned()),

@@ -154,6 +154,7 @@ pub fn register(registrar: &mut PluginRegistrar) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use impasto::ImpastoError as _;
 
     #[test]
     fn storage_handle_sync_async_and_delete_lifecycle() {
@@ -193,10 +194,7 @@ mod tests {
 
         assert!(MmkvStore::remove_storage(dir.path(), "app").is_err());
         handle.close_store().unwrap();
-        assert!(matches!(
-            handle.get_string("token"),
-            Err(StorageError { code: "closed", .. })
-        ));
+        assert_eq!(handle.get_string("token").unwrap_err().code(), "closed");
         assert!(MmkvStore::remove_storage(dir.path(), "app").unwrap());
     }
 
@@ -208,13 +206,10 @@ mod tests {
         );
         assert_eq!(secure::normalize_store_id(Some("vault")).unwrap(), "vault");
         for bad in ["", ".", "..", "a/b", "a\\b", "a..b"] {
-            assert!(matches!(
-                secure::normalize_store_id(Some(bad)),
-                Err(StorageError {
-                    code: "invalid-argument",
-                    ..
-                })
-            ));
+            assert_eq!(
+                secure::normalize_store_id(Some(bad)).unwrap_err().code(),
+                "invalid-argument"
+            );
         }
 
         let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -223,14 +218,16 @@ mod tests {
         assert_eq!(decoded[0], 0);
         assert_eq!(decoded[31], 31);
 
-        assert!(matches!(
-            secure::decode_hex_key("abcd", 32),
-            Err(StorageError { code: "crypt", .. })
-        ));
-        assert!(matches!(
-            secure::decode_hex_key(&"zz".repeat(32), 32),
-            Err(StorageError { code: "crypt", .. })
-        ));
+        assert_eq!(
+            secure::decode_hex_key("abcd", 32).unwrap_err().code(),
+            "crypt"
+        );
+        assert_eq!(
+            secure::decode_hex_key(&"zz".repeat(32), 32)
+                .unwrap_err()
+                .code(),
+            "crypt"
+        );
     }
 
     #[test]

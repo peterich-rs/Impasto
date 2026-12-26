@@ -76,27 +76,15 @@ pub struct Authentication {
 }
 
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "biometrics")]
-pub struct BiometricsError {
-    code: &'static str,
-    message: String,
-}
-
-impl From<NativePluginError> for BiometricsError {
-    fn from(error: NativePluginError) -> Self {
-        Self {
-            code: error.map_code(
-                &[
-                    "host-unavailable",
-                    "invalid-argument",
-                    "missing-config",
-                    "busy",
-                ],
-                "platform",
-            ),
-            message: error.message,
-        }
-    }
+#[impasto(
+    scope = "biometrics",
+    codes("host-unavailable", "invalid-argument", "missing-config", "busy",),
+    fallback = "platform"
+)]
+pub enum BiometricsError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    InvalidArgument(String),
 }
 fn platform(ctx: &PluginContext) -> NativePlugin {
     NativePlugin::new(ctx, "@impasto/biometrics")
@@ -132,10 +120,9 @@ async fn prompt(
     options: AuthenticateOptions,
 ) -> Result<Authentication, BiometricsError> {
     if options.reason.trim().is_empty() {
-        return Err(BiometricsError {
-            code: "invalid-argument",
-            message: "An authentication reason is required".into(),
-        });
+        return Err(BiometricsError::InvalidArgument(
+            "An authentication reason is required".into(),
+        ));
     }
     Ok(platform
         .request("authenticate", &Prompt { id, options })

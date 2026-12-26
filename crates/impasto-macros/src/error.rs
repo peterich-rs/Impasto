@@ -119,6 +119,8 @@ pub fn derive_error(input: DeriveInput) -> Result<Tokens> {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let scope = &attrs.scope;
 
+    let mut extra_impls: Vec<Tokens> = Vec::new();
+
     let (code_body, message_body) = match &input.data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => {
@@ -207,9 +209,16 @@ pub fn derive_error(input: DeriveInput) -> Result<Tokens> {
             }
         },
         Data::Enum(data) => {
-            let mut arms = Vec::with_capacity(data.variants.len());
+            let mut code_arms = Vec::with_capacity(data.variants.len());
+            let mut message_arms = Vec::with_capacity(data.variants.len());
+            let mut use_per_variant_message = false;
+
             for variant in &data.variants {
                 let mut variant_code: Option<LitStr> = None;
+                let mut transparent = false;
+                let mut variant_codes: Option<Vec<LitStr>> = None;
+                let mut variant_fallback: Option<LitStr> = None;
+
                 for attr in &variant.attrs {
                     if !attr.path().is_ident("impasto") {
                         continue;
@@ -221,6 +230,18 @@ pub fn derive_error(input: DeriveInput) -> Result<Tokens> {
                             Meta::NameValue(nv) if nv.path.is_ident("code") => {
                                 variant_code = Some(lit_str(&nv.value)?);
                             }
+                            Meta::Path(path) if path.is_ident("transparent") => {
+                                transparent = true;
+                            }
+                            Meta::List(list) if list.path.is_ident("codes") => {
+                                let items = list.parse_args_with(
+                                    Punctuated::<LitStr, Comma>::parse_terminated,
+                                )?;
+                                variant_codes = Some(items.into_iter().collect());
+                            }
+                            Meta::NameValue(nv) if nv.path.is_ident("fallback") => {
+                                variant_fallback = Some(lit_str(&nv.value)?);
+                            }
                             other => {
                                 return Err(Error::new_spanned(
                                     other,
@@ -230,26 +251,134 @@ pub fn derive_error(input: DeriveInput) -> Result<Tokens> {
                         }
                     }
                 }
+
+                let v_ident = &variant.ident;
+
+                if transparent {
+                    use_per_variant_message = true;
+                    let Fields::Unnamed(fields) = &variant.fields else {
+                        return Err(Error::new_spanned(
+                            variant,
+                            "#[impasto(transparent)] requires a single-field tuple variant",
+                        ));
+                    };
+                    if fields.unnamed.len() != 1 {
+                        return Err(Error::new_spanned(
+                            variant,
+                            "#[impasto(transparent)] requires exactly one tuple field",
+                        ));
+                    }
+                    let inner_ty = &fields.unnamed[0].ty;
+                    let effective_codes = variant_codes.as_ref().or(attrs.codes.as_ref());
+                    let effective_fallback = variant_fallback.as_ref().or(attrs.fallback.as_ref());
+
+                    if let Some(codes) = effective_codes {
+                        let fallback = effective_fallback
+                            .map_or_else(|| quote! { "platform" }, |lit| quote! { #lit });
+                        code_arms.push(quote! {
+                            Self::#v_ident(inner) => inner.map_code(&[#(#codes),*], #fallback)
+                        });
+                        message_arms.push(quote! {
+                            Self::#v_ident(inner) => ::std::clone::Clone::clone(&inner.message)
+                        });
+                    } else {
+                        code_arms.push(quote! {
+                            Self::#v_ident(inner) => ::impasto::ImpastoError::code(inner)
+                        });
+                        message_arms.push(quote! {
+                            Self::#v_ident(inner) => ::impasto::ImpastoError::message(inner)
+                        });
+                    }
+
+                    extra_impls.push(quote! {
+                        impl #impl_generics ::std::convert::From<#inner_ty> for #ident #ty_generics #where_clause {
+                            fn from(error: #inner_ty) -> Self {
+                                Self::#v_ident(error)
+                            }
+                        }
+                    });
+                    continue;
+                }
+
+                if variant_code.is_none()
+                    && let Fields::Unnamed(fields) = &variant.fields
+                    && fields.unnamed.len() == 2
+                {
+                    use_per_variant_message = true;
+                    let msg_field = &fields.unnamed[1];
+                    let msg = if is_str_ref(&msg_field.ty) {
+                        quote! { ::std::borrow::ToOwned::to_owned(*msg) }
+                    } else {
+                        quote! { ::std::clone::Clone::clone(msg) }
+                    };
+                    code_arms.push(quote! { Self::#v_ident(code, _) => *code });
+                    message_arms.push(quote! { Self::#v_ident(_, msg) => #msg });
+                    continue;
+                }
+
                 let code_lit = variant_code.unwrap_or_else(|| {
                     LitStr::new(
                         &to_kebab_case(&variant.ident.to_string()),
                         variant.ident.span(),
                     )
                 });
-                let v_ident = &variant.ident;
-                let pat = match &variant.fields {
-                    Fields::Unit => quote! { Self::#v_ident },
-                    Fields::Unnamed(_) => quote! { Self::#v_ident(..) },
-                    Fields::Named(_) => quote! { Self::#v_ident { .. } },
-                };
-                arms.push(quote! { #pat => #code_lit });
+                match &variant.fields {
+                    Fields::Unit => {
+                        code_arms.push(quote! { Self::#v_ident => #code_lit });
+                        message_arms.push(quote! {
+                            Self::#v_ident => ::std::string::ToString::to_string(self)
+                        });
+                    }
+                    Fields::Unnamed(fields) => {
+                        code_arms.push(quote! { Self::#v_ident(..) => #code_lit });
+                        if fields.unnamed.len() == 1 {
+                            let msg_field = &fields.unnamed[0];
+                            let msg = if is_str_ref(&msg_field.ty) {
+                                quote! { ::std::borrow::ToOwned::to_owned(*msg) }
+                            } else {
+                                quote! { ::std::clone::Clone::clone(msg) }
+                            };
+                            message_arms.push(quote! { Self::#v_ident(msg) => #msg });
+                        } else {
+                            message_arms.push(quote! {
+                                Self::#v_ident(..) => ::std::string::ToString::to_string(self)
+                            });
+                        }
+                    }
+                    Fields::Named(fields) => {
+                        code_arms.push(quote! { Self::#v_ident { .. } => #code_lit });
+                        if let Some(msg_field) = fields.named.iter().find(|field| {
+                            field.ident.as_ref().is_some_and(|name| name == "message")
+                        }) {
+                            let msg = if is_str_ref(&msg_field.ty) {
+                                quote! { ::std::borrow::ToOwned::to_owned(*message) }
+                            } else {
+                                quote! { ::std::clone::Clone::clone(message) }
+                            };
+                            message_arms.push(quote! { Self::#v_ident { message, .. } => #msg });
+                        } else {
+                            message_arms.push(quote! {
+                                Self::#v_ident { .. } => ::std::string::ToString::to_string(self)
+                            });
+                        }
+                    }
+                }
             }
+
             let code_body = quote! {
                 match self {
-                    #(#arms,)*
+                    #(#code_arms,)*
                 }
             };
-            let message_body = quote! { ::std::string::ToString::to_string(self) };
+            let message_body = if use_per_variant_message {
+                quote! {
+                    match self {
+                        #(#message_arms,)*
+                    }
+                }
+            } else {
+                quote! { ::std::string::ToString::to_string(self) }
+            };
             (code_body, message_body)
         }
         Data::Union(_) => {
@@ -274,5 +403,7 @@ pub fn derive_error(input: DeriveInput) -> Result<Tokens> {
                 #message_body
             }
         }
+
+        #(#extra_impls)*
     })
 }

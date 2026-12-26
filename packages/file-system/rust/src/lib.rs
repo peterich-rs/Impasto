@@ -65,18 +65,20 @@ pub struct DirEntry {
 
 /// A path, filesystem, or native document picker failure.
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "file-system")]
-pub struct FileError {
-    code: &'static str,
-    message: String,
+#[impasto(
+    scope = "file-system",
+    codes("cancelled", "host-unavailable", "permission-denied"),
+    fallback = "io"
+)]
+pub enum FileError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    Custom(&'static str, String),
 }
 
 impl FileError {
     fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
+        Self::Custom(code, message.into())
     }
     fn outside(path: &str) -> Self {
         Self::new(
@@ -91,7 +93,10 @@ impl FileError {
 
 impl fmt::Display for FileError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(&self.message)
+        match self {
+            Self::Native(error) => out.write_str(&error.message),
+            Self::Custom(_, message) => out.write_str(message),
+        }
     }
 }
 
@@ -108,18 +113,6 @@ impl From<io::Error> for FileError {
             _ => "io",
         };
         Self::new(code, error.to_string())
-    }
-}
-
-impl From<NativePluginError> for FileError {
-    fn from(error: NativePluginError) -> Self {
-        Self::new(
-            error.map_code(
-                &["cancelled", "host-unavailable", "permission-denied"],
-                "io",
-            ),
-            error.message,
-        )
     }
 }
 
@@ -684,13 +677,13 @@ mod import_tests {
         let subdir = root.path().join("folder");
         fs::create_dir(&subdir)?;
         let dir_err = files::open_regular_file(&subdir).unwrap_err();
-        assert_eq!(dir_err.code, "not-a-file");
+        assert_eq!(dir_err.code(), "not-a-file");
 
         let file_path = root.path().join("bounded.bin");
         fs::write(&file_path, vec![0xAB; 128])?;
         assert_eq!(files::read_file_bounded(&file_path, 128)?.len(), 128);
         let cap_err = files::read_file_bounded(&file_path, 127).unwrap_err();
-        assert_eq!(cap_err.code, "too-large");
+        assert_eq!(cap_err.code(), "too-large");
         Ok(())
     }
 }

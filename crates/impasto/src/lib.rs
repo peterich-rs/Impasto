@@ -51,12 +51,16 @@ pub use value::{
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Binary/schema ABI version for plugin [`ModuleDescriptor`] contracts.
+pub const PLUGIN_ABI_VERSION: u32 = 1;
+
 pub mod abi {
     pub use javascript::host::*;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleDescriptor {
+    pub abi_version: u32,
     pub name: &'static str,
     pub specifier: &'static str,
     pub typescript: String,
@@ -70,6 +74,7 @@ pub struct ModuleDescriptor {
 impl ModuleDescriptor {
     pub fn from_module(module: &abi::Module) -> Result<Self, PluginInitError> {
         Ok(Self {
+            abi_version: PLUGIN_ABI_VERSION,
             name: module.name,
             specifier: module.specifier,
             typescript: module

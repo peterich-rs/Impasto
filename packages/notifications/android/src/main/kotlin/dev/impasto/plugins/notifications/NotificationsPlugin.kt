@@ -107,7 +107,7 @@ private class WindowNotifications(private val host: ImpastoHost) {
         else { if (pending.size == 16) pending.removeFirst(); pending.addLast(value) }
     }
     fun emit(event: String, value: JSONObject) {
-        if (event in topics) host.emitPluginEvent("$name/$event", JSONObject.quote(value.toString()))
+        if (event in topics) host.emitPluginEvent("$name/$event", value.toString())
     }
 }
 

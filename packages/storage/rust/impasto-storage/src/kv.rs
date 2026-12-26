@@ -12,18 +12,20 @@ use zeroize::Zeroizing;
 
 /// Errors surfaced by `@impasto/storage`.
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "storage")]
-pub struct StorageError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
+#[impasto(
+    scope = "storage",
+    codes("host-unavailable", "invalid-argument", "not-found", "cancelled"),
+    fallback = "platform"
+)]
+pub enum StorageError {
+    #[impasto(transparent)]
+    Native(impasto::os::NativePluginError),
+    Custom(&'static str, String),
 }
 
 impl StorageError {
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
+        Self::Custom(code, message.into())
     }
 
     pub(crate) fn closed() -> Self {
@@ -37,7 +39,10 @@ impl StorageError {
 
 impl fmt::Display for StorageError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(&self.message)
+        match self {
+            Self::Native(error) => out.write_str(&error.message),
+            Self::Custom(_, message) => out.write_str(message),
+        }
     }
 }
 

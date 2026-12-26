@@ -63,16 +63,13 @@ pub(super) fn set(platform: &AndroidContext, text: &str) -> Result<(), Clipboard
             )?;
             Ok(true)
         })
-        .map_err(|message| ClipboardError {
-            code: "platform",
-            message,
-        })?;
+        .map_err(|message| ClipboardError::new("platform", message))?;
     if copied {
         Ok(())
     } else {
-        Err(ClipboardError {
-            code: "platform",
-            message: "Could not access the Android clipboard service".into(),
-        })
+        Err(ClipboardError::new(
+            "platform",
+            "Could not access the Android clipboard service",
+        ))
     }
 }

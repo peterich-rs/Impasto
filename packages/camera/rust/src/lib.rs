@@ -96,39 +96,30 @@ pub struct QrCode {
     pub text: String,
 }
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "camera")]
-pub struct CameraError {
-    code: &'static str,
-    message: String,
+#[impasto(
+    scope = "camera",
+    codes(
+        "host-unavailable",
+        "permission-denied",
+        "closed",
+        "unsupported",
+        "cancelled",
+    ),
+    fallback = "platform"
+)]
+pub enum CameraError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    Custom(&'static str, String),
 }
 impl CameraError {
     fn new(code: &'static str, error: impl fmt::Display) -> Self {
-        Self {
-            code,
-            message: error.to_string(),
-        }
+        Self::Custom(code, error.to_string())
     }
 }
 impl From<std::io::Error> for CameraError {
     fn from(error: std::io::Error) -> Self {
         Self::new("io", error)
-    }
-}
-impl From<NativePluginError> for CameraError {
-    fn from(e: NativePluginError) -> Self {
-        Self::new(
-            e.map_code(
-                &[
-                    "host-unavailable",
-                    "permission-denied",
-                    "closed",
-                    "unsupported",
-                    "cancelled",
-                ],
-                "platform",
-            ),
-            e.message,
-        )
     }
 }
 

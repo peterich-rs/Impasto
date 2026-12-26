@@ -2,30 +2,13 @@
 //! plus hardware-protected master keys for AES-256 encrypted MMKV instances.
 
 use impasto::ImpastoType;
-use impasto::os::{NativePlugin, NativePluginError};
+use impasto::os::NativePlugin;
 use serde::Serialize;
 
 use crate::kv::StorageError;
 
 pub const DEFAULT_SECURE_STORE_ID: &str = "mmkv.secure.default";
 const MASTER_KEY_BYTES: usize = 32;
-
-impl From<NativePluginError> for StorageError {
-    fn from(error: NativePluginError) -> Self {
-        Self::new(
-            error.map_code(
-                &[
-                    "host-unavailable",
-                    "invalid-argument",
-                    "not-found",
-                    "cancelled",
-                ],
-                "platform",
-            ),
-            error.message,
-        )
-    }
-}
 
 /// Accessibility policy for items stored in [`crate::StoragePlugin`]'s secure store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ImpastoType)]

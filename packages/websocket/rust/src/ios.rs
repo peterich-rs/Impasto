@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 
+use crate::SocketError;
 use crate::ios_channels::{ControlEvent, DualEvent, DualRecv, EventChannels, channel_pair};
 use crate::socket::{
     TransportEvents, WebSocketCommand, WebSocketEvent, WebSocketSettings, WebSocketTransport,
@@ -106,7 +107,7 @@ impl Connection {
         protocols: &[String],
         settings: &WebSocketSettings,
         events: EventChannels,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SocketError> {
         let url = NSURL::URLWithString(&NSString::from_str(url))
             .filter(|url| {
                 matches!(
@@ -114,7 +115,7 @@ impl Connection {
                     Some("ws" | "wss")
                 ) && url.host().is_some()
             })
-            .ok_or_else(|| "invalid WebSocket URL".to_owned())?;
+            .ok_or_else(|| SocketError::BadUrl("invalid WebSocket URL".to_owned()))?;
         let request = NSMutableURLRequest::requestWithURL(&url);
         if !protocols.is_empty() {
             request.addValue_forHTTPHeaderField(
@@ -204,9 +205,10 @@ impl Connection {
         unsafe { self.task.receiveMessageWithCompletionHandler(&handler) }
     }
 
-    fn send(&self, text: bool, data: &[u8], sender: &EventChannels) -> Result<(), String> {
+    fn send(&self, text: bool, data: &[u8], sender: &EventChannels) -> Result<(), SocketError> {
         let message = if text {
-            let text = std::str::from_utf8(data).map_err(|error| error.to_string())?;
+            let text = std::str::from_utf8(data)
+                .map_err(|error| SocketError::Network(error.to_string()))?;
             NSURLSessionWebSocketMessage::initWithString(
                 NSURLSessionWebSocketMessage::alloc(),
                 &NSString::from_str(text),
@@ -262,7 +264,7 @@ impl WebSocketTransport for WebSocket {
         mut commands: Receiver<WebSocketCommand>,
         active: &dyn Fn() -> bool,
         TransportEvents { emit, mut sent }: TransportEvents<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SocketError> {
         let (sender, receive) = channel_pair();
         let mut connection =
             autoreleasepool(|_| Connection::new(url, protocols, settings, sender.clone()))?;
@@ -275,13 +277,15 @@ impl WebSocketTransport for WebSocket {
         let mut pong_deadline: Option<Instant> = None;
         while active() {
             if !opened && started.elapsed() >= CONNECT_TIMEOUT {
-                return Err("iOS WebSocket handshake timed out".into());
+                return Err(SocketError::Timeout(
+                    "iOS WebSocket handshake timed out".into(),
+                ));
             }
             if sending.is_some_and(|since| since.elapsed() >= SEND_TIMEOUT) {
-                return Err("iOS WebSocket send timed out".into());
+                return Err(SocketError::Timeout("iOS WebSocket send timed out".into()));
             }
             if pong_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err("WebSocket heartbeat timed out".into());
+                return Err(SocketError::Timeout("WebSocket heartbeat timed out".into()));
             }
             if next_ping.is_some_and(|deadline| Instant::now() >= deadline)
                 && let Some(heartbeat) = settings.heartbeat
@@ -295,7 +299,9 @@ impl WebSocketTransport for WebSocket {
                     match commands.try_recv() {
                         Ok(WebSocketCommand::Send { text, data }) => {
                             if pending_sends.len() >= MAX_PENDING_SENDS {
-                                return Err("outbound WebSocket buffer is full".into());
+                                return Err(SocketError::BufferFull(
+                                    "outbound WebSocket buffer is full".into(),
+                                ));
                             }
                             pending_sends.push_back((text, data));
                         }
@@ -337,18 +343,18 @@ impl WebSocketTransport for WebSocket {
                         .heartbeat
                         .map(|heartbeat| Instant::now() + heartbeat.interval());
                     if !emit(WebSocketEvent::Open { protocol }) {
-                        return Err("socket event queue is full".into());
+                        return Err(SocketError::BufferFull("socket event queue is full".into()));
                     }
                     autoreleasepool(|_| connection.receive(&sender));
                 }
                 DualRecv::Event(DualEvent::Data(text, data)) => {
                     if !emit(WebSocketEvent::Message { text, data }) {
-                        return Err("socket event queue is full".into());
+                        return Err(SocketError::BufferFull("socket event queue is full".into()));
                     }
                     autoreleasepool(|_| connection.receive(&sender));
                 }
                 DualRecv::Event(DualEvent::Control(ControlEvent::Pong(result))) => {
-                    result?;
+                    result.map_err(SocketError::Network)?;
                     pong_deadline = None;
                     next_ping = settings
                         .heartbeat
@@ -356,7 +362,7 @@ impl WebSocketTransport for WebSocket {
                 }
                 DualRecv::Event(DualEvent::Control(ControlEvent::Sent(result))) => {
                     sending = None;
-                    result?;
+                    result.map_err(SocketError::Network)?;
                     if let (Some(observer), Some((text, bytes))) = (sent.as_mut(), observed.take())
                     {
                         observer(text, &bytes);
@@ -367,7 +373,7 @@ impl WebSocketTransport for WebSocket {
                     if connection.task.closeCode() != NSURLSessionWebSocketCloseCode::Invalid {
                         return Ok(());
                     }
-                    return result;
+                    return result.map_err(SocketError::Network);
                 }
                 DualRecv::Timeout => {}
                 DualRecv::Disconnected => return Ok(()),

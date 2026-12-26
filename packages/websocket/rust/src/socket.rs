@@ -54,7 +54,7 @@ pub enum WebSocketEvent {
         reason: String,
         clean: bool,
     },
-    Error(String),
+    Error(SocketError),
 }
 
 #[derive(Default, ImpastoType)]
@@ -81,21 +81,24 @@ impl Heartbeat {
     }
 }
 
-fn handshake_headers(headers: &[(String, String)]) -> Result<http::HeaderMap, String> {
+fn handshake_headers(headers: &[(String, String)]) -> Result<http::HeaderMap, SocketError> {
     let mut output = http::HeaderMap::new();
     for (name, value) in headers {
         let name = http::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| "invalid WebSocket handshake header".to_owned())?;
+            .map_err(|_| SocketError::Handshake("invalid WebSocket handshake header".to_owned()))?;
         if name.as_str().starts_with("sec-websocket-")
             || matches!(
                 name.as_str(),
                 "upgrade" | "connection" | "host" | "content-length" | "transfer-encoding"
             )
         {
-            return Err("reserved WebSocket handshake header".to_owned());
+            return Err(SocketError::Handshake(
+                "reserved WebSocket handshake header".to_owned(),
+            ));
         }
-        let value = http::HeaderValue::from_str(value)
-            .map_err(|_| "invalid WebSocket handshake header value".to_owned())?;
+        let value = http::HeaderValue::from_str(value).map_err(|_| {
+            SocketError::Handshake("invalid WebSocket handshake header value".to_owned())
+        })?;
         output.append(name, value);
     }
     Ok(output)
@@ -132,7 +135,7 @@ pub(crate) trait WebSocketTransport: Send + Sync {
         commands: mpsc::Receiver<WebSocketCommand>,
         active: &dyn Fn() -> bool,
         events: TransportEvents<'_>,
-    ) -> Result<(), String>;
+    ) -> Result<(), SocketError>;
 }
 
 pub struct ConnectionLimiter(Arc<AtomicUsize>);
@@ -144,11 +147,13 @@ impl Default for ConnectionLimiter {
 }
 
 impl ConnectionLimiter {
-    pub(crate) fn acquire(&self) -> Result<ConnectionPermit, String> {
+    pub(crate) fn acquire(&self) -> Result<ConnectionPermit, SocketError> {
         let mut current = self.0.load(Ordering::Acquire);
         loop {
             if current >= MAX_SOCKETS {
-                return Err(format!("too many open WebSockets (limit {MAX_SOCKETS})"));
+                return Err(SocketError::TooManySockets(format!(
+                    "too many open WebSockets (limit {MAX_SOCKETS})"
+                )));
             }
             match self.0.compare_exchange_weak(
                 current,
@@ -219,7 +224,7 @@ impl SocketSession {
         limiter: &ConnectionLimiter,
         transport: Option<Arc<dyn WebSocketTransport>>,
         devtools: Option<Arc<dyn DiagnosticsSink>>,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<Arc<Self>, SocketError> {
         validate_ws_url(&url)?;
         validate_subprotocols(&protocols)?;
         handshake_headers(settings.headers.as_deref().unwrap_or_default())?;
@@ -227,7 +232,9 @@ impl SocketSession {
             .heartbeat
             .is_some_and(|heartbeat| !heartbeat.valid())
         {
-            return Err("invalid WebSocket heartbeat interval".to_owned());
+            return Err(SocketError::Handshake(
+                "invalid WebSocket heartbeat interval".to_owned(),
+            ));
         }
         let permit = limiter.acquire()?;
         let (tx, rx) = mpsc::channel(CMD_CHANNEL_CAP);
@@ -276,21 +283,23 @@ impl SocketSession {
             .clone()
     }
 
-    pub fn send_text(&self, text: String) -> Result<usize, String> {
+    pub fn send_text(&self, text: String) -> Result<usize, SocketError> {
         self.enqueue_data(true, text.into_bytes())
     }
 
-    pub fn send_binary(&self, data: Vec<u8>) -> Result<usize, String> {
+    pub fn send_binary(&self, data: Vec<u8>) -> Result<usize, SocketError> {
         self.enqueue_data(false, data)
     }
 
-    fn enqueue_data(&self, text: bool, data: Vec<u8>) -> Result<usize, String> {
+    fn enqueue_data(&self, text: bool, data: Vec<u8>) -> Result<usize, SocketError> {
         let state = self.ready_state();
         if state == READY_CONNECTING {
-            return Err("WebSocket is still connecting".to_owned());
+            return Err(SocketError::Connecting(
+                "WebSocket is still connecting".to_owned(),
+            ));
         }
         if state != READY_OPEN {
-            return Err("WebSocket is not open".to_owned());
+            return Err(SocketError::Closed("WebSocket is not open".to_owned()));
         }
 
         let len = data.len();
@@ -298,7 +307,9 @@ impl SocketSession {
         let updated = loop {
             let next = current.saturating_add(len);
             if next > MAX_OUTBOUND_BUFFERED {
-                return Err("outbound WebSocket buffer is full".to_owned());
+                return Err(SocketError::BufferFull(
+                    "outbound WebSocket buffer is full".to_owned(),
+                ));
             }
             match self.buffered_bytes.compare_exchange_weak(
                 current,
@@ -319,15 +330,17 @@ impl SocketSession {
             self.buffered_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(match err {
                 mpsc::error::TrySendError::Full(_) => {
-                    "outbound WebSocket buffer is full".to_owned()
+                    SocketError::BufferFull("outbound WebSocket buffer is full".to_owned())
                 }
-                mpsc::error::TrySendError::Closed(_) => "WebSocket is closed".to_owned(),
+                mpsc::error::TrySendError::Closed(_) => {
+                    SocketError::Closed("WebSocket is closed".to_owned())
+                }
             });
         }
         Ok(updated)
     }
 
-    pub fn close(&self, code: Option<u16>, reason: String) -> Result<(), String> {
+    pub fn close(&self, code: Option<u16>, reason: String) -> Result<(), SocketError> {
         validate_close_args(code, &reason)?;
         let prev = self
             .ready_state
@@ -374,7 +387,7 @@ impl SocketSession {
         &self,
         sink: TypedSink<NativeWebSocketEvent>,
         cancel: CancelToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), SocketError> {
         self.start_stream_with_sink(sink, cancel).await
     }
 
@@ -383,7 +396,7 @@ impl SocketSession {
         &self,
         tx: std_mpsc::Sender<NativeWebSocketEvent>,
         cancel: CancelToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), SocketError> {
         self.start_stream_with_sink(
             ChannelSink {
                 tx,
@@ -398,14 +411,17 @@ impl SocketSession {
         &self,
         sink: S,
         stream_cancel: CancelToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), SocketError> {
         let (permit, run) = self
             .pending_run
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
-            .ok_or("WebSocket event stream was already started or closed")?;
-        let handle = tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
+            .ok_or_else(|| {
+                SocketError::Closed("WebSocket event stream was already started or closed".into())
+            })?;
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|error| SocketError::Network(error.to_string()))?;
         let shared = SocketShared {
             id: self.id,
             buffered_bytes: Arc::clone(&self.buffered_bytes),
@@ -586,8 +602,8 @@ async fn run_native_async_with_timeout(
         Ok(request)
     }) {
         Ok(req) => req,
-        Err(message) => {
-            emit_error_and_close(sink, shared, devtools.as_deref(), &url, message, 1006).await;
+        Err(error) => {
+            emit_error_and_close(sink, shared, devtools.as_deref(), &url, error, 1006).await;
             return;
         }
     };
@@ -631,15 +647,15 @@ async fn run_native_async_with_timeout(
             }
             Either::Right((Ok(Ok(pair)), _)) => pair,
             Either::Right((Ok(Err(err)), _)) => {
-                emit_error_and_close(
-                    sink,
-                    shared,
-                    devtools.as_deref(),
-                    &url,
-                    err.to_string(),
-                    1006,
-                )
-                .await;
+                let error = match &err {
+                    TungsteniteError::Http(_) | TungsteniteError::HttpFormat(_) => {
+                        SocketError::Handshake(err.to_string())
+                    }
+                    TungsteniteError::Url(_) => SocketError::BadUrl(err.to_string()),
+                    TungsteniteError::Capacity(_) => SocketError::MessageTooBig(err.to_string()),
+                    _ => SocketError::Network(err.to_string()),
+                };
+                emit_error_and_close(sink, shared, devtools.as_deref(), &url, error, 1006).await;
                 return;
             }
             Either::Right((Err(_elapsed), _)) => {
@@ -648,7 +664,7 @@ async fn run_native_async_with_timeout(
                     shared,
                     devtools.as_deref(),
                     &url,
-                    "WebSocket connection timed out".into(),
+                    SocketError::Timeout("WebSocket connection timed out".into()),
                     1006,
                 )
                 .await;
@@ -731,7 +747,7 @@ async fn run_native_async_with_timeout(
                             shared,
                             devtools.as_deref(),
                             &url,
-                            "WebSocket ping failed".into(),
+                            SocketError::Network("WebSocket ping failed".into()),
                             1006,
                         )
                         .await;
@@ -749,7 +765,7 @@ async fn run_native_async_with_timeout(
                     shared,
                     devtools.as_deref(),
                     &url,
-                    "WebSocket heartbeat timed out".into(),
+                    SocketError::Timeout("WebSocket heartbeat timed out".into()),
                     1006,
                 )
                 .await;
@@ -787,7 +803,7 @@ async fn run_native_async_with_timeout(
                         let msg = if text {
                             match String::from_utf8(data) {
                                 Ok(text) => Ok(Message::Text(text.into())),
-                                Err(err) => Err(err.to_string()),
+                                Err(err) => Err(SocketError::Network(err.to_string())),
                             }
                         } else {
                             Ok(Message::Binary(Bytes::from(data)))
@@ -795,8 +811,10 @@ async fn run_native_async_with_timeout(
                         match msg {
                             Ok(msg) => {
                                 let observed = devtools.is_some().then(|| msg.clone());
-                                let result =
-                                    ws_tx.send(msg).await.map_err(|error| error.to_string());
+                                let result = ws_tx
+                                    .send(msg)
+                                    .await
+                                    .map_err(|error| SocketError::Network(error.to_string()));
                                 if result.is_ok()
                                     && let (Some(sink), Some(message)) =
                                         (devtools.as_deref(), observed)
@@ -822,7 +840,7 @@ async fn run_native_async_with_timeout(
                         ws_tx
                             .send(make_close_message(code, reason))
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| SocketError::Network(e.to_string()))
                     }
                 };
                 if len > 0 {
@@ -845,15 +863,20 @@ async fn run_native_async_with_timeout(
                 break;
             }
             Step::Incoming(Some(Err(err))) => {
-                emit_error_and_close(
-                    sink,
-                    shared,
-                    devtools.as_deref(),
-                    &url,
-                    err.to_string(),
-                    1006,
-                )
-                .await;
+                let error = match &err {
+                    TungsteniteError::Capacity(_) => SocketError::MessageTooBig(err.to_string()),
+                    TungsteniteError::AlreadyClosed | TungsteniteError::ConnectionClosed => {
+                        SocketError::Closed(err.to_string())
+                    }
+                    _ => SocketError::Network(err.to_string()),
+                };
+                let close_code = if matches!(error, SocketError::MessageTooBig(_)) {
+                    1009
+                } else {
+                    1006
+                };
+                emit_error_and_close(sink, shared, devtools.as_deref(), &url, error, close_code)
+                    .await;
                 break;
             }
             Step::Incoming(Some(Ok(message))) => match message {
@@ -868,7 +891,9 @@ async fn run_native_async_with_timeout(
                             shared,
                             devtools.as_deref(),
                             &url,
-                            "incoming WebSocket message exceeds frame limit".to_owned(),
+                            SocketError::MessageTooBig(
+                                "incoming WebSocket message exceeds frame limit".to_owned(),
+                            ),
                             1009,
                         )
                         .await;
@@ -891,7 +916,9 @@ async fn run_native_async_with_timeout(
                             shared,
                             devtools.as_deref(),
                             &url,
-                            "incoming WebSocket message exceeds frame limit".to_owned(),
+                            SocketError::MessageTooBig(
+                                "incoming WebSocket message exceeds frame limit".to_owned(),
+                            ),
                             1009,
                         )
                         .await;
@@ -1161,10 +1188,10 @@ async fn emit_error_and_close(
     shared: &SocketShared,
     devtools: Option<&dyn DiagnosticsSink>,
     url: &str,
-    message: String,
+    error: SocketError,
     close_code: u16,
 ) {
-    let err_ev = WebSocketEvent::Error(message);
+    let err_ev = WebSocketEvent::Error(error);
     shared.mark_closed();
     shared.record_event(devtools, url, &err_ev);
     if send_event_async(sink, err_ev).await {
@@ -1208,13 +1235,10 @@ fn encode_event(event: WebSocketEvent) -> NativeWebSocketEvent {
             reason,
             clean,
         },
-        WebSocketEvent::Error(message) => {
-            let error = SocketError(message);
-            NativeWebSocketEvent::Error {
-                code: Some(error.code().to_owned()),
-                message: error.0,
-            }
-        }
+        WebSocketEvent::Error(error) => NativeWebSocketEvent::Error {
+            code: Some(error.code().to_owned()),
+            message: error.message(),
+        },
     }
 }
 
@@ -1228,57 +1252,64 @@ fn make_close_message(code: Option<u16>, reason: String) -> Message {
     }))
 }
 
-pub(crate) fn validate_ws_url(url: &str) -> Result<Uri, String> {
+pub(crate) fn validate_ws_url(url: &str) -> Result<Uri, SocketError> {
     let uri = url
         .parse::<Uri>()
-        .map_err(|_| "unsupported WebSocket URL".to_owned())?;
+        .map_err(|_| SocketError::BadUrl("unsupported WebSocket URL".to_owned()))?;
     let Some(scheme) = uri.scheme_str() else {
-        return Err("unsupported WebSocket URL".to_owned());
+        return Err(SocketError::BadUrl("unsupported WebSocket URL".to_owned()));
     };
     if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
-        return Err("unsupported WebSocket URL".to_owned());
+        return Err(SocketError::BadUrl("unsupported WebSocket URL".to_owned()));
     }
     if uri.authority().is_none_or(|auth| auth.host().is_empty()) {
-        return Err("unsupported WebSocket URL".to_owned());
+        return Err(SocketError::BadUrl("unsupported WebSocket URL".to_owned()));
     }
     Ok(uri)
 }
 
-pub(crate) fn validate_subprotocols(protocols: &[String]) -> Result<(), String> {
+pub(crate) fn validate_subprotocols(protocols: &[String]) -> Result<(), SocketError> {
     for protocol in protocols {
         if protocol.is_empty()
             || protocol
                 .bytes()
                 .any(|b| b <= 0x20 || b >= 0x7f || b == b',' || b == b';')
         {
-            return Err(format!("invalid WebSocket subprotocol: {protocol:?}"));
+            return Err(SocketError::Handshake(format!(
+                "invalid WebSocket subprotocol: {protocol:?}"
+            )));
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_close_args(code: Option<u16>, reason: &str) -> Result<(), String> {
+pub(crate) fn validate_close_args(code: Option<u16>, reason: &str) -> Result<(), SocketError> {
     if let Some(code) = code
         && code != 1000
         && !(3000..=4999).contains(&code)
     {
-        return Err(format!("invalid WebSocket close code: {code}"));
+        return Err(SocketError::InvalidClose(format!(
+            "invalid WebSocket close code: {code}"
+        )));
     }
     if reason.len() > 123 {
-        return Err("WebSocket close reason must be <= 123 UTF-8 bytes".to_owned());
+        return Err(SocketError::InvalidClose(
+            "WebSocket close reason must be <= 123 UTF-8 bytes".to_owned(),
+        ));
     }
     Ok(())
 }
 
-fn build_ws_request(url: &str, protocols: &[String]) -> Result<http::Request<()>, String> {
+fn build_ws_request(url: &str, protocols: &[String]) -> Result<http::Request<()>, SocketError> {
     validate_ws_url(url)?;
     validate_subprotocols(protocols)?;
     let mut request = url
         .into_client_request()
-        .map_err(|err| format!("invalid WebSocket request: {err}"))?;
+        .map_err(|err| SocketError::BadUrl(format!("invalid WebSocket request: {err}")))?;
     if !protocols.is_empty() {
-        let value = http::HeaderValue::from_str(&protocols.join(", "))
-            .map_err(|err| format!("invalid WebSocket subprotocols: {err}"))?;
+        let value = http::HeaderValue::from_str(&protocols.join(", ")).map_err(|err| {
+            SocketError::Handshake(format!("invalid WebSocket subprotocols: {err}"))
+        })?;
         request
             .headers_mut()
             .insert("sec-websocket-protocol", value);
@@ -1385,14 +1416,16 @@ mod tests {
                 mut commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 _events: TransportEvents<'_>,
-            ) -> Result<(), String> {
+            ) -> Result<(), SocketError> {
                 match commands.blocking_recv() {
                     Some(WebSocketCommand::Close { code, reason }) => {
                         assert_eq!(code, Some(4002));
                         assert_eq!(reason, "abort handshake");
                         Ok(())
                     }
-                    other => Err(format!("expected Close command, got {other:?}")),
+                    other => Err(SocketError::Network(format!(
+                        "expected Close command, got {other:?}"
+                    ))),
                 }
             }
         }
@@ -1454,7 +1487,7 @@ mod tests {
                 mut commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 events: TransportEvents<'_>,
-            ) -> Result<(), String> {
+            ) -> Result<(), SocketError> {
                 self.entered.store(true, Ordering::Release);
                 match commands.blocking_recv() {
                     Some(WebSocketCommand::Close { .. }) => {
@@ -1463,7 +1496,9 @@ mod tests {
                         }));
                         Ok(())
                     }
-                    other => Err(format!("expected Close command, got {other:?}")),
+                    other => Err(SocketError::Network(format!(
+                        "expected Close command, got {other:?}"
+                    ))),
                 }
             }
         }
@@ -1528,7 +1563,7 @@ mod tests {
                 _commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 _events: TransportEvents<'_>,
-            ) -> Result<(), String> {
+            ) -> Result<(), SocketError> {
                 panic!("transport should not run after early close");
             }
         }
@@ -1583,7 +1618,7 @@ mod tests {
                 mut commands: mpsc::Receiver<WebSocketCommand>,
                 _active: &dyn Fn() -> bool,
                 events: TransportEvents<'_>,
-            ) -> Result<(), String> {
+            ) -> Result<(), SocketError> {
                 assert!((events.emit)(WebSocketEvent::Open {
                     protocol: "chat".to_owned(),
                 }));
@@ -1593,7 +1628,9 @@ mod tests {
                         assert_eq!(reason, "bye");
                         Ok(())
                     }
-                    other => Err(format!("expected Close command, got {other:?}")),
+                    other => Err(SocketError::Network(format!(
+                        "expected Close command, got {other:?}"
+                    ))),
                 }
             }
         }
@@ -1666,7 +1703,7 @@ mod tests {
                 _commands: mpsc::Receiver<WebSocketCommand>,
                 active: &dyn Fn() -> bool,
                 events: TransportEvents<'_>,
-            ) -> Result<(), String> {
+            ) -> Result<(), SocketError> {
                 let _ = (events.emit)(WebSocketEvent::Open {
                     protocol: String::new(),
                 });
@@ -1756,7 +1793,7 @@ mod tests {
                 _commands: mpsc::Receiver<WebSocketCommand>,
                 active: &dyn Fn() -> bool,
                 _events: TransportEvents<'_>,
-            ) -> Result<(), String> {
+            ) -> Result<(), SocketError> {
                 self.started.store(true, Ordering::Release);
                 while active() {
                     std::thread::sleep(Duration::from_millis(5));

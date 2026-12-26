@@ -136,10 +136,7 @@ public final class ImpastoNotificationsPlugin: ImpastoPlugin {
     }
     fileprivate func emit(_ topic: String, _ payload: Data) {
         guard listening.contains(topic) else { return }
-        // The Rust stream transports the encoded object as one string.
-        if let wire = try? JSONEncoder().encode(String(decoding: payload, as: UTF8.self)) {
-            host?.emitPluginEvent(topic: "\(identifier)/\(topic)", payload: String(decoding: wire, as: UTF8.self))
-        }
+        host?.emitPluginEvent(topic: "\(identifier)/\(topic)", payload: String(decoding: payload, as: UTF8.self))
     }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {

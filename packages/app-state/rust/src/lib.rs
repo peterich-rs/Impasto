@@ -65,20 +65,9 @@ impl AppStatePlugin {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, impasto::ImpastoError)]
+#[impasto(scope = "app-state", code = "state")]
 struct StateError(String);
-
-impl impasto::ImpastoError for StateError {
-    fn scope(&self) -> &'static str {
-        "app-state"
-    }
-    fn code(&self) -> &'static str {
-        "state"
-    }
-    fn message(&self) -> String {
-        self.0.clone()
-    }
-}
 
 #[impasto::export]
 impl AppStatePlugin {

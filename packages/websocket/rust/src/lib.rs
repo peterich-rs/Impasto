@@ -19,27 +19,39 @@ mod trace;
 
 use socket::{ConnectionLimiter, SocketSession, WebSocketSettings, WebSocketTransport};
 
-#[derive(Debug, ImpastoError)]
-#[impasto(scope = "websocket", code_fn = "Self::classify")]
-struct SocketError(String);
+#[derive(Clone, Debug, ImpastoError)]
+#[impasto(scope = "websocket")]
+pub enum SocketError {
+    BadUrl(String),
+    Handshake(String),
+    TooManySockets(String),
+    BufferFull(String),
+    Connecting(String),
+    Closed(String),
+    InvalidClose(String),
+    Timeout(String),
+    MessageTooBig(String),
+    Network(String),
+}
 
-impl SocketError {
-    fn classify(&self) -> &'static str {
-        if self.0.contains("timed out") {
-            "timeout"
-        } else if self.0.starts_with("too many") {
-            "too-many-sockets"
-        } else if self.0.contains("URL") {
-            "bad-url"
-        } else if self.0.contains("handshake") || self.0.contains("subprotocol") {
-            "handshake"
-        } else if self.0.contains("closed") || self.0.contains("not open") {
-            "closed"
-        } else {
-            "network"
+impl std::fmt::Display for SocketError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadUrl(msg)
+            | Self::Handshake(msg)
+            | Self::TooManySockets(msg)
+            | Self::BufferFull(msg)
+            | Self::Connecting(msg)
+            | Self::Closed(msg)
+            | Self::InvalidClose(msg)
+            | Self::Timeout(msg)
+            | Self::MessageTooBig(msg)
+            | Self::Network(msg) => out.write_str(msg),
         }
     }
 }
+
+impl std::error::Error for SocketError {}
 
 #[derive(Debug)]
 enum SocketData {
@@ -128,22 +140,18 @@ impl NativeWebSocketHandle {
         self.session
             .send_text(text)
             .map(|count| u64::try_from(count).unwrap_or(u64::MAX))
-            .map_err(SocketError)
     }
     pub fn send_binary(&self, data: Bytes) -> Result<u64, SocketError> {
         self.session
             .send_binary(data.0)
             .map(|count| u64::try_from(count).unwrap_or(u64::MAX))
-            .map_err(SocketError)
     }
     pub fn close_socket(
         &self,
         code: Option<u16>,
         reason: Option<String>,
     ) -> Result<(), SocketError> {
-        self.session
-            .close(code, reason.unwrap_or_default())
-            .map_err(SocketError)
+        self.session.close(code, reason.unwrap_or_default())
     }
 }
 
@@ -191,14 +199,14 @@ impl WebSocketPlugin {
 
         let stream = impasto_connectivity::watch_status(&self.context)
             .await
-            .map_err(|error| SocketError(error.message()))?;
+            .map_err(|error| SocketError::Network(error.message()))?;
         let mut stream = std::pin::pin!(stream);
         let mut last = None;
         while let Some(item) = impasto::runtime::until_cancelled(stream.next(), cancel.clone())
             .await
             .flatten()
         {
-            let state = item.map_err(|error| SocketError(error.message()))?;
+            let state = item.map_err(|error| SocketError::Network(error.message()))?;
             if last == Some(state.is_connected) {
                 continue;
             }
@@ -234,8 +242,7 @@ impl WebSocketPlugin {
             &self.limiter,
             self.transport.clone(),
             self.diagnostics.clone(),
-        )
-        .map_err(SocketError)?;
+        )?;
         self.registry
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -258,11 +265,8 @@ impl WebSocketPlugin {
             .unwrap_or_else(|error| error.into_inner())
             .get(&id)
             .cloned()
-            .ok_or_else(|| SocketError("unknown or closed WebSocket handle".into()))?;
-        session
-            .start_stream(sink, cancel)
-            .await
-            .map_err(SocketError)
+            .ok_or_else(|| SocketError::Closed("unknown or closed WebSocket handle".into()))?;
+        session.start_stream(sink, cancel).await
     }
 }
 

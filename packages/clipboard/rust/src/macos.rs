@@ -21,10 +21,10 @@ pub(super) fn set(text: &str) -> Result<(), ClipboardError> {
         if pasteboard.setString_forType(&NSString::from_str(text), &NSString::from_str(TEXT_UTI)) {
             Ok(())
         } else {
-            Err(ClipboardError {
-                code: "platform",
-                message: "Could not write text to the macOS pasteboard".into(),
-            })
+            Err(ClipboardError::new(
+                "platform",
+                "Could not write text to the macOS pasteboard",
+            ))
         }
     })
 }

@@ -54,30 +54,26 @@ struct WireContent {
 }
 
 #[derive(Debug, ImpastoError)]
-#[impasto(scope = "clipboard")]
-struct ClipboardError {
-    code: &'static str,
-    message: String,
+#[impasto(
+    scope = "clipboard",
+    codes("host-unavailable", "empty-content", "invalid-image"),
+    fallback = "platform"
+)]
+enum ClipboardError {
+    #[impasto(transparent)]
+    Native(NativePluginError),
+    Custom(&'static str, String),
 }
 
 impl ClipboardError {
-    fn invalid_image() -> Self {
-        Self {
-            code: "invalid-image",
-            message: "Clipboard images must be PNG and fit within 32 MiB".into(),
-        }
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Custom(code, message.into())
     }
-}
-
-impl From<NativePluginError> for ClipboardError {
-    fn from(error: NativePluginError) -> Self {
-        Self {
-            code: error.map_code(
-                &["host-unavailable", "empty-content", "invalid-image"],
-                "platform",
-            ),
-            message: error.message,
-        }
+    fn invalid_image() -> Self {
+        Self::new(
+            "invalid-image",
+            "Clipboard images must be PNG and fit within 32 MiB",
+        )
     }
 }
 
@@ -279,10 +275,10 @@ impl ClipboardPlugin {
 
     pub async fn write(&self, content: ClipboardContent) -> Result<(), ClipboardError> {
         if content.formats().is_empty() {
-            return Err(ClipboardError {
-                code: "empty-content",
-                message: "Clipboard content needs at least one format".into(),
-            });
+            return Err(ClipboardError::new(
+                "empty-content",
+                "Clipboard content needs at least one format",
+            ));
         }
         let content = self
             .image_io(move || {

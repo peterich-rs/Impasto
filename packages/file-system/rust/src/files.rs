@@ -3,7 +3,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use impasto::Bytes;
+use impasto::{Bytes, ImpastoError as _};
 use tempfile::NamedTempFile;
 
 use crate::{DirEntry, FileError, FileKind, FileStat};
@@ -136,7 +136,7 @@ pub(super) fn list(root: &Path, parent: &str) -> Result<Vec<DirEntry>, FileError
         };
         let full = match resolve(root, &path) {
             Ok(full) => full,
-            Err(error) if error.code == "outside-scope" => continue,
+            Err(error) if error.code() == "outside-scope" => continue,
             Err(error) => return Err(error),
         };
         let meta = fs::metadata(full)?;
@@ -306,7 +306,7 @@ impl FileWriter {
                     Ok(mut original) => {
                         io::copy(&mut original, &mut staged)?;
                     }
-                    Err(error) if error.code == "not-found" => {}
+                    Err(error) if error.code() == "not-found" => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -376,9 +376,12 @@ mod tests {
         fs::write(from.join("new.txt"), "new").unwrap();
         fs::write(to.join("old.txt"), "old").unwrap();
 
-        assert_eq!(copy(&from, &to, false).unwrap_err().code, "already-exists");
         assert_eq!(
-            move_entry(&from, &to, false).unwrap_err().code,
+            copy(&from, &to, false).unwrap_err().code(),
+            "already-exists"
+        );
+        assert_eq!(
+            move_entry(&from, &to, false).unwrap_err().code(),
             "already-exists"
         );
         assert!(to.join("old.txt").is_file());
@@ -406,7 +409,7 @@ mod tests {
         .unwrap();
         for path in ["external/new/file", "dangling"] {
             assert_eq!(
-                resolve(root.path(), path).unwrap_err().code,
+                resolve(root.path(), path).unwrap_err().code(),
                 "outside-scope"
             );
         }
@@ -416,7 +419,7 @@ mod tests {
         symlink(&source, root.path().join("alias")).unwrap();
         let destination = root.path().join("alias/new/copy");
         assert_eq!(
-            copy(&source, &destination, false).unwrap_err().code,
+            copy(&source, &destination, false).unwrap_err().code(),
             "outside-scope"
         );
         assert!(!source.join("new").exists());
