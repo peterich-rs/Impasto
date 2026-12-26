@@ -248,8 +248,15 @@ fn mark_interrupted(ctx: &Ctx<'_>) {
     }
 }
 
-fn js_string(value: &Value<'_>) -> Option<String> {
-    value.as_string().and_then(|text| text.to_string().ok())
+pub(super) fn with_js_str<R>(
+    ctx: &Ctx<'_>,
+    value: &Value<'_>,
+    f: impl FnOnce(&str) -> R,
+) -> js::Result<Option<R>> {
+    if !value.is_string() {
+        return Ok(None);
+    }
+    super::kernel::with_string(ctx, value, f).map(Some)
 }
 
 fn numbers<const N: usize>(args: &[Value<'_>], api: &'static str) -> Result<[f64; N], CanvasError> {
@@ -275,18 +282,25 @@ fn optional_bool(value: Option<&Value<'_>>, api: &'static str) -> Result<bool, C
     }
 }
 
-fn rule_at(args: &[Value<'_>], index: usize, api: &'static str) -> Result<FillRule, CanvasError> {
+fn rule_at(
+    ctx: &Ctx<'_>,
+    args: &[Value<'_>],
+    index: usize,
+    api: &'static str,
+) -> js::Result<FillRule> {
     let Some(value) = args.get(index) else {
         return Ok(FillRule::NonZero);
     };
     if value.is_undefined() || value.is_null() {
         return Ok(FillRule::NonZero);
     }
-    match js_string(value).as_deref() {
-        Some("nonzero") => Ok(FillRule::NonZero),
-        Some("evenodd") => Ok(FillRule::EvenOdd),
-        _ => Err(CanvasError::argument(api, "invalid fill rule")),
-    }
+    with_js_str(ctx, value, |text| match text {
+        "nonzero" => Some(FillRule::NonZero),
+        "evenodd" => Some(FillRule::EvenOdd),
+        _ => None,
+    })?
+    .flatten()
+    .ok_or_else(|| raise(ctx, &CanvasError::argument(api, "invalid fill rule")))
 }
 
 fn is_thenable(value: &Value<'_>) -> bool {
@@ -1004,7 +1018,7 @@ pub(in crate::player) fn finish_shutdown(host: &Host) {
     }
 }
 
-pub(super) fn forget_nodes(host: &Host, ids: &[u64]) {
+pub(super) fn forget_nodes(host: &Host, ids: &super::RetiredIds<'_>) {
     let inner = host.inner();
     let matched: Vec<(u32, u32)> = {
         let session = inner.canvas.borrow();
@@ -1013,7 +1027,7 @@ pub(super) fn forget_nodes(host: &Host, ids: &[u64]) {
             .iter()
             .enumerate()
             .filter_map(|(index, binding)| {
-                if binding.alive && ids.contains(&binding.node) {
+                if binding.alive && ids.contains(binding.node) {
                     u32::try_from(index)
                         .ok()
                         .map(|index| (index, binding.generation))

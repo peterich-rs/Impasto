@@ -1,6 +1,6 @@
 use super::{
     CanvasError, ClassBuilder, ClassToken, Ctx, GRADIENT_NEW, Gradient, Inner, InstanceHandle, Rc,
-    STOP_STEP, Value, Weak, host_from_ctx, js, js_string, raise,
+    STOP_STEP, Value, Weak, host_from_ctx, js, raise, with_js_str,
 };
 
 pub(super) struct JsGradient {
@@ -70,29 +70,42 @@ fn add_color_stop(
             &CanvasError::argument("addColorStop", "expected a number"),
         )
     })?;
-    let color = args.get(1).and_then(js_string).ok_or_else(|| {
-        raise(
+    let Some(color_arg) = args.get(1).filter(|v| v.is_string()) else {
+        return Err(raise(
             ctx,
             &CanvasError::argument("addColorStop", "expected a color"),
-        )
-    })?;
+        ));
+    };
     let host = host_from_ctx(ctx)?;
     let budget = &host.inner().canvas_budget;
     budget
         .reserve(STOP_STEP)
         .map_err(|error| raise(ctx, &error))?;
-    let outcome = instance.borrow_mut(ctx, |state, _| {
-        let res = state.gradient.add_color_stop(offset, &color);
-        if res.is_ok() {
-            state.charged = state.charged.saturating_add(STOP_STEP);
-        }
-        Ok(res)
+    let outcome = with_js_str(ctx, color_arg, |color| {
+        instance.borrow_mut(ctx, |state, _| {
+            let res = state.gradient.add_color_stop(offset, color);
+            if res.is_ok() {
+                state.charged = state.charged.saturating_add(STOP_STEP);
+            }
+            Ok(res)
+        })
     });
     match outcome {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => {
+        Ok(Some(Ok(Ok(())))) => Ok(()),
+        Ok(Some(Ok(Err(error)))) => {
             budget.refund(STOP_STEP);
             Err(raise(ctx, &error))
+        }
+        Ok(Some(Err(error))) => {
+            budget.refund(STOP_STEP);
+            Err(error)
+        }
+        Ok(None) => {
+            budget.refund(STOP_STEP);
+            Err(raise(
+                ctx,
+                &CanvasError::argument("addColorStop", "expected a color"),
+            ))
         }
         Err(error) => {
             budget.refund(STOP_STEP);

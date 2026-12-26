@@ -3,7 +3,7 @@
 use ::reactive as graph;
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value, module::Exports, qjs};
 
-use super::kernel::{GcAtom, SafeApplyBinding};
+use super::kernel::{GcAtom, SafeApplyBinding, SafeApplyBorrowedBinding};
 use super::opaque::{self, VmOpaque};
 pub use super::reactive::FlushMode;
 use super::reactive::{self, JsBackend};
@@ -134,6 +134,23 @@ pub fn bind<'js>(
     same_context(ctx, getter)?;
     let atom = name.raw_for(ctx)?;
     reactive::bind_safe(host.0, target.as_raw(), atom, getter.as_raw(), apply);
+    finish(ctx, qjs::JS_UNDEFINED).map(drop)
+}
+
+/// Runs a reactive property binding using a call-scoped [`super::kernel::BorrowedAtom`],
+/// avoiding per-invocation atom duplication and slab registration.
+pub fn bind_borrowed<'js>(
+    ctx: &Ctx<'js>,
+    target: &Value<'js>,
+    name: &GcAtom,
+    getter: &Value<'js>,
+    apply: SafeApplyBorrowedBinding,
+) -> Result<()> {
+    let host = host(ctx)?;
+    same_context(ctx, target)?;
+    same_context(ctx, getter)?;
+    let atom = name.raw_for(ctx)?;
+    reactive::bind_safe_borrowed(host.0, target.as_raw(), atom, getter.as_raw(), apply);
     finish(ctx, qjs::JS_UNDEFINED).map(drop)
 }
 

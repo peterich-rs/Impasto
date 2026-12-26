@@ -27,7 +27,7 @@ use std::{
 use ::reactive::{self as r, Equals, Kind, UNOWNED};
 use rquickjs::{Ctx, Object, Value, qjs};
 
-use super::kernel::SafeApplyBinding;
+use super::kernel::{SafeApplyBinding, SafeApplyBorrowedBinding};
 use super::{loading, opaque, resource, selector, store};
 
 type JsValue = qjs::JSValue;
@@ -35,11 +35,17 @@ type JsContext = qjs::JSContext;
 
 const UNDEFINED: JsValue = qjs::JS_UNDEFINED;
 
+#[derive(Clone, Copy)]
+pub(crate) enum BindingApply {
+    Owned(SafeApplyBinding),
+    Borrowed(SafeApplyBorrowedBinding),
+}
+
 pub(crate) struct Binding {
     target: JsValue,
     getter: JsValue,
     name: qjs::JSAtom,
-    apply: SafeApplyBinding,
+    apply: BindingApply,
 }
 
 pub(crate) enum JsFunc {
@@ -550,9 +556,9 @@ pub(crate) use natives::{Native, arg, effect, free_all, lookup, new_function};
 pub(crate) use objects::{context_should_abort, graph, owner_handle};
 pub(super) use objects::{finish, release_held, should_abort};
 pub(crate) use renderer::{
-    add_cleanup, bind_safe, dispose_owner, finish_value, flush_now, flush_with, memo, memo_pinned,
-    new_signal, peek_number, provide, render_effect, resource_class, set_flush_mode, set_signal,
-    untracked_with, with_owner, with_root, with_root_under,
+    add_cleanup, bind_safe, bind_safe_borrowed, dispose_owner, finish_value, flush_now, flush_with,
+    memo, memo_pinned, new_signal, peek_number, provide, render_effect, resource_class,
+    set_flush_mode, set_signal, untracked_with, with_owner, with_root, with_root_under,
 };
 pub(super) use renderer::{
     has_pending_round_error, loading_boundary_of, loading_class, read_children,

@@ -395,10 +395,14 @@ pub(in crate::player::vm) fn set_prop_id<'js>(
     prop: PropId,
     value: Value<'js>,
 ) -> js::Result<()> {
-    let id = node::id(host, ctx, node)?;
-    if node::lookup_tag(host, id).is_none() {
-        return Err(type_error(ctx, "node is not in this tree"));
-    }
+    let add_flags = if prop == PropId::TestId {
+        NodeFlags::TEST_ID_WRITTEN
+    } else {
+        NodeFlags::empty()
+    };
+    let resolved = node::resolve_live_node(host, ctx, node, add_flags)?;
+    let id = resolved.id;
+    let tag = resolved.tag;
     let state_style = match prop {
         PropId::HoverStyle => Some(StateStyle::Hover),
         PropId::ActiveStyle => Some(StateStyle::Active),
@@ -420,11 +424,11 @@ pub(in crate::player::vm) fn set_prop_id<'js>(
     }
     let op = match prop {
         PropId::Style => {
-            node::set_style(host, ctx, node, &value)?;
+            let _ = node::write_style_slot(ctx, &resolved.handle, &value)?;
             let mut patch = patch(host, ctx, &value)?;
-            if node::flags(host, ctx, node)?
-                .is_some_and(|flags| flags.contains(NodeFlags::HAS_STYLE_EXTRAS))
-            {
+            // Re-read flags after `patch(...)` because a style getter may re-entrantly set
+            // `pointerEvents` / `objectFit` / `tintColor` (`HAS_STYLE_EXTRAS`).
+            if node::flags_handle(ctx, &resolved.handle)?.contains(NodeFlags::HAS_STYLE_EXTRAS) {
                 let mut output = patch.unwrap_or_default();
                 merge_style_extras(host, ctx, node, &mut output)?;
                 patch = Some(output);
@@ -432,12 +436,10 @@ pub(in crate::player::vm) fn set_prop_id<'js>(
             Op::SetInlineStyle { id, patch }
         }
         PropId::Class => {
-            node::set_class(host, ctx, node, &value)?;
-            if node::flags(host, ctx, node)?
-                .is_some_and(|flags| flags.contains(NodeFlags::HAS_CLASS_LIST))
-            {
+            let flags = node::write_class_slot(ctx, &resolved.handle, &value)?;
+            if flags.contains(NodeFlags::HAS_CLASS_LIST) {
                 apply_classes(host, ctx, node, id)?;
-                refresh_prop_paragraph(host, id, prop);
+                refresh_prop_paragraph(host, id, tag, prop);
                 return Ok(());
             }
             let class = if value.is_null() || value.is_undefined() {
@@ -483,11 +485,7 @@ pub(in crate::player::vm) fn set_prop_id<'js>(
             node::with_semantics_mut(host, ctx, node, |_, semantics| {
                 semantics.label.clone_from(&label)
             })?;
-            if !node::flags(host, ctx, node)?
-                .is_some_and(|flags| flags.contains(NodeFlags::SEMANTICS_INITIALIZED))
-            {
-                let tag =
-                    node::tag(host, ctx, node).ok_or_else(|| type_error(ctx, "invalid node"))?;
+            if !resolved.flags.contains(NodeFlags::SEMANTICS_INITIALIZED) {
                 semantics_from_node(host, ctx, node, id, tag)?;
                 return Ok(());
             }
@@ -499,23 +497,20 @@ pub(in crate::player::vm) fn set_prop_id<'js>(
         },
         PropId::Role => {
             let role = kernel::optional_string(ctx, &value)?;
-            let tag = node::tag(host, ctx, node).ok_or_else(|| type_error(ctx, "invalid node"))?;
             node::with_semantics_mut(host, ctx, node, |_, semantics| semantics.role = role)?;
             semantics_from_node(host, ctx, node, id, tag)?;
             return Ok(());
         }
         PropId::Focusable | PropId::Selectable => {
-            let (enabled, notice) = if node::tag(host, ctx, node) == Some(Tag::Text) {
+            let (enabled, notice) = if tag == Tag::Text {
                 let flag = if prop == PropId::Selectable {
                     NodeFlags::SELECTABLE
                 } else {
                     NodeFlags::FOCUSABLE
                 };
                 let b = kernel::to_bool(ctx, &value)?;
-                node::set_flag(host, ctx, node, flag, b)?;
-                let enabled = node::flags(host, ctx, node)?.is_some_and(|flags| {
-                    flags.intersects(NodeFlags::SELECTABLE | NodeFlags::FOCUSABLE)
-                });
+                let flags = node::set_flag_handle(ctx, &resolved.handle, flag, b)?;
+                let enabled = flags.intersects(NodeFlags::SELECTABLE | NodeFlags::FOCUSABLE);
                 (enabled, FocusNotice::Silent)
             } else if prop == PropId::Focusable {
                 (kernel::to_bool(ctx, &value)?, FocusNotice::Dispatch)
@@ -532,7 +527,7 @@ pub(in crate::player::vm) fn set_prop_id<'js>(
                 Some("both") => ScrollAxis::Both,
                 _ => return Err(type_error(ctx, "invalid scroll axis")),
             };
-            if node::tag(host, ctx, node) != Some(Tag::Scroll) {
+            if tag != Tag::Scroll {
                 return Err(type_error(ctx, "node is the wrong kind for this operation"));
             }
             Op::ScrollAxis { id, axis }
@@ -541,14 +536,14 @@ pub(in crate::player::vm) fn set_prop_id<'js>(
             let enabled = kernel::to_bool(ctx, &value)?;
             Op::RepaintBoundary { id, enabled }
         }
-        _ => return set_prop_value(host, ctx, node, id, prop, value),
+        _ => return set_prop_value(host, ctx, node, id, tag, prop, value),
     };
     host.enqueue(op);
-    refresh_prop_paragraph(host, id, prop);
+    refresh_prop_paragraph(host, id, tag, prop);
     Ok(())
 }
 
-fn refresh_prop_paragraph(host: &Host, id: NodeId, prop: PropId) {
+fn refresh_prop_paragraph(host: &Host, id: NodeId, tag: Tag, prop: PropId) {
     let authored = matches!(
         prop,
         PropId::Style | PropId::Class | PropId::ClassList | PropId::State
@@ -563,12 +558,11 @@ fn refresh_prop_paragraph(host: &Host, id: NodeId, prop: PropId) {
     }
     let tree = host.inner().tree.borrow();
     let Ok(links) = tree.links(id) else { return };
-    let mut cursor =
-        if authored && node::lookup_tag(host, id) == Some(Tag::Text) && links.first.is_some() {
-            Some(id)
-        } else {
-            links.parent
-        };
+    let mut cursor = if authored && tag == Tag::Text && links.first.is_some() {
+        Some(id)
+    } else {
+        links.parent
+    };
     while let Some(from) = cursor {
         if node::lookup_tag(host, from) == Some(Tag::Text) {
             host.enqueue(Op::RefreshParagraphs { from });

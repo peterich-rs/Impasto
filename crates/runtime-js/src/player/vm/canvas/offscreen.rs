@@ -9,8 +9,8 @@ use engine::scene::{OffscreenCanvasSpec, image::OFFSCREEN_TEXTURE_PREFIX};
 use super::draw_context::DrawContext;
 use super::{
     ActiveDraw, CanvasError, CanvasSize, ClassBuilder, ClassToken, Ctx, Deadline, Inner,
-    InstanceHandle, IntoJs, Labels, PaintEnv, Recorder, Value, host_from_ctx, js, js_string,
-    numbers, raise,
+    InstanceHandle, IntoJs, Labels, PaintEnv, Recorder, Value, host_from_ctx, js, numbers, raise,
+    with_js_str,
 };
 
 static NEXT_OFFSCREEN_ID: AtomicU64 = AtomicU64::new(1);
@@ -41,9 +41,7 @@ impl Drop for JsOffscreenCanvas {
 pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
     ClassBuilder::<JsOffscreenCanvas>::new("OffscreenCanvas")
         .getter("id", |ctx, instance| {
-            instance
-                .borrow(ctx, |state, _| Ok(state.id.to_string()))?
-                .into_js(ctx)
+            instance.borrow(ctx, |state, _| state.id.as_ref().into_js(ctx))
         })
         .getter("width", |ctx, instance| {
             instance
@@ -56,8 +54,11 @@ pub(super) fn install(ctx: &Ctx<'_>) -> js::Result<()> {
                 .into_js(ctx)
         })
         .method("getContext", |ctx, instance, args| {
-            let kind = args.first().and_then(js_string);
-            if kind.as_deref() != Some("2d") {
+            let is_2d = match args.first() {
+                Some(arg) => with_js_str(ctx, arg, |kind| kind == "2d")?.unwrap_or(false),
+                None => false,
+            };
+            if !is_2d {
                 return Err(raise(
                     ctx,
                     &CanvasError::argument("getContext", "only \"2d\" context is supported"),

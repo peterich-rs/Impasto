@@ -455,6 +455,29 @@ pub(super) fn bind_node<'js>(
     Ok(())
 }
 
+enum RootLookup<'a> {
+    Small(&'a [NodeId]),
+    Large(rustc_hash::FxHashSet<NodeId>),
+}
+
+impl<'a> RootLookup<'a> {
+    fn new(roots: &'a [NodeId]) -> Self {
+        if roots.len() <= 8 {
+            Self::Small(roots)
+        } else {
+            Self::Large(roots.iter().copied().collect())
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: NodeId) -> bool {
+        match self {
+            Self::Small(slice) => slice.contains(&id),
+            Self::Large(set) => set.contains(&id),
+        }
+    }
+}
+
 pub(super) fn set_attached(
     host: &Host,
     ctx: &Ctx<'_>,
@@ -465,6 +488,7 @@ pub(super) fn set_attached(
         return Ok(());
     }
     let token = ClassToken::<ScrollControllerData>::of(ctx)?;
+    let root_lookup = RootLookup::new(roots);
     let controllers = {
         let bindings = host.dom.scroll_controllers.borrow();
         bindings
@@ -472,7 +496,7 @@ pub(super) fn set_attached(
             .filter_map(|&node| {
                 let mut ancestor = Some(node);
                 while let Some(id) = ancestor {
-                    if roots.contains(&id) {
+                    if root_lookup.contains(id) {
                         return Some(node);
                     }
                     ancestor = node::parent(host, id);

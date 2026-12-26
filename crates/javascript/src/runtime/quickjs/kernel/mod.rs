@@ -8,7 +8,7 @@ mod modules;
 pub use class::{
     ClassBuilder, ClassToken, EdgeMut, EdgeSlot, EdgeView, InstanceHandle, WeakInstance,
 };
-pub use handles::{AtomId, GcAtom, GcRoot};
+pub use handles::{AtomId, AtomKey, BorrowedAtom, GcAtom, GcRoot};
 pub(crate) use modules::NativeModuleEntry;
 pub use modules::{LoadedModule, NativeExports, SafeLoader, SafeResolver, install_loader};
 
@@ -28,6 +28,10 @@ use crate::runtime::quickjs::opaque;
 
 /// Safe callback signature for reactive native property bindings.
 pub type SafeApplyBinding = for<'js> fn(&Ctx<'js>, Value<'js>, GcAtom, Value<'js>) -> Result<()>;
+
+/// Safe callback signature for reactive native property bindings with a call-scoped borrowed atom.
+pub type SafeApplyBorrowedBinding =
+    for<'call, 'js> fn(&Ctx<'js>, Value<'js>, BorrowedAtom<'call, 'js>, Value<'js>) -> Result<()>;
 
 /// Installs a type-checked weak reference to `host` on the active VM.
 ///
@@ -159,7 +163,7 @@ pub fn null_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 pub fn define_readonly_getter<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
-    atom: &GcAtom,
+    atom: &impl AtomKey,
     getter: Function<'js>,
 ) -> Result<()> {
     if obj.ctx().as_raw() != ctx.as_raw() || getter.ctx().as_raw() != ctx.as_raw() {
@@ -193,7 +197,11 @@ pub fn define_readonly_getter<'js>(
     unsafe_code,
     reason = "validates runtime identity before `JS_GetProperty`"
 )]
-pub fn get_atom<'js>(ctx: &Ctx<'js>, object: &Value<'js>, atom: &GcAtom) -> Result<Value<'js>> {
+pub fn get_atom<'js>(
+    ctx: &Ctx<'js>,
+    object: &Value<'js>,
+    atom: &impl AtomKey,
+) -> Result<Value<'js>> {
     if object.ctx().as_raw() != ctx.as_raw() {
         return Err(Exception::throw_type(
             ctx,
@@ -217,7 +225,7 @@ pub fn get_atom<'js>(ctx: &Ctx<'js>, object: &Value<'js>, atom: &GcAtom) -> Resu
     unsafe_code,
     reason = "validates runtime identity before `JS_HasProperty`"
 )]
-pub fn has_atom(ctx: &Ctx<'_>, object: &Value<'_>, atom: &GcAtom) -> Result<bool> {
+pub fn has_atom(ctx: &Ctx<'_>, object: &Value<'_>, atom: &impl AtomKey) -> Result<bool> {
     if object.ctx().as_raw() != ctx.as_raw() {
         return Err(Exception::throw_type(
             ctx,
@@ -243,7 +251,7 @@ pub fn has_atom(ctx: &Ctx<'_>, object: &Value<'_>, atom: &GcAtom) -> Result<bool
 pub fn define_atom<'js>(
     ctx: &Ctx<'js>,
     object: &Value<'js>,
-    atom: &GcAtom,
+    atom: &impl AtomKey,
     value: &Value<'js>,
 ) -> Result<()> {
     if object.ctx().as_raw() != ctx.as_raw() || value.ctx().as_raw() != ctx.as_raw() {
@@ -276,7 +284,7 @@ pub fn define_atom<'js>(
     unsafe_code,
     reason = "validates runtime identity before `JS_DeleteProperty`"
 )]
-pub fn delete_atom(ctx: &Ctx<'_>, object: &Value<'_>, atom: &GcAtom) -> Result<()> {
+pub fn delete_atom(ctx: &Ctx<'_>, object: &Value<'_>, atom: &impl AtomKey) -> Result<()> {
     if object.ctx().as_raw() != ctx.as_raw() {
         return Err(Exception::throw_type(
             ctx,
@@ -362,7 +370,7 @@ pub fn get_index<'js>(ctx: &Ctx<'js>, object: &Value<'js>, index: u32) -> Result
 pub fn array_length<'js>(
     ctx: &Ctx<'js>,
     object: &Value<'js>,
-    length_atom: &GcAtom,
+    length_atom: &impl AtomKey,
     limit: usize,
     message: &str,
 ) -> Result<u32> {

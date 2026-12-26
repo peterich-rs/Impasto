@@ -3,9 +3,10 @@
 //! imported names only when it starts evaluating the module. Reading the
 //! compiler-owned header lets us check the same links without running code.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use rquickjs::{Ctx, qjs};
+use rustc_hash::FxHashSet;
 
 use crate::compiler::bytecode::{BC_VERSION, BytecodeError};
 use crate::runtime::modules::normalize;
@@ -243,7 +244,8 @@ fn predefined_atom(ctx: &Ctx<'_>, index: u32) -> Result<String, BytecodeError> {
 
 pub(super) fn validate(root: &str, modules: &Modules) -> Result<(), BytecodeError> {
     let mut pending = vec![root];
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
+    let mut export_visited = FxHashSet::default();
     while let Some(name) = pending.pop() {
         if !visited.insert(name) {
             continue;
@@ -266,7 +268,8 @@ pub(super) fn validate(root: &str, modules: &Modules) -> Result<(), BytecodeErro
                 continue;
             };
             let target = target(modules, name, request)?;
-            let found = resolve_export(modules, target, import, &mut HashSet::new(), 0)?;
+            export_visited.clear();
+            let found = resolve_export(modules, target, import, &mut export_visited, 0)?;
             if found.is_none() {
                 return Err(BytecodeError::Script(format!(
                     "module {target:?} does not export {import:?} imported by {name:?}"
@@ -299,7 +302,7 @@ fn resolve_export<'a>(
     modules: &'a Modules,
     source: &'a str,
     name: &'a str,
-    visited: &mut HashSet<(&'a str, &'a str)>,
+    visited: &mut FxHashSet<(&'a str, &'a str)>,
     depth: usize,
 ) -> Result<Option<Binding<'a>>, BytecodeError> {
     if !visited.insert((source, name)) {

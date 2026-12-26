@@ -1086,37 +1086,29 @@ pub(super) fn top_overlay_event(
     pointer: Option<engine::input::PointerEvent>,
 ) -> Result<bool, String> {
     host.commit_pending().map_err(|e| e.to_string())?;
-    let Some(root) = host.dom.overlay.borrow().clone() else {
+    let Some(root_id) = host.dom.overlay_id.get() else {
         return Ok(false);
+    };
+    let top = {
+        let tree = host.inner().tree.borrow();
+        let Some(top) = tree.links(root_id).ok().and_then(|links| links.last) else {
+            return Ok(false);
+        };
+        if let Some(pointer) = pointer
+            && tree.scene_rect(top).is_ok_and(|rect| {
+                pointer.x >= rect.x
+                    && pointer.x <= rect.x + rect.w
+                    && pointer.y >= rect.y
+                    && pointer.y <= rect.y + rect.h
+            })
+        {
+            return Ok(false);
+        }
+        top
     };
     let _budget = host.budget("overlay", 0);
     host.with_turn(|ctx| {
         let result = (|| {
-            let root = root.restore(&ctx)?;
-            let root = id(host, &ctx, &root)?;
-            let top = host
-                .inner()
-                .tree
-                .borrow()
-                .links(root)
-                .ok()
-                .and_then(|links| links.last);
-            let Some(top) = top else { return Ok(false) };
-            if let Some(pointer) = pointer
-                && host
-                    .inner()
-                    .tree
-                    .borrow()
-                    .scene_rect(top)
-                    .is_ok_and(|rect| {
-                        pointer.x >= rect.x
-                            && pointer.x <= rect.x + rect.w
-                            && pointer.y >= rect.y
-                            && pointer.y <= rect.y + rect.h
-                    })
-            {
-                return Ok(false);
-            }
             let node = lookup(host, &ctx, top)?;
             if node.is_null() {
                 return Ok(false);

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use engine::tree::ops::Op;
 
 use super::js;
-use super::kernel::GcAtom;
+use super::kernel::{AtomKey, BorrowedAtom, GcAtom};
 use super::{Ctx, Function, Object, Value, host_from_ctx};
 use super::{
     Host, PropId, bindings, insert, node, node::NodeFlags, protocol, reactive, type_error,
@@ -48,7 +48,7 @@ pub(super) fn bind<'js>(host: &Host, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js:
                 Value::new_undefined(ctx.clone()),
             )
         } else {
-            reactive::bind(ctx, &parent, &name, &getter, bound)
+            reactive::bind_borrowed(ctx, &parent, &name, &getter, bound_borrowed)
         }
     };
     if args.len() <= 3 {
@@ -89,32 +89,54 @@ pub(super) fn bind<'js>(host: &Host, ctx: &Ctx<'js>, args: &[Value<'js>]) -> js:
                     Value::new_undefined(ctx.clone()),
                 )?;
             } else {
-                reactive::bind(ctx, &parent, &name, getter, bound)?;
+                reactive::bind_borrowed(ctx, &parent, &name, getter, bound_borrowed)?;
             }
         }
         Ok(())
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "baseline owned-atom binding retained for Track 3B comparison"
+)]
 fn bound<'js>(
     ctx: &Ctx<'js>,
     target: Value<'js>,
     name: GcAtom,
     getter: Value<'js>,
 ) -> js::Result<()> {
+    apply_bound(ctx, target, &name, getter)
+}
+
+fn bound_borrowed<'call, 'js>(
+    ctx: &Ctx<'js>,
+    target: Value<'js>,
+    name: BorrowedAtom<'call, 'js>,
+    getter: Value<'js>,
+) -> js::Result<()> {
+    apply_bound(ctx, target, &name, getter)
+}
+
+fn apply_bound<'js>(
+    ctx: &Ctx<'js>,
+    target: Value<'js>,
+    name: &impl AtomKey,
+    getter: Value<'js>,
+) -> js::Result<()> {
     let host = host_from_ctx(ctx)?;
     let value: Value<'js> = Function::from_value(getter)?.call(())?;
-    if value.is_undefined() && unset_binding_prop(&host, ctx, &target, &name)? {
+    if value.is_undefined() && unset_binding_prop(&host, ctx, &target, name)? {
         return Ok(());
     }
-    reactive::untracked(ctx, || set_atom(&host, ctx, &target, &name, value))?
+    reactive::untracked(ctx, || set_atom(&host, ctx, &target, name, value))?
 }
 
 fn unset_binding_prop(
     host: &Host,
     ctx: &Ctx<'_>,
     target: &Value<'_>,
-    name: &GcAtom,
+    name: &impl AtomKey,
 ) -> js::Result<bool> {
     let written = match host.dom.prop_id(name.id()) {
         Some(PropId::Style) => NodeFlags::STYLE_WRITTEN | NodeFlags::HAS_STYLE_EXTRAS,
@@ -141,13 +163,10 @@ pub(super) fn set_atom<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     parent: &Value<'js>,
-    atom: &GcAtom,
+    atom: &impl AtomKey,
     value: Value<'js>,
 ) -> js::Result<()> {
     if let Some(prop) = host.dom.prop_id(atom.id()) {
-        if prop == PropId::TestId {
-            node::set_flag(host, ctx, parent, NodeFlags::TEST_ID_WRITTEN, true)?;
-        }
         return protocol::set_prop_id(host, ctx, parent, prop, value);
     }
     if let Some(kind) = host.dom.route_kind(atom.id()) {

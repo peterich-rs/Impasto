@@ -153,9 +153,12 @@ fn steady_runtime_pointer_move_routed_event() {
     );
     assert!(session.take_faults().is_empty());
     // Tightened in T6.10 (`RoutedEventData` native class + empty overlay fast path).
+    // Baseline (Phase 5): allocs=240, dup_value=40, free_value=0.
     assert!(
-        allocs <= 50_000,
-        "unexpectedly high baseline allocations: {allocs} ({bytes} bytes)"
+        allocs <= 120 && ffi.dup_value <= 25 && ffi.free_value == 0,
+        "routed pointer move exceeded T6.10 budget: allocs={allocs} ({bytes} bytes), dup_value={}, free_value={}",
+        ffi.dup_value,
+        ffi.free_value
     );
 }
 
@@ -208,8 +211,69 @@ fn steady_canvas_same_fill_style_assignment() {
     );
     assert!(session.take_faults().is_empty());
     // Tightened in T6.10 (`with_js_str` + lazy `GcRoot` on unchanged `fillStyle`).
+    // Baseline (Phase 5): allocs=2430, dup_value=600, free_value=40.
     assert!(
-        allocs <= 50_000,
-        "unexpectedly high baseline allocations: {allocs} ({bytes} bytes)"
+        allocs <= 1_100 && ffi.dup_value <= 130,
+        "same fillStyle assignment exceeded T6.10 budget: allocs={allocs} ({bytes} bytes), dup_value={}",
+        ffi.dup_value
+    );
+
+    // Differential zero-allocation assertion for repeated identical `fillStyle` assignments:
+    // comparing 1 vs 50 identical `ctx.fillStyle = "#ff3366"` assignments per draw must add
+    // literally 0 heap allocations and 0 `dup_value` calls.
+    let measure_repeats = |repeats: usize| -> (u64, u64) {
+        let mut s = open_session(
+            &format!(
+                r##"
+                import {{ Canvas, mount, signal }} from "impasto";
+                const tick = signal(0);
+                globalThis.bump = () => tick.set(tick() + 1);
+                mount(() => (
+                    <Canvas
+                        style={{{{ width: 200, height: 200 }}}}
+                        draw={{(ctx) => {{
+                            const n = tick();
+                            for (let i = 0; i < {repeats}; i++) {{
+                                ctx.fillStyle = "#ff3366";
+                            }}
+                            ctx.fillRect(n % 150, 10, 8, 8);
+                        }}}}
+                    />
+                ));
+                "##
+            ),
+            "steady-canvas-diff.js",
+        );
+        for i in 0..3 {
+            let _ = s.frame(FrameTime::at(f64::from(i) * 16.0));
+        }
+        for i in 0..4 {
+            s.ffi_eval("globalThis.bump()").expect("warmup bump");
+            let _ = s.frame(FrameTime::at(64.0 + f64::from(i) * 16.0));
+        }
+        ffi_counters::reset();
+        let start = AllocSnapshot::capture();
+        for i in 0..ROUNDS {
+            s.ffi_eval("globalThis.bump()").expect("steady bump");
+            let _ = s.frame(FrameTime::at(160.0 + (i as f64) * 16.0));
+        }
+        let end = AllocSnapshot::capture();
+        let counters = ffi_counters::snapshot();
+        (end.alloc_delta(start), counters.dup_value)
+    };
+    let (allocs_1, dups_1) = measure_repeats(1);
+    let (allocs_50, dups_50) = measure_repeats(50);
+    let alloc_delta = allocs_50.saturating_sub(allocs_1);
+    let dup_delta = dups_50.saturating_sub(dups_1);
+    println!(
+        "ALLOC_DIFF name=steady_canvas_same_fill_style_assignment_50_vs_1 alloc_delta={alloc_delta} dup_value_delta={dup_delta}"
+    );
+    assert_eq!(
+        alloc_delta, 0,
+        "49 extra identical fillStyle assignments allocated: {allocs_1} vs {allocs_50}"
+    );
+    assert_eq!(
+        dup_delta, 0,
+        "49 extra identical fillStyle assignments duped values: {dups_1} vs {dups_50}"
     );
 }

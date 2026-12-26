@@ -689,17 +689,17 @@ fn native<'js>(
                 .runtime
                 .allocate_timer_id()
                 .ok_or_else(|| Exception::throw_range(ctx, "callback IDs exhausted"))?;
-            host.raf.borrow_mut().push(RafTimer {
+            host.raf.borrow_mut().schedule(
                 id,
-                eligible_turn: host.runtime.timer_turn().saturating_add(1),
+                host.runtime.timer_turn().saturating_add(1),
                 function,
-                active: true,
-            });
+            );
             return (id as f64).into_js(ctx);
         }
         "cancelAnimationFrame" => {
             let id = optional_num(ctx, args, 0).unwrap_or(0.0) as u64;
-            host.raf.borrow_mut().retain(|timer| timer.id != id);
+            let canceled = host.raf.borrow_mut().cancel(id);
+            drop(canceled);
             if ctx.has_exception() {
                 drop(ctx.catch());
             }

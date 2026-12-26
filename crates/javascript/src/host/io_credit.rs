@@ -1,9 +1,13 @@
-use std::collections::HashMap;
+#[cfg(not(feature = "runtime"))]
+use std::collections::HashMap as ResourceMap;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "runtime")]
+use rustc_hash::FxHashMap as ResourceMap;
 
 use super::IoEvent;
 use crate::host::CancelToken;
@@ -80,7 +84,7 @@ pub struct CreditUsage {
 struct State {
     open: bool,
     usage: CreditUsage,
-    resources: HashMap<u64, (usize, usize)>,
+    resources: ResourceMap<u64, (usize, usize)>,
     wakers: Vec<Waker>,
     close_wakers: Waiters,
 }
@@ -101,7 +105,7 @@ impl CreditPool {
             state: Mutex::new(State {
                 open: true,
                 usage: CreditUsage::default(),
-                resources: HashMap::new(),
+                resources: ResourceMap::default(),
                 wakers: Vec::new(),
                 close_wakers: Waiters::default(),
             }),

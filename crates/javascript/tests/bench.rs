@@ -249,3 +249,148 @@ fn bench_js_compute() {
 
     runtime.shutdown();
 }
+
+#[test]
+#[ignore]
+fn bench_reactive_bind_ab() {
+    use impasto_javascript::runtime::extension::reactive as r;
+    use impasto_javascript::runtime::kernel::{self, BorrowedAtom, GcAtom};
+    use rquickjs::{Ctx, Function, Value};
+
+    fn apply_owned<'js>(
+        ctx: &Ctx<'js>,
+        target: Value<'js>,
+        name: GcAtom,
+        getter: Value<'js>,
+    ) -> rquickjs::Result<()> {
+        let v: Value<'js> = Function::from_value(getter)?.call(())?;
+        let _id = name.id();
+        kernel::define_atom(ctx, &target, &name, &v)
+    }
+
+    fn apply_borrowed<'call, 'js>(
+        ctx: &Ctx<'js>,
+        target: Value<'js>,
+        name: BorrowedAtom<'call, 'js>,
+        getter: Value<'js>,
+    ) -> rquickjs::Result<()> {
+        let v: Value<'js> = Function::from_value(getter)?.call(())?;
+        let _id = name.id();
+        kernel::define_atom(ctx, &target, &name, &v)
+    }
+
+    const ROUNDS: usize = 15;
+    const UPDATES: i32 = 10_000;
+
+    let mut runtime = RuntimeBuilder::new()
+        .limits(RuntimeLimits {
+            eval_budget_ms: 30_000,
+            callback_budget_ms: 30_000,
+            ..RuntimeLimits::default()
+        })
+        .build()
+        .expect("runtime");
+
+    let mut owned_us = Vec::with_capacity(ROUNDS);
+    let mut borrowed_us = Vec::with_capacity(ROUNDS);
+
+    {
+        let extension = runtime.extension();
+        let _budget = extension.budget("bench_reactive_bind_ab", 0);
+        extension.with(|ctx| {
+            let api = r::install(&ctx).expect("install reactive api");
+            ctx.globals().set("N", api).expect("set N");
+            r::set_flush_mode(&ctx, r::FlushMode::HostScheduled).expect("host scheduled");
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.sOwned = N.signal(0);
+                globalThis.sBorrowed = N.signal(0);
+                globalThis.tOwned = {};
+                globalThis.tBorrowed = {};
+                globalThis.runOwned = (n) => {
+                    for (let i = 1; i <= n; i++) N.flush(() => globalThis.sOwned.set(i));
+                    return globalThis.tOwned.prop;
+                };
+                globalThis.runBorrowed = (n) => {
+                    for (let i = 1; i <= n; i++) N.flush(() => globalThis.sBorrowed.set(i));
+                    return globalThis.tBorrowed.prop;
+                };
+                "#,
+            )
+            .expect("setup signals");
+
+            let t_owned: Value = ctx.globals().get("tOwned").expect("tOwned");
+            let t_borrowed: Value = ctx.globals().get("tBorrowed").expect("tBorrowed");
+            let g_owned: Value = ctx.eval("(() => globalThis.sOwned())").expect("g_owned");
+            let g_borrowed: Value = ctx
+                .eval("(() => globalThis.sBorrowed())")
+                .expect("g_borrowed");
+            let atom = GcAtom::new(&ctx, "prop").expect("atom");
+
+            let (o1, r1) = r::with_root(&ctx, || {
+                r::bind(&ctx, &t_owned, &atom, &g_owned, apply_owned)
+            })
+            .expect("root owned");
+            r1.expect("bind owned");
+            let (o2, r2) = r::with_root(&ctx, || {
+                r::bind_borrowed(&ctx, &t_borrowed, &atom, &g_borrowed, apply_borrowed)
+            })
+            .expect("root borrowed");
+            r2.expect("bind borrowed");
+
+            let run_owned: Function = ctx.globals().get("runOwned").expect("runOwned");
+            let run_borrowed: Function = ctx.globals().get("runBorrowed").expect("runBorrowed");
+
+            // Warmup both paths.
+            for _ in 0..3 {
+                black_box(run_owned.call::<_, i32>((1000,)).expect("warm owned"));
+                black_box(run_borrowed.call::<_, i32>((1000,)).expect("warm borrowed"));
+            }
+
+            // Interleaved AB / BA rounds.
+            for round in 0..ROUNDS {
+                if round % 2 == 0 {
+                    let t0 = Instant::now();
+                    black_box(run_owned.call::<_, i32>((UPDATES,)).expect("owned"));
+                    owned_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+                    let t1 = Instant::now();
+                    black_box(run_borrowed.call::<_, i32>((UPDATES,)).expect("borrowed"));
+                    borrowed_us.push(t1.elapsed().as_secs_f64() * 1e6);
+                } else {
+                    let t1 = Instant::now();
+                    black_box(run_borrowed.call::<_, i32>((UPDATES,)).expect("borrowed"));
+                    borrowed_us.push(t1.elapsed().as_secs_f64() * 1e6);
+
+                    let t0 = Instant::now();
+                    black_box(run_owned.call::<_, i32>((UPDATES,)).expect("owned"));
+                    owned_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+
+            if let Some(o1) = o1 {
+                r::dispose_owner(&ctx, o1).expect("dispose o1");
+            }
+            if let Some(o2) = o2 {
+                r::dispose_owner(&ctx, o2).expect("dispose o2");
+            }
+        });
+    }
+    runtime.shutdown();
+
+    owned_us.sort_by(f64::total_cmp);
+    borrowed_us.sort_by(f64::total_cmp);
+    let pct = |xs: &[f64], p_num: usize| -> f64 {
+        let idx = (xs.len().saturating_sub(1) * p_num) / 100;
+        xs[idx.min(xs.len() - 1)]
+    };
+    let o_p50 = pct(&owned_us, 50);
+    let o_p99 = pct(&owned_us, 99);
+    let b_p50 = pct(&borrowed_us, 50);
+    let b_p99 = pct(&borrowed_us, 99);
+    let p50_delta_pct = (b_p50 - o_p50) / o_p50 * 100.0;
+    let p99_delta_pct = (b_p99 - o_p99) / o_p99 * 100.0;
+    println!(
+        "REACTIVE_BIND_AB rounds={ROUNDS} updates={UPDATES} owned_p50_us={o_p50:.2} owned_p99_us={o_p99:.2} borrowed_p50_us={b_p50:.2} borrowed_p99_us={b_p99:.2} p50_delta_pct={p50_delta_pct:+.2}% p99_delta_pct={p99_delta_pct:+.2}%"
+    );
+}
