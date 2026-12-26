@@ -91,48 +91,28 @@ pub(super) struct ActiveTimelineEntry {
     pub(super) owned_bindings: Vec<MotionBindingId>,
 }
 
-/// Compact bitset for `ValueId` membership checks (stack-inline for IDs 0..256).
+/// Generational membership table for `ValueId` checks.
 struct ValueMask {
-    inline: [u64; 4],
-    overflow: Vec<u64>,
+    generations: Vec<Option<u32>>,
 }
 
 impl ValueMask {
     fn from_values(values: &[ValueId]) -> Self {
-        let mut mask = Self {
-            inline: [0; 4],
-            overflow: Vec::new(),
-        };
-        for &ValueId(id) in values {
-            mask.insert(id);
+        let max_idx = values
+            .iter()
+            .map(|id| id.index as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut generations = vec![None; max_idx];
+        for &id in values {
+            generations[id.index as usize] = Some(id.generation);
         }
-        mask
+        Self { generations }
     }
 
     #[inline]
-    fn insert(&mut self, id: u32) {
-        let word = (id / 64) as usize;
-        let bit = 1u64 << (id % 64);
-        if word < 4 {
-            self.inline[word] |= bit;
-        } else {
-            let ov = word - 4;
-            if ov >= self.overflow.len() {
-                self.overflow.resize(ov + 1, 0);
-            }
-            self.overflow[ov] |= bit;
-        }
-    }
-
-    #[inline]
-    fn contains(&self, ValueId(id): ValueId) -> bool {
-        let word = (id / 64) as usize;
-        let bit = 1u64 << (id % 64);
-        if word < 4 {
-            (self.inline[word] & bit) != 0
-        } else {
-            self.overflow.get(word - 4).is_some_and(|&w| (w & bit) != 0)
-        }
+    fn contains(&self, id: ValueId) -> bool {
+        self.generations.get(id.index as usize).copied().flatten() == Some(id.generation)
     }
 }
 
@@ -841,12 +821,7 @@ pub(in crate::tree) fn flush_motion_graph_bindings(tree: &mut Tree) {
 }
 
 fn apply_graph_binding(tree: &mut Tree, node: NodeId, prop: AnimProp, value: f32) {
-    let engine_value = match prop {
-        // Public MotionGraph opacity is 0.0..=1.0; Tree::apply_motion expects 0.0..=255.0.
-        AnimProp::Opacity => value.clamp(0.0, 1.0) * 255.0,
-        _ => value,
-    };
-    let _ = super::layout::apply_motion(tree, node, prop, engine_value, None);
+    let _ = super::layout::apply_motion(tree, node, prop, value, None);
 }
 
 /// Marks `MotionLayers` flags so nodes bound via `bind_motion` always emit compositable
@@ -910,17 +885,7 @@ pub(in crate::tree) fn build_compositor_programs(tree: &mut Tree) -> Vec<Composi
 }
 
 fn compositor_props_conflict(a: CompositorProp, b: CompositorProp) -> bool {
-    a == b
-        || matches!(
-            (a, b),
-            (
-                CompositorProp::Scale,
-                CompositorProp::ScaleX | CompositorProp::ScaleY
-            ) | (
-                CompositorProp::ScaleX | CompositorProp::ScaleY,
-                CompositorProp::Scale
-            )
-        )
+    a.conflicts(b)
 }
 
 /// Detects when two separately-compiled [`CompositorProgram`]s write overlapping properties on the
@@ -972,14 +937,23 @@ fn compile_compositor_program(tree: &Tree, entry: &ActiveTimelineEntry) -> Progr
     if resolved.is_empty() {
         return ProgramCompile::Unbound;
     }
+    let (graph, remap) = tree
+        .motion
+        .graph_engine
+        .graph
+        .compile_dense_subgraph(&entry.timeline.targets);
+    let mut timeline = entry.timeline.clone();
+    timeline.remap_value_ids(|id| remap.get(&id).copied().unwrap_or(id));
+    for binding in &mut resolved {
+        let Some(&dense) = remap.get(&binding.value) else {
+            return ProgramCompile::Blocked;
+        };
+        binding.value = dense;
+    }
     ProgramCompile::Compiled(Box::new(CompositorProgram {
         id: entry.timeline.id,
-        timeline: entry.timeline.clone(),
-        graph: tree
-            .motion
-            .graph_engine
-            .graph
-            .extract_subgraph(&entry.timeline.targets),
+        timeline,
+        graph,
         bindings: Arc::from(resolved),
         started_ms: entry.timeline.started_ms,
         expected_end_ms: entry.timeline.deadline_ms(),
@@ -1108,7 +1082,7 @@ fn stable_scroll_program_id(inputs: &[ScrollProgramInput], bindings: &[ScrollVal
         hash ^= v;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     };
-    let mut keys: Vec<(u64, u32, u8)> = inputs
+    let mut keys: Vec<(u64, u64, u8)> = inputs
         .iter()
         .filter_map(|inp| {
             let b = bindings.iter().find(|b| b.target == inp.target_value)?;
@@ -1120,13 +1094,13 @@ fn stable_scroll_program_id(inputs: &[ScrollProgramInput], bindings: &[ScrollVal
                 ScrollValueSource::PaintX => 5,
                 ScrollValueSource::PaintY => 6,
             };
-            Some((b.scroll_node.to_raw(), b.target.0, src_tag))
+            Some((b.scroll_node.to_raw(), b.target.to_raw(), src_tag))
         })
         .collect();
     keys.sort_unstable();
     for (node, val, tag) in keys {
         mix(node);
-        mix(u64::from(val));
+        mix(val);
         mix(u64::from(tag));
     }
     hash.max(1)
@@ -1311,10 +1285,32 @@ pub(in crate::tree) fn build_compositor_scroll_programs(
         return Ok(Vec::new());
     }
 
-    let inputs: Vec<ScrollProgramInput> = active_inputs.iter().map(|(_, i)| *i).collect();
+    let mut inputs: Vec<ScrollProgramInput> = active_inputs.iter().map(|(_, i)| *i).collect();
     let id = stable_scroll_program_id(&inputs, &tree.motion.graph_engine.scroll_values);
     let topology_version = tree.motion.graph_engine.scroll_topology_version;
-    let graph = tree.motion.graph_engine.graph.extract_subgraph(&source_ids);
+    let (graph, remap) = tree
+        .motion
+        .graph_engine
+        .graph
+        .compile_dense_subgraph(&source_ids);
+    for input in &mut inputs {
+        let Some(&dense) = remap.get(&input.target_value) else {
+            return Err(ScrollProgramBlock::UnsupportedBindingProp {
+                scroll_node: active_inputs[0].0.scroll_node,
+                target_node: active_inputs[0].0.scroll_node,
+            });
+        };
+        input.target_value = dense;
+    }
+    for binding in &mut resolved {
+        let Some(&dense) = remap.get(&binding.value) else {
+            return Err(ScrollProgramBlock::UnsupportedBindingProp {
+                scroll_node: active_inputs[0].0.scroll_node,
+                target_node: active_inputs[0].0.scroll_node,
+            });
+        };
+        binding.value = dense;
+    }
     Ok(vec![CompositorScrollProgram {
         id,
         topology_version,

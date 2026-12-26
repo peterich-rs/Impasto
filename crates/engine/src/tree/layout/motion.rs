@@ -434,7 +434,7 @@ pub(in crate::tree) fn apply_motion(
             super::super::scroll::apply_scroll(&mut guard, id, prop, value)
         }
         crate::motion::AnimProp::Opacity => {
-            let alpha = crate::scene::compositor_alpha(value);
+            let alpha = crate::scene::opacity_to_alpha_u8(value);
             guard.write_alpha(id, alpha).is_err()
         }
         crate::motion::AnimProp::TranslateX

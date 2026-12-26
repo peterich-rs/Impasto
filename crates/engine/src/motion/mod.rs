@@ -107,34 +107,37 @@ impl RestThreshold {
         velocity: 0.0005,
     };
 
-    /// Default threshold for engine [`AnimProp`] values (where `AnimProp::Opacity` is 0..=255).
+    /// Default threshold for engine [`AnimProp`] values (all properties in canonical units, including `0.0..=1.0` opacity).
     pub const fn for_prop(prop: AnimProp) -> Self {
-        match prop {
-            AnimProp::Rotate => Self::ANGLE,
-            AnimProp::Scale
-            | AnimProp::ScaleX
-            | AnimProp::ScaleY
-            | AnimProp::BackgroundColor
-            | AnimProp::BorderColor
-            | AnimProp::Color
-            | AnimProp::ShaderUniform(_) => Self::UNIT,
-            AnimProp::ScrollX
-            | AnimProp::ScrollY
-            | AnimProp::OverscrollX
-            | AnimProp::OverscrollY => Self::SCROLL,
-            AnimProp::TranslateX
-            | AnimProp::TranslateY
-            | AnimProp::BorderRadius
-            | AnimProp::Opacity => Self::POINTS,
+        Self::for_channel(prop.channel())
+    }
+
+    /// Default threshold for a canonical [`AnimChannel`].
+    pub const fn for_channel(channel: AnimChannel) -> Self {
+        match channel {
+            AnimChannel::Transform(TransformField::Rotate) => Self::ANGLE,
+            AnimChannel::Transform(
+                TransformField::Scale | TransformField::ScaleX | TransformField::ScaleY,
+            )
+            | AnimChannel::Opacity
+            | AnimChannel::BackgroundColor
+            | AnimChannel::BorderColor
+            | AnimChannel::Color
+            | AnimChannel::ShaderUniform(_) => Self::UNIT,
+            AnimChannel::ScrollX
+            | AnimChannel::ScrollY
+            | AnimChannel::OverscrollX
+            | AnimChannel::OverscrollY => Self::SCROLL,
+            AnimChannel::Transform(TransformField::TranslateX | TransformField::TranslateY)
+            | AnimChannel::BorderRadius
+            | AnimChannel::BlurSigma
+            | AnimChannel::BackdropBlurSigma => Self::POINTS,
         }
     }
 
-    /// Threshold for public API normalized units (where `opacity` is `0.0..=1.0`).
+    /// Threshold for public API normalized units (identical to [`Self::for_prop`] now that opacity is `0.0..=1.0` everywhere).
     pub const fn for_normalized_prop(prop: AnimProp) -> Self {
-        match prop {
-            AnimProp::Opacity => Self::UNIT,
-            other => Self::for_prop(other),
-        }
+        Self::for_prop(prop)
     }
 
     pub fn is_valid(self) -> bool {
@@ -584,7 +587,7 @@ pub mod graph;
 pub mod timeline;
 
 pub use curve::{Easing, MotionCurve, Tween};
-pub use graph::{DerivedOp, Extrapolate, MotionGraph, ValueId};
+pub use graph::{CompiledSubgraph, DerivedOp, Extrapolate, MotionGraph, ValueId};
 pub use timeline::{
     ActiveTimeline, KeyframeStop, StartPolicy, TimelineId, TimelineSpec, TimelineTick,
 };
@@ -682,8 +685,119 @@ fn spring_sample_seconds(spring: &Spring, t: f32, v0: f32) -> (f32, f32) {
 /// Scroll friction time constant, in milliseconds.
 pub const SCROLL_TAU_MS: f32 = 500.0;
 
-/// Property a motion writes on each sample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Canonical 2D transform scalar field shared by animations, compositor tracks, and scroll bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransformField {
+    TranslateX,
+    TranslateY,
+    Rotate,
+    Scale,
+    ScaleX,
+    ScaleY,
+}
+
+impl TransformField {
+    /// Returns `true` when two transform fields write overlapping components on the same layer.
+    pub const fn conflicts(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::TranslateX, Self::TranslateX)
+                | (Self::TranslateY, Self::TranslateY)
+                | (Self::Rotate, Self::Rotate)
+                | (Self::Scale, Self::Scale | Self::ScaleX | Self::ScaleY)
+                | (Self::ScaleX, Self::Scale | Self::ScaleX)
+                | (Self::ScaleY, Self::Scale | Self::ScaleY)
+        )
+    }
+}
+
+/// Canonical animation/compositor property channel across the entire engine.
+///
+/// `Opacity` is uniformly normalized to `0.0..=1.0` (`RestThreshold::UNIT`) everywhere;
+/// conversion to `0..=255` happens solely via [`opacity_to_alpha_u8`] at paint/layer writeback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimChannel {
+    Transform(TransformField),
+    Opacity,
+    BorderRadius,
+    BlurSigma,
+    BackdropBlurSigma,
+    BackgroundColor,
+    BorderColor,
+    Color,
+    ScrollX,
+    ScrollY,
+    OverscrollX,
+    OverscrollY,
+    ShaderUniform(u8),
+}
+
+impl AnimChannel {
+    #[inline]
+    pub const fn transform_field(self) -> Option<TransformField> {
+        match self {
+            Self::Transform(field) => Some(field),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_scroll(self) -> bool {
+        matches!(
+            self,
+            Self::ScrollX | Self::ScrollY | Self::OverscrollX | Self::OverscrollY
+        )
+    }
+
+    #[inline]
+    pub const fn is_color(self) -> bool {
+        matches!(
+            self,
+            Self::BackgroundColor | Self::BorderColor | Self::Color
+        )
+    }
+
+    #[inline]
+    pub const fn conflicts(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Transform(a), Self::Transform(b)) => a.conflicts(b),
+            (Self::ShaderUniform(a), Self::ShaderUniform(b)) => a == b,
+            (Self::Opacity, Self::Opacity)
+            | (Self::BorderRadius, Self::BorderRadius)
+            | (Self::BlurSigma, Self::BlurSigma)
+            | (Self::BackdropBlurSigma, Self::BackdropBlurSigma)
+            | (Self::BackgroundColor, Self::BackgroundColor)
+            | (Self::BorderColor, Self::BorderColor)
+            | (Self::Color, Self::Color)
+            | (Self::ScrollX, Self::ScrollX)
+            | (Self::ScrollY, Self::ScrollY)
+            | (Self::OverscrollX, Self::OverscrollX)
+            | (Self::OverscrollY, Self::OverscrollY) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Converts a normalized `0.0..=1.0` opacity scalar into a `0..=255` alpha byte.
+///
+/// This is the sole conversion boundary between normalized animation/compositor opacity
+/// and `LayerKind::Opacity` / `PaintProps::alpha`.
+#[inline]
+pub fn opacity_to_alpha_u8(normalized: f32) -> u8 {
+    if !normalized.is_finite() {
+        return 0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped normalized opacity * 255.0 fits in 0..=255"
+    )]
+    let alpha = (normalized.clamp(0.0, 1.0) * 255.0).round() as u8;
+    alpha
+}
+
+/// Property a motion writes on each sample (validated subset of [`AnimChannel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AnimProp {
     ScrollX,
     ScrollY,
@@ -705,6 +819,33 @@ pub enum AnimProp {
 }
 
 impl AnimProp {
+    #[inline]
+    pub const fn channel(self) -> AnimChannel {
+        match self {
+            Self::ScrollX => AnimChannel::ScrollX,
+            Self::ScrollY => AnimChannel::ScrollY,
+            Self::Opacity => AnimChannel::Opacity,
+            Self::TranslateX => AnimChannel::Transform(TransformField::TranslateX),
+            Self::TranslateY => AnimChannel::Transform(TransformField::TranslateY),
+            Self::Rotate => AnimChannel::Transform(TransformField::Rotate),
+            Self::Scale => AnimChannel::Transform(TransformField::Scale),
+            Self::ScaleX => AnimChannel::Transform(TransformField::ScaleX),
+            Self::ScaleY => AnimChannel::Transform(TransformField::ScaleY),
+            Self::OverscrollX => AnimChannel::OverscrollX,
+            Self::OverscrollY => AnimChannel::OverscrollY,
+            Self::ShaderUniform(slot) => AnimChannel::ShaderUniform(slot),
+            Self::BorderRadius => AnimChannel::BorderRadius,
+            Self::BackgroundColor => AnimChannel::BackgroundColor,
+            Self::BorderColor => AnimChannel::BorderColor,
+            Self::Color => AnimChannel::Color,
+        }
+    }
+
+    #[inline]
+    pub const fn transform_field(self) -> Option<TransformField> {
+        self.channel().transform_field()
+    }
+
     /// Script name used by `onMotionEnd`. Matches `guard.ts`.
     pub fn script_name(self) -> &'static str {
         match self {
@@ -727,20 +868,12 @@ impl AnimProp {
         }
     }
 
-    pub fn is_color(self) -> bool {
-        matches!(
-            self,
-            Self::BackgroundColor | Self::BorderColor | Self::Color
-        )
+    pub const fn is_color(self) -> bool {
+        self.channel().is_color()
     }
 
-    pub(crate) fn conflicts(self, other: Self) -> bool {
-        use AnimProp::{Scale, ScaleX, ScaleY};
-        self == other
-            || matches!(
-                (self, other),
-                (Scale, ScaleX | ScaleY) | (ScaleX | ScaleY, Scale)
-            )
+    pub(crate) const fn conflicts(self, other: Self) -> bool {
+        self.channel().conflicts(other.channel())
     }
 }
 

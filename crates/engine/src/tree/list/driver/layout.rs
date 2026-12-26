@@ -398,9 +398,9 @@ impl ListDriver {
                         node,
                         AnimProp::Opacity,
                         Box::new(Spring {
-                            x0: 1.0,
+                            x0: 1.0 / 255.0,
                             v0: 0.0,
-                            target: 255.0,
+                            target: 1.0,
                             stiffness: self.animation.stiffness,
                             damping: self.animation.damping,
                             threshold: crate::motion::RestThreshold::for_prop(AnimProp::Opacity),

@@ -343,7 +343,7 @@ impl CompositorCtx<'_> {
             AnimProp::Opacity => (
                 layers.opacity?,
                 CompositorProp::Opacity,
-                Some([0.0, 255.0]),
+                Some([0.0, 1.0]),
                 None,
             ),
             AnimProp::ScrollX | AnimProp::ScrollY => {
@@ -1131,7 +1131,7 @@ mod tests {
         tree.add_child(root, child)?;
         tree.set_transition_snapshot(root, true)?;
         tree.tick_motions(100.0);
-        for (prop, to) in [(AnimProp::Opacity, 250.0), (AnimProp::TranslateY, 12.0)] {
+        for (prop, to) in [(AnimProp::Opacity, 0.95), (AnimProp::TranslateY, 12.0)] {
             tree.animate(
                 root,
                 prop,
@@ -1802,7 +1802,7 @@ mod platform_conflicts {
         tree.set_transition_snapshot(scroll, true)?;
         tree.set_rect_observation(child, ObservationMask::FULL_LAYOUT)?;
         tree.set_rect_observation(scroll, ObservationMask::FULL_LAYOUT)?;
-        animate(&mut tree, scroll, AnimProp::Opacity, 128.0);
+        animate(&mut tree, scroll, AnimProp::Opacity, 0.5);
         tree.record_layers()?;
         tree.clear_paint();
         let scene = tree.layer_tree();

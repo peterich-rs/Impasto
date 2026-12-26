@@ -38,8 +38,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::scene::{
-    CompositorProgramRunner, CompositorSample, CompositorScrollProgramRunner, CompositorTransform,
-    Layer, LayerId, LayerTree, PictureId,
+    CompositorProgramRunner, CompositorSample, CompositorScrollProgramRunner, Layer, LayerId,
+    LayerTree, PictureId, TransformAccumulator,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -252,7 +252,7 @@ pub(crate) enum TextureDamage {
 pub(crate) struct CompositorScratch {
     pub(crate) last_target_ms: f64,
     pub(crate) samples: Vec<CompositorSample>,
-    pub(crate) transforms: FxHashMap<LayerId, CompositorTransform>,
+    pub(crate) transforms: TransformAccumulator,
     pub(crate) prev_overrides: FxHashMap<LayerId, Layer>,
     pub(crate) prev_uniforms: FxHashMap<LayerId, Vec<(u8, f32)>>,
     pub(crate) dirty_roots: Vec<LayerId>,

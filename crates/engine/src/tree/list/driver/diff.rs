@@ -417,7 +417,7 @@ impl ListDriver {
                     node,
                     AnimProp::Opacity,
                     Box::new(Spring {
-                        x0: 255.0,
+                        x0: 1.0,
                         v0: 0.0,
                         target: 0.0,
                         stiffness: self.animation.stiffness,

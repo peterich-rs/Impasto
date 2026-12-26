@@ -235,12 +235,7 @@ pub(super) fn drive_transitions(
     live: &Presentation,
 ) {
     fn restore_alpha(p: &mut Presentation, v: f32) {
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped byte range 0..=255"
-        )]
-        let b = v.round().clamp(0.0, 255.0) as u8;
+        let b = crate::scene::opacity_to_alpha_u8(v);
         p.paint.alpha = (b < 255).then_some(b);
     }
     fn restore_radius(p: &mut Presentation, v: f32) {
@@ -268,9 +263,9 @@ pub(super) fn drive_transitions(
         spec,
         TransitionProps::OPACITY,
         AnimProp::Opacity,
-        f32::from(prev.paint.alpha.unwrap_or(255)),
-        f32::from(next.paint.alpha.unwrap_or(255)),
-        f32::from(live.paint.alpha.unwrap_or(255)),
+        f32::from(prev.paint.alpha.unwrap_or(255)) / 255.0,
+        f32::from(next.paint.alpha.unwrap_or(255)) / 255.0,
+        f32::from(live.paint.alpha.unwrap_or(255)) / 255.0,
         out,
         restore_alpha,
     );

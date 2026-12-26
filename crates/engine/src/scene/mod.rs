@@ -19,6 +19,7 @@ pub mod shader;
 pub mod text;
 mod window_region;
 
+pub use crate::motion::{AnimChannel, TransformField, opacity_to_alpha_u8};
 pub use canvas::{
     CanvasBody, CanvasBrush, CanvasComposite, CanvasImageOp, CanvasImageRef, CanvasIsolation,
     CanvasList, CanvasOp, CanvasPaint, CanvasPath, CanvasTextOp, DashPattern, FillRule, LineCap,
@@ -31,12 +32,13 @@ pub use compositor_program::{
     ScrollProgramInput, apply_compositor_programs, apply_compositor_scroll_programs,
     apply_program_bindings_into, flush_program_transforms_into,
 };
+pub(crate) use compositor_track::list_scroll_prediction;
 pub use compositor_track::{
     CompositorBlockReason, CompositorEligibility, CompositorProp, CompositorSample,
     CompositorSnapshot, CompositorTrack, CompositorTrackId, CompositorTransform,
-    apply_compositor_samples, compositor_layer_samples, compositor_layer_samples_into,
+    TransformAccumulator, apply_compositor_samples, compositor_layer_samples,
+    compositor_layer_samples_into,
 };
-pub(crate) use compositor_track::{compositor_alpha, list_scroll_prediction};
 pub use corners::CornerShape;
 pub use image::ContentMode;
 pub use layer::{

@@ -1183,16 +1183,18 @@ fn nested_wrapper_and_body_independent_scales_compose_cleanly() -> Result<(), cr
     let wrap_layer = scene
         .programs
         .iter()
-        .flat_map(|p| p.bindings.iter())
-        .find(|b| b.value == sx)
+        .flat_map(|p| p.bindings.iter().map(move |b| (p, b)))
+        .find(|(p, b)| p.graph.original_id(b.value) == sx)
         .expect("pill_wrap binding")
+        .1
         .layer;
     let body_layer = scene
         .programs
         .iter()
-        .flat_map(|p| p.bindings.iter())
-        .find(|b| b.value == w_scale)
+        .flat_map(|p| p.bindings.iter().map(move |b| (p, b)))
+        .find(|(p, b)| p.graph.original_id(b.value) == w_scale)
         .expect("pill_body binding")
+        .1
         .layer;
     assert_ne!(wrap_layer, body_layer);
 

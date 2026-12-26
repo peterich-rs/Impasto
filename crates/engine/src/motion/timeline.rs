@@ -127,6 +127,26 @@ impl TimelineSpec {
         }
     }
 
+    pub fn remap_value_ids(&mut self, map: &mut impl FnMut(ValueId) -> ValueId) {
+        match self {
+            Self::Timing { target, .. }
+            | Self::Spring { target, .. }
+            | Self::Decay { target, .. }
+            | Self::Keyframes { target, .. } => *target = map(*target),
+            Self::Delay { .. } => {}
+            Self::Sequence(items)
+            | Self::Parallel(items)
+            | Self::Stagger {
+                children: items, ..
+            } => {
+                for item in items {
+                    item.remap_value_ids(map);
+                }
+            }
+            Self::Loop { body, .. } => body.remap_value_ids(map),
+        }
+    }
+
     /// Conservative finite duration upper bound in milliseconds (`None` for infinite loops).
     pub fn upper_bound_duration_ms(&self) -> Option<f64> {
         match self {
@@ -801,6 +821,32 @@ impl ActiveNode {
         }
     }
 
+    fn remap_value_ids(&mut self, map: &mut impl FnMut(ValueId) -> ValueId) {
+        match self {
+            Self::Timing { target, .. }
+            | Self::Spring { target, .. }
+            | Self::Decay { target, .. }
+            | Self::Keyframes { target, .. } => *target = map(*target),
+            Self::Delay { .. } => {}
+            Self::Sequence { steps, .. } => {
+                for step in steps {
+                    step.remap_value_ids(map);
+                }
+            }
+            Self::Parallel { children, .. } | Self::Stagger { children, .. } => {
+                for child in children {
+                    child.remap_value_ids(map);
+                }
+            }
+            Self::Loop {
+                template, current, ..
+            } => {
+                template.remap_value_ids(map);
+                current.remap_value_ids(map);
+            }
+        }
+    }
+
     fn snap_to_end(&self, graph: &mut MotionGraph) {
         match self {
             Self::Timing { target, to, .. } | Self::Spring { target, to, .. } => {
@@ -942,6 +988,14 @@ impl ActiveTimeline {
             first_frame_checked: start_policy != StartPolicy::FirstDisplayFrame,
             root: ActiveNode::from_spec(spec),
         }
+    }
+
+    /// Remaps every [`ValueId`] stored in `targets` and the active node tree in place.
+    pub fn remap_value_ids(&mut self, mut map: impl FnMut(ValueId) -> ValueId) {
+        for target in &mut self.targets {
+            *target = map(*target);
+        }
+        self.root.remap_value_ids(&mut map);
     }
 
     /// Advances the timeline to `now_ms`, writing updated values into `graph`.

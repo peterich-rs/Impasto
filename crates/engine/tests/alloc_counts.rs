@@ -106,19 +106,21 @@ fn steady_compositor_program_runner_sample_and_loop_wrap() {
         }),
         iterations: None,
     };
-    let timeline = ActiveTimeline::new(
+    let mut timeline = ActiveTimeline::new(
         TimelineId(1),
         &spec,
         0.0,
         StartPolicy::AbsoluteTime,
         Some(120.0),
     );
+    let (subgraph, remap) = graph.compile_dense_subgraph(&[src]);
+    timeline.remap_value_ids(|id| remap.get(&id).copied().unwrap_or(id));
     let program = CompositorProgram {
         id: TimelineId(1),
         timeline,
-        graph,
+        graph: subgraph,
         bindings: vec![ProgramBinding {
-            value: derived,
+            value: remap[&derived],
             layer: LayerId(1),
             prop: CompositorProp::TranslateX,
             transform: None,
@@ -164,19 +166,20 @@ fn steady_compositor_scroll_program_runner_sample() {
         .create_derived(DerivedOp::MulConst(src, 0.5))
         .expect("derived scroll node");
     let track_id = CompositorTrackId(7);
+    let (subgraph, remap) = graph.compile_dense_subgraph(&[src]);
     let program = CompositorScrollProgram {
         id: 1,
         topology_version: 1,
         inputs: vec![ScrollProgramInput {
             track_id,
-            target_value: src,
+            target_value: remap[&src],
             source: ScrollValueSource::OffsetY,
             paint_base: 0.0,
         }]
         .into(),
-        graph,
+        graph: subgraph,
         bindings: vec![ProgramBinding {
-            value: derived,
+            value: remap[&derived],
             layer: LayerId(2),
             prop: CompositorProp::TranslateY,
             transform: None,

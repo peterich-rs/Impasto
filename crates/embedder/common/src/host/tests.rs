@@ -433,8 +433,8 @@ fn ui_frame_rate_follows_policy_without_unrequested_slow_track_throttling() {
         node,
         AnimProp::Opacity,
         Box::new(Tween {
-            from: 200.0,
-            to: 200.5,
+            from: 0.2,
+            to: 0.7,
             duration_ms: 1000.0,
             easing: Easing::Linear,
         }),

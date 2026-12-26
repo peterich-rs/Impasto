@@ -153,6 +153,18 @@ fn parse_extrapolate<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> js::Result<Extra
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "validated exact JavaScript integer handle (< 2^53)"
+)]
+fn decode_value_id(ctx: &Ctx<'_>, raw: f64) -> js::Result<ValueId> {
+    if !(0.0..9_007_199_254_740_992.0).contains(&raw) || raw.fract() != 0.0 {
+        return Err(type_error(ctx, "invalid motion value handle"));
+    }
+    Ok(ValueId::from_raw(raw as u64))
+}
+
 fn decode_target_value<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -163,8 +175,8 @@ fn decode_target_value<'js>(
 ) -> js::Result<(ValueId, Option<AnimProp>)> {
     let value_id: Value<'js> = obj.get("valueId")?;
     if !value_id.is_undefined() && !value_id.is_null() {
-        let raw = u32::from_js(ctx, value_id)?;
-        return Ok((ValueId(raw), None));
+        let raw = f64::from_js(ctx, value_id)?;
+        return Ok((decode_value_id(ctx, raw)?, None));
     }
     let node_val: Value<'js> = obj.get("node")?;
     let prop_name: String = obj.get("prop")?;
@@ -484,7 +496,7 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
         Function::new(ctx.clone(), |ctx: Ctx<'js>, initial: f32| {
             let host = host_from_ctx(&ctx)?;
             let id = host.inner().tree.borrow_mut().create_motion_value(initial);
-            Ok::<_, js::Error>(id.0)
+            Ok::<_, js::Error>(id.to_raw() as f64)
         })?,
     )?;
 
@@ -494,25 +506,28 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
             ctx.clone(),
             |ctx: Ctx<'js>, kind: String, args: Array<'js>| {
                 let host = host_from_ctx(&ctx)?;
+                let arg_id = |index: usize| -> js::Result<ValueId> {
+                    decode_value_id(&ctx, args.get::<f64>(index)?)
+                };
                 let op = match kind.as_str() {
-                    "add" => DerivedOp::Add(ValueId(args.get(0)?), ValueId(args.get(1)?)),
-                    "addConst" => DerivedOp::AddConst(ValueId(args.get(0)?), args.get(1)?),
-                    "sub" => DerivedOp::Sub(ValueId(args.get(0)?), ValueId(args.get(1)?)),
-                    "subConst" => DerivedOp::SubConst(ValueId(args.get(0)?), args.get(1)?),
-                    "constSub" => DerivedOp::ConstSub(args.get(0)?, ValueId(args.get(1)?)),
-                    "mul" => DerivedOp::Mul(ValueId(args.get(0)?), ValueId(args.get(1)?)),
-                    "mulConst" => DerivedOp::MulConst(ValueId(args.get(0)?), args.get(1)?),
-                    "div" => DerivedOp::Div(ValueId(args.get(0)?), ValueId(args.get(1)?)),
-                    "divConst" => DerivedOp::DivConst(ValueId(args.get(0)?), args.get(1)?),
-                    "constDiv" => DerivedOp::ConstDiv(args.get(0)?, ValueId(args.get(1)?)),
-                    "mod" => DerivedOp::Mod(ValueId(args.get(0)?), args.get(1)?),
+                    "add" => DerivedOp::Add(arg_id(0)?, arg_id(1)?),
+                    "addConst" => DerivedOp::AddConst(arg_id(0)?, args.get(1)?),
+                    "sub" => DerivedOp::Sub(arg_id(0)?, arg_id(1)?),
+                    "subConst" => DerivedOp::SubConst(arg_id(0)?, args.get(1)?),
+                    "constSub" => DerivedOp::ConstSub(args.get(0)?, arg_id(1)?),
+                    "mul" => DerivedOp::Mul(arg_id(0)?, arg_id(1)?),
+                    "mulConst" => DerivedOp::MulConst(arg_id(0)?, args.get(1)?),
+                    "div" => DerivedOp::Div(arg_id(0)?, arg_id(1)?),
+                    "divConst" => DerivedOp::DivConst(arg_id(0)?, args.get(1)?),
+                    "constDiv" => DerivedOp::ConstDiv(args.get(0)?, arg_id(1)?),
+                    "mod" => DerivedOp::Mod(arg_id(0)?, args.get(1)?),
                     "clamp" => DerivedOp::Clamp {
-                        input: ValueId(args.get(0)?),
+                        input: arg_id(0)?,
                         min: args.get(1)?,
                         max: args.get(2)?,
                     },
                     "interpolate" => {
-                        let input = ValueId(args.get(0)?);
+                        let input = arg_id(0)?;
                         let in_arr: Array<'js> = args.get(1)?;
                         let out_arr: Array<'js> = args.get(2)?;
                         let mut input_range = Vec::with_capacity(in_arr.len());
@@ -534,7 +549,7 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
                         }
                     }
                     "diffClamp" => DerivedOp::DiffClamp {
-                        input: ValueId(args.get(0)?),
+                        input: arg_id(0)?,
                         min: args.get(1)?,
                         max: args.get(2)?,
                         state: 0.0,
@@ -548,19 +563,20 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
                     .borrow_mut()
                     .create_derived_value(op)
                     .ok_or_else(|| type_error(&ctx, "invalid derived motion inputs"))?;
-                Ok::<_, js::Error>(id.0)
+                Ok::<_, js::Error>(id.to_raw() as f64)
             },
         )?,
     )?;
 
     native.set(
         "releaseValue",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: u32| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: f64| {
             let host = host_from_ctx(&ctx)?;
+            let value_id = decode_value_id(&ctx, raw)?;
             host.inner()
                 .tree
                 .borrow_mut()
-                .release_motion_value(ValueId(raw));
+                .release_motion_value(value_id);
             settle_timelines(&host, &ctx)?;
             Ok::<_, js::Error>(())
         })?,
@@ -568,13 +584,14 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
 
     native.set(
         "getValue",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: u32| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: f64| {
             let host = host_from_ctx(&ctx)?;
+            let value_id = decode_value_id(&ctx, raw)?;
             Ok::<_, js::Error>(
                 host.inner()
                     .tree
                     .borrow()
-                    .motion_value_get(ValueId(raw))
+                    .motion_value_get(value_id)
                     .unwrap_or(0.0),
             )
         })?,
@@ -582,48 +599,49 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
 
     native.set(
         "setValue",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: u32, v: f32| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: f64, v: f32| {
             let host = host_from_ctx(&ctx)?;
-            host.inner()
-                .tree
-                .borrow_mut()
-                .motion_value_set(ValueId(raw), v);
+            let value_id = decode_value_id(&ctx, raw)?;
+            host.inner().tree.borrow_mut().motion_value_set(value_id, v);
             Ok::<_, js::Error>(())
         })?,
     )?;
 
     native.set(
         "setOffset",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: u32, offset: f32| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: f64, offset: f32| {
             let host = host_from_ctx(&ctx)?;
+            let value_id = decode_value_id(&ctx, raw)?;
             host.inner()
                 .tree
                 .borrow_mut()
-                .motion_value_set_offset(ValueId(raw), offset);
+                .motion_value_set_offset(value_id, offset);
             Ok::<_, js::Error>(())
         })?,
     )?;
 
     native.set(
         "flattenOffset",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: u32| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: f64| {
             let host = host_from_ctx(&ctx)?;
+            let value_id = decode_value_id(&ctx, raw)?;
             host.inner()
                 .tree
                 .borrow_mut()
-                .motion_value_flatten_offset(ValueId(raw));
+                .motion_value_flatten_offset(value_id);
             Ok::<_, js::Error>(())
         })?,
     )?;
 
     native.set(
         "extractOffset",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: u32| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, raw: f64| {
             let host = host_from_ctx(&ctx)?;
+            let value_id = decode_value_id(&ctx, raw)?;
             host.inner()
                 .tree
                 .borrow_mut()
-                .motion_value_extract_offset(ValueId(raw));
+                .motion_value_extract_offset(value_id);
             Ok::<_, js::Error>(())
         })?,
     )?;
@@ -632,8 +650,9 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
         "bindNode",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx<'js>, value_raw: u32, node_val: Value<'js>, prop_name: String| {
+            |ctx: Ctx<'js>, value_raw: f64, node_val: Value<'js>, prop_name: String| {
                 let host = host_from_ctx(&ctx)?;
+                let value_id = decode_value_id(&ctx, value_raw)?;
                 let prop = parse_prop(&ctx, &prop_name)?;
                 let node = id(&host, &ctx, &node_val)?;
                 host.commit_pending()
@@ -642,7 +661,7 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
                     .inner()
                     .tree
                     .borrow_mut()
-                    .bind_motion(ValueId(value_raw), node, prop)
+                    .bind_motion(value_id, node, prop)
                     .map_err(|e| type_error(&ctx, &e.to_string()))?;
                 Ok::<_, js::Error>(id.0 as f64)
             },
@@ -672,8 +691,9 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
              scroll_val: Value<'js>,
              axis_str: String,
              include_overscroll: bool,
-             target_raw: u32| {
+             target_raw: f64| {
                 let host = host_from_ctx(&ctx)?;
+                let target_id = decode_value_id(&ctx, target_raw)?;
                 let source = match (axis_str.as_str(), include_overscroll) {
                     ("x" | "horizontal", false) => ScrollValueSource::OffsetX,
                     ("y" | "vertical", false) => ScrollValueSource::OffsetY,
@@ -701,7 +721,7 @@ pub(super) fn motion_api<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Object<
                     .inner()
                     .tree
                     .borrow_mut()
-                    .bind_scroll_value(node, source, ValueId(target_raw))
+                    .bind_scroll_value(node, source, target_id)
                     .map_err(|e| type_error(&ctx, &e.to_string()))?;
                 Ok::<_, js::Error>(id.0 as f64)
             },

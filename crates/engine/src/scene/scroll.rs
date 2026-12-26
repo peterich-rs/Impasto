@@ -1,5 +1,7 @@
 //! Scroll rules shared by the UI and compositor queues.
 
+use crate::motion::{AnimChannel, TransformField, opacity_to_alpha_u8};
+
 use super::CompositorProp;
 
 /// An independent channel of the scroll geometry, in scene points.
@@ -256,7 +258,7 @@ impl ScrollCurve {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScrollTargetProp {
     TranslateX,
     TranslateY,
@@ -274,6 +276,30 @@ pub enum ScrollTargetProp {
 }
 
 impl ScrollTargetProp {
+    #[inline]
+    pub const fn channel(self) -> AnimChannel {
+        match self {
+            Self::TranslateX => AnimChannel::Transform(TransformField::TranslateX),
+            Self::TranslateY => AnimChannel::Transform(TransformField::TranslateY),
+            Self::ScaleX => AnimChannel::Transform(TransformField::ScaleX),
+            Self::ScaleY => AnimChannel::Transform(TransformField::ScaleY),
+            Self::Scale => AnimChannel::Transform(TransformField::Scale),
+            Self::Rotate => AnimChannel::Transform(TransformField::Rotate),
+            Self::Opacity => AnimChannel::Opacity,
+            Self::BlurSigma => AnimChannel::BlurSigma,
+            Self::BackdropBlurSigma => AnimChannel::BackdropBlurSigma,
+            Self::BackgroundColor => AnimChannel::BackgroundColor,
+            Self::ShaderUniform(slot) => AnimChannel::ShaderUniform(slot),
+            Self::ScrollX => AnimChannel::ScrollX,
+            Self::ScrollY => AnimChannel::ScrollY,
+        }
+    }
+
+    #[inline]
+    pub const fn transform_field(self) -> Option<TransformField> {
+        self.channel().transform_field()
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "translateX" => Self::TranslateX,
@@ -301,7 +327,7 @@ impl ScrollTargetProp {
     pub fn evaluate(self, curve: &ScrollCurve, input: f32) -> ScrollValue {
         match (self, curve.sample(input)) {
             (Self::Opacity, ScrollValue::Scalar(value)) => {
-                ScrollValue::Alpha(super::compositor_alpha(value.clamp(0.0, 1.0) * 255.0))
+                ScrollValue::Alpha(opacity_to_alpha_u8(value))
             }
             (Self::BlurSigma | Self::BackdropBlurSigma, ScrollValue::Scalar(value)) => {
                 ScrollValue::Scalar(value.max(0.0))
@@ -310,19 +336,11 @@ impl ScrollTargetProp {
         }
     }
 
-    pub fn is_transform(self) -> bool {
-        matches!(
-            self,
-            Self::TranslateX
-                | Self::TranslateY
-                | Self::ScaleX
-                | Self::ScaleY
-                | Self::Scale
-                | Self::Rotate
-        )
+    pub const fn is_transform(self) -> bool {
+        self.transform_field().is_some()
     }
 
-    pub fn scroll_channel(self) -> Option<ScrollSource> {
+    pub const fn scroll_channel(self) -> Option<ScrollSource> {
         match self {
             Self::ScrollX => Some(ScrollSource::X),
             Self::ScrollY => Some(ScrollSource::Y),
@@ -331,14 +349,8 @@ impl ScrollTargetProp {
     }
 
     pub fn apply_transform(self, transform: &mut super::CompositorTransform, value: f32) {
-        match self {
-            Self::TranslateX => transform.translate[0] = value,
-            Self::TranslateY => transform.translate[1] = value,
-            Self::Rotate => transform.rotate_rad = value,
-            Self::Scale => transform.scale = [value; 2],
-            Self::ScaleX => transform.scale[0] = value,
-            Self::ScaleY => transform.scale[1] = value,
-            _ => {}
+        if let Some(field) = self.transform_field() {
+            transform.set_field(field, value);
         }
     }
 }
