@@ -397,17 +397,15 @@ pub(crate) fn compute_layer_bounds(
     overrides: &FxHashMap<LayerId, Layer>,
 ) -> LayerBoundsCache {
     let mut cache = LayerBoundsCache::default();
-    let shader_reads_backdrop: FxHashMap<ShaderProgramId, bool> = tree
-        .shader_programs
-        .iter()
-        .map(|s| (s.id, s.source.contains("iBackdrop")))
-        .collect();
-    let animated_shader_ids: FxHashSet<ShaderProgramId> = tree
-        .shader_programs
-        .iter()
-        .filter(|s| s.animated || s.source.contains("iTime"))
-        .map(|s| s.id)
-        .collect();
+    let mut shader_reads_backdrop = FxHashMap::default();
+    let mut animated_shader_ids = FxHashSet::default();
+    for s in tree.shader_programs.iter() {
+        let (reads_backdrop, uses_time) = crate::runtime_effect::shader_effect_flags(s);
+        shader_reads_backdrop.insert(s.id, reads_backdrop);
+        if uses_time {
+            animated_shader_ids.insert(s.id);
+        }
+    }
     compute_layer_bounds_into(
         tree,
         picture_index,

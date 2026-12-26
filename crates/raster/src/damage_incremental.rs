@@ -32,17 +32,15 @@ impl StaticSceneMeta {
         picture_index: &FxHashMap<PictureId, usize>,
         base_bounds: &LayerBoundsCache,
     ) -> Self {
-        let shader_reads_backdrop: FxHashMap<ShaderProgramId, bool> = tree
-            .shader_programs
-            .iter()
-            .map(|s| (s.id, s.source.contains("iBackdrop")))
-            .collect();
-        let animated_shader_ids: FxHashSet<ShaderProgramId> = tree
-            .shader_programs
-            .iter()
-            .filter(|s| s.animated || s.source.contains("iTime"))
-            .map(|s| s.id)
-            .collect();
+        let mut shader_reads_backdrop = FxHashMap::default();
+        let mut animated_shader_ids = FxHashSet::default();
+        for s in tree.shader_programs.iter() {
+            let (reads_backdrop, uses_time) = crate::runtime_effect::shader_effect_flags(s);
+            shader_reads_backdrop.insert(s.id, reads_backdrop);
+            if uses_time {
+                animated_shader_ids.insert(s.id);
+            }
+        }
 
         let has_compositor_work = !tree.tracks.is_empty()
             || !tree.programs.is_empty()

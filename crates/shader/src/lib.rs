@@ -88,6 +88,31 @@ pub struct UniformField {
     pub components: u32,
 }
 
+/// Reflected contract of a validated SkSL runtime effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectContract {
+    pub fields: Vec<UniformField>,
+    pub has_resolution: bool,
+    pub uses_time: bool,
+    pub reads_backdrop: bool,
+    pub texture_children: Vec<String>,
+}
+
+/// Validates and reflects the full Impasto drawing contract of an SkSL runtime effect.
+///
+/// # Errors
+///
+/// Reports budget violations, syntax errors, invalid built-in uniform types,
+/// unsupported user uniform types, excessive uniform bytes, excessive shader children,
+/// or missing/invalid `main` entry point.
+pub fn reflect_effect(
+    source: &str,
+    source_limit: usize,
+    uniform_limit: Option<usize>,
+) -> Result<EffectContract, ShaderError> {
+    parse_contract(source, source_limit, uniform_limit)
+}
+
 /// Validates an SkSL runtime effect against the Impasto drawing contract.
 ///
 /// # Errors
@@ -95,7 +120,7 @@ pub struct UniformField {
 /// Reports budget violations, syntax errors, invalid built-in uniform types,
 /// unsupported user uniform types, or missing/invalid `main` entry point.
 pub fn validate_effect(source: &str, byte_budget: usize) -> Result<(), ShaderError> {
-    parse_contract(source, byte_budget, None).map(|_| ())
+    reflect_effect(source, byte_budget, None).map(|_| ())
 }
 
 /// Reflects user float uniforms from an SkSL shader in declaration order.
@@ -108,14 +133,14 @@ pub fn uniform_fields(
     source_limit: usize,
     uniform_limit: usize,
 ) -> Result<Vec<UniformField>, ShaderError> {
-    parse_contract(source, source_limit, Some(uniform_limit))
+    reflect_effect(source, source_limit, Some(uniform_limit)).map(|contract| contract.fields)
 }
 
 fn parse_contract(
     source: &str,
     byte_budget: usize,
     uniform_limit: Option<usize>,
-) -> Result<Vec<UniformField>, ShaderError> {
+) -> Result<EffectContract, ShaderError> {
     if source.trim().is_empty() || source.len() > byte_budget {
         return Err(ShaderError::Budget {
             resource: "byte",
@@ -127,9 +152,9 @@ fn parse_contract(
     let tokens = tokenize(&stripped)?;
 
     let mut seen_uniforms = HashSet::new();
-    let mut fields = Vec::new();
+    let mut contract = EffectContract::default();
     let mut slot_cursor: u32 = 0;
-    let mut texture_children: usize = 0;
+    let mut total_children: usize = 0;
     let mut found_main_name = false;
     let mut found_valid_main = false;
 
@@ -175,9 +200,9 @@ fn parse_contract(
                     &tokens,
                     i + 1,
                     &mut seen_uniforms,
-                    &mut fields,
+                    &mut contract,
                     &mut slot_cursor,
-                    &mut texture_children,
+                    &mut total_children,
                 )?;
                 continue;
             }
@@ -216,9 +241,9 @@ fn parse_contract(
         return Err(ShaderError::EntryPointSignature);
     }
 
-    if texture_children > MAX_SHADER_TEXTURES {
+    if total_children > MAX_SHADER_TEXTURES {
         return Err(ShaderError::TooManyTextures {
-            count: texture_children,
+            count: total_children,
             limit: MAX_SHADER_TEXTURES,
         });
     }
@@ -230,16 +255,16 @@ fn parse_contract(
         }
     }
 
-    Ok(fields)
+    Ok(contract)
 }
 
 fn parse_uniform_decl(
     tokens: &[String],
     mut i: usize,
     seen_uniforms: &mut HashSet<String>,
-    fields: &mut Vec<UniformField>,
+    contract: &mut EffectContract,
     slot_cursor: &mut u32,
-    texture_children: &mut usize,
+    total_children: &mut usize,
 ) -> Result<usize, ShaderError> {
     let Some(ty) = tokens.get(i) else {
         return Err(ShaderError::Syntax(
@@ -306,6 +331,7 @@ fn parse_uniform_decl(
                         expected: "float2",
                     });
                 }
+                contract.has_resolution = true;
             }
             BUILTIN_TIME => {
                 if float_components(ty) != Some(1) {
@@ -314,6 +340,7 @@ fn parse_uniform_decl(
                         expected: "float",
                     });
                 }
+                contract.uses_time = true;
             }
             BUILTIN_BACKDROP => {
                 if ty != "shader" {
@@ -322,16 +349,18 @@ fn parse_uniform_decl(
                         expected: "shader",
                     });
                 }
-                *texture_children += 1;
+                contract.reads_backdrop = true;
+                *total_children += 1;
             }
             _ if ty == "shader" => {
-                *texture_children += 1;
+                contract.texture_children.push(name);
+                *total_children += 1;
             }
             _ => {
                 let Some(components) = float_components(ty) else {
                     return Err(ShaderError::UnsupportedUniform(name));
                 };
-                fields.push(UniformField {
+                contract.fields.push(UniformField {
                     name,
                     index: *slot_cursor,
                     components,
@@ -527,6 +556,24 @@ mod tests {
     }
 
     #[test]
+    fn reflect_effect_ignores_comments_and_prefixed_identifiers() {
+        let source = "// iBackdrop iTime\nuniform float iBackdropOffset;\nhalf4 main(float2 coord) { return half4(iBackdropOffset); }";
+        let contract = reflect_effect(source, 4096, Some(128)).unwrap();
+        assert!(!contract.reads_backdrop);
+        assert!(!contract.uses_time);
+        assert!(!contract.has_resolution);
+        assert!(contract.texture_children.is_empty());
+        assert_eq!(
+            contract.fields,
+            vec![UniformField {
+                name: "iBackdropOffset".to_owned(),
+                index: 0,
+                components: 1,
+            }]
+        );
+    }
+
+    #[test]
     fn reflects_user_uniforms_and_ignores_builtins() {
         let source = r#"
             // Built-ins in arbitrary positions
@@ -542,7 +589,13 @@ mod tests {
                 return iBackdrop.eval(coord) * half4(tint);
             }
         "#;
+        let contract = reflect_effect(source, 4096, Some(128)).unwrap();
+        assert!(contract.has_resolution);
+        assert!(contract.uses_time);
+        assert!(contract.reads_backdrop);
+        assert_eq!(contract.texture_children, vec!["overlayTex".to_owned()]);
         let fields = uniform_fields(source, 4096, 128).unwrap();
+        assert_eq!(fields, contract.fields);
         assert_eq!(
             fields,
             vec![
