@@ -12,7 +12,7 @@ use super::{
     VulkanContext, VulkanCore, build_vulkan_context, create_android_instance,
     select_physical_device,
 };
-use crate::present::RetainedBackingState;
+use crate::present::{DrawableDamageHistory, RetainedBackingState};
 use crate::{PixelSize, RasterBackend, Status};
 
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -44,6 +44,7 @@ pub(super) struct VulkanBackingSurface {
 pub(crate) struct VulkanWindowSurface {
     core: Arc<VulkanCore>,
     backing: Option<VulkanBackingSurface>,
+    pub(super) blit_history: DrawableDamageHistory<u32>,
     surface: vk::SurfaceKHR,
     pub(super) swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -529,6 +530,7 @@ impl VulkanWindowSurface {
         Ok(Self {
             core: Arc::clone(core),
             backing: None,
+            blit_history: DrawableDamageHistory::new(),
             surface: vk_surface,
             swapchain: sc.swapchain,
             images: sc.images,
@@ -555,6 +557,22 @@ impl VulkanWindowSurface {
 
     pub(super) fn clear_backing(&mut self) {
         self.backing = None;
+        self.blit_history.reset();
+    }
+
+    pub(super) fn backing_matches(&self, pixels: PixelSize, generation: u64) -> bool {
+        !self.dirty
+            && self.extent.width == pixels.width
+            && self.extent.height == pixels.height
+            && self.backing.as_ref().is_some_and(|b| {
+                b.pixels == pixels
+                    && b.color_type == self.color_type
+                    && b.device_generation == generation
+            })
+    }
+
+    pub(super) fn backing_state(&self) -> Option<RetainedBackingState> {
+        self.backing.as_ref().map(|b| b.state)
     }
 
     fn recreate_swapchain(&mut self, pixels: PixelSize) -> Result<(), Status> {
@@ -566,6 +584,7 @@ impl VulkanWindowSurface {
         unsafe {
             let _ = self.core.device.device_wait_idle();
             self.backing = None;
+            self.blit_history.reset();
             let old = self.swapchain;
             let sc = create_swapchain(&self.core, self.surface, pixels, old)?;
             if old != vk::SwapchainKHR::null() {

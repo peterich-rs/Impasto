@@ -7,9 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+use engine::scene::LayerId;
 use engine::scene::{
     Command, CompositorProgramRunner, CompositorSample, CompositorScrollProgramRunner,
-    CompositorSnapshot, LayerId, LayerTree, PaintBounds, PictureId, SceneChanges, SceneDelta,
+    CompositorSnapshot, LayerTree, PaintBounds, PictureId, SceneChanges, SceneDelta,
     apply_program_bindings_into, compositor_layer_samples_into, flush_program_transforms_into,
     image::{GPU_VIEW_TEXTURE_PREFIX, OFFSCREEN_TEXTURE_PREFIX, is_inline_source},
 };
@@ -1036,9 +1038,16 @@ impl Rasterizer {
                 }
             }
         }
-        let rendered =
-            self.gpu_views
-                .render_requested(device.generation, self.render_time_ms, &requests);
+        let rendered = {
+            let mut gpu_ref = device.gpu.borrow_mut();
+            let direct_ctx = gpu_ref.as_mut().and_then(|gpu| gpu.direct_context());
+            self.gpu_views.render_requested(
+                device.generation,
+                direct_ctx,
+                self.render_time_ms,
+                &requests,
+            )
+        };
         let mut updated_sources = Vec::with_capacity(rendered.len());
         for (source, img) in rendered {
             device.install_texture(&source, img);

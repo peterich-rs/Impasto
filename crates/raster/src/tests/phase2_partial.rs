@@ -1459,7 +1459,7 @@ fn local_damage_animated_shader_5_consecutive_frames_pixel_exact() {
 /// with 0 pixel diff vs full redraw.
 #[test]
 fn local_damage_gpu_view_update_pixel_exact() {
-    use crate::{GpuContext, GpuViewError, GpuViewId, GpuViewProducer};
+    use crate::{GpuContext, GpuViewError, GpuViewFrame, GpuViewId, GpuViewProducer};
 
     struct ColorView {
         step: u8,
@@ -1471,7 +1471,7 @@ fn local_damage_gpu_view_update_pixel_exact() {
             ctx: &mut GpuContext<'_>,
             _size: PixelSize,
             _time_ms: f64,
-        ) -> Result<(), GpuViewError> {
+        ) -> Result<GpuViewFrame, GpuViewError> {
             self.step = self.step.wrapping_add(1);
             let color = match self.step {
                 1 => skia_safe::Color::from_argb(255, 220, 60, 80),
@@ -1479,7 +1479,7 @@ fn local_damage_gpu_view_update_pixel_exact() {
                 _ => skia_safe::Color::from_argb(255, 70, 140, 250),
             };
             ctx.canvas().clear(color);
-            Ok(())
+            Ok(GpuViewFrame::Rendered)
         }
     }
 
@@ -1561,6 +1561,138 @@ fn local_damage_gpu_view_update_pixel_exact() {
         .render_rgba(size)
         .unwrap_or_else(|err| panic!("{err:?}"));
     assert_eq!(max_diff(&frame2, &expected), 0);
+}
+
+#[test]
+fn gpu_view_unchanged_and_linear_float_preserve_retained_backing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        GpuContext, GpuViewError, GpuViewFormat, GpuViewFrame, GpuViewId, GpuViewProducer,
+    };
+
+    struct ControlledView {
+        mode: Arc<AtomicUsize>,
+        render_calls: Arc<AtomicUsize>,
+    }
+
+    impl GpuViewProducer for ControlledView {
+        fn format(&self) -> GpuViewFormat {
+            GpuViewFormat::LinearFloat
+        }
+
+        fn needs_redraw(&self, _size: PixelSize, _time_ms: f64) -> bool {
+            self.mode.load(Ordering::Acquire) != 1
+        }
+
+        fn prepare_or_render(
+            &mut self,
+            ctx: &mut GpuContext<'_>,
+            _size: PixelSize,
+            _time_ms: f64,
+        ) -> Result<GpuViewFrame, GpuViewError> {
+            self.render_calls.fetch_add(1, Ordering::AcqRel);
+            match self.mode.load(Ordering::Acquire) {
+                0 => {
+                    ctx.canvas()
+                        .clear(skia_safe::Color::from_argb(255, 200, 80, 60));
+                    Ok(GpuViewFrame::Rendered)
+                }
+                2 => Ok(GpuViewFrame::Unchanged),
+                _ => {
+                    ctx.canvas()
+                        .clear(skia_safe::Color::from_argb(255, 40, 190, 230));
+                    Ok(GpuViewFrame::Rendered)
+                }
+            }
+        }
+    }
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let render_calls = Arc::new(AtomicUsize::new(0));
+    let view_id = GpuViewId::new("linear_float_view").unwrap_or_else(|err| panic!("{err}"));
+    let source: Arc<str> = Arc::from(view_id.source());
+
+    let mut builder = SceneBuilder::new(1);
+    builder.layer(
+        Some(LayerId(0)),
+        LayerKind::Fill {
+            bounds: [0.0, 0.0, 120.0, 120.0],
+            radius: 0.0,
+            corners: None,
+            color: [0.05, 0.06, 0.09, 1.0],
+        },
+    );
+    builder.picture(
+        LayerId(0),
+        [Command::Image {
+            x: 20.0,
+            y: 20.0,
+            w: 40.0,
+            h: 40.0,
+            source,
+            mode: ContentMode::Fill,
+            natural_size: None,
+            tint: None,
+            required: true,
+        }],
+    );
+    let tree = Arc::new(builder.tree);
+    let size = PixelSize::new(120, 120);
+
+    let mut raster = headless(FontLibrary::new());
+    let mut target = None;
+    assert!(
+        raster
+            .register_gpu_view(
+                view_id,
+                ControlledView {
+                    mode: Arc::clone(&mode),
+                    render_calls: Arc::clone(&render_calls),
+                },
+            )
+            .is_ok()
+    );
+    assert!(
+        raster
+            .submit_shared_layers(Arc::clone(&tree), 1.0, |_| None)
+            .is_ok()
+    );
+
+    // Frame 1: initial LinearFloat RGBAF16 render.
+    let frame1 = render_persistent(&mut raster, &mut target, size);
+    assert_eq!(render_calls.load(Ordering::Acquire), 1);
+    let p1 = pixel(&frame1, 120, 40, 40);
+    assert!(
+        p1[0] > 180 && p1[2] < 80,
+        "expected warm red-orange pixel, got {p1:?}"
+    );
+
+    // Frame 2: needs_redraw() == false -> skips prepare_or_render AND DamageRect::Empty!
+    mode.store(1, Ordering::Release);
+    let frame2 = render_persistent(&mut raster, &mut target, size);
+    assert_eq!(render_calls.load(Ordering::Acquire), 1);
+    assert_eq!(raster.submit_stats().damage, DamageRect::Empty);
+    assert_eq!(frame2, frame1);
+
+    // Frame 3: prepare_or_render returns Ok(GpuViewFrame::Unchanged) -> DamageRect::Empty!
+    mode.store(2, Ordering::Release);
+    let frame3 = render_persistent(&mut raster, &mut target, size);
+    assert_eq!(render_calls.load(Ordering::Acquire), 2);
+    assert_eq!(raster.submit_stats().damage, DamageRect::Empty);
+    assert_eq!(frame3, frame1);
+
+    // Frame 4: producer draws new color -> partial redraw updates only the GPU view rect.
+    mode.store(3, Ordering::Release);
+    let frame4 = render_persistent(&mut raster, &mut target, size);
+    assert_eq!(render_calls.load(Ordering::Acquire), 3);
+    assert!(raster.submit_stats().render.partial_redraw);
+    assert_ne!(raster.submit_stats().damage, DamageRect::Empty);
+    let p4 = pixel(&frame4, 120, 40, 40);
+    assert!(
+        p4[2] > 200 && p4[0] < 60,
+        "expected cyan-blue pixel, got {p4:?}"
+    );
 }
 
 /// M6-3: Shared texture used by both a top-left `Image` and a static `ShaderEffect`

@@ -303,6 +303,7 @@ impl LayerPaint {
         if let Some(matrix) = &self.color_filter {
             pushed += 1;
             out.push(Command::PushColorFilter {
+                bounds: (matrix[3][4].abs() <= 1e-6).then_some([self.at.0, self.at.1, w, h]),
                 matrix: Arc::clone(matrix),
             });
         }
@@ -939,6 +940,7 @@ fn push_effect_layers(tree: &mut Tree, node: NodeId, paint: &LayerPaint) -> usiz
             tree,
             node,
             crate::scene::LayerKind::ColorFilter {
+                bounds: (matrix[3][4].abs() <= 1e-6).then_some([abs.0, abs.1, w, h]),
                 matrix: Arc::clone(matrix),
             },
         );

@@ -96,6 +96,7 @@ fn tile(index: usize) -> Tile {
         }
         4 => group(
             Command::PushColorFilter {
+                bounds: Some([7.0, 12.0, 63.0, 36.0]),
                 matrix: Arc::new(SWAP_RED_BLUE),
             },
             [

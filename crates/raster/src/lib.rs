@@ -12,6 +12,7 @@ mod fonts;
 mod geometry;
 mod gpu_view;
 mod inline_image;
+mod lru;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod metal;
 mod picture_cache;
@@ -50,7 +51,9 @@ pub(crate) use submit::{GpuBackend, configure_context_options, configure_direct_
 
 pub use damage::{DamageRect, PARTIAL_REDRAW_MAX_FRACTION};
 pub use fonts::{FontLibrary, ShapeStats};
-pub use gpu_view::{GpuContext, GpuViewError, GpuViewFormat, GpuViewId, GpuViewProducer};
+pub use gpu_view::{
+    GpuContext, GpuViewError, GpuViewFormat, GpuViewFrame, GpuViewId, GpuViewProducer,
+};
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use metal::{MetalOffscreenTarget, MetalSliceBatch};
 pub use pipeline_cache::PipelineCacheStats;
@@ -737,12 +740,37 @@ impl Rasterizer {
         #[cfg(target_os = "android")]
         {
             // SAFETY: caller guarantees the buffer lifetime, GPU-sampleable usage, and lease.
-            unsafe { self.import_android_vulkan_texture(buffer, size, Box::new(release)) }
+            unsafe { self.import_android_vulkan_texture(buffer, None, size, Box::new(release)) }
         }
         #[cfg(not(target_os = "android"))]
         {
             let _ = (buffer, size, release);
             Ok(None)
+        }
+    }
+
+    /// Imports an Android hardware buffer frame with an optional producer sync fence fd
+    /// waited asynchronously on the GPU via `VK_KHR_external_semaphore_fd`.
+    ///
+    /// # Safety
+    ///
+    /// The buffer must remain live, GPU-sampleable and exclusively leased
+    /// from the producer until `release` runs.
+    #[cfg(target_os = "android")]
+    #[expect(
+        unsafe_code,
+        reason = "retains the Android hardware buffer import contract with sync fence"
+    )]
+    pub unsafe fn import_android_texture_fenced(
+        &self,
+        buffer: NonNull<c_void>,
+        acquire_fence: Option<std::os::fd::OwnedFd>,
+        size: PixelSize,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<Option<GpuImage>, Status> {
+        // SAFETY: caller guarantees the buffer lifetime, GPU-sampleable usage, and lease.
+        unsafe {
+            self.import_android_vulkan_texture(buffer, acquire_fence, size, Box::new(release))
         }
     }
 }

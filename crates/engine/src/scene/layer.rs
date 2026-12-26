@@ -513,6 +513,7 @@ pub enum LayerKind {
         sigma: f32,
     },
     ColorFilter {
+        bounds: Option<[f32; 4]>,
         matrix: Arc<ColorMatrix>,
     },
     DropShadow {

@@ -303,3 +303,105 @@ pub(super) fn apply_backdrop_material(canvas: &Canvas, rect: Rect, material: &Ba
         );
     }
 }
+
+/// Returns the upper bound on linear scaling of a 2D affine Skia [`skia_safe::Matrix`],
+/// or `None` if the matrix has perspective or non-finite entries.
+pub(super) fn matrix_max_scale(ctm: &skia_safe::Matrix) -> Option<f32> {
+    if ctm.has_perspective() {
+        return None;
+    }
+    let sx = ctm.scale_x();
+    let kx = ctm.skew_x();
+    let ky = ctm.skew_y();
+    let sy = ctm.scale_y();
+    let x_scale = sx.hypot(ky);
+    let y_scale = kx.hypot(sy);
+    let max_scale = x_scale.max(y_scale);
+    (max_scale.is_finite() && max_scale > 0.0).then_some(max_scale)
+}
+
+/// Computes local `SaveLayerRec::bounds` uniting unfiltered content bounds with all
+/// `offset + 3 * sigma` drop-shadow kernels.
+pub(super) fn drop_shadow_layer_bounds(
+    local_content: Rect,
+    shadows: &[DropShadow],
+) -> Option<Rect> {
+    if !local_content.left.is_finite()
+        || !local_content.top.is_finite()
+        || !local_content.right.is_finite()
+        || !local_content.bottom.is_finite()
+    {
+        return None;
+    }
+    let mut bounds = local_content;
+    for s in shadows {
+        if s.color[3] == 0 {
+            continue;
+        }
+        if !s.offset[0].is_finite() || !s.offset[1].is_finite() || !s.blur_sigma.is_finite() {
+            return None;
+        }
+        let pad = s.blur_sigma.max(0.0) * 3.0 + 1.0;
+        let shifted = Rect::from_ltrb(
+            local_content.left + s.offset[0] - pad,
+            local_content.top + s.offset[1] - pad,
+            local_content.right + s.offset[0] + pad,
+            local_content.bottom + s.offset[1] + pad,
+        );
+        bounds.join(shifted);
+    }
+    (bounds.left.is_finite()
+        && bounds.top.is_finite()
+        && bounds.right.is_finite()
+        && bounds.bottom.is_finite()
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0)
+        .then_some(bounds)
+}
+
+/// Expands world-space logical damage by the reverse Gaussian blur kernel radius so
+/// neighbor geometry contributing to damaged output pixels is not culled.
+pub(super) fn expand_damage_for_blur_input(
+    damage_world: Rect,
+    sigma: f32,
+    ctm_max_scale: f32,
+) -> Rect {
+    let pad = (sigma * 3.0 * ctm_max_scale).ceil() + 2.0;
+    damage_world.with_outset((pad, pad))
+}
+
+/// Expands world-space logical damage by the reverse offset and blur kernel of every
+/// drop shadow so off-damage source geometry casting shadows into `damage_world` is not culled.
+pub(super) fn expand_damage_for_drop_shadow_input(
+    damage_world: Rect,
+    shadows: &[DropShadow],
+    logical_ctm: &skia_safe::Matrix,
+) -> Option<Rect> {
+    let max_scale = matrix_max_scale(logical_ctm)?;
+    let mut expanded = damage_world;
+    for s in shadows {
+        if s.color[3] == 0 {
+            continue;
+        }
+        if !s.offset[0].is_finite() || !s.offset[1].is_finite() || !s.blur_sigma.is_finite() {
+            return None;
+        }
+        let offset_world = logical_ctm.map_vector((s.offset[0], s.offset[1]));
+        if !offset_world.x.is_finite() || !offset_world.y.is_finite() {
+            return None;
+        }
+        let pad = (s.blur_sigma.max(0.0) * 3.0 * max_scale).ceil() + 2.0;
+        let reverse_src = Rect::from_ltrb(
+            damage_world.left - offset_world.x - pad,
+            damage_world.top - offset_world.y - pad,
+            damage_world.right - offset_world.x + pad,
+            damage_world.bottom - offset_world.y + pad,
+        );
+        expanded.join(reverse_src);
+    }
+    (expanded.left.is_finite()
+        && expanded.top.is_finite()
+        && expanded.right.is_finite()
+        && expanded.bottom.is_finite())
+    .then_some(expanded)
+}

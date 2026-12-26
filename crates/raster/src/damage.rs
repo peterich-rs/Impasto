@@ -544,7 +544,7 @@ fn compute_subtree_bounds(
         {
             (ctm, PaintBounds::Unbounded)
         }
-        LayerKind::ColorFilter { matrix }
+        LayerKind::ColorFilter { matrix, .. }
             if matrix[3][4].abs() > 1e-6 && !matches!(active_clip_world, PaintBounds::Empty) =>
         {
             (ctm, PaintBounds::Unbounded)
@@ -694,7 +694,7 @@ fn compute_subtree_bounds(
         LayerKind::DropShadow { shadows, .. } => {
             expand_world_bounds_by_drop_shadows(children_bounds, shadows, ctm)
         }
-        LayerKind::ColorFilter { matrix } => {
+        LayerKind::ColorFilter { matrix, .. } => {
             // Non-zero alpha translation in a 4x5 color matrix tints transparent pixels everywhere.
             if matrix[3][4].abs() > 1e-6 {
                 PaintBounds::Unbounded
@@ -905,7 +905,7 @@ fn collect_picture_effects_and_dynamic(
                 ctm_stack.push(cur);
                 filter_stack.push(false);
             }
-            Command::PushColorFilter { matrix } => {
+            Command::PushColorFilter { matrix, .. } => {
                 let is_filter = matrix[3][4].abs() > 1e-6;
                 ctm_stack.push(cur);
                 filter_stack.push(is_filter);
@@ -1078,6 +1078,49 @@ fn collect_picture_effects_and_dynamic(
     }
 }
 
+fn ancestor_incoming_ctm(
+    tree: &LayerTree,
+    overrides: &FxHashMap<LayerId, Layer>,
+    target: LayerId,
+) -> Affine2D {
+    let mut chain = [LayerId(0); 64];
+    let mut len = 0usize;
+    let mut cur = layer_ref(tree, overrides, target).and_then(|l| l.parent);
+    while let Some(id) = cur {
+        if len >= chain.len() {
+            return Affine2D::Complex;
+        }
+        chain[len] = id;
+        len += 1;
+        cur = layer_ref(tree, overrides, id).and_then(|l| l.parent);
+    }
+    let mut ctm = Affine2D::IDENTITY;
+    for &id in chain[..len].iter().rev() {
+        let Some(layer) = layer_ref(tree, overrides, id) else {
+            return Affine2D::Complex;
+        };
+        ctm = match &layer.kind {
+            LayerKind::Offset { x, y } => ctm.translate(*x, *y),
+            LayerKind::Transform {
+                translate_x,
+                translate_y,
+                rotate_rad,
+                scale_x,
+                scale_y,
+            } => ctm.concat(Affine2D::from_transform(
+                *translate_x,
+                *translate_y,
+                *rotate_rad,
+                *scale_x,
+                *scale_y,
+            )),
+            LayerKind::TransformMatrix { matrix, .. } => ctm.concat(Affine2D::from_m44(matrix)),
+            _ => ctm,
+        };
+    }
+    ctm
+}
+
 /// Propagates a layer's world-space damage upward through any ancestor `Blur`, `DropShadow`,
 /// `ColorFilter`, or clip layers so filter halos and clipped bounds are respected.
 pub(crate) fn propagate_through_ancestors(
@@ -1104,18 +1147,19 @@ pub(crate) fn propagate_through_ancestors(
             LayerKind::Opacity { alpha: 0, .. } => return PaintBounds::Empty,
             LayerKind::Blur { sigma, .. } => {
                 if sigma.is_finite() && *sigma > 0.0 {
-                    // Ancestor blur reads and writes up to 3*sigma around the changed child;
-                    // conservatively union with the ancestor's full precomputed world bounds
-                    // (which already accounts for any scale/transform on the ancestor).
-                    damage = damage.union(bounds_cache.layer_bounds(ancestor_id));
+                    let ctm = ancestor_incoming_ctm(tree, overrides, ancestor_id);
+                    damage = expand_world_bounds_by_blur(damage, *sigma, ctm)
+                        .intersect(bounds_cache.layer_bounds(ancestor_id));
                 }
             }
             LayerKind::DropShadow { shadows, .. } => {
                 if !shadows.is_empty() {
-                    damage = damage.union(bounds_cache.layer_bounds(ancestor_id));
+                    let ctm = ancestor_incoming_ctm(tree, overrides, ancestor_id);
+                    damage = expand_world_bounds_by_drop_shadows(damage, shadows, ctm)
+                        .intersect(bounds_cache.layer_bounds(ancestor_id));
                 }
             }
-            LayerKind::ColorFilter { matrix } => {
+            LayerKind::ColorFilter { matrix, .. } => {
                 if matrix[3][4].abs() > 1e-6 {
                     return PaintBounds::Unbounded;
                 }

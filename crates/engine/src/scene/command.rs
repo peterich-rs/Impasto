@@ -119,7 +119,11 @@ pub enum Command {
         sigma: f32,
     },
     /// Filters the composited subtree until the next pop.
+    ///
+    /// `bounds` is `Some([x, y, w, h])` when the color matrix does not tint transparent
+    /// pixels (`matrix[3][4].abs() <= 1e-6`), allowing a bounded `saveLayer`.
     PushColorFilter {
+        bounds: Option<[f32; 4]>,
         matrix: Arc<ColorMatrix>,
     },
     /// Applies filter drop shadows to the composited subtree until the next pop.

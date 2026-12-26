@@ -26,7 +26,7 @@ use skia_safe::gpu::{self, DirectContext, SurfaceOrigin, ganesh, mtl};
 use skia_safe::{ColorSpace, ColorType, Surface};
 
 use crate::pipeline_cache::{PersistentCacheHandle, PipelineCacheStats};
-use crate::present::RetainedBackingState;
+use crate::present::{DrawableDamageHistory, RetainedBackingState};
 use crate::{PixelSize, RasterBackend, Status};
 
 pub use slices::MetalSliceBatch;
@@ -209,28 +209,54 @@ impl MetalContext {
             .ok_or(Status::OutOfMemory)
     }
 
-    fn encode_full_blit(
+    fn encode_region_blit(
         &self,
         src: &Texture,
         dst: &Texture,
         pixels: PixelSize,
+        region: Option<[u32; 4]>,
     ) -> Result<Retained<CommandBuffer>, Status> {
+        let (origin, size) = match region {
+            Some([x, y, w, h])
+                if w > 0
+                    && h > 0
+                    && x < pixels.width
+                    && y < pixels.height
+                    && x.saturating_add(w) <= pixels.width
+                    && y.saturating_add(h) <= pixels.height =>
+            {
+                (
+                    MTLOrigin {
+                        x: x as usize,
+                        y: y as usize,
+                        z: 0,
+                    },
+                    MTLSize {
+                        width: w as usize,
+                        height: h as usize,
+                        depth: 1,
+                    },
+                )
+            }
+            _ => (
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: pixels.width as usize,
+                    height: pixels.height as usize,
+                    depth: 1,
+                },
+            ),
+        };
         let command_buffer = self.queue.commandBuffer().ok_or(Status::PresentFailed)?;
         let blit = command_buffer
             .blitCommandEncoder()
             .ok_or(Status::PresentFailed)?;
-        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-        let size = MTLSize {
-            width: pixels.width as usize,
-            height: pixels.height as usize,
-            depth: 1,
-        };
         #[expect(
             unsafe_code,
-            reason = "copying full matched-size BGRA8 backing texture into destination texture"
+            reason = "copying matched-size BGRA8 backing texture region into destination texture"
         )]
         // SAFETY: `src` and `dst` are live 2D BGRA8Unorm textures of exact dimensions `pixels`
-        // belonging to `self.device`, with slice 0 and mip level 0.
+        // belonging to `self.device`, and `(origin, size)` is bounds-checked within `pixels`.
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                 src, 0, 0, origin, size, dst, 0, 0, origin,
@@ -238,6 +264,15 @@ impl MetalContext {
         }
         blit.endEncoding();
         Ok(command_buffer)
+    }
+
+    fn encode_full_blit(
+        &self,
+        src: &Texture,
+        dst: &Texture,
+        pixels: PixelSize,
+    ) -> Result<Retained<CommandBuffer>, Status> {
+        self.encode_region_blit(src, dst, pixels, None)
     }
 }
 
@@ -254,6 +289,7 @@ pub(crate) struct MetalWindowSurface {
     layer: Retained<CAMetalLayer>,
     configured_size: PixelSize,
     backing: Option<MetalBackingSurface>,
+    blit_history: DrawableDamageHistory<usize>,
 }
 
 impl MetalWindowSurface {
@@ -280,8 +316,9 @@ impl MetalWindowSurface {
                 layer,
                 configured_size: PixelSize::default(),
                 backing: None,
+                blit_history: DrawableDamageHistory::new(),
             };
-            surface.configure(metal, pixels)?;
+            surface.configure(metal, pixels, true)?;
             Ok(surface)
         })
     }
@@ -290,6 +327,7 @@ impl MetalWindowSurface {
         &mut self,
         metal: &MetalContext,
         pixels: PixelSize,
+        framebuffer_only: bool,
     ) -> Result<(), Status> {
         metal.check_size(pixels)?;
         let needs_device = self
@@ -299,12 +337,13 @@ impl MetalWindowSurface {
         if needs_device {
             self.layer.setDevice(Some(&metal.device));
             self.backing = None;
+            self.blit_history.reset();
         }
         if self.layer.pixelFormat() != MTLPixelFormat::BGRA8Unorm {
             self.layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         }
-        if self.layer.framebufferOnly() {
-            self.layer.setFramebufferOnly(false);
+        if self.layer.framebufferOnly() != framebuffer_only {
+            self.layer.setFramebufferOnly(framebuffer_only);
         }
         self.layer.setAllowsNextDrawableTimeout(true);
         if self.configured_size != pixels {
@@ -314,6 +353,7 @@ impl MetalWindowSurface {
             ));
             self.configured_size = pixels;
             self.backing = None;
+            self.blit_history.reset();
         }
         Ok(())
     }
@@ -336,6 +376,7 @@ impl MetalWindowSurface {
                 device_generation,
                 state: RetainedBackingState::default(),
             });
+            self.blit_history.reset();
         }
         let backing = self.backing.as_mut().ok_or(Status::OutOfMemory)?;
         Ok((backing, needs_alloc))

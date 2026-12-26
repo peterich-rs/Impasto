@@ -449,7 +449,7 @@ impl Rasterizer {
         let Some(SurfaceBackend::Metal(metal_surface)) = &mut surface.backend else {
             return Err(Status::SurfaceLost);
         };
-        metal_surface.configure(metal, pixels)?;
+        metal_surface.configure(metal, pixels, true)?;
         surface.pixels = pixels;
         Ok(())
     }

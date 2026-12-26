@@ -14,7 +14,7 @@ use crate::geometry::{RectShape, rect_from_array};
 
 use super::filters::{
     apply_backdrop_blur, apply_backdrop_material, apply_gradient_masks, blend_mode_to_sk,
-    build_drop_shadow_filter, linear_color_matrix_filter,
+    build_drop_shadow_filter, drop_shadow_layer_bounds, linear_color_matrix_filter,
 };
 use super::shadow_cache::{MAX_CACHED_SHADOW_DIM, MAX_CACHED_SHADOW_PIXELS, ShadowKey};
 use super::text::draw_shaped_paragraph;
@@ -564,16 +564,21 @@ impl<'a> Playback<'a> {
                 }
                 self.push_offscreen_layer(stack, bounds, &paint);
             }
-            Command::PushColorFilter { matrix } => {
+            Command::PushColorFilter { bounds, matrix } => {
                 let mut paint = Paint::default();
                 paint.set_color_filter(linear_color_matrix_filter(matrix));
-                self.push_offscreen_layer(stack, None, &paint);
+                let layer_bounds = if matrix[3][4].abs() <= 1e-6 {
+                    bounds.and_then(rect_from_array)
+                } else {
+                    None
+                };
+                self.push_offscreen_layer(stack, layer_bounds, &paint);
             }
             Command::PushDropShadow {
-                x: _,
-                y: _,
-                w: _,
-                h: _,
+                x,
+                y,
+                w,
+                h,
                 shadows,
             } => {
                 if shadows.is_empty() {
@@ -588,7 +593,9 @@ impl<'a> Playback<'a> {
                 if let Some(filter) = build_drop_shadow_filter(shadows) {
                     paint.set_image_filter(filter);
                 }
-                self.push_offscreen_layer(stack, None, &paint);
+                let layer_bounds = rect_from_array([*x, *y, *w, *h])
+                    .and_then(|r| drop_shadow_layer_bounds(r, shadows));
+                self.push_offscreen_layer(stack, layer_bounds, &paint);
             }
             Command::PushBackdropBlur { x, y, w, h, sigma } => {
                 if let Some(rect) = rect_from_array([*x, *y, *w, *h]) {

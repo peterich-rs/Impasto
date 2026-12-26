@@ -1,9 +1,10 @@
 //! Compiled Skia `RuntimeEffect` caching, uniform reflection, and failure diagnostics.
 
 use engine::scene::{ShaderProgram, ShaderProgramId};
-use rustc_hash::FxHashMap;
 use skia_safe::RuntimeEffect;
 use skia_safe::runtime_effect::{ChildType, uniform};
+
+use crate::lru::IndexedLru;
 
 pub(crate) const BUILTIN_RESOLUTION: &str = "iResolution";
 pub(crate) const BUILTIN_TIME: &str = "iTime";
@@ -40,9 +41,16 @@ enum CachedEffect {
 
 const MAX_CACHED_EFFECTS: usize = 64;
 
-#[derive(Default)]
 pub(crate) struct RuntimeEffectCache {
-    entries: FxHashMap<ShaderProgramId, CachedEffect>,
+    entries: IndexedLru<ShaderProgramId, CachedEffect>,
+}
+
+impl Default for RuntimeEffectCache {
+    fn default() -> Self {
+        Self {
+            entries: IndexedLru::new(MAX_CACHED_EFFECTS, usize::MAX),
+        }
+    }
 }
 
 impl RuntimeEffectCache {
@@ -50,24 +58,23 @@ impl RuntimeEffectCache {
         &mut self,
         program: &ShaderProgram,
     ) -> Result<&CompiledEffect, &str> {
-        let entry = self.entries.entry(program.id).or_insert_with(|| {
-            match compile_program(program.source.as_ref()) {
+        if !self.entries.contains_key(&program.id) {
+            let compiled = match compile_program(program.source.as_ref()) {
                 Ok(compiled) => CachedEffect::Compiled(compiled),
                 Err(reason) => CachedEffect::Failed(reason),
-            }
-        });
-        match entry {
-            CachedEffect::Compiled(compiled) => Ok(compiled),
-            CachedEffect::Failed(reason) => Err(reason.as_str()),
+            };
+            let _ = self.entries.insert(program.id, compiled, 1, |_, _| {});
+        }
+        match self.entries.get(&program.id) {
+            Some(CachedEffect::Compiled(compiled)) => Ok(compiled),
+            Some(CachedEffect::Failed(reason)) => Err(reason.as_str()),
+            None => Err("runtime effect cache rejected compiled shader"),
         }
     }
 
     pub(crate) fn trim(&mut self) {
         self.entries
             .retain(|_, entry| matches!(entry, CachedEffect::Compiled(_)));
-        if self.entries.len() > MAX_CACHED_EFFECTS {
-            self.entries.clear();
-        }
     }
 }
 

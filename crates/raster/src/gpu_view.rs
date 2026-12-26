@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::scene::image::GPU_VIEW_TEXTURE_PREFIX;
+use skia_safe::gpu::{self, DirectContext, SurfaceOrigin};
 use skia_safe::{AlphaType, Canvas, Color, ColorSpace, ColorType, ImageInfo, Surface, surfaces};
 
 use crate::{GpuImage, PixelSize};
@@ -76,6 +77,18 @@ impl<'a> GpuContext<'a> {
     }
 }
 
+/// Result of a [`GpuViewProducer::prepare_or_render`] invocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub enum GpuViewFrame {
+    /// Producer did not redraw; retain previous [`GpuImage`] and do not bump texture epoch
+    /// or dirty retained window backings.
+    Unchanged,
+    /// Producer drew new contents into the supplied canvas.
+    #[default]
+    Rendered,
+}
+
 /// A native producer owned by the raster queue.
 pub trait GpuViewProducer: Send + 'static {
     /// Selects the working format.
@@ -83,7 +96,18 @@ pub trait GpuViewProducer: Send + 'static {
         GpuViewFormat::Srgb
     }
 
+    /// Returns whether this producer needs to redraw for `(size, time_ms)`.
+    ///
+    /// Returning `false` when a valid cached image already exists for `size` skips
+    /// canvas clearing, rendering, snapshotting, and texture epoch invalidation.
+    fn needs_redraw(&self, _size: PixelSize, _time_ms: f64) -> bool {
+        true
+    }
+
     /// Draws the next frame into the supplied Skia canvas.
+    ///
+    /// Return [`GpuViewFrame::Unchanged`] to retain the previous snapshot without
+    /// dirtying retained window backings.
     ///
     /// # Errors
     /// A producer error omits the view for this frame. The rest of the scene still renders.
@@ -92,7 +116,7 @@ pub trait GpuViewProducer: Send + 'static {
         ctx: &mut GpuContext<'_>,
         size: PixelSize,
         time_ms: f64,
-    ) -> Result<(), GpuViewError>;
+    ) -> Result<GpuViewFrame, GpuViewError>;
 
     /// Releases resources from the lost device before the next rendering callback.
     fn on_device_lost(&mut self) {}
@@ -147,10 +171,16 @@ impl GpuViews {
         self.producers.contains_key(source)
     }
 
-    /// Renders requested GPU view producers and returns their current [`GpuImage`] snapshots.
-    pub fn render_requested(
+    /// Renders requested GPU view producers and returns newly updated [`GpuImage`] snapshots.
+    ///
+    /// Producers whose [`GpuViewProducer::needs_redraw`] returns `false` or whose
+    /// [`GpuViewProducer::prepare_or_render`] returns [`GpuViewFrame::Unchanged`] retain
+    /// their previous snapshot and are omitted from the returned list so callers do not
+    /// bump texture epochs or dirty retained backings.
+    pub(crate) fn render_requested(
         &mut self,
         generation: u64,
+        mut direct_context: Option<&mut DirectContext>,
         time_ms: f64,
         requests: &[(Arc<str>, PixelSize)],
     ) -> Vec<(Arc<str>, GpuImage)> {
@@ -162,21 +192,45 @@ impl GpuViews {
             let Some(entry) = self.producers.get_mut(source.as_ref()) else {
                 continue;
             };
+            let has_valid_target =
+                entry.surface.is_some() && entry.surface_size == *size && entry.target.is_some();
+            if has_valid_target && !entry.backend.needs_redraw(*size, time_ms) {
+                continue;
+            }
+            let format = entry.backend.format();
             let recreate = entry.surface.is_none() || entry.surface_size != *size;
             if recreate {
                 let (Ok(w), Ok(h)) = (i32::try_from(size.width), i32::try_from(size.height)) else {
                     continue;
                 };
-                let cs = match entry.backend.format() {
-                    GpuViewFormat::Srgb => ColorSpace::new_srgb(),
-                    GpuViewFormat::LinearFloat => ColorSpace::new_srgb_linear(),
+                let (color_type, cs) = match format {
+                    GpuViewFormat::Srgb => (ColorType::RGBA8888, ColorSpace::new_srgb()),
+                    GpuViewFormat::LinearFloat => {
+                        (ColorType::RGBAF16, ColorSpace::new_srgb_linear())
+                    }
                 };
-                let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, Some(cs));
-                let Some(surface) = surfaces::raster(&info, None, None) else {
+                let info = ImageInfo::new((w, h), color_type, AlphaType::Premul, Some(cs));
+                let surface = direct_context
+                    .as_deref_mut()
+                    .and_then(|ctx| {
+                        gpu::surfaces::render_target(
+                            ctx,
+                            gpu::Budgeted::Yes,
+                            &info,
+                            None,
+                            SurfaceOrigin::TopLeft,
+                            None,
+                            false,
+                            false,
+                        )
+                    })
+                    .or_else(|| surfaces::raster(&info, None, None));
+                let Some(surface) = surface else {
                     continue;
                 };
                 entry.surface = Some(surface);
                 entry.surface_size = *size;
+                entry.target = None;
             }
             let Some(surface) = entry.surface.as_mut() else {
                 continue;
@@ -186,16 +240,19 @@ impl GpuViews {
                 generation,
                 canvas: surface.canvas(),
             };
-            if entry
-                .backend
-                .prepare_or_render(&mut ctx, *size, time_ms)
-                .is_ok()
-            {
-                let img = surface.image_snapshot();
-                let bytes = u64::from(size.width) * u64::from(size.height) * 4;
-                let gpu_img = GpuImage::from_skia_image(generation, img, bytes);
-                entry.target = Some(gpu_img.clone());
-                out.push((Arc::clone(source), gpu_img));
+            match entry.backend.prepare_or_render(&mut ctx, *size, time_ms) {
+                Ok(GpuViewFrame::Rendered) => {
+                    let img = surface.image_snapshot();
+                    let bpp = match format {
+                        GpuViewFormat::Srgb => 4u64,
+                        GpuViewFormat::LinearFloat => 8u64,
+                    };
+                    let bytes = u64::from(size.width) * u64::from(size.height) * bpp;
+                    let gpu_img = GpuImage::from_skia_image(generation, img, bytes);
+                    entry.target = Some(gpu_img.clone());
+                    out.push((Arc::clone(source), gpu_img));
+                }
+                Ok(GpuViewFrame::Unchanged) | Err(_) => {}
             }
         }
         out

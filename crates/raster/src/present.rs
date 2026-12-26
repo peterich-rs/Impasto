@@ -55,6 +55,155 @@ pub(crate) struct RetainedBackingState {
     pub(crate) valid_texture_epoch: u64,
 }
 
+const DRAWABLE_HISTORY_CAP: usize = 8;
+const MAX_TRACKED_DRAWABLES: usize = 8;
+
+/// Bounded per-drawable revision and damage history proving when a partial blit
+/// from a retained backing texture into a specific swapchain/drawable target is exact.
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "per-drawable blit history is used by GPU window present backends and tests"
+    )
+)]
+#[derive(Debug)]
+pub(crate) struct DrawableDamageHistory<K: Copy + Eq> {
+    backing_rev: u64,
+    history: [(u64, DamageRect); DRAWABLE_HISTORY_CAP],
+    history_cursor: usize,
+    presented: Vec<(K, u64)>,
+}
+
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "per-drawable blit history is used by GPU window present backends and tests"
+    )
+)]
+impl<K: Copy + Eq> Default for DrawableDamageHistory<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "per-drawable blit history is used by GPU window present backends and tests"
+    )
+)]
+impl<K: Copy + Eq> DrawableDamageHistory<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            backing_rev: 0,
+            history: [(0, DamageRect::Empty); DRAWABLE_HISTORY_CAP],
+            history_cursor: 0,
+            presented: Vec::with_capacity(MAX_TRACKED_DRAWABLES),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.backing_rev = 0;
+        self.history = [(0, DamageRect::Empty); DRAWABLE_HISTORY_CAP];
+        self.history_cursor = 0;
+        self.presented.clear();
+    }
+
+    pub(crate) fn record_backing_write(&mut self, damage: DamageRect) {
+        if damage == DamageRect::Empty {
+            return;
+        }
+        self.backing_rev = self.backing_rev.saturating_add(1);
+        self.history[self.history_cursor] = (self.backing_rev, damage);
+        self.history_cursor = (self.history_cursor + 1) % DRAWABLE_HISTORY_CAP;
+    }
+
+    /// Returns `Some([x, y, w, h])` when every pixel outside the returned rect is
+    /// provably identical between the backing and the concrete destination `key`,
+    /// or `None` when a full-frame blit is required.
+    pub(crate) fn plan_blit(&self, key: K, pixels: PixelSize) -> Option<[u32; 4]> {
+        if self.backing_rev == 0 || !pixels.is_usable() {
+            return None;
+        }
+        let prev_rev = self
+            .presented
+            .iter()
+            .find_map(|&(k, rev)| (k == key).then_some(rev))?;
+        if prev_rev >= self.backing_rev
+            || self.backing_rev.saturating_sub(prev_rev) > DRAWABLE_HISTORY_CAP as u64
+        {
+            return None;
+        }
+
+        let mut union: Option<[u32; 4]> = None;
+        for rev in (prev_rev + 1)..=self.backing_rev {
+            let dmg = self
+                .history
+                .iter()
+                .find_map(|&(r, d)| (r == rev).then_some(d))?;
+            match dmg {
+                DamageRect::Full => return None,
+                DamageRect::Empty => {}
+                DamageRect::Rect([x, y, w, h]) => {
+                    if w <= 0 || h <= 0 {
+                        continue;
+                    }
+                    let x1 = u32::try_from(x.max(0)).unwrap_or(0).min(pixels.width);
+                    let y1 = u32::try_from(y.max(0)).unwrap_or(0).min(pixels.height);
+                    let x2 = u32::try_from(x.saturating_add(w).max(0))
+                        .unwrap_or(pixels.width)
+                        .min(pixels.width);
+                    let y2 = u32::try_from(y.saturating_add(h).max(0))
+                        .unwrap_or(pixels.height)
+                        .min(pixels.height);
+                    if x2 <= x1 || y2 <= y1 {
+                        continue;
+                    }
+                    union = Some(match union {
+                        None => [x1, y1, x2, y2],
+                        Some([ux1, uy1, ux2, uy2]) => {
+                            [ux1.min(x1), uy1.min(y1), ux2.max(x2), uy2.max(y2)]
+                        }
+                    });
+                }
+            }
+        }
+
+        let [x1, y1, x2, y2] = union?;
+        let w = x2.saturating_sub(x1);
+        let h = y2.saturating_sub(y1);
+        if w == 0 || h == 0 || (x1 == 0 && y1 == 0 && w == pixels.width && h == pixels.height) {
+            return None;
+        }
+        Some([x1, y1, w, h])
+    }
+
+    pub(crate) fn mark_presented(&mut self, key: K) {
+        if self.backing_rev == 0 {
+            return;
+        }
+        if let Some(entry) = self.presented.iter_mut().find(|(k, _)| *k == key) {
+            entry.1 = self.backing_rev;
+            return;
+        }
+        if self.presented.len() >= MAX_TRACKED_DRAWABLES {
+            if let Some((oldest_idx, _)) = self
+                .presented
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, rev))| *rev)
+            {
+                self.presented[oldest_idx] = (key, self.backing_rev);
+            }
+        } else {
+            self.presented.push((key, self.backing_rev));
+        }
+    }
+}
+
 /// Whether a frame is encoded into a retained backing texture or directly into a swapchain target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackingPresentMode {
@@ -554,5 +703,50 @@ mod tests {
         assert!(done.load(Ordering::Acquire));
         assert!(!raster.poll_retired_leases());
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn drawable_damage_history_unions_intervening_revisions_and_falls_back_safely() {
+        let pixels = PixelSize::new(400, 300);
+        let mut hist: DrawableDamageHistory<u32> = DrawableDamageHistory::new();
+
+        // Frame 1: Full redraw into backing -> unknown drawable 0 must full-blit.
+        hist.record_backing_write(DamageRect::Full);
+        assert_eq!(hist.plan_blit(0, pixels), None);
+        hist.mark_presented(0);
+
+        // Frame 2: Partial rect [10, 20, 40, 30] -> unknown drawable 1 must full-blit.
+        hist.record_backing_write(DamageRect::Rect([10, 20, 40, 30]));
+        assert_eq!(hist.plan_blit(1, pixels), None);
+        hist.mark_presented(1);
+
+        // Frame 3: Partial rect [100, 50, 20, 40] -> drawable 0 missed frames 2 and 3,
+        // so it must blit the union [10, 20]..[120, 90] = [10, 20, 110, 70].
+        hist.record_backing_write(DamageRect::Rect([100, 50, 20, 40]));
+        assert_eq!(hist.plan_blit(0, pixels), Some([10, 20, 110, 70]));
+        hist.mark_presented(0);
+
+        // Frame 4: Partial rect [10, 10, 20, 20] -> drawable 1 missed frames 3 and 4,
+        // union of [100, 50, 20, 40] and [10, 10, 20, 20] = [10, 10, 110, 80].
+        hist.record_backing_write(DamageRect::Rect([10, 10, 20, 20]));
+        assert_eq!(hist.plan_blit(1, pixels), Some([10, 10, 110, 80]));
+        hist.mark_presented(1);
+
+        // If any intervening revision was Full, fallback to full blit.
+        hist.record_backing_write(DamageRect::Full);
+        hist.record_backing_write(DamageRect::Rect([0, 0, 10, 10]));
+        assert_eq!(hist.plan_blit(0, pixels), None);
+        hist.mark_presented(0);
+
+        // Overflowing history ring (> 8 revisions) falls back to full blit for stale drawable 1.
+        for i in 0..9i32 {
+            hist.record_backing_write(DamageRect::Rect([i, 0, 5, 5]));
+        }
+        assert_eq!(hist.plan_blit(1, pixels), None);
+
+        // Reset invalidates all drawables.
+        hist.reset();
+        hist.record_backing_write(DamageRect::Rect([10, 10, 20, 20]));
+        assert_eq!(hist.plan_blit(0, pixels), None);
     }
 }

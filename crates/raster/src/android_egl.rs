@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use libloading::Library;
 use skia_safe::gpu::{self, DirectContext, SurfaceOrigin, ganesh};
-use skia_safe::{ColorSpace, ColorType};
+use skia_safe::{AlphaType, BlendMode, ColorSpace, ColorType, ImageInfo, Paint, Surface};
 
 use crate::pipeline_cache::{PersistentCacheHandle, PipelineCacheStats};
-use crate::present::{CompletionPlan, PresentOutcome};
-use crate::{PixelSize, RasterBackend, Rasterizer, RenderSurface, Status};
+use crate::present::{BackingPresentMode, CompletionPlan, PresentOutcome, RetainedBackingState};
+use crate::{DamageRect, PixelSize, RasterBackend, Rasterizer, RenderSurface, Status};
 
 type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
@@ -269,14 +269,24 @@ pub(crate) struct EglContext {
     lost: bool,
 }
 
+/// Persistent Ganesh GL offscreen FBO surface backing retained partial redraws across swaps.
+struct EglBackingSurface {
+    surface: Surface,
+    pixels: PixelSize,
+    device_generation: u64,
+    state: RetainedBackingState,
+}
+
 /// Android `ANativeWindow` surface backed by an `EGLSurface`.
 pub(crate) struct EglWindowSurface {
     core: Arc<EglCore>,
     surface: EglSurface,
+    backing: Option<EglBackingSurface>,
 }
 
 impl Drop for EglWindowSurface {
     fn drop(&mut self) {
+        self.backing = None;
         if !self.surface.is_null() {
             #[expect(
                 unsafe_code,
@@ -747,8 +757,45 @@ impl EglWindowSurface {
         Ok(Self {
             core: Arc::clone(core),
             surface,
+            backing: None,
         })
     }
+
+    fn take_backing(&mut self) -> Option<EglBackingSurface> {
+        self.backing.take()
+    }
+
+    fn set_backing(&mut self, backing: Option<EglBackingSurface>) {
+        self.backing = backing;
+    }
+
+    fn clear_backing(&mut self) {
+        self.backing = None;
+    }
+}
+
+fn create_egl_backing_surface(
+    direct_context: &mut DirectContext,
+    pixels: PixelSize,
+) -> Option<Surface> {
+    let width = i32::try_from(pixels.width).ok()?;
+    let height = i32::try_from(pixels.height).ok()?;
+    let info = ImageInfo::new(
+        (width, height),
+        ColorType::RGBA8888,
+        AlphaType::Premul,
+        Some(ColorSpace::new_srgb()),
+    );
+    gpu::surfaces::render_target(
+        direct_context,
+        gpu::Budgeted::Yes,
+        &info,
+        None,
+        SurfaceOrigin::TopLeft,
+        None,
+        false,
+        false,
+    )
 }
 
 fn map_egl_error(api: &EglApi) -> Status {
@@ -839,9 +886,78 @@ impl Rasterizer {
             egl.make_window_current(egl_surface)?;
         }
 
-        let _generation = self.prepare_window_present(surface, pixels)?;
+        let generation = self.prepare_window_present(surface, pixels)?;
 
         let present_start = Instant::now();
+        let has_frame = self.frame.is_some();
+
+        // Ensure retained FBO backing before wrapping FBO 0 or swapping buffers so
+        // empty-damage frames skip both redraw and `eglSwapBuffers`.
+        let (mut backing, recreated) = {
+            let device = self.device.as_ref().ok_or(Status::NotReady)?;
+            let mut gpu_ref = device.gpu.borrow_mut();
+            let egl = match gpu_ref.as_mut() {
+                Some(crate::GpuBackend::Gles(egl)) => egl,
+                _ => return Err(Status::NotReady),
+            };
+            let egl_surface = match &mut surface.backend {
+                Some(crate::surface::SurfaceBackend::Gles(s)) => s,
+                _ => return Err(Status::SurfaceLost),
+            };
+            if egl.is_lost() {
+                egl_surface.clear_backing();
+                return Err(Status::DeviceLost);
+            }
+            egl.make_window_current(egl_surface)?;
+            let existing = egl_surface.take_backing();
+            if has_frame {
+                match existing {
+                    Some(b) if b.pixels == pixels && b.device_generation == generation => {
+                        (Some(b), false)
+                    }
+                    _ => {
+                        let created = create_egl_backing_surface(&mut egl.direct_context, pixels)
+                            .map(|surface| EglBackingSurface {
+                                surface,
+                                pixels,
+                                device_generation: generation,
+                                state: RetainedBackingState::default(),
+                            });
+                        (created, true)
+                    }
+                }
+            } else {
+                (None, true)
+            }
+        };
+
+        // Empty-damage fast path: skip FBO 0 wrap, blit, flush, and `eglSwapBuffers`.
+        if let Some(b) = backing.as_ref()
+            && !recreated
+            && let Some(plan) = self.resolve_retained_damage(b.state, false, pixels)
+            && plan.damage == DamageRect::Empty
+        {
+            let encode_start = Instant::now();
+            let out = self.retained_skip_output(pixels, BackingPresentMode::Retained);
+            let encode_elapsed = encode_start.elapsed();
+            if let Some(crate::surface::SurfaceBackend::Gles(egl_surface)) = &mut surface.backend {
+                egl_surface.set_backing(backing);
+            }
+            surface.pixels = pixels;
+            self.finish_gpu_frame(CompletionPlan::Immediate);
+            self.record_present_outcome(PresentOutcome {
+                damage: Some(DamageRect::Empty),
+                render: out.stats,
+                encode: encode_elapsed,
+                flush: Duration::ZERO,
+                queue_submit: Duration::ZERO,
+                submit_done: None,
+                surface_present: present_start.elapsed(),
+                effect_failures: out.effect_failures,
+            });
+            return Ok(());
+        }
+
         let mut skia_surface = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
@@ -875,7 +991,27 @@ impl Rasterizer {
             .ok_or(Status::PresentFailed)?
         };
 
-        let (out, encode_elapsed) = self.encode_direct_surface(&mut skia_surface, pixels);
+        let (out, resolved_damage, encode_elapsed) = if let Some(b) = backing.as_mut()
+            && let Some(plan) = self.resolve_retained_damage(b.state, recreated, pixels)
+        {
+            let (out, encode_elapsed) = if plan.damage == DamageRect::Empty {
+                let encode_start = Instant::now();
+                let out = self.retained_skip_output(pixels, BackingPresentMode::Retained);
+                (out, encode_start.elapsed())
+            } else {
+                self.encode_retained_surface(
+                    &mut b.surface,
+                    pixels,
+                    plan,
+                    BackingPresentMode::Retained,
+                )
+            };
+            (out, plan.damage, encode_elapsed)
+        } else {
+            backing = None;
+            let (out, encode_elapsed) = self.encode_direct_surface(&mut skia_surface, pixels);
+            (out, DamageRect::Full, encode_elapsed)
+        };
 
         enum PostFlushOutcome {
             Presented {
@@ -900,6 +1036,16 @@ impl Rasterizer {
             };
 
             let flush_start = Instant::now();
+            if let Some(b) = backing.as_mut() {
+                let snapshot = b.surface.image_snapshot();
+                let mut paint = Paint::default();
+                paint.set_blend_mode(BlendMode::Src);
+                paint.set_anti_alias(false);
+                skia_surface
+                    .canvas()
+                    .draw_image(&snapshot, (0.0, 0.0), Some(&paint));
+                drop(snapshot);
+            }
             if egl.direct_context.flush_and_submit().is_err() {
                 egl.lost = true;
                 return Err(Status::PresentFailed);
@@ -950,10 +1096,17 @@ impl Rasterizer {
             }
         };
 
+        if let Some(mut b) = backing {
+            self.mark_backing_valid(&mut b.state);
+            if let Some(crate::surface::SurfaceBackend::Gles(egl_surface)) = &mut surface.backend {
+                egl_surface.set_backing(Some(b));
+            }
+        }
+
         surface.pixels = pixels;
         self.finish_gpu_frame(completion_plan);
         self.record_present_outcome(PresentOutcome {
-            damage: None,
+            damage: Some(resolved_damage),
             render: out.stats,
             encode: encode_elapsed,
             flush: flush_elapsed,

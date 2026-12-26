@@ -36,7 +36,6 @@ mod store {
     use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak};
     use std::time::SystemTime;
 
-    use rustc_hash::FxHashMap;
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     use skia_safe::gpu::ContextOptions;
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
@@ -218,39 +217,25 @@ mod store {
     struct MemoryEntry {
         key: Arc<[u8]>,
         value: Arc<[u8]>,
-        last_used: u64,
         from_disk: bool,
     }
 
     struct MemoryCache {
-        entries: FxHashMap<KeyHash, MemoryEntry>,
-        bytes: usize,
-        budget_bytes: usize,
-        tick: u64,
+        entries: crate::lru::IndexedLru<KeyHash, MemoryEntry>,
     }
 
     impl MemoryCache {
         fn new(budget_bytes: usize) -> Self {
             Self {
-                entries: FxHashMap::default(),
-                bytes: 0,
-                budget_bytes,
-                tick: 0,
+                entries: crate::lru::IndexedLru::new(usize::MAX, budget_bytes),
             }
-        }
-
-        fn next_tick(&mut self) -> u64 {
-            self.tick = self.tick.wrapping_add(1);
-            self.tick
         }
 
         fn get(&mut self, key_hash: &KeyHash, raw_key: &[u8]) -> Option<(Arc<[u8]>, bool)> {
-            let tick = self.next_tick();
-            let entry = self.entries.get_mut(key_hash)?;
+            let entry = self.entries.get(key_hash)?;
             if entry.key.as_ref() != raw_key {
                 return None;
             }
-            entry.last_used = tick;
             Some((Arc::clone(&entry.value), entry.from_disk))
         }
 
@@ -263,46 +248,19 @@ mod store {
             from_disk: bool,
         ) {
             let entry_bytes = key.len().saturating_add(value.len());
-            if entry_bytes > self.budget_bytes {
-                return;
-            }
             if !overwrite && self.entries.contains_key(&key_hash) {
                 return;
             }
-            let tick = self.next_tick();
-            if let Some(old) = self.entries.remove(&key_hash) {
-                self.bytes = self
-                    .bytes
-                    .saturating_sub(old.key.len().saturating_add(old.value.len()));
-            }
-            self.evict_to_fit(entry_bytes);
-            self.entries.insert(
+            let _ = self.entries.insert(
                 key_hash,
                 MemoryEntry {
                     key,
                     value,
-                    last_used: tick,
                     from_disk,
                 },
+                entry_bytes,
+                |_, _| {},
             );
-            self.bytes = self.bytes.saturating_add(entry_bytes);
-        }
-
-        fn evict_to_fit(&mut self, incoming: usize) {
-            while self.bytes.saturating_add(incoming) > self.budget_bytes
-                && !self.entries.is_empty()
-            {
-                let Some((&oldest_key, _)) =
-                    self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
-                else {
-                    break;
-                };
-                if let Some(removed) = self.entries.remove(&oldest_key) {
-                    self.bytes = self
-                        .bytes
-                        .saturating_sub(removed.key.len().saturating_add(removed.value.len()));
-                }
-            }
         }
     }
 
@@ -1188,7 +1146,7 @@ mod store {
             assert!(p2.load(b"k1").is_none());
             // k3 evicts oldest entry in RAM (budget 64 bytes).
             p1.store(b"k3", &[3u8; 32]);
-            assert!(lock(&p1.memory).bytes <= 64);
+            assert!(lock(&p1.memory).entries.bytes() <= 64);
             p1.flush_writes();
 
             drop(p1);
