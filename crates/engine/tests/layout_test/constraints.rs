@@ -1,9 +1,9 @@
 //! Post-layout geometry, input policies and observer contracts.
 use super::*;
+use impasto_engine::style::{PointerEvents, StylePatch, StyleValue::Str};
 use impasto_engine::tree::{
     AnchorAlign, AnchorBoundary, AnchorConstraint, BoundsLink, BoundsLinkMode, Constraint, Side,
 };
-use style::{PointerEvents, StylePatch, StyleValue::Str};
 
 #[test]
 fn sibling_hit_policies_control_the_box_and_its_children() -> Result<(), impasto_engine::Error> {

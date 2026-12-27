@@ -189,7 +189,7 @@ fn prepare_and_publish_plan(
         )?,
         BuildMode::Release => {
             let entry = app.entry_for(Some("android"));
-            let linked = bundler::bundle(bundler::BundleOptions {
+            let linked = javascript::bundler::bundle(javascript::bundler::BundleOptions {
                 root: app.root.clone(),
                 assets_dir: Some(app.assets().to_path_buf()),
                 entry,

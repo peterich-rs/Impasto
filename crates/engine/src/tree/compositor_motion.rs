@@ -1537,9 +1537,9 @@ mod platform_conflicts {
         let card = tree.sized(60.0, 40.0)?;
         tree.set_inline_style(
             card,
-            Some(style::StylePatch::parse([(
+            Some(crate::style::StylePatch::parse([(
                 "backgroundColor",
-                style::StyleValue::Str("#f00"),
+                crate::style::StyleValue::Str("#f00"),
             )])?),
         )?;
         tree.add_child(root, card)?;
@@ -1584,16 +1584,16 @@ mod platform_conflicts {
         let fill = tree.sized(120.0, 20.0)?;
         tree.set_inline_style(
             clip_box,
-            Some(style::StylePatch::parse([
-                ("overflow", style::StyleValue::Str("hidden")),
-                ("backgroundColor", style::StyleValue::Str("#ffffff")),
+            Some(crate::style::StylePatch::parse([
+                ("overflow", crate::style::StyleValue::Str("hidden")),
+                ("backgroundColor", crate::style::StyleValue::Str("#ffffff")),
             ])?),
         )?;
         tree.set_inline_style(
             fill,
-            Some(style::StylePatch::parse([(
+            Some(crate::style::StylePatch::parse([(
                 "backgroundColor",
-                style::StyleValue::Str("#3b82f6"),
+                crate::style::StyleValue::Str("#3b82f6"),
             )])?),
         )?;
         tree.add_child(root, clip_box)?;
@@ -1702,9 +1702,9 @@ mod platform_conflicts {
 
         tree.set_inline_style(
             card,
-            Some(style::StylePatch::parse([(
+            Some(crate::style::StylePatch::parse([(
                 "transform",
-                style::StyleValue::Str("translateX(0)"),
+                crate::style::StyleValue::Str("translateX(0)"),
             )])?),
         )?;
         tree.layout()?;
@@ -2044,9 +2044,9 @@ mod platform_conflicts {
         tree.set_size(card, 120.0, 80.0)?;
         tree.set_inline_style(
             card,
-            Some(style::StylePatch::parse([(
+            Some(crate::style::StylePatch::parse([(
                 "overflow",
-                style::StyleValue::Str("hidden"),
+                crate::style::StyleValue::Str("hidden"),
             )])?),
         )?;
         let child = tree.decorated([220, 220, 220, 255], 0.0)?;
@@ -2122,9 +2122,9 @@ mod platform_conflicts {
         let clip_only = clip_tree.sized(100.0, 60.0)?;
         clip_tree.set_inline_style(
             clip_only,
-            Some(style::StylePatch::parse([(
+            Some(crate::style::StylePatch::parse([(
                 "overflow",
-                style::StyleValue::Str("hidden"),
+                crate::style::StyleValue::Str("hidden"),
             )])?),
         )?;
         let inner = clip_tree.decorated([10, 200, 10, 255], 0.0)?;
@@ -2175,11 +2175,11 @@ mod platform_conflicts {
         let squircle = sq_tree.sized(120.0, 80.0)?;
         sq_tree.set_inline_style(
             squircle,
-            Some(style::StylePatch::parse([
-                ("backgroundColor", style::StyleValue::Str("#224488")),
-                ("overflow", style::StyleValue::Str("hidden")),
-                ("borderCurve", style::StyleValue::Str("continuous")),
-                ("borderRadius", style::StyleValue::Number(8.0)),
+            Some(crate::style::StylePatch::parse([
+                ("backgroundColor", crate::style::StyleValue::Str("#224488")),
+                ("overflow", crate::style::StyleValue::Str("hidden")),
+                ("borderCurve", crate::style::StyleValue::Str("continuous")),
+                ("borderRadius", crate::style::StyleValue::Number(8.0)),
             ])?),
         )?;
         let sq_child = sq_tree.sized(50.0, 50.0)?;
@@ -2273,9 +2273,9 @@ mod platform_conflicts {
                 "outline" => {
                     fb.set_inline_style(
                         box_node,
-                        Some(style::StylePatch::parse([
-                            ("outlineWidth", style::StyleValue::Number(2.0)),
-                            ("outlineColor", style::StyleValue::Str("#ffffff")),
+                        Some(crate::style::StylePatch::parse([
+                            ("outlineWidth", crate::style::StyleValue::Number(2.0)),
+                            ("outlineColor", crate::style::StyleValue::Str("#ffffff")),
                         ])?),
                     )?;
                 }

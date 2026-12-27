@@ -33,8 +33,8 @@ pub(super) fn apply_presentation(
                 next.paint.clip_shape.as_ref().map(|c| &c.shape)
             ),
             (
-                Some(style::effects::ClipShape::Inset(_)),
-                Some(style::effects::ClipShape::Inset(_))
+                Some(crate::style::effects::ClipShape::Inset(_)),
+                Some(crate::style::effects::ClipShape::Inset(_))
             )
         );
     let non_clip_layer_effects_same = old_paint.blur == next.paint.blur

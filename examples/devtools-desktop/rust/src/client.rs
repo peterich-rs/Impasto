@@ -5,11 +5,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use devtools_protocol::{
+use impasto::diagnostics::devtools_protocol::{
     BINARY_HEADER_LEN, BinaryEnvelopeHeader, BinaryMsgType, Channel, ChannelCursors,
     MAX_BINARY_PAYLOAD, PROTOCOL_VERSION, SessionInfo,
 };
-use devtools_symbols::SymbolTable;
+use impasto::diagnostics::devtools_symbols::SymbolTable;
 use futures_channel::oneshot;
 use impasto::{CancelToken, TypedSink};
 use serde_json::{Value, json};
@@ -1065,7 +1065,7 @@ impl Worker {
 mod tests {
     use std::net::TcpListener;
 
-    use devtools_protocol::LocalSessionEntry;
+    use impasto::diagnostics::devtools_protocol::LocalSessionEntry;
 
     use super::*;
     use crate::store::CHANNELS;
@@ -1151,10 +1151,10 @@ mod tests {
     fn duplex_batches_binary_correlation_and_new_process_reconnect() -> Result<(), DesktopError> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
-        let frame = |revision| devtools_protocol::FrameRecord {
+        let frame = |revision| impasto::diagnostics::devtools_protocol::FrameRecord {
             id: 7,
             revision,
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 e2e_ms: 10.,
                 ..Default::default()
             },

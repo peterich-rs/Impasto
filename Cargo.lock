@@ -74,13 +74,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
-name = "android_system_properties"
-version = "0.1.6"
+name = "android_log-sys"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
-dependencies = [
- "libc",
-]
+checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
 
 [[package]]
 name = "anstream"
@@ -567,17 +564,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "iana-time-zone",
- "num-traits",
- "windows-link",
-]
-
-[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -828,15 +814,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-channel"
-version = "0.5.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -851,15 +828,6 @@ name = "crossbeam-epoch"
 version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-queue"
-version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1817,30 +1785,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iana-time-zone"
-version = "0.1.65"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
-dependencies = [
- "android_system_properties",
- "core-foundation-sys",
- "iana-time-zone-haiku",
- "js-sys",
- "log",
- "wasm-bindgen",
- "windows-core",
-]
-
-[[package]]
-name = "iana-time-zone-haiku"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "icu"
 version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2387,22 +2331,10 @@ checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
 name = "impasto"
 version = "0.1.0"
 dependencies = [
- "futures-channel",
- "futures-core",
- "http",
- "impasto-javascript",
+ "impasto-engine",
  "impasto-macros",
- "jni 0.22.4",
- "objc2",
- "openwire",
- "serde",
- "serde_json",
  "tracing",
 ]
-
-[[package]]
-name = "impasto-api"
-version = "0.1.0"
 
 [[package]]
 name = "impasto-app-state"
@@ -2431,60 +2363,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "impasto-bundled-plugins"
-version = "0.1.0"
-dependencies = [
- "impasto",
- "impasto-app-state",
- "impasto-audio",
- "impasto-biometrics",
- "impasto-camera",
- "impasto-clipboard",
- "impasto-connectivity",
- "impasto-crypto",
- "impasto-devtools",
- "impasto-file-system",
- "impasto-geolocator",
- "impasto-haptics",
- "impasto-http",
- "impasto-image-picker",
- "impasto-intl",
- "impasto-linking",
- "impasto-notifications",
- "impasto-permissions",
- "impasto-share",
- "impasto-sqlite",
- "impasto-storage",
- "impasto-system-info",
- "impasto-video",
- "impasto-websocket",
- "impasto-webview",
-]
-
-[[package]]
-name = "impasto-bundler"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "imagesize 0.15.0",
- "impasto-api",
- "impasto-shader",
- "impasto-style",
- "oxc",
- "oxc_sourcemap",
- "rolldown",
- "rolldown_common",
- "roxmltree",
- "serde",
- "serde_json",
- "tiny-skia-path",
- "tokio",
- "ttf-parser",
- "usvg",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "impasto-camera"
 version = "0.1.0"
 dependencies = [
@@ -2506,21 +2384,29 @@ dependencies = [
  "ctrlc",
  "flate2",
  "getrandom 0.4.3",
+ "icu",
+ "icu_calendar_data",
+ "icu_collator_data",
+ "icu_datetime_data",
+ "icu_decimal_data",
+ "icu_experimental",
+ "icu_experimental_data",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_locale_fallback_data",
+ "icu_normalizer_data",
+ "icu_pattern",
+ "icu_plurals_data",
+ "icu_provider",
+ "icu_provider_blob",
  "image",
  "impasto",
- "impasto-bundled-plugins",
- "impasto-bundler",
- "impasto-dev-protocol",
- "impasto-devtools-protocol",
- "impasto-devtools-symbols",
- "impasto-engine",
- "impasto-intl",
  "impasto-javascript",
- "impasto-runtime-js",
- "impasto-testing",
+ "miniz_oxide 0.9.1",
  "notify",
  "oxc_sourcemap",
  "plist",
+ "png",
  "pollster",
  "quote",
  "rustls",
@@ -2531,10 +2417,13 @@ dependencies = [
  "syn 2.0.119",
  "tar",
  "tempfile",
+ "tokio",
  "toml 0.9.12+spec-1.1.0",
  "toml_edit",
  "ureq",
  "url",
+ "zerotrie",
+ "zerovec",
 ]
 
 [[package]]
@@ -2589,11 +2478,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "impasto-dev-protocol"
+name = "impasto-dev-host"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
+ "futures-util",
+ "http",
+ "impasto",
+ "impasto-app-state",
+ "impasto-audio",
+ "impasto-biometrics",
+ "impasto-camera",
+ "impasto-cli",
+ "impasto-clipboard",
+ "impasto-connectivity",
+ "impasto-crypto",
+ "impasto-devtools",
+ "impasto-file-system",
+ "impasto-geolocator",
+ "impasto-haptics",
+ "impasto-http",
+ "impasto-image-picker",
+ "impasto-intl",
+ "impasto-javascript",
+ "impasto-linking",
+ "impasto-notifications",
+ "impasto-permissions",
+ "impasto-share",
+ "impasto-sqlite",
+ "impasto-storage",
+ "impasto-system-info",
+ "impasto-video",
+ "impasto-websocket",
+ "impasto-webview",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -2604,121 +2522,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "impasto-devtools-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "impasto-devtools-symbols"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "flate2",
- "oxc_sourcemap",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "impasto-embedder"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
- "blake3",
- "bytes",
- "cc",
- "futures-util",
+ "block2",
+ "dispatch2",
+ "futures-channel",
+ "futures-core",
  "getrandom 0.4.3",
- "gif",
  "http",
- "http-body-util",
- "image-webp",
- "impasto",
- "impasto-bundler",
- "impasto-clipboard",
- "impasto-dev-protocol",
- "impasto-devtools-protocol",
- "impasto-engine",
- "impasto-http",
- "impasto-javascript",
- "impasto-raster",
- "impasto-websocket",
- "libc",
- "mars-xlog",
- "ndk-sys",
- "openwire",
- "prost",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "impasto-embedder-android"
-version = "0.1.0"
-dependencies = [
- "impasto",
- "impasto-bundled-plugins",
  "impasto-embedder",
- "impasto-engine",
- "impasto-javascript",
- "impasto-raster",
- "impasto-runtime-js",
  "jni 0.22.4",
  "libc",
  "libloading",
  "ndk",
  "ndk-sys",
- "tracing",
-]
-
-[[package]]
-name = "impasto-embedder-ios"
-version = "0.1.0"
-dependencies = [
- "block2",
- "dispatch2",
- "impasto",
- "impasto-bundled-plugins",
- "impasto-embedder",
- "impasto-engine",
- "impasto-javascript",
- "impasto-raster",
- "impasto-runtime-js",
- "objc2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-image-io",
- "objc2-metal",
- "objc2-quartz-core",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "impasto-embedder-macos"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dispatch2",
- "impasto",
- "impasto-bundled-plugins",
- "impasto-embedder",
- "impasto-engine",
- "impasto-javascript",
- "impasto-raster",
- "impasto-runtime-js",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -2728,7 +2548,15 @@ dependencies = [
  "objc2-image-io",
  "objc2-metal",
  "objc2-quartz-core",
+ "openwire",
+ "raw-window-handle",
+ "rustc-hash",
+ "serde",
  "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -2736,18 +2564,53 @@ dependencies = [
 name = "impasto-engine"
 version = "0.1.0"
 dependencies = [
+ "android_log-sys",
+ "anyhow",
+ "ash",
+ "base64 0.22.1",
  "bitflags",
- "impasto-api",
- "impasto-bundler",
+ "blake3",
+ "bytes",
+ "cc",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "gif",
+ "http",
+ "http-body-util",
+ "image-webp",
+ "impasto-embedder",
  "impasto-engine",
- "impasto-javascript",
- "impasto-style",
  "kurbo",
+ "libc",
+ "libloading",
+ "ndk-sys",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "openwire",
+ "ordered-float",
+ "oslog",
+ "oxc_sourcemap",
+ "png",
+ "prost",
+ "raw-window-handle",
  "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "skia-safe",
+ "subtle",
  "taffy",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
  "tracing",
+ "tracing-subscriber",
  "unicode-segmentation",
+ "url",
 ]
 
 [[package]]
@@ -2865,14 +2728,31 @@ dependencies = [
 name = "impasto-javascript"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bitflags",
  "getrandom 0.3.4",
- "impasto-reactive",
+ "imagesize 0.15.0",
+ "impasto",
+ "impasto-javascript",
+ "kurbo",
  "libc",
  "oxc",
+ "oxc_sourcemap",
  "quickjs-jit",
+ "rolldown",
+ "rolldown_common",
+ "roxmltree",
  "rustc-hash",
+ "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tiny-skia-path",
+ "tokio",
+ "tracing",
+ "ttf-parser",
  "url",
+ "usvg",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2944,62 +2824,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "impasto-raster"
-version = "0.1.0"
-dependencies = [
- "ash",
- "base64 0.22.1",
- "blake3",
- "cc",
- "image-webp",
- "impasto",
- "impasto-engine",
- "impasto-raster",
- "impasto-shader",
- "libloading",
- "objc2",
- "objc2-core-foundation",
- "objc2-metal",
- "objc2-quartz-core",
- "png",
- "raw-window-handle",
- "rustc-hash",
- "serde_json",
- "sha2 0.10.9",
- "skia-safe",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "impasto-reactive"
-version = "0.1.0"
-dependencies = [
- "rustc-hash",
-]
-
-[[package]]
-name = "impasto-runtime-js"
-version = "0.1.0"
-dependencies = [
- "bitflags",
- "impasto-api",
- "impasto-bundler",
- "impasto-engine",
- "impasto-javascript",
- "impasto-runtime-js",
- "impasto-style",
- "kurbo",
- "rustc-hash",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "impasto-shader"
-version = "0.1.0"
-
-[[package]]
 name = "impasto-share"
 version = "0.1.0"
 dependencies = [
@@ -3037,41 +2861,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "impasto-style"
-version = "0.1.0"
-dependencies = [
- "ordered-float",
- "rustc-hash",
- "serde",
- "serde_json",
- "taffy",
- "tracing",
-]
-
-[[package]]
 name = "impasto-system-info"
 version = "0.1.0"
 dependencies = [
  "fs2",
  "impasto",
  "serde",
- "tokio",
-]
-
-[[package]]
-name = "impasto-testing"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "impasto",
- "impasto-bundler",
- "impasto-engine",
- "impasto-raster",
- "impasto-runtime-js",
- "png",
- "serde",
- "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -3368,20 +3163,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "k256"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
-dependencies = [
- "cfg-if",
- "ecdsa",
- "elliptic-curve",
- "once_cell",
- "sha2 0.10.9",
- "signature",
-]
-
-[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3534,50 +3315,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "mars-xlog"
-version = "0.1.0"
-source = "git+https://github.com/peterich-rs/xlog-rs?rev=cdedbdf40868f3e1673755ec045dbf373f028fc2#cdedbdf40868f3e1673755ec045dbf373f028fc2"
-dependencies = [
- "chrono",
- "crossbeam-queue",
- "libc",
- "mars-xlog-core",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "mars-xlog-core"
-version = "0.1.0"
-source = "git+https://github.com/peterich-rs/xlog-rs?rev=cdedbdf40868f3e1673755ec045dbf373f028fc2#cdedbdf40868f3e1673755ec045dbf373f028fc2"
-dependencies = [
- "cc",
- "chrono",
- "crossbeam-channel",
- "flate2",
- "fs2",
- "hex",
- "k256",
- "libc",
- "memmap2",
- "rand_core 0.6.4",
- "thiserror 1.0.69",
- "zstd",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "mime"
@@ -4139,6 +3880,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "oslog"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80d2043d1f61d77cb2f4b1f7b7b2295f40507f5f8e9d1c8bf10a1ca5f97a3969"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

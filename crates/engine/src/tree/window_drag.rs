@@ -27,7 +27,7 @@ pub(in crate::tree) fn drag_region_envelopes(ctx: WindowDragCtx<'_>) -> Vec<Rect
         envelopes.push(titlebar);
     }
     for (&id, &region) in &ctx.interaction.app_regions {
-        if region == ::style::AppRegion::Drag
+        if region == crate::style::AppRegion::Drag
             && is_drag_region_active(ctx, id)
             && let Ok(bounds) = ctx.hit.visible_scene_rect(id)
             && !bounds.is_empty()
@@ -127,7 +127,7 @@ fn collect_drag_regions(
             .or(bounds)
             .filter(|rect| !rect.is_empty());
         match ctx.interaction.app_regions.get(&id).copied() {
-            Some(::style::AppRegion::Drag) => {
+            Some(crate::style::AppRegion::Drag) => {
                 if let Some(rect) = bounds.filter(|rect| !rect.is_empty())
                     && envelopes.iter().any(|env| rect.intersects(*env))
                 {
@@ -137,7 +137,7 @@ fn collect_drag_regions(
                     });
                 }
             }
-            Some(::style::AppRegion::NoDrag) => {
+            Some(crate::style::AppRegion::NoDrag) => {
                 if let Some(rect) = hit_bounds
                     && envelopes.iter().any(|env| rect.intersects(*env))
                 {
@@ -147,7 +147,7 @@ fn collect_drag_regions(
                     });
                 }
             }
-            None | Some(::style::AppRegion::None) => {
+            None | Some(crate::style::AppRegion::None) => {
                 if node.blocks_window_drag()
                     && let Some(rect) = hit_bounds
                     && envelopes.iter().any(|env| rect.intersects(*env))
@@ -187,8 +187,8 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::input::{EventKind, EventPhase};
+    use crate::style::{StylePatch, StyleValue};
     use crate::text::MonoShaper;
-    use ::style::{StylePatch, StyleValue};
 
     fn hit_drag(regions: &[WindowDragRegion], x: f32, y: f32) -> bool {
         for region in regions.iter().rev() {

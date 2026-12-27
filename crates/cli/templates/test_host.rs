@@ -2,6 +2,8 @@
 
 use std::{env, path::PathBuf};
 
+use impasto_cli::testing;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let root = PathBuf::from(args.next().ok_or("missing project root")?);

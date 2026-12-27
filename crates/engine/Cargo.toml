@@ -5,29 +5,126 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Internal layout, scene, and UI engine for Impasto; depend on impasto instead."
+description = "Core layout, style, shader, scene, Skia raster, and frame-host engine for Impasto."
 
 [lib]
 doctest = false
 
 [features]
+default = []
+android-app-entry = ["embedder/app-entry"]
+network-observation = ["embedder/network-observation"]
+devtools-symbols = ["dep:anyhow", "dep:flate2", "dep:oxc_sourcemap"]
+raster = [
+    "dep:ash",
+    "dep:base64",
+    "dep:blake3",
+    "dep:image-webp",
+    "dep:libloading",
+    "dep:ndk-sys",
+    "dep:objc2",
+    "dep:objc2-core-foundation",
+    "dep:objc2-metal",
+    "dep:objc2-quartz-core",
+    "dep:raw-window-handle",
+    "dep:skia-safe",
+]
+host = [
+    "embedder/host",
+    "raster",
+    "network-observation",
+    "dep:android_log-sys",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:getrandom",
+    "dep:gif",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:libc",
+    "dep:openwire",
+    "dep:oslog",
+    "dep:prost",
+    "dep:subtle",
+    "dep:tempfile",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:tracing-subscriber",
+    "dep:url",
+]
+devtools-server = []
 test-support = []
 
 [dependencies]
-javascript = { workspace = true }
-style = { workspace = true }
-impasto-api = { workspace = true }
+embedder = { workspace = true }
 bitflags = "2"
-taffy = { version = "=0.16.0", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
-rustc-hash = "2"
-thiserror = { workspace = true }
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-unicode-segmentation = "1"
 kurbo = { version = "=0.13.1", default-features = false, features = ["std"] }
+ordered-float = { version = "5", default-features = false }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+taffy = { version = "=0.16.0", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
+thiserror = { workspace = true }
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+unicode-segmentation = "1"
+
+# Optional devtools-symbols deps
+anyhow = { version = "1", optional = true }
+flate2 = { version = "1", optional = true }
+oxc_sourcemap = { version = "9", optional = true }
+
+# Optional raster deps
+base64 = { version = "0.22", optional = true }
+image-webp = { version = "0.2", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+skia-safe = { version = "0.158.0", features = ["textlayout"], optional = true }
+
+# Optional host deps
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+getrandom = { version = "0.4", optional = true }
+gif = { version = "0.14", optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+openwire = { version = "0.1.2", optional = true }
+prost = { version = "0.14", default-features = false, features = ["std", "derive"], optional = true }
+subtle = { version = "2", optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"], optional = true }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"], optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"], optional = true }
+url = { version = "2", optional = true }
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+libc = { version = "0.2", optional = true }
+oslog = { version = "0.2", default-features = false, optional = true }
+skia-safe = { version = "0.158.0", features = ["ganesh", "metal", "textlayout"], optional = true }
+objc2 = { version = "0.6.5", optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"], optional = true }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"], optional = true }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "MTLBlitCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes", "objc2-core-foundation"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_log-sys = { version = "0.3", optional = true }
+skia-safe = { version = "0.158.0", features = ["ganesh", "gl", "vulkan", "textlayout"], optional = true }
+ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
+libloading = { version = "0.8", optional = true }
+ndk-sys = { version = "=0.6.0", optional = true }
+
+[target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))'.dependencies]
+blake3 = { version = "1", optional = true }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))'.dependencies]
+skia-safe = { version = "0.158.0", features = ["ganesh", "gl", "textlayout"], optional = true }
+blake3 = { version = "1", optional = true }
 
 [dev-dependencies]
-bundler.workspace = true
-impasto-engine = { path = ".", features = ["test-support"] }
+impasto-engine = { path = ".", features = ["test-support", "host", "devtools-symbols"] }
+png = "0.18"
+sha2 = "0.10"
+tokio-tungstenite = { version = "0.26", features = ["connect"] }
 
 [lints]
 workspace = true

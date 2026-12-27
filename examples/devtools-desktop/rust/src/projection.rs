@@ -1275,7 +1275,7 @@ pub(crate) fn read_tracks(
 
 #[cfg(test)]
 mod tests {
-    use devtools_protocol::FrameRecord;
+    use impasto::diagnostics::devtools_protocol::FrameRecord;
 
     use super::*;
 
@@ -1286,7 +1286,7 @@ mod tests {
             false,
             vec![FrameRecord {
                 id: 1,
-                timing: devtools_protocol::FrameTimingRecord {
+                timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                     presented: true,
                     trigger: "vsync".to_owned(),
                     ui_ms: 10.,
@@ -1299,7 +1299,7 @@ mod tests {
                     topology: Some("platform-ui".to_owned()),
                     ..Default::default()
                 },
-                gpu: devtools_protocol::GpuTiming {
+                gpu: impasto::diagnostics::devtools_protocol::GpuTiming {
                     frame_span_us: Some(8_000.),
                     ..Default::default()
                 },
@@ -1347,7 +1347,7 @@ mod tests {
                 FrameRecord {
                     id: 7,
                     at_ms: 1.,
-                    timing: devtools_protocol::FrameTimingRecord {
+                    timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                         budget_ms: 16.,
                         script_ms: 12.,
                         raster_ms: 42.,
@@ -1358,7 +1358,7 @@ mod tests {
                 FrameRecord {
                     id: 9,
                     at_ms: 4.,
-                    timing: devtools_protocol::FrameTimingRecord {
+                    timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                         budget_ms: 16.,
                         script_ms: 24.,
                         ..Default::default()
@@ -1398,7 +1398,7 @@ mod tests {
                 .map(|id| FrameRecord {
                     id,
                     at_ms: id as f64 * 16.6,
-                    timing: devtools_protocol::FrameTimingRecord {
+                    timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                         budget_ms: 16.6,
                         ui_ms: 1.5,
                         ..Default::default()
@@ -1434,7 +1434,7 @@ mod tests {
 
 #[cfg(test)]
 mod resource_tests {
-    use devtools_protocol::FrameRecord;
+    use impasto::diagnostics::devtools_protocol::FrameRecord;
 
     use super::*;
     use crate::store::resources;
@@ -1468,16 +1468,16 @@ mod resource_tests {
             &mut data.resource_samples,
             &[FrameRecord {
                 at_ms: 52.,
-                timing: devtools_protocol::FrameTimingRecord {
+                timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                     presented: true,
                     ..Default::default()
                 },
-                scene: devtools_protocol::SceneStatsRecord {
+                scene: impasto::diagnostics::devtools_protocol::SceneStatsRecord {
                     atlas_hits: 10,
                     textures: 3,
                     ..Default::default()
                 },
-                raster: devtools_protocol::RasterBreakdownRecord {
+                raster: impasto::diagnostics::devtools_protocol::RasterBreakdownRecord {
                     atlas_bytes: 2_097_152,
                     ..Default::default()
                 },
@@ -1501,16 +1501,16 @@ mod resource_tests {
             &[
                 FrameRecord {
                     at_ms: 100.,
-                    timing: devtools_protocol::FrameTimingRecord {
+                    timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                         presented: true,
                         ..Default::default()
                     },
-                    scene: devtools_protocol::SceneStatsRecord {
+                    scene: impasto::diagnostics::devtools_protocol::SceneStatsRecord {
                         textures: 2,
                         atlas_hits: 5,
                         ..Default::default()
                     },
-                    raster: devtools_protocol::RasterBreakdownRecord {
+                    raster: impasto::diagnostics::devtools_protocol::RasterBreakdownRecord {
                         atlas_bytes: 1_048_576,
                         ..Default::default()
                     },
@@ -1518,16 +1518,16 @@ mod resource_tests {
                 },
                 FrameRecord {
                     at_ms: 200.,
-                    timing: devtools_protocol::FrameTimingRecord {
+                    timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                         presented: true,
                         ..Default::default()
                     },
-                    scene: devtools_protocol::SceneStatsRecord {
+                    scene: impasto::diagnostics::devtools_protocol::SceneStatsRecord {
                         textures: 4,
                         atlas_hits: 10,
                         ..Default::default()
                     },
-                    raster: devtools_protocol::RasterBreakdownRecord {
+                    raster: impasto::diagnostics::devtools_protocol::RasterBreakdownRecord {
                         atlas_bytes: 2_097_152,
                         ..Default::default()
                     },

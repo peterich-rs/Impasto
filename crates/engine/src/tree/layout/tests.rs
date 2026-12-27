@@ -439,9 +439,9 @@ fn masonry_layout_places_items_into_shortest_columns_supports_rtl_and_clears() -
     // Switch container to RTL and re-layout.
     tree.set_inline_style(
         grid,
-        Some(style::StylePatch::parse([(
+        Some(crate::style::StylePatch::parse([(
             "direction",
-            style::StyleValue::Str("rtl"),
+            crate::style::StyleValue::Str("rtl"),
         )])?),
     )?;
     tree.layout()?;

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use devtools_protocol::FrameRecord;
+use impasto::diagnostics::devtools_protocol::FrameRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::types::FrameStats;
@@ -438,7 +438,7 @@ mod tests {
         FrameRecord {
             id,
             at_ms,
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 presented: true,
                 budget_ms: 1000. / 60.,
                 ui_ms: 3.,
@@ -507,7 +507,7 @@ mod tests {
                 frame.timing.e2e_ms = 20.;
                 frame.timing.work_ms = 20.;
                 frame.timing.missed_vsync = true;
-                frame.gpu = devtools_protocol::GpuTiming {
+                frame.gpu = impasto::diagnostics::devtools_protocol::GpuTiming {
                     frame_span_us: Some(8000.),
                     ..Default::default()
                 };
@@ -542,7 +542,7 @@ mod tests {
         shared.timing.raster_ms = 8.;
         shared.timing.budget_ms = 0.;
         let mut gpu = sample(2, 10.);
-        gpu.gpu = devtools_protocol::GpuTiming {
+        gpu.gpu = impasto::diagnostics::devtools_protocol::GpuTiming {
             frame_span_us: Some(49_000.),
             ..Default::default()
         };
@@ -603,7 +603,7 @@ mod tests {
             .map(|id| FrameRecord {
                 id,
                 at_ms: id as f64 * 10.,
-                timing: devtools_protocol::FrameTimingRecord {
+                timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                     presented: true,
                     budget_ms: 10.,
                     ui_ms: if id == 7 { 25. } else { 4. },

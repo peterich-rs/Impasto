@@ -3,9 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use impasto_javascript::host::{
-    HostEvent, IoEvent, Method, Module, ModuleRegistry, PluginValue, StreamSink,
-};
+use impasto::abi::{HostEvent, IoEvent, Method, Module, ModuleRegistry, PluginValue, StreamSink};
 use impasto_javascript::runtime::{ModuleCatalog, ModuleStatus, RuntimeBuilder, RuntimeCounts};
 
 #[test]
@@ -28,7 +26,7 @@ fn headless_script_promise_and_timer_share_the_runtime() {
 
 #[test]
 fn user_interaction_remains_pending_after_the_transport_deadline() {
-    use impasto_javascript::host::{Method, Module, ModuleRegistry, PluginResult, PluginValue};
+    use impasto::abi::{Method, Module, ModuleRegistry, PluginResult, PluginValue};
     use impasto_javascript::runtime::{ModuleCatalog, ModuleOutcome};
 
     let (send, receive) = std::sync::mpsc::channel();

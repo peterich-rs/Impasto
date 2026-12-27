@@ -27,7 +27,7 @@ struct FunctionNames {
 pub(crate) fn write(
     path: &Path,
     source_map: &str,
-    chunks: &BTreeMap<String, bundler::ChunkOutput>,
+    chunks: &BTreeMap<String, javascript::bundler::ChunkOutput>,
 ) -> Result<()> {
     let mut maps = BTreeMap::from([("app.js", strip_symbols(source_map)?)]);
     for (name, chunk) in chunks {
@@ -45,7 +45,7 @@ fn strip_symbols(source_map: &str) -> Result<String> {
         .zip(source_map.get_source_contents())
         .map(|(path, source)| {
             source.map_or_else(Vec::new, |text| {
-                bundler::function_symbols(Path::new(path), text)
+                javascript::bundler::function_symbols(Path::new(path), text)
             })
         })
         .collect();
@@ -77,7 +77,7 @@ pub(crate) fn symbolicate(
     stack: Option<&Path>,
     trace: Option<(&Path, &Path)>,
 ) -> Result<()> {
-    let table = devtools_symbols::SymbolTable::load(path)?;
+    let table = impasto::diagnostics::devtools_symbols::SymbolTable::load(path)?;
     let resolver = table.resolver();
     let remap = |input: &str| resolver.remap(input);
     if let Some((input, output)) = trace {

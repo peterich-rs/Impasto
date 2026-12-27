@@ -36,7 +36,7 @@ class RepoInvariantChecksTest(unittest.TestCase):
     def test_raster_single_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = root / "crates/raster/src/compositor"
+            src = root / "crates/engine/src/raster/compositor"
             src.mkdir(parents=True)
             (src / "good.rs").write_text("pub fn draw() {}\n")
             boundaries.check_raster_single_path(root)
@@ -196,7 +196,7 @@ class RepoInvariantChecksTest(unittest.TestCase):
     def test_vsync_token_api(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            lib_rs = root / "crates/embedder/common/src/lib.rs"
+            lib_rs = root / "crates/embedder/src/vsync.rs"
             lib_rs.parent.mkdir(parents=True)
             lib_rs.write_text(
                 "pub trait Vsync: Send + Sync {\n"
@@ -247,10 +247,10 @@ class RepoInvariantChecksTest(unittest.TestCase):
             cfg.write_text("SPECIFICATION Spec\nINVARIANTS\n    TypeOK\nINVARIANT SingleVsyncOwner\n")
             skill = root / ".agents/skills/verify-vsync-ownership/SKILL.md"
             skill.parent.mkdir(parents=True)
-            covered = root / "crates/embedder/common/src/scheduler.rs"
+            covered = root / "crates/engine/src/host/scheduler.rs"
             covered.parent.mkdir(parents=True)
             covered.write_text("// ok\n")
-            skill.write_text("- `crates/embedder/common/src/scheduler.rs`\n")
+            skill.write_text("- `crates/engine/src/host/scheduler.rs`\n")
 
             boundaries.check_vsync_tla_spec_integrity(root)
 
@@ -269,13 +269,13 @@ class RepoInvariantChecksTest(unittest.TestCase):
             covered.unlink()
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_vsync_tla_spec_integrity(root)
-            self.assertIn("crates/embedder/common/src/scheduler.rs", str(ctx.exception))
+            self.assertIn("crates/engine/src/host/scheduler.rs", str(ctx.exception))
 
     def test_no_library_env_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            embedder_dir = root / "crates/embedder/common/src"
-            runtime_dir = root / "crates/runtime-js/src"
+            embedder_dir = root / "crates/embedder/src"
+            runtime_dir = root / "crates/javascript/src"
             for d in (embedder_dir, runtime_dir):
                 d.mkdir(parents=True)
             (embedder_dir / "config.rs").write_text(
@@ -305,16 +305,16 @@ class RepoInvariantChecksTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             session_dir = root / "crates/engine/src/session"
-            raster_dir = root / "crates/raster/src"
-            embedder_dir = root / "crates/embedder/common/src"
+            raster_dir = root / "crates/engine/src/raster"
+            embedder_dir = root / "crates/embedder/src"
             for d in (session_dir, raster_dir, embedder_dir):
                 d.mkdir(parents=True)
             (session_dir / "mod.rs").write_text("use crate::scene::LayerTree;\n")
-            (raster_dir / "shaper.rs").write_text("use engine::Rect;\n")
-            (embedder_dir / "host.rs").write_text("use engine::session::Session;\n")
-            # Tests may still construct engine::tree::Tree directly.
+            (raster_dir / "shaper.rs").write_text("use crate::Rect;\n")
+            (embedder_dir / "host.rs").write_text("use crate::bridge::Services;\n")
+            # Tests may still construct tree::Tree directly.
             (raster_dir / "tests").mkdir()
-            (raster_dir / "tests/partial.rs").write_text("use engine::tree::Tree;\n")
+            (raster_dir / "tests/partial.rs").write_text("use crate::tree::Tree;\n")
             boundaries.check_engine_tree_boundaries(root)
 
             (session_dir / "mod.rs").write_text("use crate::tree::PlatformViewPlacement;\n")
@@ -323,12 +323,12 @@ class RepoInvariantChecksTest(unittest.TestCase):
             self.assertIn("crate::tree", str(ctx.exception))
 
             (session_dir / "mod.rs").write_text("use crate::scene::PlatformViewPlacement;\n")
-            (raster_dir / "shaper.rs").write_text("use engine::tree::Rect;\n")
+            (raster_dir / "shaper.rs").write_text("use crate::tree::Rect;\n")
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_engine_tree_boundaries(root)
-            self.assertIn("engine::tree", str(ctx.exception))
+            self.assertIn("crate::tree", str(ctx.exception))
 
-            (raster_dir / "shaper.rs").write_text("use engine::Rect;\n")
+            (raster_dir / "shaper.rs").write_text("use crate::Rect;\n")
             (embedder_dir / "host.rs").write_text("use engine::tree::DevErrorOverlay;\n")
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_engine_tree_boundaries(root)
@@ -337,9 +337,9 @@ class RepoInvariantChecksTest(unittest.TestCase):
     def test_bundled_plugins_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bundled_dir = root / "crates/embedder/bundled/src"
+            bundled_dir = root / "crates/dev-host/src"
             bundled_dir.mkdir(parents=True)
-            bundled_manifest = root / "crates/embedder/bundled/Cargo.toml"
+            bundled_manifest = root / "crates/dev-host/Cargo.toml"
             bundled_lib = bundled_dir / "lib.rs"
 
             # Plugin that registers a JS module.
@@ -532,33 +532,40 @@ class RepoInvariantChecksTest(unittest.TestCase):
     def test_embedder_images_boundary_catches_grouped_use(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            images_dir = root / "crates/embedder/common/src/images"
+            images_dir = root / "crates/engine/src/host/images"
             images_dir.mkdir(parents=True)
 
             # Allowed import.
             (images_dir / "ok.rs").write_text(
-                "use crate::diagnostics::{DiagnosticsStore, TraceSpan};\n"
-                "use crate::images::{self, types::AssetId as Id};\n"
+                "use crate::host::diagnostics::{DiagnosticsStore, TraceSpan};\n"
+                "use crate::host::images::{self, types::AssetId as Id};\n"
             )
             boundaries.check_embedder_images_boundary(root)
 
             # Verify flattener directly on nested group, self, and alias.
             expanded = boundaries._expand_use_paths(
-                "use crate::{a, host::{self, UiEngine as H, Poster}};\n"
-                "use super::{types, host};\n"
+                "use crate::host::{a, runtime::{self, UiEngine as H, Poster}};\n"
+                "use super::{types, runtime};\n"
             )
             self.assertEqual(
                 expanded,
-                ["crate::a", "crate::host", "crate::host::UiEngine", "crate::host::Poster", "super::types", "super::host"],
+                [
+                    "crate::host::a",
+                    "crate::host::runtime",
+                    "crate::host::runtime::UiEngine",
+                    "crate::host::runtime::Poster",
+                    "super::types",
+                    "super::runtime",
+                ],
             )
 
-            # Grouped import crossing into crate::host must fail.
+            # Grouped import crossing into crate::host::runtime must fail.
             (images_dir / "bad_group.rs").write_text(
-                "use crate::{diagnostics::DiagnosticsStore, host::UiEngine};\n"
+                "use crate::host::{diagnostics::DiagnosticsStore, runtime::UiEngine};\n"
             )
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_embedder_images_boundary(root)
-            self.assertIn("crate::host::UiEngine", str(ctx.exception))
+            self.assertIn("crate::host::runtime::UiEngine", str(ctx.exception))
 
             # Direct inline path reference must also fail.
             (images_dir / "bad_group.rs").unlink()
@@ -570,7 +577,7 @@ class RepoInvariantChecksTest(unittest.TestCase):
     def test_non_test_file_line_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            legacy_rel = "crates/bundler/src/jsx.rs"
+            legacy_rel = "crates/javascript/src/bundler/jsx.rs"
             legacy_path = root / legacy_rel
             legacy_path.parent.mkdir(parents=True)
             legacy_path.write_text("fn x() {}\n" * 1653)

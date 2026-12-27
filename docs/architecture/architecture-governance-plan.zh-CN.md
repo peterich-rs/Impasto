@@ -1,6 +1,6 @@
 # Impasto 架构治理与重构落地方案
 
-> 基线：`feat/standard-project-templates @ 2c514e57`（`crates/embedder/macos/src/native.rs:448` 的 `clippy::unnecessary_box_pin` 已在工作区处理）
+> 基线：`feat/standard-project-templates @ 2c514e57`（`crates/embedder/src/macos/native.rs:448` 的 `clippy::unnecessary_box_pin` 已在工作区处理）
 > 规模：约 28 万行生产 Rust、5.8 万行 Rust 测试、3 万行 TS 库（glisse / sakuga 等）
 > 用途：本文是后续分阶段重构的**唯一执行依据**。每项任务都写明证据状态、改动范围、实施步骤和验收标准，可逐项独立提交。
 
@@ -61,7 +61,7 @@
 | 热 crate 中的 SipHash 容器 | engine ≈30、scene / raster / js ≈25 | 键类型混杂（整数 ID、`String`、`Arc<str>` 都有） |
 | 已有基准 | 26 个 `bench_*`（calls、list_scroll / _8px、gc_animation、text_shaping / playback、partial_redraw、dynamic_shader_partial、layout_core、tailwind_class_mount、reactive_matrix、memory_10k_nodes 等） | 覆盖面足够；缺的是零分配和复杂度方面的断言 |
 | 依赖重复 | `rustls-platform-verifier` 0.6 与 0.7 并存，`hashbrown` ×4 | 增大二进制体积 |
-| `just check` 基线 | [native.rs:448](../../crates/embedder/macos/src/native.rs#L448) 的 `clippy::unnecessary_box_pin` 已处理 | 后续每个 PR 提交前以 `just check` 全绿为门禁 |
+| `just check` 基线 | [native.rs:448](../../crates/embedder/src/macos/native.rs#L448) 的 `clippy::unnecessary_box_pin` 已处理 | 后续每个 PR 提交前以 `just check` 全绿为门禁 |
 | `just vsync-check` | ✅ 通过（377,484 个不同状态） | — |
 | TLA+ `sync_commit` | [SKILL.md](../../.agents/skills/verify-vsync-ownership/SKILL.md) 中记录的 SHA 在 git 历史中不存在 | 覆盖漂移检查无法执行，见 T3.4 |
 
@@ -70,9 +70,9 @@
 **S1. push/pop 配对是“注释契约”，由 4 个消费方各自实现。**
 [command.rs:158](../../crates/engine/src/scene/command.rs#L158) 约定：非法 blur 和 SrcOver blend 不压栈，也不消耗 pop。目前有 4 个地方各自实现这条约定：
 
-- 回放：[commands.rs:554, 642](../../crates/raster/src/playback/commands.rs#L554)
+- 回放：[commands.rs:554, 642](../../crates/engine/src/raster/playback/commands.rs#L554)
 - 元数据：[layer.rs](../../crates/engine/src/scene/layer.rs)（`compute_picture_meta`）
-- damage：[damage.rs:900](../../crates/raster/src/damage.rs#L900)
+- damage：[damage.rs:900](../../crates/engine/src/raster/damage.rs#L900)
 - 扁平录制：[layers.rs](../../crates/engine/src/tree/record/layers.rs)
 
 其中扁平录制对滚动驱动的 blur 值没有过滤，与约定不一致。生产渲染走的是 `record_layers()` 加图层回放，不受影响。
@@ -205,7 +205,7 @@ TLA+ 基线 SHA 失效；`check-javascript-boundaries.py` 中有一个变量名�
 
 #### T1.2 EMB-01 无 surface 时的截止时间推进
 - **状态**：🟢
-- **范围**：[frame_cmds.rs:129-138](../../crates/embedder/common/src/host/frame_cmds.rs#L129-L138)、[host.rs:1000-1038](../../crates/embedder/common/src/host.rs#L1000-L1038)（`refresh_wake`）、[session.rs:773-799](../../crates/runtime-js/src/player/session.rs#L773-L799)（`next_wake_ms`）、`engine::session::Session` trait
+- **范围**：[frame_cmds.rs:129-138](../../crates/engine/src/host/runtime/frame_cmds.rs#L129-L138)、[host.rs:1000-1038](../../crates/engine/src/host/runtime.rs#L1000-L1038)（`refresh_wake`）、[session.rs:773-799](../../crates/javascript/src/session/player/session.rs#L773-L799)（`next_wake_ms`）、`engine::session::Session` trait
 - **步骤**：
   1. 把 `next_wake_ms()` 拆分成三个来源，在 Session trait 上分别暴露：script timer、手势 deadline、列表可见性 deadline。
   2. 为无 surface、未暂停状态制定显式契约，每类来源只能二选一：**推进**（由对应入口实际消费）或**排除**（不参与 `refresh_wake` 的计算）。
@@ -235,8 +235,8 @@ TLA+ 基线 SHA 失效；`check-javascript-boundaries.py` 中有一个变量名�
 | T2.6 | TC-08 | 🔵 | [file_lock.rs:47-60](../../crates/cli/src/project/file_lock.rs#L47-L60) | 先做词法归一化（去掉 `.`，处理 `..`），fallback 分支只容忍 `NotFound`，其他错误一律传播 | `real/missing/../lock` 与 `real/lock` 得到同一把锁；无权限时返回错误 |
 | T2.7 | ENG-T-08 | 🔵 | [layout.rs:116-124](../../crates/engine/src/tree/list/driver/layout.rs#L116-L124)、[prefix.rs:115-128](../../crates/engine/src/tree/list/prefix.rs#L115-L128) | 测量值必须满足 `is_finite() && >= 0`，否则回退到估算值；`PrefixHeights` 改为基于 `set` 语义，非有限的 delta 直接拒绝 | 依次输入 NaN、+inf、-10 之后，再做有限值更新，`total()` 和 `find_index()` 结果精确 |
 | T2.8 | ENG-T-16 | 🔵 | [retained.rs:470](../../crates/engine/src/tree/record/retained.rs#L470)（及 `:567`、`:573`）；[layout_arena.rs:240](../../crates/engine/src/tree/layout_arena.rs#L240)（及 `:334`） | 下标访问改用 `get` / `get_mut`，不一致时让 retained 失效并回退到完整录制；删除 `hoisted_count`，改用 `containing.is_empty()` 判断 | 往 patch 里注入失效的 NodeId，能回退且不 panic |
-| T2.9 | RAS-07 | 🔵 | [bridge.cpp:12-19](../../crates/raster/src/pipeline_cache/bridge.cpp#L12-L19)、[mod.rs:519](../../crates/raster/src/pipeline_cache/mod.rs#L519)（及 `:733`、`:794`、`:899`） | static_assert 只在 64 位下生效；`sk_data?`；preload 完成后不再执行 `fs::read`；持有 preload 线程的 `JoinHandle`，在 `Drop` 时 join | armv7 交叉编译通过；preload 完成后冷 key 未命中时没有 `fs::read`；关闭后没有残留线程 |
-| T2.10 | EMB-05 | 🔵 | [discovery.rs:45-58](../../crates/embedder/common/src/diagnostics/discovery.rs#L45-L58)；CLI 扫描端 | 文件名改为 `{pid}-{port}.json`，CLI 同时兼容旧命名 | 同一 pid 注册两个端口，删除其中一个后另一个仍然存在 |
+| T2.9 | RAS-07 | 🔵 | [bridge.cpp:12-19](../../crates/engine/src/raster/pipeline_cache/bridge.cpp#L12-L19)、[mod.rs:519](../../crates/engine/src/raster/pipeline_cache/mod.rs#L519)（及 `:733`、`:794`、`:899`） | static_assert 只在 64 位下生效；`sk_data?`；preload 完成后不再执行 `fs::read`；持有 preload 线程的 `JoinHandle`，在 `Drop` 时 join | armv7 交叉编译通过；preload 完成后冷 key 未命中时没有 `fs::read`；关闭后没有残留线程 |
+| T2.10 | EMB-05 | 🔵 | [discovery.rs:45-58](../../crates/engine/src/host/diagnostics/discovery.rs#L45-L58)；CLI 扫描端 | 文件名改为 `{pid}-{port}.json`，CLI 同时兼容旧命名 | 同一 pid 注册两个端口，删除其中一个后另一个仍然存在 |
 | T2.11 | TC-07 | 🔵 | [sdk.rs:212-264](../../crates/cli/src/project/sdk.rs#L212-L264) | 先获取 `SdkInstallGuard`，再检查缓存，拿锁后二次检查；`IMPASTO_SDK_BASE_URL` 只允许 https 或 loopback；`--archive` 改为流式解压，并支持可选的 `--sha256` | http 地址被拒绝；并发安装只下载一次 |
 
 ---
@@ -419,11 +419,11 @@ flowchart LR
 |---|---|---|
 | `ENG-T` | Engine tree / layout / gesture / list | `crates/engine/src/{tree,input,session}/` |
 | `ENG-S` | Engine scene / canvas / text / motion / semantics | `crates/engine/src/{scene,canvas,text,motion,semantics}/` |
-| `RAS` | Raster / shader | `crates/raster/`、`crates/shader/` |
+| `RAS` | Raster / shader | `crates/engine/src/raster/`、`crates/shader/` |
 | `JS` | QuickJS FFI / reactive / SDK / macros | `crates/javascript/`、`crates/reactive/`、`crates/impasto/`、`crates/impasto-macros/`、`crates/impasto-api/` |
-| `RT` | Runtime JS bindings / headless test runner | `crates/runtime-js/`、`crates/testing/` |
+| `RT` | Runtime JS bindings / headless test runner | `crates/runtime-js/`、`crates/cli/src/testing/` |
 | `EMB` | Embedder（common / macOS / iOS / Android） | `crates/embedder/` |
-| `TC` | CLI / bundler / style / protocols / tools | `crates/cli/`、`crates/bundler/`、`crates/style/`、`crates/dev-protocol/`、`crates/devtools-protocol/`、`crates/devtools-symbols/`、`tools/` |
+| `TC` | CLI / bundler / style / protocols / tools | `crates/cli/`、`crates/javascript/src/bundler/`、`crates/style/`、`crates/dev-protocol/`、`crates/devtools-protocol/`、`crates/devtools-symbols/`、`tools/` |
 | `PKG` | Native plugins 与 TS UI/VFX 库 | `packages/`（含 `glisse`、`sakuga`） |
 
 ---

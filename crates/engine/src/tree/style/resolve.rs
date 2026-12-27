@@ -93,15 +93,15 @@ impl<'a> StyleResolveReadCtx<'a> {
 pub(super) fn resolve_text_style(
     tree: &mut Tree,
     id: NodeId,
-    base: style::TextStyle,
-) -> Result<style::TextStyle, Error> {
+    base: crate::style::TextStyle,
+) -> Result<crate::style::TextStyle, Error> {
     if !tree.style.positional_parents.is_empty() {
         tree.flush_positions();
     }
     let parent = tree.node(id)?.parent();
     let parent_inherited = tree.inherited_text_from_ancestors(id);
     if tree.style.nodes.get(id.index).is_none() {
-        return Ok(style::TextStyle {
+        return Ok(crate::style::TextStyle {
             color: base.color.or(parent_inherited.color),
             ..base
         });
@@ -265,7 +265,7 @@ fn compute_style(
     inherited: InheritedText,
     rtl: bool,
     position: u8,
-    cache: &mut style::ResolvedStyleCache,
+    cache: &mut crate::style::ResolvedStyleCache,
 ) -> Result<Rc<ResolvedClassStyle>, Error> {
     let resolved = resolve_with_ch(
         tree.style_read_ctx(),
@@ -306,7 +306,7 @@ fn resolve_with_ch(
     rtl: bool,
     position: u8,
     ch: f32,
-    cache: &mut style::ResolvedStyleCache,
+    cache: &mut crate::style::ResolvedStyleCache,
 ) -> Result<Rc<ResolvedClassStyle>, Error> {
     let slot = ctx.style.nodes.get(id.index).ok_or(Error::UnknownNode)?;
     let node = ctx.node(id)?;
@@ -609,7 +609,7 @@ fn apply_box_flags(tree: &mut Tree, id: NodeId, style: &ResolvedClassStyle) -> R
     }
     let cursor = view
         .map(|view| view.cursor)
-        .filter(|&cursor| cursor != style::Cursor::Auto);
+        .filter(|&cursor| cursor != crate::style::Cursor::Auto);
     if cursor.is_some() {
         tree.store.nodes.add_presence(
             id.index,
@@ -619,7 +619,7 @@ fn apply_box_flags(tree: &mut Tree, id: NodeId, style: &ResolvedClassStyle) -> R
     tree.interaction.set_cursor(id, cursor);
     let app_region = view
         .map(|view| view.app_region)
-        .filter(|&region| region != style::AppRegion::None);
+        .filter(|&region| region != crate::style::AppRegion::None);
     if app_region.is_some() {
         tree.store.nodes.add_presence(
             id.index,

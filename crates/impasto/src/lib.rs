@@ -1,191 +1,39 @@
-//! Rust API for modules linked into an Impasto application.
+//! Unified Impasto framework facade and native Rust plugin SDK.
 
 extern crate self as impasto;
 
-mod context;
-mod diagnostics;
-pub mod image;
-pub mod network;
-pub mod os;
-mod os_channel;
-mod os_events;
-mod os_plugin;
-mod path_registry;
+pub use engine::plugin::image;
+pub use engine::plugin::network;
+pub use engine::plugin::os;
+pub use engine::plugin::runtime;
+pub use engine::plugin::thread;
 
-pub mod runtime;
-mod texture;
-pub mod thread;
-mod value;
-
-use std::{collections::BTreeMap, fmt};
-
-pub use context::{
-    AppPaths, DiagnosticsSink, EventEmitter, Lifecycle, PathError, PluginContext, Subscription,
-    WindowState,
+#[cfg(target_os = "android")]
+pub use engine::plugin::{AndroidHardwareBuffer, HardwareBufferRelease};
+pub use engine::plugin::{
+    AppPaths, BlockingTask, BoundResource, Bytes, CancelToken, CanonicalPathLease,
+    CanonicalPathRegistry, DiagnosticsSink, DiagnosticsSource, EventEmitter, ExternalFrame,
+    ExternalTexture, ExternalTextureOp, ExternalTextureRegistry, FrameGeometry, FromPluginValue,
+    FutureTask, HardwareBufferCapabilities, ImpastoError, ImpastoEvents, ImpastoPlugin,
+    ImpastoType, IntoPluginValue, Lifecycle, ModuleDescriptor, NativeObject, PLUGIN_ABI_VERSION,
+    PathError, PathReserveError, PluginBundle, PluginContext, PluginInitError, PluginRegistrar,
+    PluginServices, Register, Rotation, Runtime, RuntimeBackend, Subscription, SurfaceTransform,
+    Task, TaskError, TextureError, TextureFrame, TsTypes, TypedSendError, TypedSink, WindowState,
+    YuvMatrix, canonicalize_target, normalize_lexical_path,
 };
-pub use diagnostics::DiagnosticsSource;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub use engine::plugin::{MetalNv12Chroma, MetalTexture};
 pub use impasto_macros::{
     ImpastoError, ImpastoEvents, ImpastoType, export, method, module, object,
 };
-pub use javascript::host::CancelToken;
-pub use path_registry::{
-    CanonicalPathLease, CanonicalPathRegistry, PathReserveError, canonicalize_target,
-    normalize_lexical_path,
-};
-pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
-#[cfg(target_os = "android")]
-pub use texture::{AndroidHardwareBuffer, HardwareBufferRelease};
-pub use texture::{
-    ExternalFrame, ExternalTexture, ExternalTextureRegistry, HardwareBufferCapabilities,
-    TextureError,
-};
-#[doc(hidden)]
-pub use texture::{ExternalTextureOp, TextureFrame};
-pub use texture::{FrameGeometry, Rotation, SurfaceTransform, YuvMatrix};
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-pub use texture::{MetalNv12Chroma, MetalTexture};
 pub use tracing;
-pub use value::{
-    Bytes, FromPluginValue, ImpastoType, IntoPluginValue, TsTypes, TypedSendError, TypedSink,
-};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Binary/schema ABI version for plugin [`ModuleDescriptor`] contracts.
-pub const PLUGIN_ABI_VERSION: u32 = 1;
-
-pub mod abi {
-    pub use javascript::host::*;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleDescriptor {
-    pub abi_version: u32,
-    pub name: &'static str,
-    pub specifier: &'static str,
-    pub typescript: String,
-    pub exports: Vec<&'static str>,
-    /// Calling conventions indexed by JavaScript export.
-    pub export_signatures: BTreeMap<&'static str, String>,
-    #[doc(hidden)]
-    pub selectable_exports: bool,
-}
-
-impl ModuleDescriptor {
-    pub fn from_module(module: &abi::Module) -> Result<Self, PluginInitError> {
-        Ok(Self {
-            abi_version: PLUGIN_ABI_VERSION,
-            name: module.name,
-            specifier: module.specifier,
-            typescript: module
-                .typescript_declaration()
-                .map_err(PluginInitError::new)?,
-            exports: module.export_names().collect(),
-            export_signatures: module.export_signatures().map_err(PluginInitError::new)?,
-            selectable_exports: false,
-        })
-    }
-}
-
-#[derive(Debug)]
-pub struct PluginInitError(String);
-
-impl PluginInitError {
-    pub fn new(message: impl fmt::Display) -> Self {
-        Self(message.to_string())
-    }
-}
-
-impl fmt::Display for PluginInitError {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(out)
-    }
-}
-
-impl std::error::Error for PluginInitError {}
-
-pub trait ImpastoError {
-    fn scope(&self) -> &'static str;
-    fn code(&self) -> &'static str;
-    fn message(&self) -> String;
-}
-
-pub trait ImpastoPlugin: Send + Sync + 'static {
-    fn describe(&self) -> Result<ModuleDescriptor, PluginInitError>;
-    fn build_module(&self, ctx: &PluginContext) -> Result<abi::Module, PluginInitError>;
-
-    #[doc(hidden)]
-    fn selectable_exports(&self) -> bool {
-        false
-    }
-}
-
-pub trait ImpastoEvents: 'static {
-    fn define_types(_types: &mut TsTypes) {}
-    fn declarations() -> &'static [abi::EventType];
-    fn into_event(self) -> Result<(&'static str, abi::PluginValue), String>;
-}
-
-pub type Register = fn(&mut PluginRegistrar);
-
-#[derive(Default)]
-pub struct PluginRegistrar {
-    plugins: Vec<Box<dyn ImpastoPlugin>>,
-}
-
-impl PluginRegistrar {
-    pub fn add(&mut self, plugin: impl ImpastoPlugin) {
-        self.plugins.push(Box::new(plugin));
-    }
-
-    pub fn describe(&self) -> Result<Vec<ModuleDescriptor>, PluginInitError> {
-        let mut names = std::collections::BTreeSet::new();
-        let mut specifiers = std::collections::BTreeSet::new();
-        self.plugins
-            .iter()
-            .map(|plugin| {
-                let mut module = plugin.describe()?;
-                module.selectable_exports = plugin.selectable_exports();
-                if !names.insert(module.name) || !specifiers.insert(module.specifier) {
-                    return Err(PluginInitError::new(format!(
-                        "duplicate native module {} ({})",
-                        module.specifier, module.name
-                    )));
-                }
-                Ok(module)
-            })
-            .collect()
-    }
-
-    pub fn build(&self, ctx: &PluginContext) -> Result<Vec<abi::Module>, PluginInitError> {
-        let descriptions = self.describe()?;
-        self.plugins
-            .iter()
-            .zip(descriptions)
-            .map(|(plugin, expected)| {
-                let module = plugin
-                    .build_module(&ctx.for_module(expected.name))
-                    .map_err(|error| {
-                        PluginInitError::new(format!("{}: {error}", expected.specifier))
-                    })?;
-                let mut actual = ModuleDescriptor::from_module(&module)?;
-                actual.selectable_exports = plugin.selectable_exports();
-                if actual != expected {
-                    return Err(PluginInitError::new(format!(
-                        "{}: runtime exports differ from the declaration",
-                        expected.specifier
-                    )));
-                }
-                Ok(module)
-            })
-            .collect()
-    }
-}
-
 #[doc(hidden)]
 pub mod macro_support {
-    pub use crate::runtime::scoped;
-    pub use crate::value::{decode_arg, decode_field, encode_error, finish_value};
+    pub use engine::plugin::runtime::scoped;
+    pub use engine::plugin::value::{decode_arg, decode_field, encode_error, finish_value};
 
     pub trait ExportSelection {
         const SPECIFIER: &'static str;
@@ -249,53 +97,119 @@ pub mod macro_support {
     }
 }
 
-#[doc(hidden)]
-pub trait NativeObject: Sized + 'static {
-    fn into_resource(self) -> Box<dyn abi::NativeResource>;
-    fn typescript(types: &mut TsTypes) -> String;
+pub mod abi {
+    pub use engine::abi::*;
 }
 
-#[doc(hidden)]
-pub struct BoundResource {
-    names: &'static [&'static str],
-    bind: Option<Box<dyn FnOnce(CancelToken) -> Vec<abi::Method>>>,
-    methods: Vec<abi::Method>,
+pub mod ui {
+    pub use engine::{
+        Error, LayoutError, NodeId, Rect, canvas, cast, geometry, input, motion, scene, semantics,
+        text, tree,
+    };
 }
 
-impl BoundResource {
-    pub fn new(
-        names: &'static [&'static str],
-        bind: impl FnOnce(CancelToken) -> Vec<abi::Method> + 'static,
-    ) -> Self {
-        Self {
-            names,
-            bind: Some(Box::new(bind)),
-            methods: Vec::new(),
+pub mod session {
+    pub use engine::session::*;
+}
+
+pub mod style {
+    pub use engine::style::*;
+}
+
+pub mod shader {
+    pub use engine::shader::*;
+}
+
+pub mod diagnostics {
+    pub use engine::diagnostics::*;
+}
+
+#[cfg(feature = "raster")]
+pub mod raster {
+    pub use engine::raster::*;
+}
+
+#[cfg(feature = "host")]
+pub mod host {
+    pub use engine::host::*;
+}
+
+#[cfg(feature = "host")]
+pub mod app {
+    use std::sync::Arc;
+
+    pub use engine::host::HostEngineLauncher;
+    pub use engine::plugin::{PluginBundle, PluginServices};
+    pub use engine::session::{ProgramLoader, ProgramRequest};
+
+    /// Installs the engine launcher for the current process.
+    pub fn install_launcher(loader: Arc<dyn ProgramLoader>) {
+        HostEngineLauncher::install(loader);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub mod macos {
+        use std::process::ExitCode;
+        use std::sync::Arc;
+
+        pub use engine::embedder::macos::{Callbacks, OpenUrl};
+        pub use engine::plugin::PluginBundle;
+
+        use crate::app::HostEngineLauncher;
+        use crate::session::ProgramLoader;
+
+        pub fn main_with_launcher(
+            loader: Arc<dyn ProgramLoader>,
+            plugins: Option<PluginBundle>,
+        ) -> ExitCode {
+            engine::embedder::macos::main_with_launcher(
+                Arc::new(HostEngineLauncher::new(loader)),
+                plugins,
+            )
+        }
+
+        #[doc(hidden)]
+        pub fn exit_status_with_plugins(
+            loader: Arc<dyn ProgramLoader>,
+            open_url: Option<OpenUrl>,
+            callbacks: Option<Callbacks>,
+            plugins: Option<PluginBundle>,
+        ) -> u8 {
+            engine::embedder::macos::exit_status_with_plugins(
+                Arc::new(HostEngineLauncher::new(loader)),
+                open_url,
+                callbacks,
+                plugins,
+            )
         }
     }
-}
 
-impl abi::NativeResource for BoundResource {
-    fn methods(&self) -> &'static [&'static str] {
-        self.names
-    }
+    #[cfg(target_os = "ios")]
+    pub mod ios {
+        use std::sync::Arc;
 
-    fn method(&mut self, name: &str, cancel: &CancelToken) -> Option<abi::Method> {
-        if let Some(bind) = self.bind.take() {
-            self.methods = bind(cancel.clone());
+        pub use engine::embedder::ios::*;
+
+        use crate::app::HostEngineLauncher;
+        use crate::session::ProgramLoader;
+
+        /// Installs both the language runtime launcher and the application plugin bundle.
+        pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
+            HostEngineLauncher::install(loader);
+            engine::embedder::ios::install_plugins(plugins)
         }
-        self.methods
-            .iter()
-            .find(|method| method.name == name)
-            .cloned()
     }
 
-    fn call(
-        &mut self,
-        method: &str,
-        _: &[abi::PluginValue],
-        _: &CancelToken,
-    ) -> Result<abi::PluginValue, String> {
-        Err(format!("unknown resource method {method:?}"))
+    #[cfg(target_os = "android")]
+    pub mod android {
+        pub use engine::embedder::android::*;
+
+        pub fn install_app(
+            loader: std::sync::Arc<dyn crate::session::ProgramLoader>,
+            plugins: crate::PluginBundle,
+        ) -> bool {
+            crate::app::HostEngineLauncher::install(loader);
+            engine::embedder::android::install_plugins(plugins)
+        }
     }
 }

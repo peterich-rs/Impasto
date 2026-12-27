@@ -86,7 +86,7 @@ pub fn compile_with_extensions(
         }
     }
     if module {
-        if !crate::host::valid_specifier(name) {
+        if !impasto::abi::valid_specifier(name) {
             return Err(BytecodeError::Script(format!(
                 "invalid module specifier {name:?}"
             )));

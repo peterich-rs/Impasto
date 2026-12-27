@@ -349,7 +349,7 @@ fn assemble_inner(
     let (release, split, hot) = script_mode_bundle_flags(invocation.script_mode);
     let linker_manifest = linker_manifest_from(&graph, &descriptors);
     let entry = app.entry_for(Some(plan.platform.as_str()));
-    let bundle_options = bundler::BundleOptions {
+    let bundle_options = javascript::bundler::BundleOptions {
         root: app.root.clone(),
         assets_dir: Some(app.assets().to_path_buf()),
         entry: entry.clone(),
@@ -362,7 +362,7 @@ fn assemble_inner(
         declared_packages: app.enforce_dependencies.then(|| app.dependencies.clone()),
         ..Default::default()
     };
-    let linked = bundler::bundle(bundle_options)?;
+    let linked = javascript::bundler::bundle(bundle_options)?;
     for warning in &linked.warnings {
         eprintln!("{warning}");
     }
@@ -566,8 +566,8 @@ fn script_mode_bundle_flags(mode: ScriptMode) -> (bool, bool, bool) {
 fn linker_manifest_from(
     graph: &ResolvedGraph,
     descriptors: &DescriptorSnapshot,
-) -> bundler::PluginManifest {
-    bundler::PluginManifest::new(
+) -> javascript::bundler::PluginManifest {
+    javascript::bundler::PluginManifest::new(
         graph.target.as_str().to_owned(),
         graph.js_entries.clone(),
         graph.disabled_entries.clone(),
@@ -583,8 +583,8 @@ fn compile_bundle_payload(
     platform: TargetPlatform,
     plan: &ConfigurationPlan,
     selection: &SelectionResult,
-    linked: &bundler::Bundle,
-    manifest: &bundler::PluginManifest,
+    linked: &javascript::bundler::Bundle,
+    manifest: &javascript::bundler::PluginManifest,
 ) -> Result<AssemblyPayload> {
     let is_release = script_mode == ScriptMode::Release;
     let (script_filename, script_bytes) = if is_release {
@@ -613,9 +613,15 @@ fn compile_bundle_payload(
             .iter()
             .map(|(module, names)| (*module, names.as_slice()))
             .collect::<Vec<_>>();
-        let registry = engine::session::ModuleRegistry::new(Vec::new());
+        let registry = impasto::session::ModuleRegistry::new(Vec::new());
         let bytes = if linked.chunks.is_empty() {
-            runtime_js::compile_with_native_exports(&linked.code, "app.js", true, registry, &refs)?
+            javascript::session::compile_with_native_exports(
+                &linked.code,
+                "app.js",
+                true,
+                registry,
+                &refs,
+            )?
         } else {
             let sources = std::iter::once(("app.js".to_owned(), linked.code.clone()))
                 .chain(
@@ -625,7 +631,7 @@ fn compile_bundle_payload(
                         .map(|(name, chunk)| (name.clone(), chunk.code.clone())),
                 )
                 .collect();
-            runtime_js::compile_archive("app.js", sources, registry, &refs)?
+            javascript::session::compile_archive("app.js", sources, registry, &refs)?
         };
         ("app.bin".to_owned(), bytes.as_ref().to_vec())
     } else {
@@ -664,7 +670,7 @@ fn compile_bundle_payload(
 fn build_installed_contract(
     plan: &ConfigurationPlan,
     selection: &SelectionResult,
-    linked: &bundler::Bundle,
+    linked: &javascript::bundler::Bundle,
 ) -> Result<Vec<u8>> {
     let mut chunks = BTreeMap::from([("app.js", &linked.entry_native_use)]);
     chunks.extend(
@@ -860,7 +866,7 @@ fn stage_outputs(
     if plan.platform == TargetPlatform::Android {
         fs::create_dir_all(stage_assets.join("fonts"))?;
         for file in ["Sans.ttf", "NOTICE"] {
-            let src = framework.join("crates/raster/assets/fonts").join(file);
+            let src = framework.join("crates/engine/assets/fonts").join(file);
             if src.is_file() {
                 fs::copy(src, stage_assets.join("fonts").join(file))?;
             }

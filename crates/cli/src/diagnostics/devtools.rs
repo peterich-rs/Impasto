@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry};
+use impasto::diagnostics::devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry};
 
 #[derive(Args)]
 pub(crate) struct Options {
@@ -429,7 +429,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: devtools_protocol::PROTOCOL_VERSION,
+            protocol_version: impasto::diagnostics::devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,

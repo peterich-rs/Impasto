@@ -16,8 +16,8 @@ def samples(root, rounds):
     for _ in range(rounds):
         result = subprocess.run(
             [
-                "cargo", "test", "--release", "--locked", "-p", "impasto-raster",
-                "--test", "bench", "bench_partial_redraw", "--",
+                "cargo", "test", "--release", "--locked", "-p", "impasto-engine",
+                "--features", "raster", "--test", "raster_bench", "bench_partial_redraw", "--",
                 "--ignored", "--nocapture", "--test-threads=1",
             ],
             cwd=root, env=env, check=True, text=True, stdout=subprocess.PIPE,

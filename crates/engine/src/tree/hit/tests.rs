@@ -237,9 +237,9 @@ fn clip_path_shapes_prune_hit_testing() -> Result<(), Error> {
     tree.set_inline_style(
         circle_box,
         Some(
-            style::StylePatch::parse([(
+            crate::style::StylePatch::parse([(
                 "clipPath",
-                style::StyleValue::Str("circle(40px at 50px 50px)"),
+                crate::style::StyleValue::Str("circle(40px at 50px 50px)"),
             )])
             .unwrap(),
         ),
@@ -252,9 +252,9 @@ fn clip_path_shapes_prune_hit_testing() -> Result<(), Error> {
     tree.set_inline_style(
         poly_box,
         Some(
-            style::StylePatch::parse([(
+            crate::style::StylePatch::parse([(
                 "clipPath",
-                style::StyleValue::Str("polygon(50% 0%, 100% 100%, 0% 100%)"),
+                crate::style::StyleValue::Str("polygon(50% 0%, 100% 100%, 0% 100%)"),
             )])
             .unwrap(),
         ),
@@ -281,9 +281,9 @@ fn clip_path_inset_patch_updates_layer_in_place() -> Result<(), Error> {
     tree.set_inline_style(
         root,
         Some(
-            style::StylePatch::parse([(
+            crate::style::StylePatch::parse([(
                 "clipPath",
-                style::StyleValue::Str("inset(10px round 8px)"),
+                crate::style::StyleValue::Str("inset(10px round 8px)"),
             )])
             .unwrap(),
         ),
@@ -295,9 +295,9 @@ fn clip_path_inset_patch_updates_layer_in_place() -> Result<(), Error> {
     tree.set_inline_style(
         root,
         Some(
-            style::StylePatch::parse([(
+            crate::style::StylePatch::parse([(
                 "clipPath",
-                style::StyleValue::Str("inset(20px round 4px)"),
+                crate::style::StyleValue::Str("inset(20px round 4px)"),
             )])
             .unwrap(),
         ),
@@ -332,8 +332,11 @@ fn transform_matrix_homography_and_backface_cull() -> Result<(), Error> {
     tree.set_inline_style(
         card,
         Some(
-            style::StylePatch::parse([("transform", style::StyleValue::Str("rotateY(180deg)"))])
-                .unwrap(),
+            crate::style::StylePatch::parse([(
+                "transform",
+                crate::style::StyleValue::Str("rotateY(180deg)"),
+            )])
+            .unwrap(),
         ),
     )?;
 
@@ -341,17 +344,26 @@ fn transform_matrix_homography_and_backface_cull() -> Result<(), Error> {
     tree.set_inline_style(
         front,
         Some(
-            style::StylePatch::parse([("backfaceVisibility", style::StyleValue::Str("hidden"))])
-                .unwrap(),
+            crate::style::StylePatch::parse([(
+                "backfaceVisibility",
+                crate::style::StyleValue::Str("hidden"),
+            )])
+            .unwrap(),
         ),
     )?;
     let back = pressable_box(&mut tree, 100.0, 100.0)?;
     tree.set_inline_style(
         back,
         Some(
-            style::StylePatch::parse([
-                ("transform", style::StyleValue::Str("rotateY(180deg)")),
-                ("backfaceVisibility", style::StyleValue::Str("hidden")),
+            crate::style::StylePatch::parse([
+                (
+                    "transform",
+                    crate::style::StyleValue::Str("rotateY(180deg)"),
+                ),
+                (
+                    "backfaceVisibility",
+                    crate::style::StyleValue::Str("hidden"),
+                ),
             ])
             .unwrap(),
         ),
@@ -365,8 +377,11 @@ fn transform_matrix_homography_and_backface_cull() -> Result<(), Error> {
     tree.set_inline_style(
         skew_box,
         Some(
-            style::StylePatch::parse([("transform", style::StyleValue::Str("skewX(45deg)"))])
-                .unwrap(),
+            crate::style::StylePatch::parse([(
+                "transform",
+                crate::style::StyleValue::Str("skewX(45deg)"),
+            )])
+            .unwrap(),
         ),
     )?;
     tree.add_child(root, skew_box)?;

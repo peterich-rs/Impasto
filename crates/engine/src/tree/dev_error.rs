@@ -75,7 +75,8 @@ pub(in crate::tree) fn record_dev_error(tree: &mut Tree, commands: &mut Vec<Comm
     if let (Some(overlay), Some((width, height))) =
         (&tree.debug.dev_error, tree.viewport.viewport())
     {
-        overlay.record(
+        record_overlay(
+            overlay,
             &mut *tree.layout.shaper,
             panel(width, height, overlay.collapsed),
             commands,
@@ -83,62 +84,65 @@ pub(in crate::tree) fn record_dev_error(tree: &mut Tree, commands: &mut Vec<Comm
     }
 }
 
-impl DevErrorOverlay {
-    fn record(&self, shaper: &mut dyn Shaper, rect: Rect, commands: &mut Vec<Command>) {
-        if rect.w < 92.0 || rect.h < 32.0 {
-            return;
+fn record_overlay(
+    overlay: &DevErrorOverlay,
+    shaper: &mut dyn Shaper,
+    rect: Rect,
+    commands: &mut Vec<Command>,
+) {
+    if rect.w < 92.0 || rect.h < 32.0 {
+        return;
+    }
+    let button = button(rect);
+    commands.push(box_command(rect, [36, 19, 24, 255], [219, 81, 92, 255]));
+    commands.push(box_command(button, [89, 38, 47, 255], [130, 62, 71, 255]));
+    draw(
+        shaper,
+        if overlay.collapsed { "+" } else { "−" },
+        button.x + 7.0,
+        button.y + 2.0,
+        button.w - 10.0,
+        16.0,
+        [255; 4],
+        commands,
+    );
+    draw(
+        shaper,
+        &overlay.title,
+        rect.x + 12.0,
+        rect.y + 9.0,
+        rect.w - 56.0,
+        15.0,
+        [255, 233, 235, 255],
+        commands,
+    );
+    if overlay.collapsed {
+        return;
+    }
+    let mut y = rect.y + 38.0;
+    let width = rect.w - 24.0;
+    let bottom = rect.y + rect.h - 12.0;
+    let line = overlay
+        .location
+        .iter()
+        .map(String::as_str)
+        .chain(overlay.message.lines())
+        .chain(overlay.snippet.iter().flat_map(|snippet| snippet.lines()))
+        .chain(overlay.stack.iter().map(String::as_str));
+    for text in line.take(24) {
+        if y + 18.0 > bottom {
+            break;
         }
-        let button = button(rect);
-        commands.push(box_command(rect, [36, 19, 24, 255], [219, 81, 92, 255]));
-        commands.push(box_command(button, [89, 38, 47, 255], [130, 62, 71, 255]));
-        draw(
+        y += draw(
             shaper,
-            if self.collapsed { "+" } else { "−" },
-            button.x + 7.0,
-            button.y + 2.0,
-            button.w - 10.0,
-            16.0,
-            [255; 4],
-            commands,
-        );
-        draw(
-            shaper,
-            &self.title,
+            text,
             rect.x + 12.0,
-            rect.y + 9.0,
-            rect.w - 56.0,
-            15.0,
-            [255, 233, 235, 255],
+            y,
+            width,
+            13.0,
+            [241, 207, 212, 255],
             commands,
-        );
-        if self.collapsed {
-            return;
-        }
-        let mut y = rect.y + 38.0;
-        let width = rect.w - 24.0;
-        let bottom = rect.y + rect.h - 12.0;
-        let line = self
-            .location
-            .iter()
-            .map(String::as_str)
-            .chain(self.message.lines())
-            .chain(self.snippet.iter().flat_map(|snippet| snippet.lines()))
-            .chain(self.stack.iter().map(String::as_str));
-        for text in line.take(24) {
-            if y + 18.0 > bottom {
-                break;
-            }
-            y += draw(
-                shaper,
-                text,
-                rect.x + 12.0,
-                y,
-                width,
-                13.0,
-                [241, 207, 212, 255],
-                commands,
-            ) + 2.0;
-        }
+        ) + 2.0;
     }
 }
 

@@ -1,10 +1,10 @@
 use super::*;
 
-use crate::{scene, text::MonoShaper};
-use style::{
+use crate::style::{
     StyleValue::{Bool, Number, Str},
     theme_vars,
 };
+use crate::{scene, text::MonoShaper};
 
 #[test]
 fn cached_classes_preserve_view_scroll_and_stack_layout() -> Result<(), Error> {

@@ -6,8 +6,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use impasto::abi::{Method, Module, ModuleRegistry, PluginValue};
 use impasto_javascript::compiler::compile;
-use impasto_javascript::host::{Method, Module, ModuleRegistry, PluginValue};
 use impasto_javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
 
 #[test]

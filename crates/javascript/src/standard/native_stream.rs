@@ -4,8 +4,8 @@ use rquickjs::class::Trace;
 use rquickjs::function::{Constructor, This};
 use rquickjs::{Class, Ctx, Function, JsLifetime, Object, Result, Value};
 
-use crate::host::{Credit, Route, StreamEvent};
 use crate::runtime::quickjs::codec;
+use impasto::abi::{Credit, Route, StreamEvent};
 
 use super::{events, streams};
 

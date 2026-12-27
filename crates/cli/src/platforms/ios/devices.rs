@@ -245,7 +245,7 @@ impl RunDevice {
             Self::Physical(udid) => device_config
                 .map(|config| {
                     crate::diagnostics::devtools::register_device(
-                        devtools_protocol::DeviceKind::Ios,
+                        impasto::diagnostics::devtools_protocol::DeviceKind::Ios,
                         udid,
                         &package,
                         config,

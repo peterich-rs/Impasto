@@ -473,9 +473,9 @@ fn interactive_drag_on_bind_motion_uses_layer_values_fast_patch() -> Result<(), 
     tree.set_size(card, 160.0, 120.0)?;
     tree.set_inline_style(
         card,
-        Some(style::StylePatch::parse([(
+        Some(crate::style::StylePatch::parse([(
             "overflow",
-            style::StyleValue::Str("hidden"),
+            crate::style::StyleValue::Str("hidden"),
         )])?),
     )?;
     let inner = tree.decorated([200, 200, 200, 255], 0.0)?;

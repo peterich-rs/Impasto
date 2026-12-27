@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use devtools_symbols::Resolver;
+use impasto::diagnostics::devtools_symbols::Resolver;
 use serde_json::Value;
 
 use crate::types::{Row, RowSlice, clip, matches};

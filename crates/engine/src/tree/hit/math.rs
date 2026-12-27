@@ -281,10 +281,10 @@ pub(super) fn matrix4_flips_orientation(m: &[f32; 16], lx: f32, ly: f32) -> bool
     (cx * ry - cy * rx) <= 0.0
 }
 
-fn resolve_hit_len(len: style::geometry::DefiniteLength, base: f32) -> f32 {
+fn resolve_hit_len(len: crate::style::geometry::DefiniteLength, base: f32) -> f32 {
     len.to_points(
-        style::geometry::AbsoluteLength::Points(style::geometry::px(base)),
-        style::geometry::REM_SIZE,
+        crate::style::geometry::AbsoluteLength::Points(crate::style::geometry::px(base)),
+        crate::style::geometry::REM_SIZE,
     )
     .0
 }
@@ -292,8 +292,8 @@ fn resolve_hit_len(len: style::geometry::DefiniteLength, base: f32) -> f32 {
 /// Direct zero-allocation ray-casting / winding-number polygon hit-test.
 fn point_in_polygon(
     points: &[(
-        style::geometry::DefiniteLength,
-        style::geometry::DefiniteLength,
+        crate::style::geometry::DefiniteLength,
+        crate::style::geometry::DefiniteLength,
     )],
     w: f32,
     h: f32,
@@ -357,13 +357,19 @@ pub(super) fn point_in_clip_shape(
     px: f32,
     py: f32,
 ) -> bool {
-    use style::effects::{ClipRadius, ClipShape};
+    use crate::style::effects::{ClipRadius, ClipShape};
     let lx = px - abs_x;
     let ly = py - abs_y;
     match &compiled.shape {
         ClipShape::Inset(inset) => inset.contains(
-            style::geometry::size(style::geometry::px(w), style::geometry::px(h)),
-            style::geometry::point(style::geometry::px(lx), style::geometry::px(ly)),
+            crate::style::geometry::size(
+                crate::style::geometry::px(w),
+                crate::style::geometry::px(h),
+            ),
+            crate::style::geometry::point(
+                crate::style::geometry::px(lx),
+                crate::style::geometry::px(ly),
+            ),
         ),
         ClipShape::Circle { radius, center } => {
             let cx = resolve_hit_len(center[0], w);

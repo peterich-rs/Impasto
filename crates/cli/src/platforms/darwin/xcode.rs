@@ -49,7 +49,7 @@ pub(crate) fn publish_darwin_plan(
         )?,
         BuildMode::Release => {
             let entry = app.entry_for(Some(platform.as_str()));
-            let bundle_options = bundler::BundleOptions {
+            let bundle_options = javascript::bundler::BundleOptions {
                 root: app.root.clone(),
                 assets_dir: Some(app.assets().to_path_buf()),
                 entry,
@@ -62,7 +62,7 @@ pub(crate) fn publish_darwin_plan(
                 declared_packages: app.enforce_dependencies.then(|| app.dependencies.clone()),
                 ..Default::default()
             };
-            let linked = bundler::bundle(bundle_options)?;
+            let linked = javascript::bundler::bundle(bundle_options)?;
             let usage = crate::plugins::select::NativeUsage::from_bundle(&linked);
             crate::plugins::select::select(
                 &graph,

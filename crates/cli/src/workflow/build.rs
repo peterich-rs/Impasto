@@ -12,7 +12,7 @@ use std::{
 pub struct BuildOptions {
     pub debug: bool,
     pub script_mode: crate::workflow::request::ScriptMode,
-    pub hot: Option<std::cell::RefCell<bundler::WatchLinker>>,
+    pub hot: Option<std::cell::RefCell<javascript::bundler::WatchLinker>>,
     pub verbose: bool,
     pub trace: bool,
     pub defines: std::collections::BTreeMap<String, String>,
@@ -256,7 +256,7 @@ pub(crate) fn bundle_update(
     Ok(linked.code)
 }
 
-fn owned_exports(manifest: bundler::PluginManifest) -> Vec<(String, Vec<String>)> {
+fn owned_exports(manifest: javascript::bundler::PluginManifest) -> Vec<(String, Vec<String>)> {
     manifest
         .exports()
         .map(|(module, names)| {
@@ -273,7 +273,7 @@ fn write_bundle(
     target: Option<&str>,
     directory: &Path,
     exports: Vec<(String, Vec<String>)>,
-    linked: bundler::Bundle,
+    linked: javascript::bundler::Bundle,
     report: Option<crate::quality::size::Output<'_>>,
 ) -> Result<PathBuf> {
     fs::create_dir_all(directory)?;
@@ -286,7 +286,7 @@ fn write_bundle(
         remove_file_if_exists(&bytecode)?;
         esm
     } else {
-        let registry = engine::session::ModuleRegistry::new(Vec::new());
+        let registry = impasto::session::ModuleRegistry::new(Vec::new());
         let names = exports
             .iter()
             .filter_map(|(module, names)| {
@@ -304,7 +304,7 @@ fn write_bundle(
             .map(|(module, names)| (*module, names.as_slice()))
             .collect::<Vec<_>>();
         let bytes = if linked.chunks.is_empty() {
-            runtime_js::compile_with_native_exports(
+            javascript::session::compile_with_native_exports(
                 &linked.code,
                 "app.js",
                 true,
@@ -320,7 +320,7 @@ fn write_bundle(
                         .map(|(name, chunk)| (name.clone(), chunk.code.clone())),
                 )
                 .collect();
-            runtime_js::compile_archive("app.js", sources, registry, &exports)?
+            javascript::session::compile_archive("app.js", sources, registry, &exports)?
         };
         if report.is_some() {
             sizes.clone_from(bytes.module_sizes());
@@ -363,8 +363,8 @@ fn link_source(
     app: &App,
     entry: &Path,
     options: &BuildOptions,
-    plugins: Option<bundler::PluginManifest>,
-) -> Result<bundler::Bundle> {
+    plugins: Option<javascript::bundler::PluginManifest>,
+) -> Result<javascript::bundler::Bundle> {
     link_source_mode(
         &app.root,
         Some(app),
@@ -380,14 +380,14 @@ fn link_source_mode(
     app: Option<&App>,
     entry: &Path,
     options: &BuildOptions,
-    plugins: Option<bundler::PluginManifest>,
+    plugins: Option<javascript::bundler::PluginManifest>,
     split: bool,
-) -> Result<bundler::Bundle> {
+) -> Result<javascript::bundler::Bundle> {
     let framework = toolchain::framework()?;
     if options.verbose {
         eprintln!("impasto: Oxc + Rolldown {}", entry.display());
     }
-    let link = bundler::BundleOptions {
+    let link = javascript::bundler::BundleOptions {
         root: root.to_path_buf(),
         assets_dir: app.map(|app| app.assets().to_path_buf()),
         entry: entry.to_path_buf(),
@@ -407,7 +407,7 @@ fn link_source_mode(
     };
     let linked = match &options.hot {
         Some(watch) => watch.borrow_mut().bundle(link)?,
-        None => bundler::bundle(link)?,
+        None => javascript::bundler::bundle(link)?,
     };
     for warning in &linked.warnings {
         eprintln!("{warning}");

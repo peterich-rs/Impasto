@@ -24,14 +24,7 @@ pub enum FillRule {
 }
 
 /// One segment of a path already mapped into canvas space.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PathVerb {
-    Move(f32, f32),
-    Line(f32, f32),
-    Quad(f32, f32, f32, f32),
-    Cubic(f32, f32, f32, f32, f32, f32),
-    Close,
-}
+pub use embedder::types::platform_views::PathVerb;
 
 /// A path plus the rule used when it is filled or clipped.
 #[derive(Clone, Debug, PartialEq)]

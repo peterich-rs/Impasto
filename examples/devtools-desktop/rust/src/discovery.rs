@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry};
+use impasto::diagnostics::devtools_protocol::{DeviceKind, DeviceSessionEntry, LocalSessionEntry};
 use impasto::ImpastoType;
 use serde::de::DeserializeOwned;
 
@@ -415,7 +415,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port: 12345,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: devtools_protocol::PROTOCOL_VERSION,
+            protocol_version: impasto::diagnostics::devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,
@@ -430,7 +430,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port: 12346,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: devtools_protocol::PROTOCOL_VERSION,
+            protocol_version: impasto::diagnostics::devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,
@@ -444,7 +444,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port: 12347,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: devtools_protocol::PROTOCOL_VERSION,
+            protocol_version: impasto::diagnostics::devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,
@@ -484,7 +484,7 @@ mod tests {
             platform: std::env::consts::OS.to_owned(),
             port,
             token: "0123456789abcdef0123456789abcdef".to_owned(),
-            protocol_version: devtools_protocol::PROTOCOL_VERSION,
+            protocol_version: impasto::diagnostics::devtools_protocol::PROTOCOL_VERSION,
             project_root: None,
             framework_root: None,
             source_map: None,

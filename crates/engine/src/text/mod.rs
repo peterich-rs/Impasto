@@ -14,4 +14,4 @@ pub use shaper::test_support;
 pub use shaper::*;
 
 /// Maximum size of one application-registered font resource.
-pub const MAX_APP_FONT_BYTES: usize = 4 * 1024 * 1024;
+pub use embedder::types::MAX_APP_FONT_BYTES;

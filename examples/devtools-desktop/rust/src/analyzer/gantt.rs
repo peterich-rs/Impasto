@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use devtools_protocol::FrameRecord;
+use impasto::diagnostics::devtools_protocol::FrameRecord;
 use serde_json::{Value, json};
 
 use crate::store::frames;
@@ -325,12 +325,12 @@ mod tests {
     #[test]
     fn raster_breakdown_does_not_add_parent_spans_to_their_stages() {
         let mut frame = FrameRecord {
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 surface_present_ms: 0.25,
                 present_ms: 5.,
                 ..Default::default()
             },
-            raster: devtools_protocol::RasterBreakdownRecord {
+            raster: impasto::diagnostics::devtools_protocol::RasterBreakdownRecord {
                 picture_prepare_ms: 2.,
                 glyph_prepare_ms: 0.5,
                 compose_ms: 3.5,
@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn script_residual_keeps_layout_and_raster_queue_in_place() {
         let frame = FrameRecord {
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 ui_ms: 18.2,
                 script_ms: 10.,
                 layout_ms: 4.,
@@ -372,12 +372,12 @@ mod tests {
                 queue_ms: 0.3,
                 ..Default::default()
             },
-            script: devtools_protocol::ScriptBreakdownRecord {
+            script: impasto::diagnostics::devtools_protocol::ScriptBreakdownRecord {
                 motion_ms: 0.4,
                 layout_cb_ms: 1.1,
                 ..Default::default()
             },
-            layout: devtools_protocol::LayoutMetricsRecord {
+            layout: impasto::diagnostics::devtools_protocol::LayoutMetricsRecord {
                 canvas_prepare_ms: 0.6,
                 ..Default::default()
             },
@@ -395,14 +395,14 @@ mod tests {
     #[test]
     fn forced_work_is_charged_once_and_both_charts_share_totals() {
         let frame = FrameRecord {
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 ui_ms: 18.,
                 script_ms: 10.,
                 layout_ms: 7.,
                 record_ms: 2.,
                 ..Default::default()
             },
-            script: devtools_protocol::ScriptBreakdownRecord {
+            script: impasto::diagnostics::devtools_protocol::ScriptBreakdownRecord {
                 callback_ms: 4.,
                 script_sync_layout_ms: 6.,
                 sync_layout_ms: 6.,
@@ -410,7 +410,7 @@ mod tests {
                 sync_layout_count: 2,
                 ..Default::default()
             },
-            layout: devtools_protocol::LayoutMetricsRecord {
+            layout: impasto::diagnostics::devtools_protocol::LayoutMetricsRecord {
                 laywork_ms: 8.,
                 ..Default::default()
             },
@@ -438,7 +438,7 @@ mod tests {
         let cases = [
             FrameRecord::default(),
             FrameRecord {
-                timing: devtools_protocol::FrameTimingRecord {
+                timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                     ui_ms: 0.4,
                     gesture_ms: 0.2,
                     script_ms: 0.8,
@@ -446,7 +446,7 @@ mod tests {
                     record_ms: 0.4,
                     ..Default::default()
                 },
-                script: devtools_protocol::ScriptBreakdownRecord {
+                script: impasto::diagnostics::devtools_protocol::ScriptBreakdownRecord {
                     input_sync_layout_ms: 0.1,
                     motion_ms: 0.5,
                     dispatch_ms: 0.6,
@@ -456,13 +456,13 @@ mod tests {
                 ..FrameRecord::default()
             },
             FrameRecord {
-                timing: devtools_protocol::FrameTimingRecord {
+                timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                     ui_ms: 12.5,
                     script_ms: 4.0,
                     record_ms: 0.7,
                     ..Default::default()
                 },
-                script: devtools_protocol::ScriptBreakdownRecord {
+                script: impasto::diagnostics::devtools_protocol::ScriptBreakdownRecord {
                     script_sync_layout_ms: 1.5,
                     job_checkpoints_ms: [0.3, 0.2, 0.4, 0.5],
                     motion_ms: 1.2,
@@ -475,13 +475,13 @@ mod tests {
                     layout_cb_sync_ms: 0.2,
                     ..Default::default()
                 },
-                semantics: devtools_protocol::SemanticsRecord {
+                semantics: impasto::diagnostics::devtools_protocol::SemanticsRecord {
                     semantics_ms: 0.1,
                     platform_views_ms: 0.2,
                     accessibility_ms: 0.1,
                     ..Default::default()
                 },
-                layout: devtools_protocol::LayoutMetricsRecord {
+                layout: impasto::diagnostics::devtools_protocol::LayoutMetricsRecord {
                     laywork_ms: 3.1,
                     canvas_record_ms: 0.4,
                     canvas_prepare_ms: 0.3,

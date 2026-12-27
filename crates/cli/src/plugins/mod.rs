@@ -15,6 +15,7 @@ pub(crate) mod dependencies;
 pub(crate) mod descriptors;
 pub(crate) mod generated;
 pub(crate) mod graph;
+mod intl_datagen;
 pub(crate) mod local_registry;
 pub(crate) mod packages;
 mod platform;
@@ -223,8 +224,8 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    pub(crate) fn linker_manifest(&self) -> bundler::PluginManifest {
-        bundler::PluginManifest::new(
+    pub(crate) fn linker_manifest(&self) -> javascript::bundler::PluginManifest {
+        javascript::bundler::PluginManifest::new(
             self.platform.clone(),
             self.entries.clone(),
             self.disabled_entries.clone(),
@@ -234,7 +235,11 @@ impl Manifest {
         )
     }
 
-    pub(crate) fn validate_update(&self, installed: &[u8], linked: &bundler::Bundle) -> Result<()> {
+    pub(crate) fn validate_update(
+        &self,
+        installed: &[u8],
+        linked: &javascript::bundler::Bundle,
+    ) -> Result<()> {
         let installed: InstalledContract = serde_json::from_slice(installed).context(
             "The installed shell has an unreadable or legacy native contract (plugins-manifest.json). Run `impasto sync` and rebuild/reinstall the app",
         )?;
@@ -386,7 +391,7 @@ pub struct NativeBuild {
 }
 
 impl NativeBuild {
-    pub fn linker_manifest(&self) -> bundler::PluginManifest {
+    pub fn linker_manifest(&self) -> javascript::bundler::PluginManifest {
         self.data.linker_manifest()
     }
 
@@ -411,7 +416,7 @@ impl NativeBuild {
         Ok(serde_json::to_vec_pretty(&contract)?)
     }
 
-    pub(crate) fn snapshot_for(&self, linked: &bundler::Bundle) -> Result<Vec<u8>> {
+    pub(crate) fn snapshot_for(&self, linked: &javascript::bundler::Bundle) -> Result<Vec<u8>> {
         let mut contract: serde_json::Value = serde_json::from_slice(&self.snapshot()?)?;
         let mut chunks = BTreeMap::from([("app.js", &linked.entry_native_use)]);
         chunks.extend(
@@ -454,11 +459,11 @@ impl NativeBuild {
             ""
         };
         let manifest = format!(
-            "[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nimpasto = {{ path = {} }}\nregistry = {{ path = {:?}, package = {:?} }}\ntesting = {{ package = \"impasto-testing\", path = {}, default-features = false{features} }}\ntempfile = \"3\"\n",
+            "[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nimpasto = {{ path = {} }}\nregistry = {{ path = {:?}, package = {:?} }}\nimpasto_cli = {{ package = \"impasto-cli\", path = {}, default-features = false{features} }}\ntempfile = \"3\"\n",
             path_literal(&framework.join("crates/impasto"))?,
             format!("../{registry}"),
             format!("impasto-{registry}"),
-            path_literal(&framework.join("crates/testing"))?,
+            path_literal(&framework.join("crates/cli"))?,
         );
         write(&directory.join("Cargo.toml"), &manifest)?;
         write(
@@ -508,7 +513,11 @@ impl NativeBuild {
         )
     }
 
-    pub(crate) fn validate_update(&self, installed: &[u8], linked: &bundler::Bundle) -> Result<()> {
+    pub(crate) fn validate_update(
+        &self,
+        installed: &[u8],
+        linked: &javascript::bundler::Bundle,
+    ) -> Result<()> {
         self.data.validate_update(installed, linked)
     }
 }
@@ -916,7 +925,7 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
             native_dependencies: BTreeMap::new(),
         };
         let retained = BTreeSet::from([owner]);
-        let bundle = |export: Option<&str>| bundler::Bundle {
+        let bundle = |export: Option<&str>| javascript::bundler::Bundle {
             inputs: Default::default(),
             chunks: Default::default(),
             rendered_modules: Default::default(),

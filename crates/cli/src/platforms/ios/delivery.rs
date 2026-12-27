@@ -278,7 +278,7 @@ public enum ImpastoRustPlugins {
         fs::copy(host.join("include/impasto_ios.h"), &header)?;
         let privacy = directory.join("PrivacyInfo.xcprivacy");
         fs::copy(host.join("template/PrivacyInfo.xcprivacy"), &privacy)?;
-        let font = fs::read_to_string(framework.join("crates/raster/assets/fonts/NOTICE"))?;
+        let font = fs::read_to_string(framework.join("crates/engine/assets/fonts/NOTICE"))?;
         let license = fs::read_to_string(framework.join("LICENSE"))?;
         Ok(Self {
             swift: swift_sources(&swift)?,

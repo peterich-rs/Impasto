@@ -182,13 +182,13 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
             "rustc",
             "--locked",
             "-p",
-            "impasto-bundler",
+            "impasto-javascript",
             "--lib",
             "--crate-type",
             "cdylib",
             "--no-default-features",
             "--features",
-            "wasm,sksl",
+            "bundler-wasm",
             "--release",
             "--target",
             TARGET,
@@ -243,7 +243,11 @@ fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<(
             "--out-dir",
         ])
         .arg(output)
-        .arg(target_dir.join(TARGET).join("release/impasto_bundler.wasm"));
+        .arg(
+            target_dir
+                .join(TARGET)
+                .join("release/impasto_javascript.wasm"),
+        );
     crate::project::toolchain::run(bindgen, "Generate DevTools browser bindings")
 }
 

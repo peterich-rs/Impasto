@@ -24,7 +24,7 @@ use std::{
     ptr,
 };
 
-use ::reactive::{self as r, Equals, Kind, UNOWNED};
+use crate::reactive::{self as r, Equals, Kind, UNOWNED};
 use rquickjs::{Ctx, Object, Value, qjs};
 
 use super::kernel::{SafeApplyBinding, SafeApplyBorrowedBinding};

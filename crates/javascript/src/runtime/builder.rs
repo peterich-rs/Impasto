@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::host::{ImmediateExec, MethodExec};
+use impasto::abi::{ImmediateExec, MethodExec};
 
 use crate::runtime::ModuleCatalog;
 use crate::runtime::modules::{MemoryLoader, MemoryResolver, NativeFactory};

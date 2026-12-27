@@ -33,7 +33,7 @@ pub enum Error {
     #[error("numeric value is not usable")]
     BadNumber,
     #[error(transparent)]
-    Style(#[from] style::StyleError),
+    Style(#[from] crate::style::StyleError),
     #[error(transparent)]
     Canvas(#[from] crate::canvas::CanvasError),
     #[error(transparent)]

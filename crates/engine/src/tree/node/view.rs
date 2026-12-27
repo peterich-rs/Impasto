@@ -123,7 +123,7 @@ impl<'a> NodeRef<'a> {
     }
 
     #[inline]
-    pub(in crate::tree) fn pointer_events(self) -> style::PointerEvents {
+    pub(in crate::tree) fn pointer_events(self) -> crate::style::PointerEvents {
         self.topo().pointer_events()
     }
 
@@ -448,7 +448,7 @@ impl<'a> NodeRef<'a> {
             .unwrap_or_else(|| Arc::from([]))
     }
 
-    pub(in crate::tree) fn clip_shape(self) -> Option<&'a style::effects::ClipShape> {
+    pub(in crate::tree) fn clip_shape(self) -> Option<&'a crate::style::effects::ClipShape> {
         self.paint_props()?
             .clip_shape
             .as_ref()
@@ -563,7 +563,7 @@ impl NodeMut<'_> {
     }
 
     #[inline]
-    pub(in crate::tree) fn set_pointer_events(&mut self, value: style::PointerEvents) {
+    pub(in crate::tree) fn set_pointer_events(&mut self, value: crate::style::PointerEvents) {
         self.arena.topo[self.idx.slot()].set_pointer_events(value);
     }
 

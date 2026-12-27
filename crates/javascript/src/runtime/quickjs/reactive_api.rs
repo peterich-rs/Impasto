@@ -1,6 +1,6 @@
 //! Scoped reactive operations for trusted native extensions.
 
-use ::reactive as graph;
+use crate::reactive as graph;
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value, module::Exports, qjs};
 
 use super::kernel::{GcAtom, SafeApplyBinding, SafeApplyBorrowedBinding};

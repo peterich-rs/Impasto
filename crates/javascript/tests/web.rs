@@ -4,7 +4,7 @@
     reason = "test assertions identify the failed step"
 )]
 
-use impasto_javascript::host::{Method, Module, ModuleRegistry, PluginValue};
+use impasto::abi::{Method, Module, ModuleRegistry, PluginValue};
 use impasto_javascript::runtime::{ModuleCatalog, Runtime};
 use impasto_javascript::standard::StandardProfile;
 

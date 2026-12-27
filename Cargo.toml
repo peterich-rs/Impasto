@@ -1,27 +1,13 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/embedder",
     "crates/engine",
-    "crates/runtime-js",
-    "crates/impasto-api",
-    "crates/style",
-    "crates/dev-protocol",
-    "crates/devtools-protocol",
-    "crates/devtools-symbols",
-    "crates/raster",
-    "crates/shader",
-    "crates/javascript",
-    "crates/reactive",
-    "crates/embedder/common",
-    "crates/embedder/android",
-    "crates/embedder/macos",
-    "crates/embedder/ios",
-    "crates/cli",
-    "crates/bundler",
-    "crates/testing",
-    "crates/impasto",
     "crates/impasto-macros",
-    "crates/embedder/bundled",
+    "crates/impasto",
+    "crates/javascript",
+    "crates/cli",
+    "crates/dev-host",
     "packages/app-state/rust",
     "packages/clipboard/rust",
     "packages/connectivity/rust",
@@ -66,23 +52,12 @@ oxc = { version = "=0.153.0", features = ["ast_visit", "codegen", "semantic", "t
 rolldown = "=1.2.13"
 rolldown_common = "=1.2.13"
 thiserror = "2"
-impasto = { version = "0.1.0", path = "crates/impasto" }
-impasto-macros = { version = "0.1.0", path = "crates/impasto-macros" }
-impasto-api = { version = "0.1.0", path = "crates/impasto-api" }
-engine = { package = "impasto-engine", version = "0.1.0", path = "crates/engine" }
-runtime-js = { package = "impasto-runtime-js", version = "0.1.0", path = "crates/runtime-js" }
-style = { package = "impasto-style", version = "0.1.0", path = "crates/style" }
-shader = { package = "impasto-shader", version = "0.1.0", path = "crates/shader" }
-dev-protocol = { package = "impasto-dev-protocol", version = "0.1.0", path = "crates/dev-protocol" }
-devtools-protocol = { package = "impasto-devtools-protocol", version = "0.1.0", path = "crates/devtools-protocol" }
-devtools-symbols = { package = "impasto-devtools-symbols", version = "0.1.0", path = "crates/devtools-symbols" }
-raster = { package = "impasto-raster", version = "0.1.0", path = "crates/raster" }
-javascript = { package = "impasto-javascript", version = "0.1.0", path = "crates/javascript", default-features = false }
-reactive = { package = "impasto-reactive", version = "0.1.0", path = "crates/reactive" }
-bundler = { package = "impasto-bundler", version = "0.1.0", path = "crates/bundler" }
-testing = { package = "impasto-testing", version = "0.1.0", path = "crates/testing" }
-embedder = { package = "impasto-embedder", version = "0.1.0", path = "crates/embedder/common" }
-impasto-bundled-plugins = { version = "0.1.0", path = "crates/embedder/bundled" }
+embedder = { package = "impasto-embedder", version = "=0.1.0", path = "crates/embedder" }
+engine = { package = "impasto-engine", version = "=0.1.0", path = "crates/engine" }
+impasto-macros = { version = "=0.1.0", path = "crates/impasto-macros" }
+impasto = { version = "=0.1.0", path = "crates/impasto" }
+javascript = { package = "impasto-javascript", version = "=0.1.0", path = "crates/javascript" }
+impasto-cli = { version = "=0.1.0", path = "crates/cli" }
 impasto-app-state = { version = "0.1.0", path = "packages/app-state/rust" }
 impasto-audio = { version = "0.1.0", path = "packages/audio/rust" }
 impasto-biometrics = { version = "0.1.0", path = "packages/biometrics/rust" }
@@ -121,9 +96,6 @@ opt-level = 3
 opt-level = 2
 
 [profile.dev.package.impasto-engine]
-opt-level = 2
-
-[profile.dev.package.impasto-raster]
 opt-level = 2
 
 [profile.dev.package.impasto-embedder]

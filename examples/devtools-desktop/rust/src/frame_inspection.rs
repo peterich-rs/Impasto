@@ -6,7 +6,7 @@ use super::{
 
 fn compositor_block_row(
     frame: u64,
-    block: &devtools_protocol::CompositorBlock,
+    block: &impasto::diagnostics::devtools_protocol::CompositorBlock,
     metadata: Option<&Value>,
 ) -> Row {
     let source = metadata.and_then(|entry| entry.get("source"));
@@ -202,7 +202,7 @@ pub(super) fn step_problem_frame(
     let entries = state.data.frames.entries();
     let current = frame_id.and_then(|id| id.parse::<u64>().ok());
     let budget = state.data.frame_budget();
-    let matches = |frame: &&devtools_protocol::FrameRecord| {
+    let matches = |frame: &&impasto::diagnostics::devtools_protocol::FrameRecord| {
         analyzer::gantt::matches_problem(frame, budget, &kind)
     };
     let frame = if direction.is_sign_negative() {
@@ -429,7 +429,7 @@ pub(super) fn hit_test_frame_gantt(
 #[cfg(test)]
 mod compositor_block_tests {
     use super::compositor_block_row;
-    use devtools_protocol::CompositorBlock;
+    use impasto::diagnostics::devtools_protocol::CompositorBlock;
 
     #[test]
     fn frames_keep_navigation_and_source_for_unmounted_or_node_less_blockers() {

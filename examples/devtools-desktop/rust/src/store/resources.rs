@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use devtools_protocol::FrameRecord;
+use impasto::diagnostics::devtools_protocol::FrameRecord;
 use serde::{Deserialize, Serialize};
 
 use super::trim;

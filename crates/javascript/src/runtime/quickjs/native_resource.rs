@@ -10,8 +10,8 @@ use rquickjs::function::{Rest, This};
 use rquickjs::object::Property;
 use rquickjs::{Class, Ctx, Exception, Function, JsLifetime, Result, Value};
 
-use crate::host::{CancelToken, NativeResource};
 use crate::runtime::resources::next_id;
+use impasto::abi::{CancelToken, NativeResource};
 
 use super::codec::{decode_args_with, encode};
 
@@ -224,7 +224,7 @@ pub(super) fn native_call<T>(
 mod tests {
     use super::*;
 
-    use crate::host::PluginValue;
+    use impasto::abi::PluginValue;
 
     struct Resource;
     impl NativeResource for Resource {

@@ -3,6 +3,7 @@ set shell := ["bash", "-euc"]
 root := justfile_directory()
 logo := root / "crates/embedder/macos/assets"
 cli := root / "tools/impasto-cli.sh"
+dev_cli := root / "tools/impasto-dev.sh"
 
 default:
     @just --list
@@ -12,14 +13,13 @@ default:
 fmt-check:
     cargo fmt --all -- --check
 
-# Match CI lint gates: Linux checks workspace minus embedder-macos; macOS also checks embedder-macos.
+# Match CI lint gates across the consolidated workspace.
 clippy:
-    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --exclude impasto-embedder-macos --all-targets -- -D warnings
-    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --features gallery-tests --all-targets -- -D warnings
-    @if [ "{{os()}}" = "macos" ]; then cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos --all-targets -- -D warnings; fi
+    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" --workspace --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript --features gallery-tests --all-targets -- -D warnings
 
 declarations-check:
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js declarations_match_native_exports
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript declarations_match_native_exports
 
 boundaries:
     @if command -v pyflakes >/dev/null 2>&1; then pyflakes "{{root}}/tools"; elif python3 -c "import pyflakes" >/dev/null 2>&1; then python3 -m pyflakes "{{root}}/tools"; else python3 -m py_compile "{{root}}"/tools/*.py "{{root}}/tools/control-impasto"; fi
@@ -35,7 +35,7 @@ standard-check:
     "{{cli}}" analyze --standard
 
 typecheck:
-    "{{cli}}" analyze --framework
+    "{{dev_cli}}" analyze --framework
 
 check: fmt-check declarations-check boundaries clippy test test-ts standard-check typecheck
     @echo "check ok"
@@ -47,20 +47,20 @@ test:
 
 # Framework TypeScript suite in headless QuickJS.
 test-ts:
-    "{{cli}}" test --framework
+    "{{dev_cli}}" test --framework
 
 gallery-test: gallery-dist
     "{{cli}}" --project "{{root}}/examples/gallery" test
 
 gallery-tests: gallery-dist
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --features gallery-tests tests::gallery_tests
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript --features gallery-tests gallery_tests
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-cli --lib gallery_patch -- --ignored
 
 raster-golden:
-    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test golden_suite -- golden:: --test-threads=1
+    IMPASTO_TEST_GPU=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --features raster --test raster_golden_suite -- golden:: --test-threads=1
 
 raster-golden-update:
-    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test golden_suite -- golden::matrix_ --test-threads=1
+    IMPASTO_TEST_GPU=1 IMPASTO_GOLDEN_UPDATE=1 cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --features raster --test raster_golden_suite -- golden::matrix_ --test-threads=1
 
 coverage:
     cargo llvm-cov --manifest-path "{{root}}/Cargo.toml" --lcov --output-path "{{root}}/target/coverage/rust/lcov.info" --workspace
@@ -72,19 +72,19 @@ gallery-dist:
     "{{cli}}" --project "{{root}}/examples/gallery" pack src/quotes.tsx dist/quotes.js
 
 host: gallery-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery/dist/quotes.js" "{{logo}}"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-dev-host --bin macos -- --title "Impasto Gallery" --js "{{root}}/examples/gallery/dist/quotes.js" "{{logo}}"
 
 # Interactive SkSL material studies in the macOS Metal host.
 studio:
     "{{cli}}" --project "{{root}}/examples/showcase" pack src/studio/main.tsx dist/studio.js
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Studio" --width 1120 --height 630 --min-width 760 --min-height 430 --js "{{root}}/examples/showcase/dist/studio.js"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-dev-host --bin macos -- --title "Impasto Studio" --width 1120 --height 630 --min-width 760 --min-height 430 --js "{{root}}/examples/showcase/dist/studio.js"
 
 # Build and run the unified Impasto Showcase app and tests.
 showcase-dist:
     "{{cli}}" --project "{{root}}/examples/showcase" pack src/main.tsx dist/showcase.js
 
 showcase: showcase-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Showcase" --width 1120 --height 760 --js "{{root}}/examples/showcase/dist/showcase.js" "{{root}}/examples/showcase/assets"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-dev-host --bin macos -- --title "Impasto Showcase" --width 1120 --height 760 --js "{{root}}/examples/showcase/dist/showcase.js" "{{root}}/examples/showcase/assets"
 
 showcase-test:
     "{{cli}}" --project "{{root}}/examples/showcase" sync --platform macos
@@ -96,7 +96,7 @@ glisse-dist:
     "{{cli}}" --project "{{root}}/examples/glisse" pack src/main.tsx dist/glisse.js
 
 glisse: glisse-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Glisse — Liquid Glass for Impasto" --width 1240 --height 820 --js "{{root}}/examples/glisse/dist/glisse.js"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-dev-host --bin macos -- --title "Glisse — Liquid Glass for Impasto" --width 1240 --height 820 --js "{{root}}/examples/glisse/dist/glisse.js"
 
 glisse-test:
     "{{cli}}" --project "{{root}}/examples/glisse" sync --platform macos
@@ -108,7 +108,7 @@ sakuga-dist:
     "{{cli}}" --project "{{root}}/examples/sakuga" pack src/main.tsx dist/sakuga.js
 
 sakuga: sakuga-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Sakuga VFX — Anime-Reactive UI for Impasto" --width 1280 --height 860 --js "{{root}}/examples/sakuga/dist/sakuga.js"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-dev-host --bin macos -- --title "Sakuga VFX — Anime-Reactive UI for Impasto" --width 1280 --height 860 --js "{{root}}/examples/sakuga/dist/sakuga.js"
 
 sakuga-test:
     "{{cli}}" --project "{{root}}/examples/sakuga" sync --platform macos
@@ -120,7 +120,7 @@ bench-dist:
     "{{cli}}" --project "{{root}}/examples/bench" pack src/main.tsx dist/bench.js
 
 bench: bench-dist
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Benchmark — 12 iOS Layouts & Motion" --width 1220 --height 920 --js "{{root}}/examples/bench/dist/bench.js" "{{logo}}"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-dev-host --bin macos -- --title "Impasto Benchmark — 12 iOS Layouts & Motion" --width 1220 --height 920 --js "{{root}}/examples/bench/dist/bench.js" "{{logo}}"
 
 # Unified benchmark suite and release microbenchmarks.
 bench-test:
@@ -131,22 +131,22 @@ bench-test:
 # Compare JS timer and compositor motion during a busy JS callback on macOS.
 motion-lab:
     "{{cli}}" --project "{{root}}/examples/bench" pack src/stall.tsx dist/stall.js
-    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-embedder-macos -- --title "Impasto Motion Lab" --width 760 --height 560 --js "{{root}}/examples/bench/dist/stall.js"
+    cargo run --manifest-path "{{root}}/Cargo.toml" -p impasto-dev-host --bin macos -- --title "Impasto Motion Lab" --width 760 --height 560 --js "{{root}}/examples/bench/dist/stall.js"
 
 bench-alloc:
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --test alloc_counts -- --nocapture
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test alloc_counts -- --nocapture
-    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --features ffi-counters --test steady_alloc_counts -- --nocapture
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --features raster --test raster_alloc_counts -- --nocapture
+    cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript --features ffi-counters --test steady_alloc_counts -- --nocapture
 
 bench-rust:
-    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-runtime-js --test bench -- --ignored --nocapture --test-threads=1
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript --test session_bench -- --ignored --nocapture --test-threads=1
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --test bench -- --ignored --nocapture --test-threads=1
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --lib bench_list_rebuild_offsets -- --ignored --nocapture
-    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-reactive bench_reactive_updates -- --ignored --nocapture
-    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-style --test bench -- --ignored --nocapture
-    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-style --lib bench_gradient_oklab -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript bench_reactive_updates -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --test style_bench -- --ignored --nocapture
+    cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --lib bench_gradient_oklab -- --ignored --nocapture
     cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript --test bench -- --ignored --nocapture --test-threads=1
-    IMPASTO_TEST_GPU=1 cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-raster --test bench -- --ignored --nocapture --test-threads=1
+    IMPASTO_TEST_GPU=1 cargo test --release --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-engine --features raster --test raster_bench -- --ignored --nocapture --test-threads=1
 
 [positional-arguments]
 bench-jank *args:

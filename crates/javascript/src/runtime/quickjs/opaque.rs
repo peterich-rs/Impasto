@@ -117,7 +117,7 @@ impl Execution {
 pub(super) type ClassRecord = (qjs::JSClassID, Option<Rc<dyn Any>>);
 
 pub(super) struct VmOpaque {
-    pub graph: ::reactive::Graph<JsBackend>,
+    pub graph: crate::reactive::Graph<JsBackend>,
     pub host_slot: Option<(TypeId, Weak<dyn Any>)>,
     pub handles: Rc<HandleRegistry>,
     pub classes: RefCell<FxHashMap<TypeId, ClassRecord>>,

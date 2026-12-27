@@ -1,6 +1,6 @@
 //! Settlement and bridge hooks on the JavaScript thread.
 
-use crate::host::{Credit, IoEvent, PluginResult};
+use impasto::abi::{Credit, IoEvent, PluginResult};
 use rquickjs::{Ctx, Exception, IntoJs, Value};
 
 use crate::runtime::quickjs::{Vm, codec, native_resource::ResourceTable};

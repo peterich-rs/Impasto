@@ -95,27 +95,3 @@ pub struct PickedViewEvent {
     pub y: f32,
     pub final_pick: bool,
 }
-
-/// Origin of an error displayed in a debug application.
-#[cfg(debug_assertions)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DevErrorCategory {
-    Build,
-    Linker,
-    Native,
-    HmrRejected,
-    Runtime,
-}
-
-/// Error details owned by the UI session and recorded in the existing overlay picture.
-#[cfg(debug_assertions)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DevErrorOverlay {
-    pub category: DevErrorCategory,
-    pub title: String,
-    pub message: String,
-    pub location: Option<String>,
-    pub stack: Vec<String>,
-    pub snippet: Option<String>,
-    pub collapsed: bool,
-}

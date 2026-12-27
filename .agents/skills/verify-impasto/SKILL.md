@@ -12,7 +12,7 @@ Read [`features/README.md`](features/README.md) before driving the app, then fol
 ## Surfaces
 
 - **Primary (macOS desktop host + DevTools v2 + `impasto` CLI):**
-  - Native desktop window host [`target/debug/macos`](../../../crates/embedder/macos/src/lib.rs) running packed TSX/JS apps (`examples/gallery`) over Metal and AppKit, exposing DevTools v2 JSON-RPC + binary `IMDT` streams and one-shot `IMPASTO_INSPECT` captures (`frame.png` + `frame.json`).
+  - Native desktop window host [`target/debug/macos`](../../../crates/embedder/src/macos/mod.rs) running packed TSX/JS apps (`examples/gallery`) over Metal and AppKit, exposing DevTools v2 JSON-RPC + binary `IMDT` streams and one-shot `IMPASTO_INSPECT` captures (`frame.png` + `frame.json`).
   - Developer CLI [`target/debug/impasto`](../../../crates/cli/src/main.rs) covering toolchain diagnostics (`doctor`, `devices`), project scaffolding (`create`, `sync`, `analyze`, `clean`), bundling & symbolication (`pack`, `build bundle`, `symbolicate`), and real QuickJS + Taffy + Skia interactive/GPU tests (`impasto test`, `impasto test --gpu`; note `--gpu` requires building `cli` with `--features headless-gpu`, whereas `control-impasto build` builds default Cargo features matching `justfile`).
 - **Accessibility / synthetic mouse note:** Do **not** depend on macOS System Events / UI scripting to synthesize OS clicks when `AXIsProcessTrusted()` is `false` on headless or non-TCC-authorized agent runners. Real interactive UI journeys (clicks, drags, text input, route pushes/pops, keyboard/IME actions) run deterministically through `impasto test` (`impasto:test` runtime), while real AppKit/Metal rendering, deep links (`--url impasto://...`), live DevTools RPCs, and `.pftrace` captures run directly on `target/debug/macos`.
 - **Secondary surfaces (not driven by `control-impasto`):**
@@ -44,7 +44,7 @@ tools/control-impasto launch --run-id "$RUN_ID" --app gallery
 
 `launch` spawns `target/debug/macos` detached in its own session with:
 - `IMPASTO_DEVTOOLS=1`
-- `IMPASTO_DEVTOOLS_DISCOVERY_DIR=/tmp/impasto-verify-run-$RUN_ID/devtools` (created with mode `0700`, as required by `crates/embedder/common/src/diagnostics/discovery.rs`)
+- `IMPASTO_DEVTOOLS_DISCOVERY_DIR=/tmp/impasto-verify-run-$RUN_ID/devtools` (created with mode `0700`, as required by `crates/engine/src/host/diagnostics/discovery.rs`)
 - stdout/stderr logged to `/tmp/impasto-verify-run-$RUN_ID/host.log`
 - optional `--url "impasto://<route>"`, `--width`, `--height`, `--script`, `--assets`, or `--eval` (`IMPASTO_DEVTOOLS_EVAL=1`).
 

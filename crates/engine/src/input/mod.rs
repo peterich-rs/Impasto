@@ -1,9 +1,7 @@
-//! Pointer input and gesture recognition.
+//! Input event types and gesture recognizers.
 
-mod event_kind;
-pub(crate) mod gesture;
-mod pointer;
+pub mod gesture;
 
-pub use event_kind::{EventKind, EventMask, EventPhase};
+pub use embedder::types::event_kind::*;
+pub use embedder::types::pointer::*;
 pub use gesture::*;
-pub use pointer::*;

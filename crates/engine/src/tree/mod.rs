@@ -50,19 +50,19 @@ bitflags::bitflags! {
     /// Runtime states consumed by styles, input and semantics.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct NodeState: u16 {
-        const HOVERED = ::style::tailwind::state::HOVERED;
-        const ACTIVE = ::style::tailwind::state::PRESSED;
-        const FOCUSED = ::style::tailwind::state::FOCUSED;
-        const FOCUS_VISIBLE = ::style::tailwind::state::FOCUS_VISIBLE;
-        const FOCUS_WITHIN = ::style::tailwind::state::FOCUS_WITHIN;
-        const DISABLED = ::style::tailwind::state::DISABLED;
-        const SELECTED = ::style::tailwind::state::SELECTED;
-        const CHECKED = ::style::tailwind::state::CHECKED;
-        const EXPANDED = ::style::tailwind::state::EXPANDED;
-        const INVALID = ::style::tailwind::state::INVALID;
-        const INDETERMINATE = ::style::tailwind::state::INDETERMINATE;
-        const ARIA_PRESSED = ::style::tailwind::state::ARIA_PRESSED;
-        const BUSY = ::style::tailwind::state::BUSY;
+        const HOVERED = crate::style::tailwind::state::HOVERED;
+        const ACTIVE = crate::style::tailwind::state::PRESSED;
+        const FOCUSED = crate::style::tailwind::state::FOCUSED;
+        const FOCUS_VISIBLE = crate::style::tailwind::state::FOCUS_VISIBLE;
+        const FOCUS_WITHIN = crate::style::tailwind::state::FOCUS_WITHIN;
+        const DISABLED = crate::style::tailwind::state::DISABLED;
+        const SELECTED = crate::style::tailwind::state::SELECTED;
+        const CHECKED = crate::style::tailwind::state::CHECKED;
+        const EXPANDED = crate::style::tailwind::state::EXPANDED;
+        const INVALID = crate::style::tailwind::state::INVALID;
+        const INDETERMINATE = crate::style::tailwind::state::INDETERMINATE;
+        const ARIA_PRESSED = crate::style::tailwind::state::ARIA_PRESSED;
+        const BUSY = crate::style::tailwind::state::BUSY;
     }
 }
 pub use crate::scene::ScrollValueSource;
@@ -102,8 +102,8 @@ use crate::geometry::MAX_GENERATION;
 pub struct TreeConfig {
     pub text_scale: f32,
     pub pixel_scale: f32,
-    pub class_env: ::style::tailwind::ClassEnvironment,
-    pub tailwind: ::style::tailwind::Tailwind,
+    pub class_env: crate::style::tailwind::ClassEnvironment,
+    pub tailwind: crate::style::tailwind::Tailwind,
 }
 
 impl Default for TreeConfig {
@@ -111,8 +111,8 @@ impl Default for TreeConfig {
         Self {
             text_scale: 1.0,
             pixel_scale: 1.0,
-            class_env: ::style::tailwind::ClassEnvironment::default(),
-            tailwind: ::style::tailwind::Tailwind::with_default_tokens(),
+            class_env: crate::style::tailwind::ClassEnvironment::default(),
+            tailwind: crate::style::tailwind::Tailwind::with_default_tokens(),
         }
     }
 }

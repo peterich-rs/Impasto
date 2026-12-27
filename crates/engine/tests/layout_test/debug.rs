@@ -316,7 +316,7 @@ fn recorded_repaints_are_coalesced_and_generations_do_not_share_stats() -> Resul
 
 #[test]
 fn desktop_cursor_follows_hit_ancestry_and_deduplicates_updates() -> Result<(), Error> {
-    use style::{Cursor, StylePatch, StyleValue::Str};
+    use impasto_engine::style::{Cursor, StylePatch, StyleValue::Str};
 
     let mut tree = tree();
     let root = tree.column(0.0)?;

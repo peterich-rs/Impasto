@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLockReadGuard};
 
-use devtools_protocol::{BinaryMsgType, Channel, ChannelUpdate, OverlayConfig};
+use impasto::diagnostics::devtools_protocol::{BinaryMsgType, Channel, ChannelUpdate, OverlayConfig};
 use impasto::{
     AppPaths, CancelToken, ImpastoType, PluginContext, PluginInitError, PluginRegistrar, Runtime,
     TypedSink,

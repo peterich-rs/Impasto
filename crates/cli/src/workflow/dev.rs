@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use dev_protocol::{ErrorOverlay, Frame, Hello, HelloAck, Kind, LogBatch, Receipt, VERSION};
+use impasto::diagnostics::dev_protocol::{
+    ErrorOverlay, Frame, Hello, HelloAck, Kind, LogBatch, Receipt, VERSION,
+};
 use subtle::ConstantTimeEq;
 
 use crate::{
@@ -181,7 +183,7 @@ impl Channel {
                                 frame.kind == Kind::Hello
                                     && frame.seq == 0
                                     && hello.protocol == VERSION
-                                    && dev_protocol::valid_token(hello.token)
+                                    && impasto::diagnostics::dev_protocol::valid_token(hello.token)
                                     && bool::from(hello.token.as_bytes().ct_eq(token.as_bytes())),
                                 "Reverse development connection failed authentication"
                             );
@@ -808,7 +810,7 @@ impl ImageMetadata {
         paths: BTreeSet<PathBuf>,
     ) -> impl Iterator<Item = (PathBuf, Option<serde_json::Value>)> {
         paths.into_iter().map(move |path| {
-            let value = bundler::image_metadata(app.assets(), &path).ok();
+            let value = javascript::bundler::image_metadata(app.assets(), &path).ok();
             (path, value)
         })
     }
@@ -903,9 +905,9 @@ fn update(
         .elapsed()
         .as_millis()
         .saturating_sub(u128::from(asset_ms));
-    let outcome = bundler::delta(live.source.as_deref().unwrap_or_default(), &source);
+    let outcome = javascript::bundler::delta(live.source.as_deref().unwrap_or_default(), &source);
     let result = match outcome {
-        bundler::DeltaOutcome::Patch {
+        javascript::bundler::DeltaOutcome::Patch {
             code,
             changed_modules,
             updated_components,
@@ -941,7 +943,7 @@ fn update(
                 source,
                 revision,
                 build_ms,
-                bundler::ReloadReason::RuntimePatchRejected(
+                javascript::bundler::ReloadReason::RuntimePatchRejected(
                     receipt
                         .error
                         .unwrap_or_else(|| "The device rejected the patch".to_owned()),
@@ -949,7 +951,7 @@ fn update(
                 sink,
             )
         }
-        bundler::DeltaOutcome::FullReload { reason } => {
+        javascript::bundler::DeltaOutcome::FullReload { reason } => {
             full_reload(live, source, revision, build_ms, reason, sink)
         }
     };
@@ -964,7 +966,7 @@ fn full_reload(
     source: String,
     revision: &mut u64,
     build_ms: u128,
-    reason: bundler::ReloadReason,
+    reason: javascript::bundler::ReloadReason,
     sink: &MachineSink,
 ) -> Result<()> {
     let frame = Frame::source(next_revision(revision), false, &source)?;

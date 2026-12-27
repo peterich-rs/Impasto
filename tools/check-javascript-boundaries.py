@@ -26,7 +26,7 @@ UI_CRATES = {
 }
 RASTER_PREFIXES = ("skia",)
 UI_IMPORT = re.compile(
-    r"\b(?:(?:crate|super)::(?:ui|js|session)|(?:impasto_)?embedder_\w+|"
+    r"\b(?:(?:crate|super|impasto)::(?:ui|js|session|host|raster|app)|(?:impasto_)?embedder_\w+|"
     + "|".join(sorted(UI_CRATES))
     + r")::"
 )
@@ -66,26 +66,24 @@ ENGINE_CONTRACT_MODULES = ("scene", "motion", "text", "session", "input", "seman
 ENGINE_INTERNAL_TREE_REF = re.compile(r"\b(?:crate|super)::tree\b")
 EXTERNAL_ENGINE_TREE_REF = re.compile(r"\b(?:impasto_)?engine::tree\b")
 NO_ENV_LIBRARY_ROOTS = (
-    "crates/reactive/src",
-    "crates/style/src",
     "crates/engine/src",
     "crates/javascript/src",
-    "crates/runtime-js/src",
     "crates/impasto/src",
-    "crates/embedder/common/src",
+    "crates/embedder/src",
 )
+EMBEDDER_PLATFORM_ENTRY_DIRS = {"macos", "ios", "android"}
 ENV_VAR_READ = re.compile(r"\b(?:std::)?env::var(?:_os)?\s*\(")
 CFG_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(")
 IMPL_TREE_BLOCK = re.compile(r"\bimpl(?:\s*<[^>]*>)?\s+Tree\s*\{")
 FORBIDDEN_IMAGES_USE = re.compile(
-    r"^(?:crate|super)::(?:host|shell|plugins|watchdog|surface)(?:::|$)"
+    r"^(?:crate::host|super)::(?:runtime|shell|plugins|watchdog|surface)(?:::|$)"
 )
 FORBIDDEN_IMAGES_REF = re.compile(
-    r"\b(?:crate|super)::(?:host|shell|plugins|watchdog|surface)(?:::|\b)"
+    r"\b(?:crate::host|super)::(?:runtime|shell|plugins|watchdog|surface)(?:::|\b)"
 )
 USE_STMT = re.compile(r"\buse\s+")
 MONOLITH_BASELINE_ALLOWLIST: dict[str, int] = {
-    "crates/bundler/src/jsx.rs": 1653,
+    "crates/javascript/src/bundler/jsx.rs": 1653,
 }
 _CFG_FALSE_ONLY = 0
 _CFG_TRUE_ONLY = 1
@@ -105,7 +103,7 @@ def check_javascript_no_networking(runtime_deps: set[str]) -> None:
 
 def check_raster_single_path(root: Path) -> None:
     """Enforce one primary raster path (no RenderBundle caches or dual-source LCD blending)."""
-    raster_src = root / "crates/raster/src"
+    raster_src = root / "crates/engine/src/raster"
     if not raster_src.exists():
         return
     for path in sorted(raster_src.rglob("*.rs")):
@@ -541,8 +539,8 @@ def check_impl_tree_budget(root: Path, max_blocks: int = 12) -> int:
 
 
 def check_embedder_images_boundary(root: Path) -> None:
-    """Keep `embedder/common/src/images` decoupled from host/shell/plugins/watchdog/surface."""
-    images_src = root / "crates/embedder/common/src/images"
+    """Keep `engine/src/host/images` decoupled from runtime/shell/plugins/watchdog/surface."""
+    images_src = root / "crates/engine/src/host/images"
     if not images_src.exists():
         return
     for path in sorted(images_src.rglob("*.rs")):
@@ -619,6 +617,10 @@ def check_no_library_env_reads(root: Path) -> None:
         for path in sorted(src_root.rglob("*.rs")):
             if path.name == "tests.rs" or path.name.endswith("_test.rs") or "tests" in path.parts:
                 continue
+            if rel_root == "crates/embedder/src":
+                rel_parts = path.relative_to(src_root).parts
+                if rel_parts and rel_parts[0] in EMBEDDER_PLATFORM_ENTRY_DIRS:
+                    continue
             prod_source = _strip_cfg_test_blocks(path.read_text())
             code_only = "\n".join(line.split("//", 1)[0] for line in prod_source.splitlines())
             if match := ENV_VAR_READ.search(code_only):
@@ -631,7 +633,7 @@ def check_no_library_env_reads(root: Path) -> None:
 def check_engine_tree_boundaries(root: Path) -> None:
     """Keep engine contract/IR modules and raster/embedder hosts free of engine::tree coupling."""
     engine_src = root / "crates/engine/src"
-    for module in ENGINE_CONTRACT_MODULES:
+    for module in (*ENGINE_CONTRACT_MODULES, "raster", "host"):
         mod_dir = engine_src / module
         if not mod_dir.exists():
             continue
@@ -641,26 +643,18 @@ def check_engine_tree_boundaries(root: Path) -> None:
             if match := ENGINE_INTERNAL_TREE_REF.search(path.read_text()):
                 raise SystemExit(
                     f"{path.relative_to(root)} references `{match[0]}`; "
-                    "keep engine contract/IR modules independent of `tree`"
+                    "keep engine contract/IR, raster, and host modules independent of `tree`"
                 )
 
-    host_src_roots = [
-        root / "crates/raster/src",
-        root / "crates/embedder/common/src",
-        root / "crates/embedder/macos/src",
-        root / "crates/embedder/ios/src",
-        root / "crates/embedder/android/src",
-    ]
-    for src_root in host_src_roots:
-        if not src_root.exists():
-            continue
-        for path in sorted(src_root.rglob("*.rs")):
+    embedder_src = root / "crates/embedder/src"
+    if embedder_src.exists():
+        for path in sorted(embedder_src.rglob("*.rs")):
             if path.name == "tests.rs" or "tests" in path.parts:
                 continue
             if match := EXTERNAL_ENGINE_TREE_REF.search(path.read_text()):
                 raise SystemExit(
                     f"{path.relative_to(root)} references `{match[0]}`; "
-                    "import scene/session/root contracts from `engine` instead of `engine::tree`"
+                    "keep impasto-embedder independent of engine::tree"
                 )
 
 
@@ -669,19 +663,22 @@ def check_raster_architecture(raster_deps: set[str], root: Path = ROOT) -> None:
     if forbidden := DISTANCE_FIELD_CRATES & raster_deps:
         raise SystemExit(f"raster reaches runtime distance-field generation: {sorted(forbidden)}")
 
-    for path in sorted((root / "crates/raster/src").rglob("*.rs")):
-        if path.name == "tests.rs" or "tests" in path.parts:
-            continue
-        if forbidden := set(RASTER_ENV.findall(path.read_text())) - RASTER_SWITCHES:
-            raise SystemExit(
-                f"{path.relative_to(root)} adds raster environment switches: {sorted(forbidden)}"
-            )
+    raster_src = root / "crates/engine/src/raster"
+    if raster_src.exists():
+        for path in sorted(raster_src.rglob("*.rs")):
+            if path.name == "tests.rs" or "tests" in path.parts:
+                continue
+            if forbidden := set(RASTER_ENV.findall(path.read_text())) - RASTER_SWITCHES:
+                raise SystemExit(
+                    f"{path.relative_to(root)} adds raster environment switches: {sorted(forbidden)}"
+                )
 
     check_raster_single_path(root)
 
     android_projects = (root / "examples").glob("*/android/app/build.gradle.kts")
     for path in [
         *(root / "crates/embedder").rglob("*.rs"),
+        *(root / "crates/engine/src/host").rglob("*.rs"),
         *(root / "crates/embedder").rglob("*.gradle.kts"),
         *android_projects,
     ]:
@@ -788,9 +785,9 @@ def check_plugin_conventions(
 
 
 def check_bundled_plugins_complete(root: Path) -> None:
-    """Ensure every first-party plugin that registers a JS module is wired into impasto-bundled-plugins."""
-    bundled_manifest = root / "crates/embedder/bundled/Cargo.toml"
-    bundled_lib = root / "crates/embedder/bundled/src/lib.rs"
+    """Ensure every first-party plugin that registers a JS module is wired into impasto-dev-host."""
+    bundled_manifest = root / "crates/dev-host/Cargo.toml"
+    bundled_lib = root / "crates/dev-host/src/lib.rs"
     if not bundled_manifest.is_file() or not bundled_lib.is_file():
         return
 
@@ -815,7 +812,7 @@ def check_bundled_plugins_complete(root: Path) -> None:
     missing_deps = sorted(expected - bundled_deps)
     if missing_deps:
         raise SystemExit(
-            "crates/embedder/bundled/Cargo.toml is missing first-party plugins: "
+            "crates/dev-host/Cargo.toml is missing first-party plugins: "
             f"{missing_deps}"
         )
 
@@ -824,7 +821,7 @@ def check_bundled_plugins_complete(root: Path) -> None:
     )
     if missing_registrations:
         raise SystemExit(
-            "crates/embedder/bundled/src/lib.rs is missing `::register(registrar)` calls for: "
+            "crates/dev-host/src/lib.rs is missing `::register(registrar)` calls for: "
             f"{missing_registrations}"
         )
 
@@ -891,12 +888,12 @@ def check_generated_paths_exist(root: Path) -> None:
 
 def check_vsync_token_api(root: Path) -> None:
     """Ensure trait Vsync exposes only token-validated cancellation (no untokened fn cancel)."""
-    lib_rs = root / "crates/embedder/common/src/lib.rs"
+    lib_rs = root / "crates/embedder/src/vsync.rs"
     text = lib_rs.read_text()
     marker = "pub trait Vsync"
     start = text.find(marker)
     if start == -1:
-        raise SystemExit("crates/embedder/common/src/lib.rs missing `pub trait Vsync`")
+        raise SystemExit("crates/embedder/src/vsync.rs missing `pub trait Vsync`")
     brace_start = text.find("{", start)
     depth = 0
     end = brace_start
@@ -914,7 +911,7 @@ def check_vsync_token_api(root: Path) -> None:
         fn_name, params = match.group(1), match.group(2)
         if fn_name == "cancel" or "FrameToken" not in params:
             raise SystemExit(
-                f"trait Vsync in crates/embedder/common/src/lib.rs adds untokened `{fn_name}`; "
+                f"trait Vsync in crates/embedder/src/vsync.rs adds untokened `{fn_name}`; "
                 "require `FrameToken` (e.g. `cancel_if_token(token: FrameToken)`)"
             )
 
@@ -1037,23 +1034,23 @@ def check_vsync_tla_spec_integrity(root: Path) -> None:
 
 
 TEST_FILE_LINE_RATCHET: dict[str, int] = {
-    "crates/reactive/src/tests.rs": 5527,
-    "crates/style/src/tailwind/tests.rs": 2660,
+    "crates/javascript/src/reactive/tests.rs": 5527,
+    "crates/engine/src/style/tailwind/tests.rs": 2708,
     "crates/javascript/tests/reactive_gc.rs": 2554,
-    "crates/raster/src/tests/phase2_partial.rs": 2193,
-    "crates/embedder/common/src/host/tests.rs": 2089,
+    "crates/engine/src/raster/tests/phase2_partial.rs": 2195,
+    "crates/engine/src/host/runtime/tests.rs": 2113,
 }
 
 THREAD_LOCAL_BASELINE_ALLOWLIST: dict[str, int] = {
     "crates/cli/src/project/toolchain.rs": 1,
-    "crates/embedder/common/src/diagnostics/system_trace.rs": 1,
-    "crates/embedder/common/src/diagnostics/timeline.rs": 1,
-    "crates/embedder/common/src/task_runner.rs": 1,
-    "crates/embedder/macos/src/app/power.rs": 1,
-    "crates/embedder/macos/src/vsync.rs": 1,
+    "crates/engine/src/host/diagnostics/system_trace.rs": 1,
+    "crates/engine/src/host/diagnostics/timeline.rs": 1,
+    "crates/embedder/src/task_runner.rs": 1,
+    "crates/embedder/src/macos/app/power.rs": 1,
+    "crates/embedder/src/macos/vsync.rs": 1,
     "crates/javascript/src/runtime/quickjs/ffi_counters.rs": 1,
     "crates/javascript/src/runtime/quickjs/opaque.rs": 1,
-    "crates/testing/src/lib.rs": 1,
+    "crates/cli/src/testing/mod.rs": 1,
 }
 
 RUST_FN_HEADER = re.compile(
@@ -1274,85 +1271,83 @@ def verify_plugin_workspace_membership(
 
 
 def main():
-    if api_deps := dependencies("impasto-api"):
-        raise SystemExit(f"impasto-api must remain dependency-free: {sorted(api_deps)}")
-
-    host_deps = dependencies("impasto-javascript")
-    if host_deps:
-        raise SystemExit(f"host contracts must stay std-only: {sorted(host_deps)}")
-
-    runtime_deps = dependencies("impasto-javascript", "--features", "runtime")
+    # Layer 1: impasto-embedder must have zero workspace deps and stay free of engine/VM/Skia/bundler.
+    embedder_deps = dependencies("impasto-embedder")
     if forbidden := {
         name
-        for name in runtime_deps
-        if name in UI_CRATES or name.startswith(("embedder-", "impasto-embedder-", *RASTER_PREFIXES))
+        for name in embedder_deps
+        if name.startswith(("impasto-", "rquickjs", "quickjs-jit", "oxc", "rolldown", *RASTER_PREFIXES))
+        or name in {"impasto", "taffy", "kurbo"}
     }:
-        raise SystemExit(f"standalone JavaScript runtime reaches UI crates: {sorted(forbidden)}")
-    check_javascript_no_networking(runtime_deps)
-
-    if unexpected := dependencies("impasto-reactive") - {"rustc-hash"}:
-        raise SystemExit(f"reactive reaches dependencies beyond rustc-hash: {sorted(unexpected)}")
-
-    style_deps = dependencies("impasto-style")
-    if forbidden := {
-        name
-        for name in style_deps
-        if name in UI_CRATES | {"shader", "impasto-shader", "kurbo", "raw-window-handle"}
-        or name.startswith(
-            ("embedder", "impasto-embedder", "rquickjs", "quickjs-jit", "skia", "vello", "metal", *RASTER_PREFIXES)
+        raise SystemExit(
+            f"Layer 1 impasto-embedder reaches higher-layer or renderer/VM crates: {sorted(forbidden)}"
         )
-    }:
-        raise SystemExit(f"standalone style reaches VM, renderer or host crates: {sorted(forbidden)}")
 
+    # Layer 2: impasto-engine (default pure-Rust core) stays free of Skia, QuickJS, and higher layers.
     engine_deps = dependencies("impasto-engine")
     if forbidden := {
         name
         for name in engine_deps
-        if name in {"reactive", "runtime-js", "impasto-reactive", "impasto-runtime-js"}
+        if name in {"impasto", "impasto-javascript", "impasto-cli", "impasto-dev-host", "tokio", "openwire"}
+        or name.startswith(("rquickjs", "quickjs-jit", "oxc", "rolldown", *RASTER_PREFIXES))
     }:
-        raise SystemExit(f"engine reaches JavaScript runtime/adapter crates: {sorted(forbidden)}")
-    engine_manifest = tomllib.loads((ROOT / "crates/engine/Cargo.toml").read_text())
-    engine_js_dep = engine_manifest.get("dependencies", {}).get("javascript", {})
-    if isinstance(engine_js_dep, dict) and "runtime" in engine_js_dep.get("features", []):
-        raise SystemExit("engine must not enable the 'runtime' feature on javascript")
+        raise SystemExit(f"Layer 2 impasto-engine (default) reaches forbidden crates: {sorted(forbidden)}")
 
-    runtime_js_manifest = tomllib.loads((ROOT / "crates/runtime-js/Cargo.toml").read_text())
-    direct_runtime_js_deps = set()
-    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-        direct_runtime_js_deps.update(runtime_js_manifest.get(section, {}).keys())
-    if forbidden := {
-        name for name in direct_runtime_js_deps if name.startswith(("rquickjs", "quickjs-jit"))
-    }:
-        raise SystemExit(f"runtime-js directly depends on raw QuickJS bindings: {sorted(forbidden)}")
-
-    for forbid_target in ("crates/engine/src/lib.rs", "crates/runtime-js/src/lib.rs"):
-        if "#![forbid(unsafe_code)]" not in (ROOT / forbid_target).read_text():
-            raise SystemExit(f"{forbid_target} must declare #![forbid(unsafe_code)]")
-
-    raster_deps = dependencies("impasto-raster")
+    # Layer 2 with raster feature: single Skia path, no distance-field crates, no JS VM.
+    raster_deps = dependencies("impasto-engine", "--features", "raster")
     check_raster_architecture(raster_deps, ROOT)
-    for package, package_deps in (("impasto-engine", engine_deps), ("impasto-raster", raster_deps)):
-        if forbidden := {
-            name for name in package_deps if name.startswith(("rquickjs", "quickjs-jit"))
-        }:
-            raise SystemExit(f"{package} reaches the JavaScript VM: {sorted(forbidden)}")
-
     if forbidden := {
         name
-        for name in engine_deps
-        if name in {"khronos-egl", "libloading", "jni", "raster", "impasto-raster"}
-        or name.startswith(("ndk", "objc", "embedder", "impasto-embedder", "windows", "android", *RASTER_PREFIXES))
+        for name in raster_deps
+        if name in {"impasto", "impasto-javascript", "impasto-cli", "impasto-dev-host"}
+        or name.startswith(("rquickjs", "quickjs-jit"))
     }:
-        raise SystemExit(f"engine reaches platform or raster crates: {sorted(forbidden)}")
+        raise SystemExit(f"Layer 2 impasto-engine (raster) reaches JS VM or upper layers: {sorted(forbidden)}")
 
+    # Pure-safe modules in impasto-engine and impasto-javascript::session must forbid unsafe_code.
+    engine_lib = (ROOT / "crates/engine/src/lib.rs").read_text()
+    for safe_mod in (
+        "canvas",
+        "cast",
+        "error",
+        "input",
+        "motion",
+        "scene",
+        "semantics",
+        "session",
+        "shader",
+        "style",
+        "text",
+        "tree",
+    ):
+        if not re.search(rf"#\[forbid\(unsafe_code\)\]\s*(?:#\[[^\]]+\]\s*)*(?:pub\s+)?mod\s+{safe_mod};", engine_lib):
+            raise SystemExit(f"crates/engine/src/lib.rs must mark `mod {safe_mod}` with #[forbid(unsafe_code)]")
+    js_session_mod = ROOT / "crates/javascript/src/session/mod.rs"
+    if "#![forbid(unsafe_code)]" not in js_session_mod.read_text():
+        raise SystemExit("crates/javascript/src/session/mod.rs must declare #![forbid(unsafe_code)]")
+
+    # Layer 3: impasto facade (default features) stays free of Skia, QuickJS, tokio, and upper layers.
     sdk_deps = dependencies("impasto")
     if forbidden := {
         name
         for name in sdk_deps
-        if name in UI_CRATES
-        or name.startswith(("embedder-", "impasto-embedder-", "rquickjs", "quickjs-jit", "tokio", *RASTER_PREFIXES))
+        if name in {"impasto-javascript", "impasto-cli", "impasto-dev-host"}
+        or name.startswith(("rquickjs", "quickjs-jit", "tokio", "oxc", "rolldown", *RASTER_PREFIXES))
     }:
-        raise SystemExit(f"Impasto plugin SDK reaches its host implementation: {sorted(forbidden)}")
+        raise SystemExit(f"Layer 3 impasto facade (default) reaches host/VM/Skia crates: {sorted(forbidden)}")
+
+    # Layer 4: impasto-javascript (default runtime) stays free of Skia, bundler (oxc/rolldown), and networking.
+    js_runtime_deps = dependencies("impasto-javascript", default_features=True)
+    if forbidden := {
+        name
+        for name in js_runtime_deps
+        if name in {"impasto-cli", "impasto-dev-host"}
+        or name.startswith(("oxc", "rolldown", *RASTER_PREFIXES))
+    }:
+        raise SystemExit(
+            f"Layer 4 impasto-javascript (default) reaches Skia/bundler/CLI crates: {sorted(forbidden)}"
+        )
+    check_javascript_no_networking(js_runtime_deps)
 
     metadata_raw = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
@@ -1369,31 +1364,22 @@ def main():
         if forbidden := {
             dep
             for dep in dependencies(name, default_features=True)
-            if dep in UI_CRATES
-            or dep.startswith(("embedder-", "impasto-embedder-", "rquickjs", "quickjs-jit", *RASTER_PREFIXES))
+            if dep in {"impasto-javascript", "impasto-cli", "impasto-dev-host"}
+            or dep.startswith(("rquickjs", "quickjs-jit", *RASTER_PREFIXES))
         }:
-            raise SystemExit(f"{name} reaches VM, renderer or host crates: {sorted(forbidden)}")
+            raise SystemExit(f"{name} reaches VM, Skia, or CLI crates: {sorted(forbidden)}")
     check_plugin_conventions(ROOT, crates)
     check_bundled_plugins_complete(ROOT)
 
-    toolchain_crates = {"impasto-bundler", "impasto-testing", "impasto-cli"}
-    runtime_crates = UI_CRATES | {
-        "impasto-api",
-        "impasto-javascript",
-        "impasto-reactive",
-        "impasto-style",
-        "impasto",
-        "impasto-macros",
-    }
-    for pkg_manifest, package in sorted(crates.items()):
+    toolchain_crates = {"impasto-cli", "impasto-dev-host"}
+    for _pkg_manifest, package in sorted(crates.items()):
         if package in toolchain_crates:
             continue
-        if package in runtime_crates or package.startswith(("embedder-", "impasto-embedder-", "impasto-")):
-            if forbidden := dependencies(package, default_features=True) & toolchain_crates:
-                raise SystemExit(f"{package} reaches host-only tools: {sorted(forbidden)}")
+        if forbidden := dependencies(package, default_features=True) & toolchain_crates:
+            raise SystemExit(f"{package} reaches host-only tools: {sorted(forbidden)}")
 
     source = ROOT / "crates/javascript/src"
-    for module in ("host", "compiler", "runtime", "standard"):
+    for module in ("compiler", "runtime", "standard"):
         for path in (source / module).rglob("*.rs"):
             if match := UI_IMPORT.search(path.read_text()):
                 raise SystemExit(f"{path.relative_to(ROOT)} contains {match[0]}")

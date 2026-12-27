@@ -186,7 +186,7 @@ pub(in crate::tree) fn update_clip_path_slot(tree: &mut Tree, id: NodeId) -> boo
     let Some(&(layer, [x, y, w, h])) = tree.scene.retained.clip_paths.get(&id) else {
         return false;
     };
-    let Some(style::effects::ClipShape::Inset(inset)) =
+    let Some(crate::style::effects::ClipShape::Inset(inset)) =
         tree.get(id).and_then(|node| node.clip_shape())
     else {
         return false;

@@ -1,13 +1,13 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use engine::{
+use impasto::session::{FrameTime, Metrics, ModuleConfig, ModuleRegistry, Session};
+use impasto::ui::{
     input::PointerEvent,
     semantics::{SemanticsAction, SemanticsFlags, SemanticsNode, SemanticsRole},
-    session::{FrameTime, Metrics, ModuleConfig, ModuleRegistry, Session},
     text::MonoShaper,
 };
-use runtime_js::JsSession;
+use javascript::session::JsSession;
 
 #[test]
 #[ignore = "run through just gallery-tests"]
@@ -23,7 +23,7 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
         .iter()
         .map(|module| module.specifier.to_owned())
         .collect();
-    let options = || bundler::BundleOptions {
+    let options = || javascript::bundler::BundleOptions {
         framework: framework.clone(),
         root: root.to_owned(),
         entry: root.join("src/quotes.tsx"),
@@ -31,7 +31,7 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
         hot: true,
         ..Default::default()
     };
-    let mut linker = bundler::WatchLinker::default();
+    let mut linker = javascript::bundler::WatchLinker::default();
     let before = linker.bundle(options())?.code;
     let mut session = JsSession::open_with(
         &before,
@@ -98,8 +98,8 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
     fs::write(&file, next)?;
     linker.set_changes(Some(vec![file]));
     let after = linker.bundle(options())?.code;
-    let patch = match bundler::delta(&before, &after) {
-        bundler::DeltaOutcome::Patch {
+    let patch = match javascript::bundler::delta(&before, &after) {
+        javascript::bundler::DeltaOutcome::Patch {
             code,
             updated_components,
             ..
@@ -112,7 +112,7 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
             );
             code
         }
-        bundler::DeltaOutcome::FullReload { reason } => {
+        javascript::bundler::DeltaOutcome::FullReload { reason } => {
             anyhow::bail!("Gallery edit generated a full reload ({reason})")
         }
     };

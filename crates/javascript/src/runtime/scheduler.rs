@@ -88,7 +88,7 @@ impl Scheduler {
             .next_id
             .get()
             .checked_add(1)
-            .filter(|id| *id <= crate::host::MAX_SAFE_ID)?;
+            .filter(|id| *id <= impasto::abi::MAX_SAFE_ID)?;
         self.next_id.set(id);
         Some(id)
     }

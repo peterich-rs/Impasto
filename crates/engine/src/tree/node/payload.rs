@@ -179,15 +179,15 @@ pub(in crate::tree) struct ImagePayload {
 /// Clip-path property with pre-parsed SVG geometry shared by hit testing and layer recording.
 #[derive(Clone)]
 pub(in crate::tree) struct CompiledClipPath {
-    pub(in crate::tree) shape: style::effects::ClipShape,
+    pub(in crate::tree) shape: crate::style::effects::ClipShape,
     /// Pre-parsed once on style/prop write; shared by both `hit/math.rs` and `record/layers.rs`.
     pub(in crate::tree) parsed_svg: Option<Arc<crate::canvas::Path2D>>,
 }
 
 impl CompiledClipPath {
-    pub(in crate::tree) fn new(shape: style::effects::ClipShape) -> Self {
+    pub(in crate::tree) fn new(shape: crate::style::effects::ClipShape) -> Self {
         let parsed_svg = match &shape {
-            style::effects::ClipShape::Path { data, .. } => {
+            crate::style::effects::ClipShape::Path { data, .. } => {
                 Some(Arc::new(crate::canvas::Path2D::from_svg(data)))
             }
             _ => None,

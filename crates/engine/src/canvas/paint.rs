@@ -270,7 +270,7 @@ pub(crate) fn parse_color(input: &str) -> Option<[u8; 4]> {
     if lower.contains("currentcolor") || lower.contains("var(") {
         return None;
     }
-    let parsed = style::css::parse_color(trimmed)?;
+    let parsed = crate::style::css::parse_color(trimmed)?;
     Some(parsed.0.to_be_bytes())
 }
 
@@ -293,7 +293,7 @@ impl ColorCache {
             if trimmed.contains("currentcolor") || trimmed.contains("var(") {
                 return None;
             }
-            let parsed = style::css::parse_color(trimmed)?;
+            let parsed = crate::style::css::parse_color(trimmed)?;
             let color = parsed.0.to_be_bytes();
             self.insert(trimmed.to_owned(), color);
             return Some(color);
@@ -305,7 +305,7 @@ impl ColorCache {
         if let Some(&color) = self.entries.get(&lower) {
             return Some(color);
         }
-        let parsed = style::css::parse_color(trimmed)?;
+        let parsed = crate::style::css::parse_color(trimmed)?;
         let color = parsed.0.to_be_bytes();
         self.insert(lower, color);
         Some(color)

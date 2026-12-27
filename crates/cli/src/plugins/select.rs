@@ -42,7 +42,7 @@ pub(crate) enum RetentionReason {
     PluginPermissionRule { owner: PackageId, method: String },
 }
 
-/// Serialized subset of `bundler::Bundle` native import usage.
+/// Serialized subset of `javascript::bundler::Bundle` native import usage.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeUsage {
@@ -52,8 +52,8 @@ pub(crate) struct NativeUsage {
 }
 
 impl NativeUsage {
-    /// Extract native usage metadata from a linked `bundler::Bundle`.
-    pub(crate) fn from_bundle(bundle: &bundler::Bundle) -> Self {
+    /// Extract native usage metadata from a linked `javascript::bundler::Bundle`.
+    pub(crate) fn from_bundle(bundle: &javascript::bundler::Bundle) -> Self {
         Self {
             native_use: bundle.native_use.clone(),
             entry_native_use: bundle.entry_native_use.clone(),
