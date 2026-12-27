@@ -78,10 +78,10 @@ jobs:
         with:
           shared-key: "linux-cli"
           cache-on-failure: true
-      - name: Install mold linker
+      - name: Install Fontconfig and mold linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang mold
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev clang mold
       - name: Build impasto CLI and dev CLI
         run: cargo build --locked -p impasto-cli --bin impasto -p impasto-dev-host --bin impasto-dev
       - uses: actions/upload-artifact@v4

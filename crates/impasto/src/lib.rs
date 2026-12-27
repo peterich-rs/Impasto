@@ -196,20 +196,22 @@ pub mod app {
         /// Installs both the language runtime launcher and the application plugin bundle.
         pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
             HostEngineLauncher::install(loader);
-            engine::embedder::ios::install_plugins(plugins)
+            install_plugins(plugins)
         }
     }
 
     #[cfg(target_os = "android")]
     pub mod android {
+        use std::sync::Arc;
+
         pub use engine::embedder::android::*;
 
-        pub fn install_app(
-            loader: std::sync::Arc<dyn crate::session::ProgramLoader>,
-            plugins: crate::PluginBundle,
-        ) -> bool {
-            crate::app::HostEngineLauncher::install(loader);
-            engine::embedder::android::install_plugins(plugins)
+        use crate::app::HostEngineLauncher;
+        use crate::session::ProgramLoader;
+
+        pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
+            HostEngineLauncher::install(loader);
+            install_plugins(plugins)
         }
     }
 }

@@ -144,6 +144,8 @@ mod gpu_tests {
     use anyhow::{Context as _, Result, ensure};
     use impasto::raster::{FontLibrary, PixelSize, RasterOptions, Rasterizer, SkiaShaper, Status};
 
+    use crate::testing::{SnapshotOptions, install, run};
+
     #[test]
     fn snapshot_png_uses_the_current_viewport() -> Result<()> {
         use std::{fs, io::BufReader, path::Path};
@@ -168,13 +170,13 @@ mod gpu_tests {
             framework: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
             ..Default::default()
         };
-        crate::install(&mut options);
+        install(&mut options);
         let bundle = javascript::bundler::bundle(options)?;
-        let snapshots = crate::SnapshotOptions {
+        let snapshots = SnapshotOptions {
             root: sandbox.path().to_owned(),
             update: true,
         };
-        let report = crate::run(&bundle.code, "snapshot.js", Vec::new(), Some(snapshots));
+        let report = run(&bundle.code, "snapshot.js", Vec::new(), Some(snapshots));
         let report = match report {
             Err(error)
                 if std::env::var_os("IMPASTO_TEST_GPU").is_none()
