@@ -1,6 +1,6 @@
-// C++ bridge implementing Skia m158.4 `GrContextOptions::PersistentCache`
-// compiled against vendored Skia m158.4 public headers and linked against
-// `skia-bindings 0.158.0`'s prebuilt `libskia.a`.
+// C++ bridge implementing Skia m159.1 `GrContextOptions::PersistentCache`
+// compiled against vendored Skia m159.1 public headers and linked against
+// `skia-bindings 0.159.0`'s `libskia.a`.
 
 #include <cstddef>
 #include <cstdint>
@@ -13,11 +13,11 @@
 #if INTPTR_MAX == INT64_MAX
 static_assert(
     sizeof(GrContextOptions) == 144,
-    "GrContextOptions size must match skia-bindings 0.158.0"
+    "GrContextOptions size must match skia-bindings 0.159.0"
 );
 static_assert(
     offsetof(GrContextOptions, fPersistentCache) == 24,
-    "GrContextOptions::fPersistentCache offset must match skia-bindings 0.158.0"
+    "GrContextOptions::fPersistentCache offset must match skia-bindings 0.159.0"
 );
 #endif
 

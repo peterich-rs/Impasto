@@ -63,7 +63,9 @@ pub use profiler::{
 };
 pub use runtime_effect::EffectFailure;
 pub use shaper::SkiaShaper;
-pub use status::{RasterBackend, RasterOptions, Status, ValidationMode};
+pub use status::{
+    ActiveSkiaArchitecture, RasterBackend, RasterOptions, SkiaArchitecture, Status, ValidationMode,
+};
 pub use surface::{HeadlessTarget, RawSurfaceHandle, RenderSurface};
 pub use textures::{GpuImage, ImageUploadStats, StagedUpload, TextureFactory, UploadBatch};
 
@@ -366,6 +368,14 @@ impl Rasterizer {
 
     pub fn options(&self) -> RasterOptions {
         self.options
+    }
+
+    /// Returns the concrete Skia GPU architecture (`Graphite` or `Ganesh`) active on the
+    /// initialized graphics device, or `None` when no GPU device is attached.
+    pub fn active_skia_architecture(&self) -> Option<ActiveSkiaArchitecture> {
+        self.device
+            .as_ref()
+            .and_then(|device| device.gpu.borrow().as_ref()?.skia_architecture())
     }
 
     /// Selects an app-private cache directory before surface attachment.

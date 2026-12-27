@@ -44,7 +44,7 @@ mod store {
     use super::PipelineCacheStats;
 
     const CACHE_FORMAT_TAG: &str = "impasto-skia-cache-v1";
-    const SKIA_MILESTONE: &str = "skia-m158.4";
+    const SKIA_MILESTONE: &str = "skia-m159.1";
     const ENTRY_MAGIC: &[u8; 4] = b"IMPC";
     const ENTRY_VERSION: u16 = 1;
     const ENTRY_HEADER_BYTES: usize = 4 + 2 + 2 + 4 + 4 + 32;

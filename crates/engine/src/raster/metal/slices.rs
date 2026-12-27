@@ -134,8 +134,9 @@ impl Rasterizer {
 
         let out = self.encode_frame_slice(&mut skia_surface, pixels, subset.as_ref(), None, None);
 
-        // Flush this slice's ops into Ganesh's active command buffer without submitting;
-        // `wait_for_metal_schedule` performs a single `flush_and_submit()` for all slices.
+        // Flush this slice's ops into the active command buffer (Ganesh) or keep
+        // them recorded in the shared Recorder (Graphite); `wait_for_metal_schedule`
+        // performs a single `flush_and_submit()` for all slices.
         {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
@@ -143,10 +144,7 @@ impl Rasterizer {
                 Some(crate::raster::GpuBackend::Metal(metal)) => metal,
                 None => return Err(Status::NotReady),
             };
-            metal
-                .direct_context
-                .flush_surface(&mut skia_surface)
-                .map_err(|_| Status::PresentFailed)?;
+            metal.flush_surface(&mut skia_surface)?;
         }
         drop(skia_surface);
         batch.encode += encode_start.elapsed();
@@ -191,7 +189,7 @@ impl Rasterizer {
                 None => return Err(Status::NotReady),
             };
             let flush_start = Instant::now();
-            if metal.direct_context.flush_and_submit().is_err() {
+            if metal.flush_and_submit().is_err() {
                 drop(gpu_ref);
                 self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
                 return Err(Status::PresentFailed);

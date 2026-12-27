@@ -198,6 +198,14 @@ cross-linux-all *args:
 
 # ---- Mobile ----
 
+# Build the engine with the prebuilt ARM64 OpenHarmony Skia libraries.
+ohos-engine:
+    python3 "{{root}}/tools/ohos-skia.py" build
+
+# Cross-link the engine raster tests with the ARM64 OpenHarmony Skia archive.
+ohos-skia-check:
+    python3 "{{root}}/tools/ohos-skia.py" check
+
 ios-build-check:
     "{{cli}}" --project "{{root}}/examples/gallery" build ios --ios-simulator --debug
 

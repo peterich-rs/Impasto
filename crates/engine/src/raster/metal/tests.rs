@@ -18,11 +18,14 @@ use skia_safe::{ClipOp, Color, Color4f, ColorType, Paint, Rect};
 use super::timing::{
     SendCommandBuffer, TimingCaptureGuard, build_tracked_passes, collect_gpu_timing,
 };
-use super::{MetalContext, Texture};
+use super::{MetalContext, Texture, select_metal_architecture};
 use crate::raster::pipeline_cache::PipelineCacheStats;
 use crate::raster::playback;
 use crate::raster::profiler::{GpuPassKind, GpuSample, GpuTimingStatus};
-use crate::raster::{DamageRect, FontLibrary, PixelSize, RasterBackend, Rasterizer, RenderStats};
+use crate::raster::{
+    ActiveSkiaArchitecture, DamageRect, FontLibrary, PixelSize, RasterBackend, Rasterizer,
+    RenderStats, SkiaArchitecture, Status,
+};
 
 #[expect(
     clippy::expect_used,
@@ -52,22 +55,73 @@ fn make_metal_texture(
 }
 
 #[test]
-fn metal_ganesh_offscreen_and_external_import_roundtrip() {
+fn skia_architecture_selection_prefers_graphite_when_capable_and_falls_back_to_ganesh() {
+    assert_eq!(
+        select_metal_architecture(SkiaArchitecture::Auto, true),
+        Ok(ActiveSkiaArchitecture::Graphite)
+    );
+    assert_eq!(
+        select_metal_architecture(SkiaArchitecture::Auto, false),
+        Ok(ActiveSkiaArchitecture::Ganesh)
+    );
+    assert_eq!(
+        select_metal_architecture(SkiaArchitecture::Graphite, true),
+        Ok(ActiveSkiaArchitecture::Graphite)
+    );
+    assert_eq!(
+        select_metal_architecture(SkiaArchitecture::Graphite, false),
+        Err(Status::NoDevice(RasterBackend::Metal))
+    );
+    assert_eq!(
+        select_metal_architecture(SkiaArchitecture::Ganesh, true),
+        Ok(ActiveSkiaArchitecture::Ganesh)
+    );
+    assert_eq!(
+        select_metal_architecture(SkiaArchitecture::Ganesh, false),
+        Ok(ActiveSkiaArchitecture::Ganesh)
+    );
+    assert_eq!(
+        SkiaArchitecture::parse("Graphite"),
+        Some(SkiaArchitecture::Graphite)
+    );
+    assert_eq!(
+        SkiaArchitecture::parse("GANESH"),
+        Some(SkiaArchitecture::Ganesh)
+    );
+    assert_eq!(
+        SkiaArchitecture::parse("auto"),
+        Some(SkiaArchitecture::Auto)
+    );
+    assert_eq!(SkiaArchitecture::parse("invalid"), None);
+}
+
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helper exercising Metal offscreen and external import roundtrip"
+)]
+fn run_metal_offscreen_and_external_import_roundtrip(
+    requested: SkiaArchitecture,
+    expected_arch: ActiveSkiaArchitecture,
+) {
     let mut raster = Rasterizer::headless(
         crate::raster::RasterOptions {
             backend: Some(RasterBackend::Metal),
+            architecture: requested,
             ..Default::default()
         },
         FontLibrary::default(),
     )
     .expect("create headless rasterizer");
 
-    let metal = MetalContext::new(None).expect("create MetalContext on macOS");
+    let metal = MetalContext::new(None, requested).expect("create MetalContext on macOS");
+    assert_eq!(metal.architecture(), expected_arch);
     let generation = raster.ensure_device();
     {
         let device = raster.device.as_ref().expect("device state initialized");
         *device.gpu.borrow_mut() = Some(crate::raster::GpuBackend::Metal(metal));
     }
+    assert_eq!(raster.active_skia_architecture(), Some(expected_arch));
 
     let target_tex = {
         let device = raster.device.as_ref().unwrap();
@@ -215,9 +269,8 @@ fn metal_ganesh_offscreen_and_external_import_roundtrip() {
             Rect::from_xywh(4.0, 0.0, 4.0, 4.0),
             &Paint::new(Color4f::new(1.0, 0.0, 0.0, 1.0), None),
         );
-        m.direct_context
-            .flush_submit_and_sync_cpu()
-            .expect("flush and sync Metal surface");
+        drop(surface);
+        assert!(m.try_sync_idle(), "flush and sync Metal surface");
     }
 
     let mut readback = [0u8; 8 * 8 * 4];
@@ -269,8 +322,105 @@ fn metal_ganesh_offscreen_and_external_import_roundtrip() {
 }
 
 #[test]
-fn metal_backing_partial_redraw_and_blit_match_full() {
-    let Ok(mut metal) = MetalContext::new(None) else {
+fn metal_ganesh_offscreen_and_external_import_roundtrip() {
+    run_metal_offscreen_and_external_import_roundtrip(
+        SkiaArchitecture::Ganesh,
+        ActiveSkiaArchitecture::Ganesh,
+    );
+}
+
+#[test]
+fn metal_graphite_offscreen_and_external_import_roundtrip() {
+    run_metal_offscreen_and_external_import_roundtrip(
+        SkiaArchitecture::Graphite,
+        ActiveSkiaArchitecture::Graphite,
+    );
+}
+
+#[test]
+fn metal_graphite_raster_image_provider_draws_rgba_textures() {
+    let Ok(mut metal) = MetalContext::new(None, SkiaArchitecture::Graphite) else {
+        panic!("Graphite MetalContext should initialize on macOS");
+    };
+    assert_eq!(metal.architecture(), ActiveSkiaArchitecture::Graphite);
+
+    let pixels = PixelSize::new(8, 8);
+    let desc = {
+        #[expect(unsafe_code, reason = "create shared BGRA readback texture in test")]
+        // SAFETY: 8x8 is a valid positive texture size.
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::BGRA8Unorm,
+                8,
+                8,
+                false,
+            )
+        };
+        desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        desc
+    };
+    let out_tex = metal
+        .device
+        .newTextureWithDescriptor(&desc)
+        .expect("allocate shared readback texture");
+
+    // Create a raster-backed RGBA SkImage (same path as GpuImage::from_rgba).
+    let rgba = [255u8, 128, 0, 255].repeat(16);
+    let info = skia_safe::ImageInfo::new(
+        (4, 4),
+        ColorType::RGBA8888,
+        skia_safe::AlphaType::Unpremul,
+        Some(skia_safe::ColorSpace::new_srgb()),
+    );
+    let raster_img =
+        skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&rgba), 4 * 4)
+            .expect("create raster SkImage");
+
+    {
+        let mut surf = metal
+            .wrap_render_target(&out_tex, pixels, ColorType::BGRA8888)
+            .expect("wrap Graphite Metal surface");
+        surf.canvas().clear(Color::from_argb(255, 0, 0, 0));
+        surf.canvas().draw_image(&raster_img, (2.0, 2.0), None);
+        drop(surf);
+        assert!(metal.try_sync_idle());
+    }
+
+    let mut readback = [0u8; 8 * 8 * 4];
+    #[expect(
+        unsafe_code,
+        reason = "read back shared Graphite Metal texture in test"
+    )]
+    // SAFETY: `readback` holds 8x8x4 bytes for the 8x8 BGRA8Unorm texture.
+    unsafe {
+        out_tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::new(readback.as_mut_ptr().cast()).expect("non-null readback ptr"),
+            8 * 4,
+            MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                },
+            },
+            0,
+        );
+    }
+    let off = (3 * 8 + 3) * 4;
+    // BGRA -> RGBA: orange [255, 128, 0, 255].
+    let rgba_px = [
+        readback[off + 2],
+        readback[off + 1],
+        readback[off],
+        readback[off + 3],
+    ];
+    assert_eq!(rgba_px, [255, 128, 0, 255]);
+}
+
+fn run_metal_backing_partial_redraw_and_blit_match_full(requested: SkiaArchitecture) {
+    let Ok(mut metal) = MetalContext::new(None, requested) else {
         return;
     };
     let pixels = PixelSize::new(64, 64);
@@ -311,7 +461,8 @@ fn metal_backing_partial_redraw_and_blit_match_full() {
         let mut green = Paint::default();
         green.set_color(Color::from_argb(255, 50, 210, 120));
         c.draw_rect(Rect::from_xywh(4.0, 44.0, 56.0, 14.0), &green);
-        assert!(metal.direct_context.flush_and_submit().is_ok());
+        drop(surf);
+        assert!(metal.flush_and_submit().is_ok());
     }
 
     // Frame 2: Partial clipped redraw of ONLY the top bar [0..64, 0..20] into yellow!
@@ -331,7 +482,8 @@ fn metal_backing_partial_redraw_and_blit_match_full() {
         yellow.set_color(Color::from_argb(255, 240, 200, 40));
         c.draw_rect(Rect::from_xywh(4.0, 4.0, 56.0, 12.0), &yellow);
         c.restore_to_count(saved);
-        assert!(metal.direct_context.flush_and_submit().is_ok());
+        drop(surf);
+        assert!(metal.flush_and_submit().is_ok());
     }
 
     // Blit private backing -> shared readback texture on the same Metal queue and wait.
@@ -388,10 +540,16 @@ fn metal_backing_partial_redraw_and_blit_match_full() {
 }
 
 #[test]
+fn metal_backing_partial_redraw_and_blit_match_full() {
+    run_metal_backing_partial_redraw_and_blit_match_full(SkiaArchitecture::Auto);
+    run_metal_backing_partial_redraw_and_blit_match_full(SkiaArchitecture::Ganesh);
+}
+
+#[test]
 fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
     use crate::scene::{BackdropMaterial, LayerId, LayerKind, RectPaint};
 
-    let Ok(mut metal) = MetalContext::new(None) else {
+    let Ok(mut metal) = MetalContext::new(None, SkiaArchitecture::Auto) else {
         return;
     };
     // 420x860 @ 2x Retina (840x1720) Watchlist with 12 rows + bottom BackdropMaterial(sigma=20).
@@ -565,7 +723,8 @@ fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
             pixels,
             0.0,
         );
-        assert!(metal.direct_context.flush_submit_and_sync_cpu().is_ok());
+        drop(surf);
+        assert!(metal.try_sync_idle());
     }
 
     const N: usize = 20;
@@ -598,7 +757,8 @@ fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
             pixels,
             0.0,
         );
-        assert!(metal.direct_context.flush_submit_and_sync_cpu().is_ok());
+        drop(surf);
+        assert!(metal.try_sync_idle());
         direct_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
 
@@ -631,8 +791,8 @@ fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
             pixels,
             0.0,
         );
-        assert!(metal.direct_context.flush_and_submit().is_ok());
         drop(surf);
+        assert!(metal.flush_and_submit().is_ok());
         blit_sync(&metal, &backing, &drawable_sim);
         full_blit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -678,8 +838,8 @@ fn metal_watchlist_direct_vs_backing_partial_blit_benchmark() {
         );
         surf.canvas().restore_to_count(saved);
         last_partial_stats = out.stats;
-        assert!(metal.direct_context.flush_and_submit().is_ok());
         drop(surf);
+        assert!(metal.flush_and_submit().is_ok());
         blit_sync(&metal, &backing, &drawable_sim);
         partial_blit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -748,9 +908,10 @@ fn init_gpu_warms_metal_context_while_headless_stays_cpu_only() {
 }
 
 fn render_pipeline_cache_probe_scene(cache_dir: &Path) -> PipelineCacheStats {
-    let Ok(mut metal) = MetalContext::new(Some(cache_dir)) else {
-        panic!("failed to create MetalContext with persistent cache");
+    let Ok(mut metal) = MetalContext::new(Some(cache_dir), SkiaArchitecture::Ganesh) else {
+        panic!("failed to create Ganesh MetalContext with persistent cache");
     };
+    assert_eq!(metal.architecture(), ActiveSkiaArchitecture::Ganesh);
     let pixels = PixelSize::new(128, 128);
     let Ok(backing) = metal.create_backing_texture(pixels) else {
         panic!("failed to allocate Metal backing texture");
@@ -790,8 +951,8 @@ fn render_pipeline_cache_probe_scene(cache_dir: &Path) -> PipelineCacheStats {
         canvas.draw_rect(Rect::from_xywh(20.0, 72.0, 88.0, 36.0), &fx_paint);
     }
 
-    let _ = metal.direct_context.flush_submit_and_sync_cpu();
     drop(surface);
+    metal.sync_idle();
     metal.flush_pipeline_cache_writes();
     let Some(stats) = metal.pipeline_cache_stats() else {
         panic!("expected MetalContext persistent cache stats");
@@ -847,9 +1008,8 @@ fn metal_persistent_cache_survives_process_restart() {
     );
 }
 
-#[test]
-fn metal_gpu_timing_captures_skia_render_and_blit_passes() {
-    let Ok(mut metal) = MetalContext::new(None) else {
+fn run_metal_gpu_timing_captures_skia_render_and_blit_passes(requested: SkiaArchitecture) {
+    let Ok(mut metal) = MetalContext::new(None, requested) else {
         return;
     };
     let pixels = PixelSize::new(256, 256);
@@ -869,12 +1029,13 @@ fn metal_gpu_timing_captures_skia_render_and_blit_passes() {
     paint.set_color(Color::from_argb(255, 220, 80, 90));
     surf.canvas()
         .draw_rect(Rect::from_xywh(16.0, 16.0, 180.0, 140.0), &paint);
-    assert!(metal.direct_context.flush_and_submit().is_ok());
     drop(surf);
+    assert!(metal.flush_and_submit().is_ok());
     let skia_cmds = guard.finish();
     assert!(
         !skia_cmds.is_empty(),
-        "ObservedCommandQueue must capture Skia Ganesh command buffer(s)"
+        "ObservedCommandQueue must capture Skia command buffer(s) for {:?}",
+        metal.architecture()
     );
 
     let Ok(blit_cmd) = metal.encode_full_blit(&backing, &dst, pixels) else {
@@ -923,6 +1084,12 @@ fn metal_gpu_timing_captures_skia_render_and_blit_passes() {
             .any(|p| p.kind == GpuPassKind::Copy && p.duration_us > 0.0),
         "expected timed Copy pass from blit CB: {timing:?}"
     );
+}
+
+#[test]
+fn metal_gpu_timing_captures_skia_render_and_blit_passes() {
+    run_metal_gpu_timing_captures_skia_render_and_blit_passes(SkiaArchitecture::Auto);
+    run_metal_gpu_timing_captures_skia_render_and_blit_passes(SkiaArchitecture::Ganesh);
 }
 
 #[test]
@@ -1046,7 +1213,7 @@ fn metal_present_retries_cleanly_after_acquire_miss_and_guards_external_leases()
     raster.begin_gpu_frame(Some(2));
     assert_eq!(
         raster.present_metal(&mut surface, pixels),
-        Err(crate::raster::Status::AcquireMiss)
+        Err(Status::AcquireMiss)
     );
     // External lease is still installed and no uncompleted GPU work references it.
     assert!(!released.load(Ordering::Acquire));
@@ -1086,4 +1253,125 @@ fn metal_present_retries_cleanly_after_acquire_miss_and_guards_external_leases()
         std::thread::yield_now();
     }
     assert!(released.load(Ordering::Acquire));
+}
+
+#[test]
+fn metal_graphite_and_ganesh_gpu_views_and_offscreen_canvases_teardown_cleanly() {
+    use crate::raster::{GpuContext, GpuViewError, GpuViewFrame, GpuViewId, GpuViewProducer};
+    use crate::scene::{
+        CanvasBody, CanvasIsolation, CanvasOp, Command, ContentMode, Layer, LayerId, LayerTree,
+        OffscreenCanvasSpec, Picture, PictureId,
+    };
+
+    struct SolidProducer;
+    impl GpuViewProducer for SolidProducer {
+        fn prepare_or_render(
+            &mut self,
+            ctx: &mut GpuContext<'_>,
+            _size: PixelSize,
+            _time_ms: f64,
+        ) -> Result<GpuViewFrame, GpuViewError> {
+            ctx.canvas().clear(Color::from_argb(255, 10, 200, 120));
+            Ok(GpuViewFrame::Rendered)
+        }
+    }
+
+    for (requested, expected) in [
+        (SkiaArchitecture::Graphite, ActiveSkiaArchitecture::Graphite),
+        (SkiaArchitecture::Ganesh, ActiveSkiaArchitecture::Ganesh),
+    ] {
+        let mut raster = Rasterizer::create(
+            crate::raster::RasterOptions {
+                backend: Some(RasterBackend::Metal),
+                architecture: requested,
+                ..Default::default()
+            },
+            FontLibrary::default(),
+        )
+        .expect("create Metal rasterizer");
+        raster.init_gpu().expect("init Metal GPU");
+        assert_eq!(raster.active_skia_architecture(), Some(expected));
+
+        let view_id = GpuViewId::new("probe").expect("valid GpuViewId");
+        let view_source: Arc<str> = Arc::from(view_id.source());
+        raster
+            .register_gpu_view(view_id, SolidProducer)
+            .expect("register GpuViewProducer");
+
+        let offscreen_id: Arc<str> = Arc::from("impasto-offscreen://probe");
+        let pid = PictureId(1);
+        let tree = Arc::new(LayerTree {
+            layers: vec![Layer {
+                kind: crate::scene::LayerKind::Picture { picture: pid },
+                parent: None,
+                first_child: None,
+                next: None,
+            }],
+            pictures: vec![Arc::new(Picture::new(
+                pid,
+                1,
+                (0.0, 0.0),
+                Arc::from(vec![
+                    Command::Fill {
+                        color: [16, 24, 36, 255],
+                    },
+                    Command::Image {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 32.0,
+                        h: 32.0,
+                        source: Arc::clone(&view_source),
+                        mode: ContentMode::Fill,
+                        natural_size: None,
+                        tint: None,
+                        required: true,
+                    },
+                    Command::Image {
+                        x: 32.0,
+                        y: 0.0,
+                        w: 32.0,
+                        h: 32.0,
+                        source: Arc::clone(&offscreen_id),
+                        mode: ContentMode::Fill,
+                        natural_size: None,
+                        tint: None,
+                        required: true,
+                    },
+                ]),
+            ))],
+            offscreen_canvases: Arc::from(vec![OffscreenCanvasSpec {
+                id: Arc::clone(&offscreen_id),
+                width: 32,
+                height: 32,
+                generation: 1,
+                body: Arc::new(CanvasBody {
+                    ops: Box::new([CanvasOp::SolidRect {
+                        bounds: [0.0, 0.0, 32.0, 32.0],
+                        radius: 0.0,
+                        color: [220, 80, 40, 255],
+                        alpha: 255,
+                    }]),
+                    images: Box::new([]),
+                    isolation: CanvasIsolation::Shared,
+                    bytes: 64,
+                }),
+            }]),
+            root: LayerId(0),
+            epoch: 1,
+            ..LayerTree::empty()
+        });
+
+        assert!(raster.submit_shared_layers(tree, 1.0, |_| None).is_ok());
+        let mut target = None;
+        raster
+            .render_offscreen_metal(&mut target, PixelSize::new(64, 32))
+            .expect("render_offscreen_metal succeeds");
+
+        // Exercise trim + device discard + Drop to guarantee Graphite Recorder drops
+        // after all GpuViews/offscreen surfaces have been released.
+        raster.trim();
+        raster.discard_device();
+        drop(target);
+        drop(raster);
+    }
 }

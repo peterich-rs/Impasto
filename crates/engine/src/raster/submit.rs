@@ -21,10 +21,10 @@ use rustc_hash::FxHashSet;
 
 use crate::raster::pipeline_cache::PipelineCacheStats;
 use crate::raster::{
-    CompositorScratch, DamageRect, Frame, FullRedrawReason, GpuImage, ImagePixels,
-    ImageUploadStats, PixelSize, Rasterizer, RenderStats, Status, SubmitInfo, SubmitStats,
-    TextureMutation, canvas2d, damage, damage_incremental, inline_image, picture_cache, playback,
-    retire, textures,
+    ActiveSkiaArchitecture, CompositorScratch, DamageRect, Frame, FullRedrawReason, GpuImage,
+    ImagePixels, ImageUploadStats, PixelSize, Rasterizer, RenderStats, Status, SubmitInfo,
+    SubmitStats, TextureMutation, canvas2d, damage, damage_incremental, inline_image,
+    picture_cache, playback, retire, textures,
 };
 
 pub(crate) static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
@@ -67,25 +67,58 @@ pub(crate) fn configure_direct_context(ctx: &mut skia_safe::gpu::DirectContext) 
 }
 
 impl GpuBackend {
-    pub(crate) fn direct_context(&mut self) -> Option<&mut skia_safe::gpu::DirectContext> {
+    pub(crate) fn skia_architecture(&self) -> Option<ActiveSkiaArchitecture> {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
-            Self::Metal(metal) => Some(&mut metal.direct_context),
+            Self::Metal(metal) => Some(metal.architecture()),
             #[cfg(target_os = "android")]
-            Self::Vulkan(vk) => Some(&mut vk.direct_context),
-            #[cfg(target_os = "android")]
-            Self::Gles(egl) => Some(&mut egl.direct_context),
+            Self::Vulkan(_) | Self::Gles(_) => Some(ActiveSkiaArchitecture::Ganesh),
             #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
             Self::Unsupported => None,
+        }
+    }
+
+    pub(crate) fn make_render_target(
+        &mut self,
+        info: &skia_safe::ImageInfo,
+    ) -> Option<skia_safe::Surface> {
+        match self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Metal(metal) => metal.make_render_target(info),
+            #[cfg(target_os = "android")]
+            Self::Vulkan(vk) => skia_safe::gpu::surfaces::render_target(
+                &mut vk.direct_context,
+                skia_safe::gpu::Budgeted::Yes,
+                info,
+                None,
+                skia_safe::gpu::SurfaceOrigin::TopLeft,
+                None,
+                false,
+                false,
+            ),
+            #[cfg(target_os = "android")]
+            Self::Gles(egl) => skia_safe::gpu::surfaces::render_target(
+                &mut egl.direct_context,
+                skia_safe::gpu::Budgeted::Yes,
+                info,
+                None,
+                skia_safe::gpu::SurfaceOrigin::TopLeft,
+                None,
+                false,
+                false,
+            ),
+            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            Self::Unsupported => {
+                let _ = info;
+                None
+            }
         }
     }
 
     pub(crate) fn trim_gpu(&mut self) {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
-            Self::Metal(metal) => {
-                metal.direct_context.free_gpu_resources();
-            }
+            Self::Metal(metal) => metal.trim_gpu(),
             #[cfg(target_os = "android")]
             Self::Vulkan(vk) => {
                 vk.direct_context.free_gpu_resources();
@@ -1040,10 +1073,13 @@ impl Rasterizer {
         }
         let rendered = {
             let mut gpu_ref = device.gpu.borrow_mut();
-            let direct_ctx = gpu_ref.as_mut().and_then(|gpu| gpu.direct_context());
             self.gpu_views.render_requested(
                 device.generation,
-                direct_ctx,
+                |info| {
+                    gpu_ref
+                        .as_mut()
+                        .and_then(|gpu| gpu.make_render_target(info))
+                },
                 self.render_time_ms,
                 &requests,
             )
@@ -1082,7 +1118,6 @@ impl Rasterizer {
             return;
         }
         let mut gpu_ref = device.gpu.borrow_mut();
-        let mut direct_ctx = gpu_ref.as_mut().and_then(GpuBackend::direct_context);
         let mut stats = RenderStats::default();
         for spec in specs.iter() {
             if spec.width == 0 || spec.height == 0 {
@@ -1103,20 +1138,9 @@ impl Rasterizer {
                 skia_safe::AlphaType::Premul,
                 Some(skia_safe::ColorSpace::new_srgb()),
             );
-            let mut surface = direct_ctx
-                .as_deref_mut()
-                .and_then(|ctx| {
-                    skia_safe::gpu::surfaces::render_target(
-                        ctx,
-                        skia_safe::gpu::Budgeted::Yes,
-                        &info,
-                        None,
-                        skia_safe::gpu::SurfaceOrigin::TopLeft,
-                        None,
-                        false,
-                        false,
-                    )
-                })
+            let mut surface = gpu_ref
+                .as_mut()
+                .and_then(|gpu| gpu.make_render_target(&info))
                 .or_else(|| skia_safe::surfaces::raster(&info, None, None));
             let Some(surface) = surface.as_mut() else {
                 continue;

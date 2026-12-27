@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::scene::image::GPU_VIEW_TEXTURE_PREFIX;
-use skia_safe::gpu::{self, DirectContext, SurfaceOrigin};
 use skia_safe::{AlphaType, Canvas, Color, ColorSpace, ColorType, ImageInfo, Surface, surfaces};
 
 use crate::raster::{GpuImage, PixelSize};
@@ -180,7 +179,7 @@ impl GpuViews {
     pub(crate) fn render_requested(
         &mut self,
         generation: u64,
-        mut direct_context: Option<&mut DirectContext>,
+        mut make_gpu_surface: impl FnMut(&ImageInfo) -> Option<Surface>,
         time_ms: f64,
         requests: &[(Arc<str>, PixelSize)],
     ) -> Vec<(Arc<str>, GpuImage)> {
@@ -210,21 +209,8 @@ impl GpuViews {
                     }
                 };
                 let info = ImageInfo::new((w, h), color_type, AlphaType::Premul, Some(cs));
-                let surface = direct_context
-                    .as_deref_mut()
-                    .and_then(|ctx| {
-                        gpu::surfaces::render_target(
-                            ctx,
-                            gpu::Budgeted::Yes,
-                            &info,
-                            None,
-                            SurfaceOrigin::TopLeft,
-                            None,
-                            false,
-                            false,
-                        )
-                    })
-                    .or_else(|| surfaces::raster(&info, None, None));
+                let surface =
+                    make_gpu_surface(&info).or_else(|| surfaces::raster(&info, None, None));
                 let Some(surface) = surface else {
                     continue;
                 };

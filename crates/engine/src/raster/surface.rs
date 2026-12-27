@@ -131,7 +131,8 @@ impl Rasterizer {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
             if gpu_ref.is_none() {
-                let metal = crate::raster::metal::MetalContext::new(cache_dir)?;
+                let metal =
+                    crate::raster::metal::MetalContext::new(cache_dir, self.options.architecture)?;
                 *gpu_ref = Some(crate::raster::GpuBackend::Metal(metal));
             }
             Ok(())
@@ -245,7 +246,8 @@ impl Rasterizer {
         let device = self.device.as_ref().ok_or(Status::NotReady)?;
         let mut gpu_ref = device.gpu.borrow_mut();
         if gpu_ref.is_none() {
-            let metal = crate::raster::metal::MetalContext::new(cache_dir)?;
+            let metal =
+                crate::raster::metal::MetalContext::new(cache_dir, self.options.architecture)?;
             *gpu_ref = Some(crate::raster::GpuBackend::Metal(metal));
         }
         let Some(crate::raster::GpuBackend::Metal(metal)) = gpu_ref.as_ref() else {
@@ -433,7 +435,7 @@ impl Rasterizer {
         let Some(SurfaceBackend::Metal(metal_surface)) = &mut surface.backend else {
             return Err(Status::SurfaceLost);
         };
-        metal_surface.configure(metal, pixels, true)?;
+        metal_surface.configure(metal, pixels, !metal.is_graphite())?;
         surface.pixels = pixels;
         Ok(())
     }

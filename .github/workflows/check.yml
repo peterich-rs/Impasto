@@ -103,6 +103,8 @@ jobs:
         with:
           shared-key: "macos-cli"
           cache-on-failure: true
+      - name: Ensure ninja for Skia Graphite+Ganesh build
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
       - name: Build impasto CLI
         run: cargo build --locked -p impasto-cli --bin impasto
       - uses: actions/upload-artifact@v4
@@ -251,6 +253,8 @@ jobs:
         with:
           name: impasto-cli-macos
           path: .ci-bin
+      - name: Ensure ninja for Skia Graphite+Ganesh build
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
       - name: Prepare prebuilt CLI
         run: chmod +x .ci-bin/impasto
       - name: clippy macOS host
@@ -290,6 +294,8 @@ jobs:
         with:
           name: impasto-cli-macos
           path: .ci-bin
+      - name: Ensure ninja for Skia Graphite+Ganesh build
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
       - name: Prepare prebuilt CLI
         run: chmod +x .ci-bin/impasto
       - name: Build gallery and camera debug simulator examples

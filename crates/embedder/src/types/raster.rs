@@ -96,6 +96,58 @@ impl RasterBackend {
     }
 }
 
+/// Skia GPU rendering architecture selection policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SkiaArchitecture {
+    /// Prefer Skia Graphite on capable devices and fall back to Ganesh on older hardware.
+    #[default]
+    Auto,
+    /// Require Skia Graphite (next-generation GPU architecture).
+    Graphite,
+    /// Use Skia Ganesh (legacy GPU architecture for maximum compatibility).
+    Ganesh,
+}
+
+impl SkiaArchitecture {
+    /// Parses a case-insensitive architecture name (`"auto"`, `"graphite"`, `"ganesh"`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "graphite" => Some(Self::Graphite),
+            "ganesh" => Some(Self::Ganesh),
+            _ => None,
+        }
+    }
+
+    /// Stable lowercase identifier for logging and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Graphite => "graphite",
+            Self::Ganesh => "ganesh",
+        }
+    }
+}
+
+/// Concrete Skia GPU architecture active on an initialized graphics device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActiveSkiaArchitecture {
+    /// Skia Graphite (next-generation GPU backend).
+    Graphite,
+    /// Skia Ganesh (legacy GPU backend).
+    Ganesh,
+}
+
+impl ActiveSkiaArchitecture {
+    /// Stable lowercase identifier for logging and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graphite => "graphite",
+            Self::Ganesh => "ganesh",
+        }
+    }
+}
+
 /// Error handling for hot frame encoding and presentation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ValidationMode {
@@ -110,6 +162,8 @@ pub enum ValidationMode {
 pub struct RasterOptions {
     /// `None` tries the platform's default backends in order.
     pub backend: Option<RasterBackend>,
+    /// Skia GPU architecture selection policy (`Auto` prefers Graphite when supported).
+    pub architecture: SkiaArchitecture,
     /// Prefer a software or integrated context. Headless tests use this to
     /// avoid depending on a discrete GPU.
     pub force_fallback_adapter: bool,

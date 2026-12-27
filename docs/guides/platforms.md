@@ -2,6 +2,16 @@
 
 Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Android API 26+ (GLES / Vulkan). Each application maintains editable platform shells in `macos/`, `ios/`, and `android/` while `impasto sync` manages generated plugin bindings in `.impasto/`.
 
+## Metal renderer selection
+
+On macOS and iOS, the default `RasterOptions::architecture` setting
+(`SkiaArchitecture::Auto`) tries Graphite on supported GPUs and falls back to
+Ganesh if the GPU is unsupported or Graphite initialization fails. Rust embedders
+can request `SkiaArchitecture::Ganesh` for compatibility or
+`SkiaArchitecture::Graphite` to require Graphite. After device initialization,
+`Rasterizer::active_skia_architecture()` reports the active renderer.
+Building both Metal renderers from source requires Ninja.
+
 ## macOS
 
 - **Window config**: configure initial size, minimum size, title, and `autosave_name` in `app.toml` under `[macos.window]`.
@@ -42,6 +52,32 @@ Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Androi
   just android-build-check
   just android-device-test
   ```
+
+## OpenHarmony ARM64 (engine only)
+
+Run `just ohos-engine` to build `impasto-engine` with the `raster` feature for
+`aarch64-unknown-linux-ohos`. The link check verifies CPU raster, SkParagraph and
+Ganesh GL/Vulkan symbols in the executable. It does not run the tests on a
+device. Window presentation, an application host and HAP packaging remain outside
+this check.
+
+1. Install the Rust target with `rustup target add aarch64-unknown-linux-ohos`.
+2. Install Python 3.11+, CMake and the OpenHarmony native SDK (tested on API 12). Set
+   `OHOS_NDK_HOME` to the directory containing `native/`. If that directory is
+   missing, the check tries `~/Library/OpenHarmony/Sdk/5.0.0-Release`.
+3. Run `just ohos-engine` from the repository root. Run `just ohos-skia-check`
+   to cross-link `raster_golden_suite` and check its symbols.
+
+Git includes the [ARM64 Skia archive](../../tools/ohos-skia/0.159.0/).
+The [build script](../../tools/ohos-skia.py) checks its SHA-256 and passes a
+local URL to Cargo. A clean checkout needs no separate rust-skia source tree.
+ARM64 OHOS disables fallback to an unpatched source build.
+
+The archive was built from rust-skia `25e3ffb07f184be28da9` with local OHOS
+patches. Its filename uses the published `skia-bindings` 0.159.0 revision
+`3efd44b091e3bab76a56` so the crate can resolve its exact version, target and
+feature set. When upgrading, verify binding compatibility, replace the archive
+and update the checksum and revision information together.
 
 ## Cross-Compilation (CLI & Release Targets)
 
