@@ -50,7 +50,7 @@ test-ts:
     "{{dev_cli}}" test --framework
 
 gallery-test: gallery-dist
-    "{{cli}}" --project "{{root}}/examples/gallery" test
+    "{{dev_cli}}" --project "{{root}}/examples/gallery" test
 
 gallery-tests: gallery-dist
     cargo test --locked --manifest-path "{{root}}/Cargo.toml" -p impasto-javascript --features gallery-tests gallery_tests
@@ -89,7 +89,7 @@ showcase: showcase-dist
 showcase-test:
     "{{cli}}" --project "{{root}}/examples/showcase" sync --platform macos
     "{{cli}}" --project "{{root}}/examples/showcase" analyze --platform macos --deny-warnings
-    "{{cli}}" --project "{{root}}/examples/showcase" test
+    "{{dev_cli}}" --project "{{root}}/examples/showcase" test
 
 # Build and run the Glisse Liquid Glass component library showcase and tests.
 glisse-dist:
@@ -101,7 +101,7 @@ glisse: glisse-dist
 glisse-test:
     "{{cli}}" --project "{{root}}/examples/glisse" sync --platform macos
     "{{cli}}" --project "{{root}}/examples/glisse" analyze --platform macos --deny-warnings
-    "{{cli}}" --project "{{root}}/examples/glisse" test
+    "{{dev_cli}}" --project "{{root}}/examples/glisse" test
 
 # Build and run the Sakuga VFX anime-reactive component library showcase and tests.
 sakuga-dist:
@@ -113,7 +113,7 @@ sakuga: sakuga-dist
 sakuga-test:
     "{{cli}}" --project "{{root}}/examples/sakuga" sync --platform macos
     "{{cli}}" --project "{{root}}/examples/sakuga" analyze --platform macos --deny-warnings
-    "{{cli}}" --project "{{root}}/examples/sakuga" test
+    "{{dev_cli}}" --project "{{root}}/examples/sakuga" test
 
 # Build and launch the unified 12 iOS Layouts & Motion benchmark app on macOS.
 bench-dist:
@@ -126,7 +126,7 @@ bench: bench-dist
 bench-test:
     "{{cli}}" --project "{{root}}/examples/bench" sync --platform macos
     "{{cli}}" --project "{{root}}/examples/bench" analyze --platform macos --deny-warnings
-    "{{cli}}" --project "{{root}}/examples/bench" test
+    "{{dev_cli}}" --project "{{root}}/examples/bench" test
 
 # Compare JS timer and compositor motion during a busy JS callback on macOS.
 motion-lab:
@@ -161,7 +161,7 @@ devtools-desktop:
     CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml" --all-targets -- -D warnings
     CARGO_TARGET_DIR="{{root}}/target/devtools-core" cargo test --manifest-path "$app/rust/Cargo.toml" --config "$app/.impasto/cargo/.cargo/config.toml" --config "$app/.impasto/cargo/Cargo.toml"
     "{{cli}}" --project "$app" analyze --platform macos --deny-warnings
-    "{{cli}}" --project "$app" test
+    "{{dev_cli}}" --project "$app" test
 
 # Relocatable CLI, framework sources and pinned native TypeScript.
 cli-dist:

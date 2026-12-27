@@ -1,5 +1,12 @@
 //! Capability plugins bundled by framework development and SDK hosts.
 
+#[cfg(target_os = "android")]
+#[allow(
+    unsafe_code,
+    reason = "JNI_OnLoad requires the unsafe no_mangle attribute"
+)]
+mod android;
+
 /// Registers the complete development-host catalog.
 pub fn register(registrar: &mut impasto::PluginRegistrar) {
     impasto_app_state::register(registrar);

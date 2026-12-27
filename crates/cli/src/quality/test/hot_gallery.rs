@@ -1,7 +1,10 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use impasto::session::{FrameTime, Metrics, ModuleConfig, ModuleRegistry, Session};
+use impasto::session::{
+    FrameTime, Method, Metrics, Module, ModuleConfig, ModuleExports, ModuleRegistry, PluginValue,
+    Session,
+};
 use impasto::ui::{
     input::PointerEvent,
     semantics::{SemanticsAction, SemanticsFlags, SemanticsNode, SemanticsRole},
@@ -18,7 +21,7 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
     let source = framework.join(crate::GALLERY_DIR).join("src");
     copy_sources(&source, &root.join("src"))?;
 
-    let modules = super::modules(root, impasto::Runtime::default())?;
+    let modules = gallery_native_modules();
     let externals: std::collections::BTreeSet<_> = modules
         .iter()
         .map(|module| module.specifier.to_owned())
@@ -135,6 +138,56 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
         .context("returning to the watchlist did not restore its scroll node")?;
     assert_eq!(restored.scroll, offset);
     Ok(())
+}
+
+fn gallery_native_modules() -> Vec<Module> {
+    vec![
+        Module {
+            name: "Storage",
+            specifier: "@impasto/storage/native",
+            methods: vec![
+                Method::sync("openStorage", |_| Err("unlinked scene".into())),
+                Method::sync("openSecureStorage", |_| Err("unlinked scene".into())),
+                Method::sync("openTestStorage", |_| Err("unlinked scene".into())),
+                Method::sync("deleteStorage", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("deleteSecureStorage", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("isSecureHostAvailable", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("secureGet", |_| Err("unlinked scene".into())),
+                Method::sync("secureSet", |_| Err("unlinked scene".into())),
+                Method::sync("secureRemove", |_| Err("unlinked scene".into())),
+                Method::sync("secureContains", |_| Err("unlinked scene".into())),
+                Method::sync("secureClear", |_| Err("unlinked scene".into())),
+            ],
+            exports: ModuleExports::default(),
+        },
+        Module {
+            name: "Linking",
+            specifier: "@impasto/linking/native",
+            methods: vec![Method::sync("getInitialURL", |_| Ok(PluginValue::Null))],
+            exports: ModuleExports {
+                object: true,
+                ..Default::default()
+            },
+        },
+        Module {
+            name: "Clipboard",
+            specifier: "@impasto/clipboard/native",
+            methods: Vec::new(),
+            exports: ModuleExports {
+                object: true,
+                ..Default::default()
+            },
+        },
+        Module {
+            name: "Devtools",
+            specifier: "@impasto/devtools/native",
+            methods: vec![
+                Method::sync("enabled", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("openSource", |_| Ok(PluginValue::Bool(false))),
+            ],
+            exports: ModuleExports::default(),
+        },
+    ]
 }
 
 fn copy_sources(source: &Path, destination: &Path) -> Result<()> {

@@ -8,6 +8,9 @@ rust-version.workspace = true
 description = "Internal workspace development preview host and bundled first-party plugin harness."
 publish = false
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "macos"
 path = "src/bin/macos.rs"

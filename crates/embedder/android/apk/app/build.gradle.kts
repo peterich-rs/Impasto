@@ -328,10 +328,11 @@ abstract class CargoImpasto : DefaultTask() {
         }.assertNormalExitValue()
 
         val profile = if (release.get()) "release" else "debug"
-        val built = cargoOutput.get().asFile.resolve("$target/$profile/libimpasto.so")
-        if (!built.isFile) {
-            throw GradleException("cargo did not write ${built.path}")
-        }
+        val outputDir = cargoOutput.get().asFile.resolve("$target/$profile")
+        val built = listOf("libimpasto.so", "libimpasto_dev_host.so")
+            .map { outputDir.resolve(it) }
+            .firstOrNull { it.isFile }
+            ?: throw GradleException("cargo did not write ${outputDir.resolve("libimpasto.so").path}")
         output.mkdirs()
         built.copyTo(output.resolve("libimpasto.so"), overwrite = true)
     }

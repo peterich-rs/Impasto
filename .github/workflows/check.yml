@@ -179,7 +179,7 @@ jobs:
       - name: Native Order example
         run: |
           app="examples/native-order"
-          "$IMPASTO_CLI" --project "$app" test
+          "$IMPASTO_DEV_CLI" --project "$app" test
           config="$app/.impasto/cargo"
           export CARGO_TARGET_DIR="$PWD/target/native-order"
           cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$config/.cargo/config.toml" --config "$config/Cargo.toml" --all-targets -- -D warnings
