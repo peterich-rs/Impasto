@@ -1,4 +1,4 @@
-use devtools_protocol::FrameRecord;
+use impasto::diagnostics::devtools_protocol::FrameRecord;
 use impasto::ImpastoType;
 
 use crate::analyzer::gantt;
@@ -407,7 +407,7 @@ mod tests {
     fn summary_counts_match_emitted_group_fields() {
         let frame = FrameRecord {
             id: 42,
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 presented: true,
                 trigger: "vsync".to_owned(),
                 ui_ms: 2.5,
@@ -419,7 +419,7 @@ mod tests {
                 budget_ms: 8.33,
                 ..Default::default()
             },
-            layout: devtools_protocol::LayoutMetricsRecord {
+            layout: impasto::diagnostics::devtools_protocol::LayoutMetricsRecord {
                 nodes_created: 3,
                 ..Default::default()
             },

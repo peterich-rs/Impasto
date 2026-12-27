@@ -97,21 +97,23 @@ See the [Getting Started Guide](docs/guides/getting-started.md) and [Examples In
 ## Architecture
 
 ```text
-Impasto TSX ─▶ Oxc + Rolldown (crates/bundler) ─▶ QuickJS (crates/javascript)
-                                                          │ javascript::host
-Embedder (macOS / iOS / Android) ◀─ Skia (crates/raster) ◀─ Engine (crates/engine)
+Language Layer:  impasto-javascript (TSX bundler · QuickJS runtime · reactive graph · session)
+                       │
+Framework API:   impasto + impasto-macros (unified framework facade · plugin SDK · app hosts)
+                       │
+Core Engine:     impasto-engine (tree · style · shader · motion · Skia raster · frame host)
+                       │
+Platform Shell:  impasto-embedder (OS shells: macOS / iOS / Android · Vsync · ABI · plugin primitives)
 ```
 
 | Directory | Contents |
 |---|---|
-| `crates/engine` | UI tree, state-aware styles, hit testing, gestures, Taffy layout, `LayerTree` recording |
-| `crates/style`, `crates/reactive` | Tailwind v4 and inline style resolution, theme tokens, and the signal dependency graph |
-| `crates/raster`, `crates/shader` | Skia Ganesh & `SkParagraph` text/2D rendering, SkSL validation and uniform reflection |
-| `crates/javascript` | Standalone QuickJS runtime, IQJS compiler, Web standard subset, pure-`std` `javascript::host` |
-| `crates/embedder/{common,macos,ios,android,bundled}` | Task runners, frame scheduling, platform windows, vsync, IME, accessibility, plugin hosting |
-| `crates/impasto`, `crates/impasto-macros` | Plugin SDK and `#[impasto::module]` / `#[impasto::export]` procedural macros |
-| `crates/cli`, `crates/bundler`, `crates/testing` | Host CLI driver, Oxc/Rolldown compiler, and headless test runner |
-| `crates/dev-protocol`, `crates/devtools-*` | Live-reload session protocol, DevTools RPC protocol, and symbolication sidecars |
+| `crates/javascript` (`impasto-javascript`) | QuickJS runtime, IQJS compiler, Web standard subset, reactive graph, UI session adapter, and optional Oxc/Rolldown TSX bundler (`bundler` / `bundler-wasm`) |
+| `crates/impasto`, `crates/impasto-macros` | Unified public framework API, native Rust plugin SDK, `#[impasto::module]` / `#[impasto::export]` macros, and `impasto::app` host entrypoints |
+| `crates/engine` (`impasto-engine`) | UI tree, Tailwind v4 & inline styles, SkSL shader reflection, motion, Taffy layout, diagnostics/DevTools protocol, optional Skia Ganesh/`SkParagraph` rasterizer, and frame-scheduling host |
+| `crates/embedder` (`impasto-embedder`) | Bottom-most platform abstraction layer: cross-language ABI, plugin primitives, Vsync/task runners, dev protocol, and macOS / iOS / Android native shells |
+| `crates/cli` (`impasto-cli`) | Host CLI driver (`impasto` / `cargo-impasto`), headless test runner (`impasto:test`), and ICU4X locale datagen |
+| `crates/dev-host` (`impasto-dev-host`, internal) | Workspace preview host (`macos`) and bundled-plugin development runner (`impasto-dev`) |
 | `packages/` | `@impasto/devtools` and platform capability plugins |
 | `examples/` | `showcase`, `bench`, `gallery`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
 

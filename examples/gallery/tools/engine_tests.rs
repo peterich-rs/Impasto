@@ -1,9 +1,7 @@
 use super::*;
-use crate::JsSession;
-use engine::{
-    input::{Phase, PointerEvent},
-    session::InputEvent,
-};
+use crate::session::JsSession;
+use impasto::session::InputEvent;
+use impasto::ui::input::{Phase, PointerEvent};
 
 fn phone() -> Metrics {
     Metrics::new(360.0, 640.0, 2.0)
@@ -100,7 +98,7 @@ fn chart_recorded_volume(frame: &session::FrameOutput, height: f32) -> bool {
             && (canvas_height - height).abs() < 0.5
         {
             found |= list.ops().iter().any(
-                |op| matches!(op, engine::scene::CanvasOp::Text(text) if text.utf8.contains("成交量")),
+                |op| matches!(op, impasto::ui::scene::CanvasOp::Text(text) if text.utf8.contains("成交量")),
             );
         }
     });
@@ -117,7 +115,8 @@ fn label_spot(session: &mut JsSession, label: &str) -> Option<(f32, f32)> {
         .find(|node| {
             matches!(
                 node.role,
-                engine::semantics::SemanticsRole::Button | engine::semantics::SemanticsRole::Tab
+                impasto::ui::semantics::SemanticsRole::Button
+                    | impasto::ui::semantics::SemanticsRole::Tab
             ) && node.label == label
         })
         .map(|node| {
@@ -250,7 +249,7 @@ fn open_gallery_source(source: &str) -> Option<Box<JsSession>> {
         match JsSession::open_with(
             source,
             "test.js",
-            engine::text::MonoShaper::default(),
+            impasto::ui::text::MonoShaper::default(),
             Box::new(|level, line| eprintln!("[js {level}] {line}")),
             gallery_host(),
         ) {
@@ -839,7 +838,8 @@ fn stock_detail_coasts_between_live_market_updates() {
             continue;
         };
         if scene.tracks.iter().any(|track| {
-            track.prop == engine::scene::CompositorProp::ScrollY && track.threshold_window.is_some()
+            track.prop == impasto::ui::scene::CompositorProp::ScrollY
+                && track.threshold_window.is_some()
         }) {
             let result = session.compositor_eligibility(&scene.tracks);
             if result.is_ok() {
@@ -960,7 +960,7 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
 #[test]
 fn repeated_stock_navigation_releases_reactive_nodes_and_quickjs_heap() {
     let framework = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let source = bundler::bundle(bundler::BundleOptions {
+    let source = crate::bundler::bundle(crate::bundler::BundleOptions {
         entry: framework.join("examples/gallery/tools/fixtures/paused-quotes.ts"),
         root: framework.clone(),
         framework,
@@ -1011,7 +1011,7 @@ fn repeated_stock_navigation_releases_reactive_nodes_and_quickjs_heap() {
 
 #[test]
 fn stock_chart_horizontal_wheel_pans_immediately_without_vertical_scroll_and_settles_scale() {
-    use engine::input::ScrollPhase;
+    use impasto::ui::input::ScrollPhase;
     let Some(mut session) = open_gallery() else {
         return;
     };
@@ -1147,7 +1147,7 @@ fn stock_chart_horizontal_wheel_pans_immediately_without_vertical_scroll_and_set
 
 #[test]
 fn gallery_market_tick_scene_delta_distribution() {
-    use engine::scene::SceneChanges;
+    use impasto::ui::scene::SceneChanges;
 
     let Some(mut session) = open_gallery() else {
         return;

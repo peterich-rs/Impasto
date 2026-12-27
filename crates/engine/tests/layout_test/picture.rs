@@ -127,7 +127,7 @@ fn decorated_records_its_corner_radius() -> Result<(), impasto_engine::Error> {
 
 #[test]
 fn transparent_image_demands_decode_until_paint_culled() -> Result<(), impasto_engine::Error> {
-    use style::{StylePatch, StyleValue::Number};
+    use impasto_engine::style::{StylePatch, StyleValue::Number};
     let mut tree = Tree::new(MonoShaper::default());
     let root = tree.sized(100.0, 100.0)?;
     let image = tree.image("asset:fade", 10.0, 12.0)?;
@@ -719,7 +719,10 @@ fn widened_layer_button_shifts_and_repaints_adjacent_sibling() -> Result<(), imp
     tree.layout()?;
 
     // Promote tool1 to its own retained layer via a rect color update (like hover).
-    let patch = style::StylePatch::parse([("backgroundColor", style::StyleValue::Str("#28323c"))])?;
+    let patch = impasto_engine::style::StylePatch::parse([(
+        "backgroundColor",
+        impasto_engine::style::StyleValue::Str("#28323c"),
+    )])?;
     tree.set_inline_style(tool1, Some(patch))?;
     let before = tree.record()?;
     let copy_x_before = before
@@ -786,7 +789,10 @@ fn retained_rect_child_run_updates_origin_when_ancestor_moves() -> Result<(), im
     tree.clear_paint();
 
     // Promote button into retained paint_nodes (uses_retained_rect(button) == true).
-    let patch = style::StylePatch::parse([("backgroundColor", style::StyleValue::Str("#283c6e"))])?;
+    let patch = impasto_engine::style::StylePatch::parse([(
+        "backgroundColor",
+        impasto_engine::style::StyleValue::Str("#283c6e"),
+    )])?;
     tree.set_inline_style(button, Some(patch))?;
     tree.record_layers()?;
     let _ = tree.take_scene_delta();

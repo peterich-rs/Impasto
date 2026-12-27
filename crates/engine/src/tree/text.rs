@@ -1059,7 +1059,7 @@ fn rebuild_paragraph(tree: &mut Tree, paragraph: NodeId) -> Result<(), Error> {
     let mut spans = Vec::new();
     let mut boxes = Vec::new();
     let mut offset = 0u32;
-    let base = tree.resolve_text_style(paragraph, style::TextStyle::default())?;
+    let base = tree.resolve_text_style(paragraph, crate::style::TextStyle::default())?;
     let mut rich = false;
     let mut child = tree.first_child(paragraph)?;
     while let Some(id) = child {

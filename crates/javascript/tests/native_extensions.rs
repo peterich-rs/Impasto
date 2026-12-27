@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use impasto_javascript::host::{
+use impasto::abi::{
     CancelToken, Method, ModuleRegistry, NativeExtension, NativeResource, PluginValue,
 };
 use impasto_javascript::runtime::{ModuleCatalog, ModuleOutcome, Runtime};
@@ -90,7 +90,7 @@ fn extension_stream_carries_structured_values_credit_and_abort() {
         .map_err(|error| error.to_string())?;
         assert!(matches!(
             sink.send(PluginValue::Str("later".into()), Duration::ZERO),
-            Err(impasto_javascript::host::StreamSendError::Backpressure)
+            Err(impasto::abi::StreamSendError::Backpressure)
         ));
         aborted
             .send(sink.cancellation())
@@ -322,7 +322,7 @@ fn readable_stream_runs_start_pull_and_cancel_on_the_vm() {
 
 #[test]
 fn signal_abort_unblocks_a_native_producer_waiting_for_credit() {
-    use impasto_javascript::host::{MethodExec, PluginResult, Settle, StreamSendError, Work};
+    use impasto::abi::{MethodExec, PluginResult, Settle, StreamSendError, Work};
 
     struct Background;
     impl MethodExec for Background {
@@ -531,7 +531,7 @@ fn native_stream_delivers_without_installing_web_globals() -> rquickjs::Result<(
     }));
     let native = ModuleBindings::new(
         catalog.registry().clone(),
-        Arc::new(impasto_javascript::host::ImmediateExec),
+        Arc::new(impasto::abi::ImmediateExec),
     );
     let mut runtime = Runtime::builder()
         .modules(catalog)

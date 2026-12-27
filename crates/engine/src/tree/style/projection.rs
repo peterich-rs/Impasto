@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use style::{
+use crate::style::{
     Color, EllipsizeMode, ResizeMode, ResolvedClassStyle, StyleKey, StylePatch, ViewStyle,
     effects::{self, GradientKind},
     geometry::{DefiniteLength, Points, REM_SIZE, Size, px, size},
@@ -200,20 +200,20 @@ pub(super) struct InheritedText {
     pub color: Option<Color>,
     pub size: Option<f32>,
     weight: Option<u16>,
-    family: Option<style::FontFamily>,
+    family: Option<crate::style::FontFamily>,
     italic: Option<bool>,
     direction: Option<bool>,
     decoration: Option<(bool, bool)>,
-    decoration_style: Option<style::DecorationStyle>,
+    decoration_style: Option<crate::style::DecorationStyle>,
     decoration_color: Option<Color>,
     decoration_thickness: Option<f32>,
     underline_offset: Option<f32>,
-    transform: Option<style::TextTransform>,
+    transform: Option<crate::style::TextTransform>,
     letter_spacing: Option<LetterSpacing>,
     shadow_color: Option<Color>,
     shadow_offset: Option<[f32; 2]>,
     shadow_radius: Option<f32>,
-    align: Option<(style::TextAlign, bool)>,
+    align: Option<(crate::style::TextAlign, bool)>,
     height: Option<TextHeight>,
     no_wrap: Option<bool>,
 }
@@ -233,8 +233,8 @@ enum TextHeight {
 impl InheritedText {
     fn with_style(
         mut self,
-        text: &style::TextStyle,
-        props: Option<&style::tailwind::ClassProps>,
+        text: &crate::style::TextStyle,
+        props: Option<&crate::style::tailwind::ClassProps>,
         base_size: f32,
     ) -> Self {
         self.color = text.color.or(self.color);
@@ -304,8 +304,8 @@ impl InheritedText {
         }
         paragraph.direction_rtl = self.direction.unwrap_or(rtl || paragraph.direction_rtl);
         if let Some((align, physical)) = self.align {
+            use crate::style::TextAlign;
             use scene::TextAlign as Scene;
-            use style::TextAlign;
             let swap = !physical && paragraph.direction_rtl;
             paragraph.align = match align {
                 TextAlign::Center => Scene::Center,
@@ -322,11 +322,11 @@ impl InheritedText {
         }
         if let Some(style) = self.decoration_style {
             paragraph.decoration_style = match style {
-                style::DecorationStyle::Solid => scene::TextDecorationStyle::Solid,
-                style::DecorationStyle::Double => scene::TextDecorationStyle::Double,
-                style::DecorationStyle::Dotted => scene::TextDecorationStyle::Dotted,
-                style::DecorationStyle::Dashed => scene::TextDecorationStyle::Dashed,
-                style::DecorationStyle::Wavy => scene::TextDecorationStyle::Wavy,
+                crate::style::DecorationStyle::Solid => scene::TextDecorationStyle::Solid,
+                crate::style::DecorationStyle::Double => scene::TextDecorationStyle::Double,
+                crate::style::DecorationStyle::Dotted => scene::TextDecorationStyle::Dotted,
+                crate::style::DecorationStyle::Dashed => scene::TextDecorationStyle::Dashed,
+                crate::style::DecorationStyle::Wavy => scene::TextDecorationStyle::Wavy,
             };
         }
         if let Some(color) = self.decoration_color {
@@ -340,10 +340,10 @@ impl InheritedText {
         }
         if let Some(transform) = self.transform {
             paragraph.text_transform = match transform {
-                style::TextTransform::None => scene::TextTransform::None,
-                style::TextTransform::Uppercase => scene::TextTransform::Uppercase,
-                style::TextTransform::Lowercase => scene::TextTransform::Lowercase,
-                style::TextTransform::Capitalize => scene::TextTransform::Capitalize,
+                crate::style::TextTransform::None => scene::TextTransform::None,
+                crate::style::TextTransform::Uppercase => scene::TextTransform::Uppercase,
+                crate::style::TextTransform::Lowercase => scene::TextTransform::Lowercase,
+                crate::style::TextTransform::Capitalize => scene::TextTransform::Capitalize,
             };
         }
         if let Some(spacing) = self.letter_spacing {
@@ -463,11 +463,11 @@ pub(super) fn project(
     (next, inherited)
 }
 
-fn project_border_style(border: style::BorderStyle) -> scene::StrokeLineStyle {
+fn project_border_style(border: crate::style::BorderStyle) -> scene::StrokeLineStyle {
     match border {
-        style::BorderStyle::Dashed => scene::StrokeLineStyle::Dashed,
-        style::BorderStyle::Dotted => scene::StrokeLineStyle::Dotted,
-        style::BorderStyle::Solid => scene::StrokeLineStyle::Solid,
+        crate::style::BorderStyle::Dashed => scene::StrokeLineStyle::Dashed,
+        crate::style::BorderStyle::Dotted => scene::StrokeLineStyle::Dotted,
+        crate::style::BorderStyle::Solid => scene::StrokeLineStyle::Solid,
     }
 }
 
@@ -755,7 +755,7 @@ fn project_gradient(gradient: &effects::Gradient, bounds: Size<Points>) -> scene
     // CSS and Tailwind already subdivide Oklab and polar stops in the parser.
     let stops = |reach| {
         gradient
-            .unrolled_stops(bounds, style::geometry::percentage(reach))
+            .unrolled_stops(bounds, crate::style::geometry::percentage(reach))
             .into_iter()
             .map(|(color, at)| scene::ColorStop::srgb(at.0.clamp(0.0, 1.0), color.0.to_be_bytes()))
             .collect()

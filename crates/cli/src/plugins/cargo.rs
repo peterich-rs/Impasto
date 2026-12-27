@@ -94,9 +94,17 @@ fn cargo_graph(workspace: &Path, triple: &str) -> Result<CargoGraph> {
 const ALLOWED_FRAMEWORK_CRATES: &[(&str, &str)] = &[
     ("impasto", "impasto"),
     ("impasto-macros", "impasto-macros"),
+    ("impasto-engine", "engine"),
+    ("impasto-embedder", "embedder"),
     ("impasto-javascript", "javascript"),
 ];
-const DEVTOOLS_CLIENT_CRATES: &[&str] = &["impasto-devtools-protocol", "impasto-devtools-symbols"];
+const DIRECT_FORBIDDEN_FRAMEWORK_CRATES: &[&str] = &[
+    "impasto-engine",
+    "impasto-embedder",
+    "impasto-javascript",
+    "impasto-cli",
+    "impasto-dev-host",
+];
 const FORBIDDEN_INTERNAL_PREFIXES: &[&str] = &[
     "rquickjs",
     "quickjs-jit",
@@ -105,12 +113,12 @@ const FORBIDDEN_INTERNAL_PREFIXES: &[&str] = &[
     "impasto-embedder-",
 ];
 const FORBIDDEN_INTERNAL_CRATES: &[&str] = &[
-    "impasto-engine",
     "impasto-raster",
-    "impasto-embedder",
     "impasto-bundler",
     "impasto-testing",
     "impasto-cli",
+    "impasto-dev-host",
+    "impasto-javascript",
     "impasto-shader",
     "impasto-dev-protocol",
     "impasto-devtools-protocol",
@@ -121,15 +129,15 @@ fn check_forbidden_dependency(
     owner: &str,
     dependency: &CargoPackage,
     framework_crates: &Path,
-    allow_devtools_crates: bool,
+    direct: bool,
 ) -> Result<()> {
     let name = dependency.name.as_str();
     let manifest = dependency.manifest_path.canonicalize()?;
-    if allow_devtools_crates
-        && manifest.starts_with(framework_crates)
-        && DEVTOOLS_CLIENT_CRATES.contains(&name)
-    {
-        return Ok(());
+    if direct && DIRECT_FORBIDDEN_FRAMEWORK_CRATES.contains(&name) {
+        bail!(
+            "{owner} cannot depend directly on private crate {name} ({})",
+            manifest.display()
+        );
     }
     if (manifest.starts_with(framework_crates)
         && !ALLOWED_FRAMEWORK_CRATES
@@ -155,10 +163,6 @@ fn validate_cargo_graph(
     triple: &str,
 ) -> Result<()> {
     let framework_crates = framework.join("crates").canonicalize()?;
-    let devtools_client = framework
-        .join("examples/devtools-desktop/rust/Cargo.toml")
-        .canonicalize()
-        .ok();
     for &(name, dir) in ALLOWED_FRAMEWORK_CRATES {
         let expected = framework_crates
             .join(dir)
@@ -187,13 +191,16 @@ fn validate_cargo_graph(
         .collect::<BTreeMap<_, _>>();
     for (root, owner) in &input.crates {
         let manifest = root.join("Cargo.toml").canonicalize()?;
-        let allow_devtools_crates = devtools_client.as_deref() == Some(manifest.as_path());
         let package = graph
             .packages
             .iter()
             .find(|pkg| pkg.manifest_path == manifest)
             .with_context(|| format!("Cargo did not resolve {owner} ({triple})"))?;
         let allowed = &input.allowed[owner];
+        let direct_deps: BTreeSet<&str> = edges[package.id.as_str()]
+            .iter()
+            .map(String::as_str)
+            .collect();
         let mut seen = BTreeSet::new();
         let mut pending = edges[package.id.as_str()]
             .iter()
@@ -208,7 +215,7 @@ fn validate_cargo_graph(
                 owner,
                 dependency,
                 &framework_crates,
-                allow_devtools_crates,
+                direct_deps.contains(id),
             )?;
             if let Some(root) = input.installed.get(&dependency.name) {
                 if dependency.source.is_some()

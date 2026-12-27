@@ -28,7 +28,7 @@ pub struct ArtifactSummary {
 pub(crate) enum Artifact {
     Session(Box<Recording>, Option<Vec<u8>>),
     Bundle(Bundle),
-    Symbols(devtools_symbols::SymbolTable),
+    Symbols(impasto::diagnostics::devtools_symbols::SymbolTable),
     Trace(Vec<u8>),
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn read(path: &Path, file: File) -> Result<(ArtifactSummary, Artifact
             "JavaScript source map",
             None,
             Artifact::Symbols(
-                devtools_symbols::SymbolTable::load(path).map_err(DesktopError::new)?,
+                impasto::diagnostics::devtools_symbols::SymbolTable::load(path).map_err(DesktopError::new)?,
             ),
         ),
         _ => return Err(DesktopError::new("Unsupported artifact")),
@@ -285,7 +285,7 @@ mod tests {
         let mut session = Recording::default();
         session.frames.update(
             false,
-            vec![devtools_protocol::FrameRecord {
+            vec![impasto::diagnostics::devtools_protocol::FrameRecord {
                 id: 9,
                 revision: 3,
                 ..Default::default()

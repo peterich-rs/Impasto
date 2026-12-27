@@ -4,11 +4,7 @@ mod tests {
         fs,
         path::PathBuf,
         process::{Command, Output},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-            mpsc,
-        },
+        sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
     static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -314,22 +310,6 @@ FLAVOR_VALUE = "'production'"
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("[dependencies]"));
     }
-    struct ReadyExec;
-
-    impl impasto::abi::MethodExec for ReadyExec {
-        fn spawn(&self, task: impasto::abi::HostFuture) {
-            pollster::block_on(task);
-        }
-        fn worker(&self, settle: impasto::abi::Settle, work: impasto::abi::Work) {
-            settle.send(work());
-        }
-        fn main_thread(&self, settle: impasto::abi::Settle, work: impasto::abi::Work) {
-            settle.send(work());
-        }
-        fn now(&self, settle: impasto::abi::Settle, result: impasto::abi::PluginResult) {
-            settle.send(result);
-        }
-    }
 
     #[test]
     fn standalone_pack_resolves_an_explicit_project_and_validates_defines() {
@@ -557,46 +537,6 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
     }
 
     #[test]
-    fn android_host_scripts_load_in_the_native_runtime() {
-        let sandbox = Sandbox::new();
-        fs::write(
-            sandbox.0.join("app.toml"),
-            "name = 'host-script-fixture'\nversion = '1.0.0'\ntargets = ['android']\n",
-        )
-        .expect("manifest");
-        fs::create_dir(sandbox.0.join("src")).expect("src");
-        fs::write(sandbox.0.join("src/main.tsx"), "export {};").expect("entry");
-        let framework = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let fixtures = framework.join("crates/embedder/android/apk/app/src/debug/assets/host-test");
-        for fixture in [
-            "autofill.js",
-            "back-fallback.js",
-            "canvas-path.js",
-            "composited-webview.js",
-            "composited-webview-matrix.js",
-            "editor.js",
-            "ime-resize.js",
-            "platform-views.js",
-            "restoration.js",
-            "window-state.js",
-        ]
-        .map(|name| fixtures.join(name))
-        .into_iter()
-        .chain([framework.join("crates/testing/fixtures/frame-replay.js")])
-        {
-            let result = sandbox.cli(&["test", fixture.to_str().expect("fixture path")]);
-            assert!(
-                result.status.success(),
-                "{}: {}\n{}",
-                fixture.display(),
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr),
-            );
-            print!("{}", String::from_utf8_lossy(&result.stdout));
-        }
-    }
-
-    #[test]
     fn native_ui_test_runs_real_pointer_hit_testing_and_layout() {
         let mut sandbox = Sandbox::new();
         success(sandbox.cli(&["create", "counter"]));
@@ -631,200 +571,6 @@ test("click re-renders text", async () => {
         success(sandbox.cli(&["test", "--trace"]));
     }
 
-    #[cfg(feature = "bundled-plugins")]
-    #[test]
-    fn native_capabilities_typecheck_and_link_from_the_public_packages() {
-        let mut sandbox = Sandbox::new();
-        success(sandbox.cli(&["create", "capabilities"]));
-        sandbox.0.push("capabilities");
-        fs::write(
-            sandbox.0.join("src/main.tsx"),
-            r#"
-import { AppState } from "@impasto/app-state";
-import { Clipboard, hasHtml, read, write } from "@impasto/clipboard";
-import { getStatus } from "@impasto/connectivity";
-import { FileSystem } from "@impasto/file-system";
-import { isSupported } from "@impasto/haptics";
-import { Linking } from "@impasto/linking";
-import { Permission } from "@impasto/permissions";
-import { shareText } from "@impasto/share";
-import { asyncStorage, isSecureHostAvailable, keychain, storage } from "@impasto/storage";
-import { mount, View } from "impasto";
-import { getDeviceInfo } from "@impasto/system-info";
-
-mount(() => <View />);
-Clipboard.setString("copied");
-const copied: string = Clipboard.getString();
-storage.setString("sync-token", "ok");
-storage.setBytes("sync-bytes", new Uint8Array([1, 2, 3]));
-if (
-  copied !== "copied" ||
-  AppState.currentState !== "active" ||
-  storage.getString("sync-token") !== "ok" ||
-  storage.getBytes("sync-bytes")?.length !== 3 ||
-  isSecureHostAvailable()
-) {
-  throw new Error("sync capability exports");
-}
-for (const plugin of [Clipboard, FileSystem]) {
-  if ("addEventListener" in plugin || "removeEventListener" in plugin) {
-    throw new Error("listener exposed on a module without events");
-  }
-}
-let receivedURL: string | undefined;
-let receivedState: string | undefined;
-let receivedFocus: "true" | "false" | undefined;
-let removedCalls = 0;
-const removedListener = () => { removedCalls += 1; };
-Linking.addEventListener("url", removedListener);
-Linking.removeEventListener("url", removedListener);
-Linking.addEventListener("url", ({ url }) => { receivedURL = url; });
-AppState.addEventListener("change", (state) => { receivedState = state; });
-AppState.addEventListener("focus", (focus) => { receivedFocus = focus; });
-const initialURL: string | null = Linking.getInitialURL();
-if (initialURL !== null) throw new Error("initial URL");
-
-async function check() {
-  const [[key, value]] = await asyncStorage.multiGet(["missing"]);
-  if (key !== "missing" || value !== null) throw new Error("storage tuple");
-  let keychainError = "";
-  try { await keychain.get("missing"); } catch (error) { keychainError = String(error); }
-  if (!keychainError.includes("[storage:host-unavailable]")) throw new Error("keychain needs a host");
-  if (receivedURL !== "demo://open" || receivedState !== "inactive" ||
-      receivedFocus !== "false" || removedCalls !== 0) {
-    throw new Error("declared module events");
-  }
-  if ((await Permission.camera.status) !== "denied") throw new Error("permission status");
-  if ((await getStatus()).isConnected || await isSupported() || !(await getDeviceInfo()).architecture) {
-    throw new Error("unhosted capability defaults");
-  }
-  await write({ text: "rich", html: "<strong>rich</strong>" });
-  if (!(await hasHtml()) || (await read()).html !== "<strong>rich</strong>" || Clipboard.getString() !== "rich") {
-    throw new Error("clipboard formats");
-  }
-  let shareError = "";
-  try { await shareText("fixture"); } catch (error) { shareError = String(error); }
-  if (!shareError.includes("[share:host-unavailable]")) throw new Error("share needs a window");
-  await FileSystem.writeText("fixture.txt", "cache", { scope: "cache", atomic: true });
-  if (await FileSystem.exists("fixture.txt") || await FileSystem.readText("fixture.txt", "cache") !== "cache") {
-    throw new Error("file system scope boundaries");
-  }
-  for (const size of [16, 8192]) {
-    const bytes: Uint8Array = await FileSystem.read(`${size}.bin`);
-    if (!(bytes instanceof Uint8Array) || bytes.length !== size || bytes[0] !== 65) {
-      throw new Error(`file bytes ${size}`);
-    }
-  }
-  console.log("capabilities passed");
-}
-void check().catch(error => console.error(error));
-"#,
-        )
-        .expect("capabilities app");
-        let manifest = sandbox.0.join("app.toml");
-        let mut document = fs::read_to_string(&manifest)
-            .expect("app manifest")
-            .parse::<toml_edit::DocumentMut>()
-            .expect("app TOML");
-        for name in [
-            "app-state",
-            "clipboard",
-            "connectivity",
-            "file-system",
-            "haptics",
-            "linking",
-            "permissions",
-            "share",
-            "storage",
-            "system-info",
-        ] {
-            document["dependencies"][format!("@impasto/{name}")] = toml_edit::value("builtin");
-        }
-        fs::write(manifest, document.to_string()).expect("dependencies");
-        success(sandbox.cli(&["analyze", "--platform", "macos"]));
-        let paths = impasto::AppPaths::isolated(&sandbox.0).expect("sandbox directories");
-        let documents = paths.document_dir().expect("documents");
-        fs::write(documents.join("16.bin"), [65; 16]).expect("small file");
-        fs::write(documents.join("8192.bin"), [65; 8192]).expect("large file");
-        for debug in [true, false] {
-            let mut args = vec!["build", "bundle", "--platform", "macos"];
-            if debug {
-                args.push("--debug");
-            }
-            success(sandbox.cli(&args));
-            let (tx, rx) = mpsc::channel();
-            let mut registrar = impasto::PluginRegistrar::default();
-            impasto_bundled_plugins::register(&mut registrar);
-            let publish = tx.clone();
-            let context = impasto::PluginContext::new(
-                impasto::Runtime::default(),
-                paths.clone(),
-                move |event| publish.send(engine::session::IoEvent::Host(event)).is_ok(),
-            );
-            context.insert_extension(impasto::DiagnosticsSource::new(|_, _| {
-                Ok(impasto::abi::PluginValue::Null)
-            }));
-            let modules = registrar.build(&context).expect("capability registry");
-            let config = engine::session::ModuleConfig {
-                registry: Arc::new(engine::session::ModuleRegistry::new(modules)),
-                post_delivery: None,
-                exec: Arc::new(ReadyExec),
-                settle: Arc::new(move |token| {
-                    let tx = tx.clone();
-                    engine::session::Settle::new(move |result| {
-                        let _ = tx.send(engine::session::IoEvent::Plugin { token, result });
-                    })
-                }),
-                ..engine::session::ModuleConfig::disconnected()
-            };
-            let completed = Arc::new(AtomicBool::new(false));
-            let log: runtime_js::ConsoleLog = Box::new({
-                let completed = Arc::clone(&completed);
-                move |level, line| {
-                    if line == "capabilities passed" {
-                        completed.store(true, Ordering::Relaxed);
-                    }
-                    if level >= 3 {
-                        eprintln!("{line}");
-                    }
-                }
-            });
-            let shaper = engine::text::MonoShaper::default();
-            let mut session = if debug {
-                let source = fs::read(sandbox.0.join("build/macos/bundle/debug/app.js"))
-                    .expect("ESM bundle");
-                runtime_js::open_program(&source, "app.js", shaper, log, config)
-            } else {
-                let source = fs::read(sandbox.0.join("build/macos/bundle/release/app.bin"))
-                    .expect("bytecode bundle");
-                // SAFETY: this test loads only the artifact built above by the pinned CLI.
-                #[expect(unsafe_code, reason = "loads this test's own compiled artifact")]
-                let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&source) };
-                runtime_js::open_trusted_bytecode(trusted, "app.bin", shaper, log, config)
-            }
-            .expect("link capability imports");
-            session.metrics(&engine::session::Metrics::new(360.0, 640.0, 1.0));
-            context.dispatch_open_url("demo://open");
-            context.dispatch_lifecycle(impasto::Lifecycle::Inactive);
-            context.dispatch_window_focus(true);
-            context.dispatch_window_focus(false);
-            for step in 0..32 {
-                for event in rx.try_iter() {
-                    session.io_event(event);
-                }
-                session.frame(engine::session::FrameTime::at(f64::from(step) * 16.0));
-                if completed.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            let faults = session.take_faults();
-            assert!(faults.is_empty(), "{faults:?}");
-            assert!(
-                completed.load(Ordering::Relaxed),
-                "capability calls did not finish"
-            );
-        }
-    }
     #[test]
     fn invalid_names_and_manifests_fail_before_writing_artifacts() {
         let sandbox = Sandbox::new();

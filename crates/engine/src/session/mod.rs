@@ -1,30 +1,28 @@
 //! 帧调度、输入交付和宿主服务的契约。
 
-pub use javascript::host::{
+pub use crate::abi::{
     JsGcResult, JsMemoryDetail, JsResourcesSnapshot, RuntimeCounts, SamplerConfig, StackSample,
     TimerKind, TimerSnapshot,
 };
 use std::sync::Arc;
 
-pub use javascript::host::{Credit, CreditPool, Delivery, RequestKey, Route, RuntimeKey};
+pub use crate::abi::{Credit, CreditPool, Delivery, RequestKey, Route, RuntimeKey};
 
 mod diagnostics;
-mod input;
-mod io;
-mod metrics;
 mod modules;
 
-#[cfg(debug_assertions)]
-pub use diagnostics::{DevErrorCategory, DevErrorOverlay};
 pub use diagnostics::{
     FRAME_REPAINT_CAP, FrameRepaintBatch, FrameRepaintRecord, NodeRepaintStats, PaintPath,
     PickedViewEvent, RemoteOverlayConfig, RepaintReason,
 };
-pub use input::*;
-pub use io::{document_relative, read_asset_bytes};
-pub use metrics::*;
+pub use embedder::types::io::{document_relative, read_asset_bytes};
+pub use embedder::types::metrics::*;
+#[cfg(debug_assertions)]
+pub use embedder::types::session_extra::{DevErrorCategory, DevErrorOverlay};
+pub use embedder::types::session_extra::{FrameRatePolicy, ImageCacheScope, ImageErrorCode};
+pub use embedder::types::session_input::*;
 
-pub use javascript::host::{IoEvent, PluginResult, PluginValue, module_not_linked};
+pub use crate::abi::{IoEvent, PluginResult, PluginValue, module_not_linked};
 pub use modules::{
     AssetReader, CancelToken, EventType, HostFuture, ImmediateExec, Invoke, Method, MethodExec,
     MethodTypes, Module, ModuleConfig, ModuleExports, ModuleRegistry, NativeExtension,
@@ -32,62 +30,6 @@ pub use modules::{
     ScriptExecution, Settle, Shared, StreamSendError, StreamSink, SyncFn, Work, shared,
     shared_read, shared_write,
 };
-
-/// Developer-selected or default frame rate preference for UI and compositor vsync scheduling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FrameRatePolicy {
-    #[default]
-    High = 0,
-    Adaptive = 1,
-    Hz60 = 2,
-    Hz30 = 3,
-    Hz24 = 4,
-    Display = 5,
-}
-
-impl FrameRatePolicy {
-    /// Parses a JavaScript `FrameRatePolicy` string literal.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "high" => Some(Self::High),
-            "adaptive" => Some(Self::Adaptive),
-            "60" => Some(Self::Hz60),
-            "30" => Some(Self::Hz30),
-            "24" => Some(Self::Hz24),
-            _ => None,
-        }
-    }
-
-    /// Resolution priority when merging multiple active `requestFrameRate` scopes.
-    pub const fn priority(self) -> u8 {
-        match self {
-            Self::Hz24 => 0,
-            Self::Hz30 => 1,
-            Self::Hz60 => 2,
-            Self::Adaptive => 3,
-            Self::Display => 4,
-            Self::High => 5,
-        }
-    }
-
-    /// Encodes the policy into a single byte for atomic storage.
-    pub const fn to_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// Decodes a policy byte, falling back to [`FrameRatePolicy::High`] for unknown values.
-    pub const fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::Adaptive,
-            2 => Self::Hz60,
-            3 => Self::Hz30,
-            4 => Self::Hz24,
-            5 => Self::Display,
-            _ => Self::High,
-        }
-    }
-}
 
 /// Result of settling a due motion deadline while occluded or off-screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,40 +184,6 @@ pub struct ImageObservation {
     pub node: crate::NodeId,
     pub generation: u64,
     pub source: Arc<str>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageErrorCode {
-    Missing,
-    Network,
-    Decode,
-    TooLarge,
-    Unsupported,
-    Unauthorized,
-    Cancelled,
-    Provider,
-}
-
-impl ImageErrorCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Network => "network",
-            Self::Decode => "decode",
-            Self::TooLarge => "too-large",
-            Self::Unsupported => "unsupported",
-            Self::Unauthorized => "unauthorized",
-            Self::Cancelled => "cancelled",
-            Self::Provider => "provider",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageCacheScope {
-    Memory,
-    Disk,
-    All,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -488,7 +396,7 @@ pub trait Session {
         Some(self.frame_rate_policy())
     }
     /// Takes a changed pointer cursor after processing input and style updates.
-    fn take_cursor(&mut self) -> Option<style::Cursor> {
+    fn take_cursor(&mut self) -> Option<crate::style::Cursor> {
         None
     }
 
@@ -632,4 +540,28 @@ pub trait Session {
     }
     /// The URL that opened this process, if the host has one.
     fn set_launch_url(&mut self, _url: &str) {}
+}
+
+pub use embedder::{ProgramRequest, SessionError};
+
+/// Script console callback. Level 3 is an error.
+pub type ConsoleLog = Box<dyn Fn(u8, &str)>;
+
+/// Builds a session on the UI thread. The closure must not capture the rasterizer.
+pub struct SessionOpen {
+    pub shaper: Box<dyn crate::text::Shaper>,
+    pub log: ConsoleLog,
+}
+
+pub type SessionFactory =
+    Box<dyn FnOnce(SessionOpen, ModuleConfig) -> Result<Box<dyn Session>, SessionError> + Send>;
+
+/// Language runtime loader plugged into the engine host (e.g. `impasto-javascript`).
+pub trait ProgramLoader: Send + Sync {
+    fn open(
+        &self,
+        request: &ProgramRequest,
+        open: SessionOpen,
+        config: ModuleConfig,
+    ) -> Result<Box<dyn Session>, SessionError>;
 }

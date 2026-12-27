@@ -43,7 +43,7 @@ impl IosConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        crate::app::validate_entitlements("ios", &self.entitlements)?;
+        super::app::validate_entitlements("ios", &self.entitlements)?;
         validate_bundle_id(self.bundle_id.as_deref()).context("Validate ios.bundle_id")?;
         if self.build_number == Some(0) {
             bail!("ios.build_number must be greater than zero");

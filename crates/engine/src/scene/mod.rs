@@ -19,10 +19,8 @@ mod corners;
 pub mod image;
 mod layer;
 mod paint;
-mod platform_view;
 pub mod shader;
 pub mod text;
-mod window_region;
 
 pub use crate::motion::{AnimChannel, TransformField, opacity_to_alpha_u8};
 pub use canvas::{
@@ -45,6 +43,9 @@ pub use compositor_track::{
     compositor_layer_samples_into,
 };
 pub use corners::CornerShape;
+pub use embedder::types::platform_views::{
+    DragRegionKind, PlatformViewClip, PlatformViewGeometry, PlatformViewPlacement, WindowDragRegion,
+};
 pub use image::ContentMode;
 pub use layer::{
     HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, LayerTreeError, PaintBounds, Picture,
@@ -55,7 +56,6 @@ pub use paint::{
     BackdropMaterial, BlendMode, BoxShadow, ColorMatrix, ColorSpace, ColorStop, DropShadow,
     EdgeBorders, Gradient, Shadow, StrokeLineStyle,
 };
-pub use platform_view::{PlatformViewClip, PlatformViewGeometry, PlatformViewPlacement};
 pub use shader::{
     BACKDROP_TEXTURE, MAX_SHADER_SOURCE_BYTES, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
     ShaderClock, ShaderEffect, ShaderError, ShaderProgram, ShaderProgramId,
@@ -64,4 +64,3 @@ pub use text::{
     DecorationLine, FontFaceId, FontSlant, PositionedGlyph, ShapedParagraph, ShapedRun, SpanPaint,
     TextAlign, TextDecorationStyle, TextOverflow, TextShadow, TextSpan, TextStyle, TextTransform,
 };
-pub use window_region::{DragRegionKind, WindowDragRegion};

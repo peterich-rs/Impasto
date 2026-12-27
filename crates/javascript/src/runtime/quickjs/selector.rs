@@ -12,7 +12,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use ::reactive::{self as r, Equals, Kind};
+use crate::reactive::{self as r, Equals, Kind};
 use rquickjs::qjs;
 use rustc_hash::FxHashMap;
 

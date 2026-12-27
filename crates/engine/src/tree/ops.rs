@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use style::{StylePatch, Tokens};
+use crate::style::{StylePatch, Tokens};
 
 use crate::Error;
 use crate::input::{PointerMask, RecognizerSet};

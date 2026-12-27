@@ -1,0 +1,209 @@
+[package]
+name = "impasto-embedder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Cross-platform OS embedder, platform primitives, and native shell layer for Impasto."
+exclude = [
+    "android/apk/",
+    "android/host/",
+    "ios/ImpastoHost/",
+    "macos/ImpastoHost/",
+]
+
+[features]
+default = []
+app-entry = []
+network-observation = ["dep:openwire", "dep:http"]
+host = [
+    "dep:anyhow",
+    "dep:base64",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:getrandom",
+    "dep:libc",
+    "dep:libloading",
+    "dep:ndk",
+    "dep:ndk-sys",
+    "dep:objc2-app-kit",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:objc2-core-video",
+    "dep:objc2-foundation",
+    "dep:objc2-image-io",
+    "dep:objc2-metal",
+    "dep:objc2-quartz-core",
+    "dep:subtle",
+    "dep:tempfile",
+    "dep:tokio",
+]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-core = "0.3"
+getrandom = { version = "0.4", optional = true }
+http = { version = "1", optional = true }
+openwire = { version = "0.1.2", default-features = false, optional = true }
+raw-window-handle = "0.6"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = { version = "2", optional = true }
+thiserror = { workspace = true }
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anyhow = { version = "1", optional = true }
+dispatch2 = { version = "0.3.1", optional = true }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "bitflags",
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityElement",
+    "NSAccessibilityProtocols",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSCursor",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSTextInputClient",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "bitflags",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "bitflags",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGImage",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "NSArray",
+    "NSFileManager",
+    "NSPathUtilities",
+    "NSDate",
+    "NSGeometry",
+    "NSDictionary",
+    "NSKeyValueObserving",
+    "NSLocale",
+    "NSNotification",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSDistributedNotificationCenter",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSUserDefaults",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "CGImageDestination",
+    "CGImageProperties",
+    "CGImageSource",
+    "objc2-core-graphics",
+] }
+objc2-metal = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "bitflags",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLTexture",
+    "MTLTypes",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "CABase",
+    "CADisplayLink",
+    "CAFrameRateRange",
+    "CALayer",
+    "CAMetalLayer",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-metal",
+] }
+objc2-core-video = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "CVBase",
+    "CVDisplayLink",
+    "CVHostTime",
+    "CVReturn",
+] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = { version = "0.6.2", optional = true }
+dispatch2 = { version = "0.3.1", optional = true }
+objc2 = "0.6.5"
+objc2-core-foundation = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std", "CFData", "CFString", "CFDictionary", "CFNumber", "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError",
+    "NSFileManager", "NSObject", "NSOperation", "NSPathUtilities", "NSString", "NSURL",
+    "NSURLRequest", "NSURLResponse", "NSURLSession", "NSURLError",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std", "CGImageSource", "CGImageProperties", "objc2-core-graphics",
+] }
+objc2-metal = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std", "MTLDrawable", "MTLTexture", "block2", "objc2-core-foundation",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "=0.22.4"
+libc = { version = "0.2", optional = true }
+libloading = { version = "0.8", optional = true }
+ndk = { version = "=0.9.0", default-features = false, optional = true }
+ndk-sys = { version = "=0.6.0", optional = true }
+
+[dev-dependencies]
+impasto-embedder = { path = ".", features = ["host"] }
+tempfile = "3"
+
+[lints]
+workspace = true

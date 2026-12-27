@@ -1,11 +1,14 @@
 //! Native module ABI. Sync runs inline; Promise methods pick a [`MethodExec`].
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
-pub use javascript::host::{
+pub use crate::abi::{
     CancelToken, EventType, HostFuture, ImmediateExec, Invoke, Method, MethodExec, MethodTypes,
     Module, ModuleExports, ModuleRegistry, NativeExtension, NativeResource, PromiseFn, Settle,
     StreamSendError, StreamSink, SyncFn, Work,
+};
+pub use embedder::types::session_extra::{
+    PlatformViewCapabilities, PlatformViewCapabilitiesFn, Shared, shared, shared_read, shared_write,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,36 +23,13 @@ pub enum ScriptExecution {
 /// Read a validated package-relative asset with a byte limit.
 pub type AssetReader = Arc<dyn Fn(&str, usize) -> Result<Arc<[u8]>, String> + Send + Sync>;
 
-/// Composition capabilities reported by the embedder for a platform view kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlatformViewCapabilities {
-    pub rect_overlay: bool,
-    pub scene_composited: bool,
-    pub accessible: bool,
-    pub interactive: bool,
-}
-
-impl Default for PlatformViewCapabilities {
-    fn default() -> Self {
-        Self {
-            rect_overlay: true,
-            scene_composited: false,
-            accessible: true,
-            interactive: true,
-        }
-    }
-}
-
-/// Closure returning embedder composition capabilities for a platform view kind.
-pub type PlatformViewCapabilitiesFn = Arc<dyn Fn(&str) -> PlatformViewCapabilities + Send + Sync>;
-
 /// Registry, executor, and shared slots installed on a language session.
 #[derive(Clone)]
 pub struct ModuleConfig {
     pub registry: Arc<ModuleRegistry>,
     pub exec: Arc<dyn MethodExec>,
     pub settle: Arc<dyn Fn(u64) -> Settle + Send + Sync>,
-    pub post_delivery: Option<Arc<dyn Fn(javascript::host::Delivery) + Send + Sync>>,
+    pub post_delivery: Option<Arc<dyn Fn(crate::abi::Delivery) + Send + Sync>>,
     /// Current host monotonic time in milliseconds, in the same domain as frame times.
     /// Without a host clock the session uses its explicitly driven frame clock.
     pub transport_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
@@ -86,28 +66,10 @@ impl ModuleConfig {
     }
 }
 
-pub type Shared<T> = Arc<RwLock<T>>;
-
-pub fn shared<T>(value: T) -> Shared<T> {
-    Arc::new(RwLock::new(value))
-}
-
-pub fn shared_read<T: Clone>(slot: &Shared<T>) -> T {
-    slot.read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
-pub fn shared_write<T>(slot: &Shared<T>, value: T) {
-    *slot
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use javascript::host::{PluginResult, PluginValue};
+    use crate::abi::{PluginResult, PluginValue};
 
     #[test]
     fn settle_drop_sends_failed() {

@@ -5,20 +5,75 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Internal QuickJS host contract and runtime for Impasto."
+description = "JavaScript runtime, reactive graph, UI session adapter, and TSX bundler for Impasto."
 
 [features]
 default = ["runtime"]
-runtime = ["dep:getrandom", "dep:libc", "dep:reactive", "dep:rquickjs", "dep:rustc-hash", "dep:url"]
+runtime = [
+    "dep:bitflags",
+    "dep:getrandom",
+    "dep:kurbo",
+    "dep:libc",
+    "dep:rquickjs",
+    "dep:rustc-hash",
+    "dep:thiserror",
+    "dep:tracing",
+    "dep:url",
+]
+bundler = [
+    "dep:anyhow",
+    "dep:imagesize",
+    "dep:oxc",
+    "dep:oxc_sourcemap",
+    "dep:rolldown",
+    "dep:rolldown_common",
+    "dep:roxmltree",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tiny-skia-path",
+    "dep:tokio",
+    "dep:ttf-parser",
+    "dep:usvg",
+]
+bundler-wasm = [
+    "dep:oxc",
+    "dep:oxc_sourcemap",
+    "dep:serde_json",
+    "dep:wasm-bindgen",
+]
 ffi-counters = []
+gallery-tests = []
+test-support = ["impasto/test-support"]
 
 [dependencies]
+impasto = { workspace = true }
+
+# Runtime dependencies
+bitflags = { version = "2", optional = true }
 getrandom = { version = "0.3.4", features = ["std"], optional = true }
+kurbo = { version = "=0.13.1", default-features = false, features = ["std"], optional = true }
 libc = { version = "0.2", optional = true }
-reactive = { workspace = true, optional = true }
-rustc-hash = { version = "2", optional = true }
 rquickjs = { workspace = true, optional = true }
+rustc-hash = { version = "2", optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"], optional = true }
 url = { version = "=2.5.8", optional = true }
+
+# Bundler / compiler dependencies
+anyhow = { version = "1", optional = true }
+imagesize = { version = "0.15", optional = true }
+oxc = { workspace = true, optional = true }
+oxc_sourcemap = { version = "9", optional = true }
+rolldown = { workspace = true, optional = true, features = ["experimental"] }
+rolldown_common = { workspace = true, optional = true }
+roxmltree = { version = "0.21", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"], optional = true }
+tiny-skia-path = { version = "0.11", optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
+ttf-parser = { version = "0.25", optional = true }
+usvg = { version = "0.46", default-features = false, optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 
 [[bin]]
 name = "js-headless"
@@ -26,6 +81,7 @@ path = "src/bin/js-headless.rs"
 required-features = ["runtime"]
 
 [dev-dependencies]
+impasto-javascript = { path = ".", features = ["runtime", "bundler", "test-support"] }
 oxc.workspace = true
 serde_json = "1"
 
@@ -39,6 +95,26 @@ required-features = ["runtime"]
 
 [[test]]
 name = "bench"
+required-features = ["runtime"]
+
+[[test]]
+name = "bundler_compiler"
+required-features = ["bundler"]
+
+[[test]]
+name = "session_bench"
+required-features = ["runtime", "bundler"]
+
+[[test]]
+name = "list_ffi_counts"
+required-features = ["runtime"]
+
+[[test]]
+name = "steady_alloc_counts"
+required-features = ["runtime"]
+
+[[test]]
+name = "impasto_exports"
 required-features = ["runtime"]
 
 [lints]

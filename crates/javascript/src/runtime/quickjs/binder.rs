@@ -6,7 +6,7 @@ use std::ptr::{NonNull, null_mut};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::host::{
+use impasto::abi::{
     HostEvent, Invoke, MethodExec, Module, ModuleRegistry, PluginValue, PromiseFn, SyncFn,
 };
 use rquickjs::function::Rest;
@@ -216,7 +216,7 @@ fn export_function<'js>(
 
 pub(super) fn call_resource<'js>(
     ctx: &Ctx<'js>,
-    method: crate::host::Method,
+    method: impasto::abi::Method,
     mut args: Vec<Value<'js>>,
 ) -> rquickjs::Result<Value<'js>> {
     let binder = ctx

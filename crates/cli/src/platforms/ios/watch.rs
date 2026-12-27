@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 use anyhow::{Result, bail};
-use dev_protocol::{Frame, Kind, Receipt};
+use impasto::diagnostics::dev_protocol::{Frame, Kind, Receipt};
 
 use super::{RunDevice, build_artifact, bundle_id};
 use crate::{
@@ -43,11 +43,12 @@ impl Target for RunDevice {
         if framework == app.root || app.root.starts_with(framework.join("examples")) {
             paths.extend(
                 [
-                    "crates/embedder/ios/src",
+                    "crates/embedder/src/ios",
                     "crates/embedder/ios/host",
                     "crates/embedder/ios/include",
                     "crates/embedder/ios/template",
-                    "crates/embedder/common/src",
+                    "crates/embedder/src",
+                    "crates/engine/src/host",
                 ]
                 .into_iter()
                 .map(|path| framework.join(path))

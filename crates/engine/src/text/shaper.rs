@@ -17,17 +17,7 @@ pub struct TextSize {
     pub height: f32,
 }
 
-/// Which side of a soft line break a collapsed caret occupies.
-///
-/// The same UTF-16 offset is the end of the previous line ([`Affinity::Upstream`])
-/// and the start of the next line ([`Affinity::Downstream`]). Hard breaks have
-/// distinct offsets, so affinity does not apply to them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Affinity {
-    #[default]
-    Downstream,
-    Upstream,
-}
+pub use embedder::types::Affinity;
 
 /// A caret in paragraph space. `unit` is a UTF-16 index, the same unit as
 /// editing state. `x` and `y` are relative to the paragraph origin. `w` is the

@@ -20,23 +20,23 @@ Each invariant states one promise and the user harm prevented when it breaks:
 
 ## Coverage record & sync commit
 
-- **`sync_commit`**: `f7f5c9d1773d7e14a89e93b2dc433d61e79e4367`
+- **`sync_commit`**: `75d48ed84e5306dbbdc171aa3c5a5790157cdb98`
 
 Covered files and symbols:
 
-- `crates/embedder/common/src/scheduler.rs`: `FrameScheduler` (`request`, `accept`, `finish`, `cancel`, `armed`, `token_armed`, `busy`)
-- `crates/embedder/common/src/host/compositor_animation.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
-- `crates/embedder/common/src/host.rs`: `FramePipeline` (`is_busy`, `admit`, `submit`, `complete`), `Link::begin_destroy`, `on_command`, `dispatch_command`, `end_frame`, `refresh_wake`, `arm`, `UiEngine::cancel_vsync`
-- `crates/embedder/common/src/host/boot.rs`: `bind_vsync_routing`, `Shell::retire_surface_on_raster`, `Inbox::bind` call site
-- `crates/embedder/common/src/host/raster_engine.rs`: `RasterEngine` (`can_present_compositor`, `retire_surface`, `open_surface_target`, `flush_gpu`, `resume_gpu_after_submit`, `mark_gpu_dead`, `resume_and_rearm_surface`, `clear_installed_scene`), `RasterPort`, `raster_frame`
-- `crates/embedder/common/src/host/frame_cmds.rs`: `handle`, `deadline`, `prefetch_compositor_window`, `commit_compositor_state`, `wake`, `frame`
-- `crates/embedder/common/src/host/ui_frame.rs`: `on_frame`, `submit_frame`, `finish_raster_frame`
-- `crates/embedder/common/src/host/session_cmds.rs`: `handle` (`Command::Development` / `development` / `update_source`), `lifecycle` (pause/resume)
-- `crates/embedder/common/src/host/surface_cmds.rs`: `retire`, `did_retire`, `ready`, `retry`, `open`, `apply`
-- `crates/embedder/common/src/queue.rs`: `Inbox` (`take_work`, `has_pending`, `discard_surface`, `admits_surface`)
-- `crates/embedder/android/src/vsync.rs`: `FrameClock` (`on_vsync`, `publish`, `request_frame_with_rate`, `cancel_if_token`)
-- `crates/embedder/macos/src/vsync.rs`: `WindowClock` / `WindowTarget` (`tick`, `request_frame_with_rate`, `cancel_if_token`)
-- `crates/embedder/ios/src/vsync.rs`: `DisplayLink` (`frame`, `request_frame_with_rate`, `cancel_if_token`)
+- `crates/engine/src/host/scheduler.rs`: `FrameScheduler` (`request`, `accept`, `finish`, `cancel`, `armed`, `token_armed`, `busy`)
+- `crates/engine/src/host/runtime/compositor_animation.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
+- `crates/engine/src/host/runtime.rs`: `FramePipeline` (`is_busy`, `admit`, `submit`, `complete`), `Link::begin_destroy`, `on_command`, `dispatch_command`, `end_frame`, `refresh_wake`, `arm`, `UiEngine::cancel_vsync`
+- `crates/engine/src/host/runtime/boot.rs`: `bind_vsync_routing`, `Shell::retire_surface_on_raster`, `Inbox::bind` call site
+- `crates/engine/src/host/runtime/raster_engine.rs`: `RasterEngine` (`can_present_compositor`, `retire_surface`, `open_surface_target`, `flush_gpu`, `resume_gpu_after_submit`, `mark_gpu_dead`, `resume_and_rearm_surface`, `clear_installed_scene`), `RasterPort`, `raster_frame`
+- `crates/engine/src/host/runtime/frame_cmds.rs`: `handle`, `deadline`, `prefetch_compositor_window`, `commit_compositor_state`, `wake`, `frame`
+- `crates/engine/src/host/runtime/ui_frame.rs`: `on_frame`, `submit_frame`, `finish_raster_frame`
+- `crates/engine/src/host/runtime/session_cmds.rs`: `handle` (`Command::Development` / `development` / `update_source`), `lifecycle` (pause/resume)
+- `crates/engine/src/host/runtime/surface_cmds.rs`: `retire`, `did_retire`, `ready`, `retry`, `open`, `apply`
+- `crates/engine/src/host/queue.rs`: `Inbox` (`take_work`, `has_pending`, `discard_surface`, `admits_surface`)
+- `crates/embedder/src/android/vsync.rs`: `FrameClock` (`on_vsync`, `publish`, `request_frame_with_rate`, `cancel_if_token`)
+- `crates/embedder/src/macos/vsync.rs`: `WindowClock` / `WindowTarget` (`tick`, `request_frame_with_rate`, `cancel_if_token`)
+- `crates/embedder/src/ios/vsync.rs`: `DisplayLink` (`frame`, `request_frame_with_rate`, `cancel_if_token`)
 
 ### Check whether a change touches covered code
 
@@ -50,20 +50,20 @@ tools/vsync-ownership/check.sh --check-drift
 Or inspect directly with:
 
 ```sh
-git diff f7f5c9d1773d7e14a89e93b2dc433d61e79e4367..HEAD -- \
-  crates/embedder/common/src/scheduler.rs \
-  crates/embedder/common/src/host/compositor_animation.rs \
-  crates/embedder/common/src/host.rs \
-  crates/embedder/common/src/host/boot.rs \
-  crates/embedder/common/src/host/raster_engine.rs \
-  crates/embedder/common/src/host/frame_cmds.rs \
-  crates/embedder/common/src/host/ui_frame.rs \
-  crates/embedder/common/src/host/session_cmds.rs \
-  crates/embedder/common/src/host/surface_cmds.rs \
-  crates/embedder/common/src/queue.rs \
-  crates/embedder/android/src/vsync.rs \
-  crates/embedder/macos/src/vsync.rs \
-  crates/embedder/ios/src/vsync.rs
+git diff 75d48ed84e5306dbbdc171aa3c5a5790157cdb98..HEAD -- \
+  crates/engine/src/host/scheduler.rs \
+  crates/engine/src/host/runtime/compositor_animation.rs \
+  crates/engine/src/host/runtime.rs \
+  crates/engine/src/host/runtime/boot.rs \
+  crates/engine/src/host/runtime/raster_engine.rs \
+  crates/engine/src/host/runtime/frame_cmds.rs \
+  crates/engine/src/host/runtime/ui_frame.rs \
+  crates/engine/src/host/runtime/session_cmds.rs \
+  crates/engine/src/host/runtime/surface_cmds.rs \
+  crates/engine/src/host/queue.rs \
+  crates/embedder/src/android/vsync.rs \
+  crates/embedder/src/macos/vsync.rs \
+  crates/embedder/src/ios/vsync.rs
 ```
 
 Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiEngine::compositor.generation`.
@@ -92,7 +92,7 @@ When TLC fails:
 ## Scope, bounds & exclusions
 
 - **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
-- **Baseline status at `f7f5c9d1773d7e14a89e93b2dc433d61e79e4367`**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android `primedByTouch` / `consumedOrder` invalidation and Phase 7.1.7 `UiEngine` field grouping).
+- **Baseline status at `75d48ed84e5306dbbdc171aa3c5a5790157cdb98`**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android `primedByTouch` / `consumedOrder` invalidation and Phase 7.1.7 `UiEngine` field grouping).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).

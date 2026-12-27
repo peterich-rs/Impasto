@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use dev_protocol::{Frame, Kind, Receipt};
+use impasto::diagnostics::dev_protocol::{Frame, Kind, Receipt};
 
 use crate::workflow::dev::{self, FileDelivery, Stream};
 

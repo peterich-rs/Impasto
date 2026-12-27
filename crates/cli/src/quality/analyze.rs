@@ -1,6 +1,5 @@
 use crate::{plugins, project::app::App, project::toolchain};
 use anyhow::{Context as _, Result, bail};
-#[cfg(feature = "bundled-plugins")]
 use std::collections::BTreeMap;
 use std::{
     fs,
@@ -47,22 +46,18 @@ pub(crate) fn standard(tsc: Option<&Path>) -> Result<()> {
 }
 
 /// Type-checks all public framework exports and the framework's consumer fixtures.
-#[cfg(not(feature = "bundled-plugins"))]
-pub fn framework(_tsc: Option<&Path>) -> Result<()> {
-    bail!("`impasto analyze --framework` requires the `bundled-plugins` feature on `impasto-cli`")
-}
-
-/// Type-checks all public framework exports and the framework's consumer fixtures.
-#[cfg(feature = "bundled-plugins")]
 pub fn framework(tsc: Option<&Path>) -> Result<()> {
     use crate::project::sync;
     use std::fmt::Write as _;
+    let Some(register) = crate::bundled_plugins() else {
+        bail!("`impasto analyze --framework` requires the workspace `impasto-dev` runner");
+    };
     let framework = toolchain::framework()?;
     let packages = framework.join("packages");
     let sandbox = tempfile::tempdir()?;
 
     let mut registrar = impasto::PluginRegistrar::default();
-    impasto_bundled_plugins::register(&mut registrar);
+    register(&mut registrar);
     let mut native = BTreeMap::new();
     for (index, module) in registrar.describe()?.into_iter().enumerate() {
         let declaration = sandbox.path().join(format!("native-{index}.d.ts"));
@@ -141,7 +136,6 @@ pub fn framework(tsc: Option<&Path>) -> Result<()> {
     toolchain::run(command, "Check framework TypeScript types")
 }
 
-#[cfg(feature = "bundled-plugins")]
 #[derive(serde::Deserialize)]
 struct PackageExports {
     name: String,
@@ -174,7 +168,7 @@ pub fn analyze_in(
     };
     let tsc = crate::quality::typescript::ensure(tsc)?;
     let framework = toolchain::framework()?;
-    let compiler_cache = bundler::ModuleCache::default();
+    let compiler_cache = javascript::bundler::ModuleCache::default();
     let config = app.root.join("tsconfig.json");
     let config = if config.is_file() && app.flavor.is_none() {
         config
@@ -205,7 +199,9 @@ pub fn analyze_in(
         }
         sources.sort();
         for source in sources {
-            if let Err(error) = bundler::validate_package_imports(&source, &app.dependencies) {
+            if let Err(error) =
+                javascript::bundler::validate_package_imports(&source, &app.dependencies)
+            {
                 errors.push(format!("{error:#}"));
             }
         }
@@ -249,8 +245,8 @@ pub fn analyze_in(
         if let Err(error) = toolchain::run(command, "Check TypeScript types") {
             errors.push(format!("{target}: {error:#}"));
         }
-        match bundler::bundle_with_cache(
-            bundler::BundleOptions {
+        match javascript::bundler::bundle_with_cache(
+            javascript::bundler::BundleOptions {
                 root: app.root.clone(),
                 assets_dir: Some(app.assets().to_path_buf()),
                 entry: plugin_entry

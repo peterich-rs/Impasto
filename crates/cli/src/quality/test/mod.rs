@@ -27,17 +27,11 @@ pub fn test(
     options: Options,
 ) -> Result<()> {
     if framework_suite {
-        #[cfg(not(feature = "bundled-plugins"))]
-        {
-            bail!(
-                "`impasto test --framework` requires the `bundled-plugins` feature on `impasto-cli`"
-            );
+        if crate::bundled_plugins().is_none() {
+            bail!("`impasto test --framework` requires the workspace `impasto-dev` runner");
         }
-        #[cfg(feature = "bundled-plugins")]
-        {
-            let root = toolchain::framework()?;
-            return run_project(&root, &root, None, &options, None, None);
-        }
+        let root = toolchain::framework()?;
+        return run_project(&root, &root, None, &options, None, None);
     }
     let bundle = bundle.map(|path| project_root.join(path));
     let app =
@@ -46,7 +40,7 @@ pub fn test(
         } else {
             App::in_dir(project_root)?
         };
-    let snapshots = options.gpu.then(|| testing::SnapshotOptions {
+    let snapshots = options.gpu.then(|| crate::testing::SnapshotOptions {
         root: app.root.join("tests/__snapshots__"),
         update: options.update,
     });
@@ -72,7 +66,7 @@ pub fn test(
             }
             let code = fs::read_to_string(bundle)?;
             let sandbox = tempfile::tempdir()?;
-            let report = testing::run_filtered_with_modules(
+            let report = crate::testing::run_filtered_with_modules(
                 &code,
                 &bundle.to_string_lossy(),
                 |runtime| modules(sandbox.path(), runtime.clone()),
@@ -124,14 +118,14 @@ fn entries(root: &Path, app: Option<&App>, single: Option<&Path>) -> Result<Vec<
 }
 
 type Inputs = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
-type TestLinkers = Mutex<BTreeMap<PathBuf, bundler::WatchLinker>>;
+type TestLinkers = Mutex<BTreeMap<PathBuf, javascript::bundler::WatchLinker>>;
 
 fn run_project(
     root: &Path,
     framework: &Path,
     native: Option<(&App, &plugins::NativeBuild)>,
     options: &Options,
-    snapshots: Option<&testing::SnapshotOptions>,
+    snapshots: Option<&crate::testing::SnapshotOptions>,
     single: Option<PathBuf>,
 ) -> Result<()> {
     let app = native.map(|(app, _)| app);
@@ -140,7 +134,7 @@ fn run_project(
         .map(|native| native.test_runner(framework, snapshots.is_some()))
         .transpose()?
         .flatten();
-    let compiler_cache = bundler::ModuleCache::default();
+    let compiler_cache = javascript::bundler::ModuleCache::default();
     let linkers = options.watch.then(TestLinkers::default);
     let mut changes = Vec::new();
     let mut inputs = Inputs::new();
@@ -241,8 +235,8 @@ struct TestBatch<'a> {
     app: Option<&'a App>,
     runner: Option<&'a Path>,
     options: &'a Options,
-    snapshots: Option<&'a testing::SnapshotOptions>,
-    compiler_cache: &'a bundler::ModuleCache,
+    snapshots: Option<&'a crate::testing::SnapshotOptions>,
+    compiler_cache: &'a javascript::bundler::ModuleCache,
     linkers: Option<&'a TestLinkers>,
     changes: &'a [PathBuf],
 }
@@ -284,7 +278,7 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                             } else {
                                 module_specifiers()?
                             };
-                            let mut link_options = bundler::BundleOptions {
+                            let mut link_options = javascript::bundler::BundleOptions {
                                 root: root.to_path_buf(),
                                 assets_dir: app.map(|app| app.assets().to_path_buf()),
                                 defines: app.map_or_else(Default::default, |app| {
@@ -299,7 +293,7 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                                 externals: external_specifiers,
                                 ..Default::default()
                             };
-                            testing::install(&mut link_options);
+                            crate::testing::install(&mut link_options);
                             link_options
                                 .externals
                                 .insert("impasto:test/fixtures".to_owned());
@@ -318,7 +312,10 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                                     .insert(entry.clone(), linker);
                                 result?
                             } else {
-                                bundler::bundle_with_cache(link_options, Some(compiler_cache))?
+                                javascript::bundler::bundle_with_cache(
+                                    link_options,
+                                    Some(compiler_cache),
+                                )?
                             };
                             dependencies = Some(
                                 linked
@@ -370,20 +367,22 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                             }
                             let sandbox_path = sandbox.path().to_path_buf();
                             let entry_for_modules = entry.clone();
-                            let report = testing::run_filtered_with_modules(
+                            let report = crate::testing::run_filtered_with_modules(
                                 &code,
                                 &entry.to_string_lossy(),
                                 move |runtime| {
                                     let mut modules = modules(&sandbox_path, runtime.clone())?;
-                                    modules
-                                        .push(testing::fixture_module(root, &entry_for_modules)?);
+                                    modules.push(crate::testing::fixture_module(
+                                        root,
+                                        &entry_for_modules,
+                                    )?);
                                     Ok::<_, anyhow::Error>(modules)
                                 },
                                 snapshots,
                                 app.map(|app| app.assets().to_path_buf()),
                                 options.filter.clone(),
                             )?;
-                            Ok(testing::format_report(&entry, &report, trace))
+                            Ok(crate::testing::format_report(&entry, &report, trace))
                         };
                         let report = test();
                         reports.push((entry, dependencies, report));
@@ -424,10 +423,9 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
 }
 
 fn register_bundled_plugins(registrar: &mut impasto::PluginRegistrar) {
-    #[cfg(feature = "bundled-plugins")]
-    impasto_bundled_plugins::register(registrar);
-    #[cfg(not(feature = "bundled-plugins"))]
-    let _ = registrar;
+    if let Some(register) = crate::bundled_plugins() {
+        register(registrar);
+    }
 }
 
 fn module_specifiers() -> Result<BTreeSet<String>> {
@@ -442,7 +440,7 @@ fn module_specifiers() -> Result<BTreeSet<String>> {
         .collect())
 }
 
-fn modules(root: &Path, runtime: impasto::Runtime) -> Result<Vec<engine::session::Module>> {
+fn modules(root: &Path, runtime: impasto::Runtime) -> Result<Vec<impasto::session::Module>> {
     let mut registrar = impasto::PluginRegistrar::default();
     register_bundled_plugins(&mut registrar);
     let context =
@@ -454,8 +452,8 @@ fn modules(root: &Path, runtime: impasto::Runtime) -> Result<Vec<engine::session
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-fn print_report(path: &Path, report: &testing::Report, trace: bool) {
-    println!("{}", testing::format_report(path, report, trace));
+fn print_report(path: &Path, report: &crate::testing::Report, trace: bool) {
+    println!("{}", crate::testing::format_report(path, report, trace));
 }
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -487,43 +485,43 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 fn run_bytecode(bundle: &Path) -> Result<()> {
     let bytes = fs::read(bundle)?;
     let sandbox = tempfile::tempdir()?;
-    let config = engine::session::ModuleConfig {
-        registry: engine::session::ModuleRegistry::new(modules(
+    let config = impasto::session::ModuleConfig {
+        registry: impasto::session::ModuleRegistry::new(modules(
             sandbox.path(),
             impasto::Runtime::default(),
         )?)
         .into(),
-        ..engine::session::ModuleConfig::disconnected()
+        ..impasto::session::ModuleConfig::disconnected()
     };
     let name = bundle.to_string_lossy();
-    let log: runtime_js::ConsoleLog = Box::new(|level, line| {
+    let log: javascript::session::ConsoleLog = Box::new(|level, line| {
         if level >= 3 {
             eprintln!("{line}");
         }
     });
     // SAFETY: the caller supplies an unmodified locally compiled IQJS file.
     let trusted = unsafe { javascript::runtime::TrustedBytecode::from_bytes(&bytes) };
-    let mut session = runtime_js::open_trusted_bytecode(
+    let mut session = javascript::session::open_trusted_bytecode(
         trusted,
         &name,
-        engine::text::MonoShaper::default(),
+        impasto::ui::text::MonoShaper::default(),
         log,
         config,
     )?;
-    session.metrics(&engine::session::Metrics::new(360.0, 640.0, 2.0));
+    session.metrics(&impasto::session::Metrics::new(360.0, 640.0, 2.0));
     for step in 0..4 {
-        session.frame(engine::session::FrameTime::at(f64::from(step) * 16.0));
+        session.frame(impasto::session::FrameTime::at(f64::from(step) * 16.0));
     }
     if let Some(error) = session
         .take_script_error()
-        .filter(|error| error != &engine::Error::NoRoot.to_string())
+        .filter(|error| error != &impasto::ui::Error::NoRoot.to_string())
     {
         bail!("{error}");
     }
     if let Some(fault) = session
         .take_faults()
         .iter()
-        .find(|fault| fault.message != engine::Error::NoRoot.to_string())
+        .find(|fault| fault.message != impasto::ui::Error::NoRoot.to_string())
     {
         bail!("{}: {}", fault.source, fault.message);
     }

@@ -141,7 +141,7 @@ fn delimited(writer: &mut impl Write, tag: u64, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use devtools_symbols::SymbolTable;
+    use impasto::diagnostics::devtools_symbols::SymbolTable;
 
     use super::*;
 

@@ -188,7 +188,7 @@ androidComponents {
                 ndkOverride.set(File(envNdk))
             }
             manifestPath.set(if (generatedApp) glue.resolve("../cargo/Cargo.toml").path else repoRoot.resolve("Cargo.toml").path)
-            packageName.set(if (generatedApp) "impasto-app-android" else "impasto-embedder-android")
+            packageName.set(if (generatedApp) "impasto-app-android" else "impasto-dev-host")
             val defaultCargoOutput = if (generatedApp) rootProject.file("../build/target") else repoRoot.resolve("target")
             cargoOutput.set(providers.gradleProperty("impastoCargoTargetDir").orNull?.let(::file)
                 ?: providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let(::file)
@@ -204,10 +204,10 @@ androidComponents {
         }
         val assets = tasks.register<StageApkAssets>("stageApkAssets$capital") {
             scriptFile.set(providers.gradleProperty("impastoScript").orNull?.let(::file)
-                ?: repoRoot.resolve("crates/testing/fixtures/frame-replay.js"))
-            font.set(repoRoot.resolve("crates/raster/assets/fonts/Sans.ttf"))
+                ?: repoRoot.resolve("crates/cli/fixtures/frame-replay.js"))
+            font.set(repoRoot.resolve("crates/engine/assets/fonts/Sans.ttf"))
             logo.set(repoRoot.resolve("crates/embedder/macos/assets/logo.png"))
-            fontNotice.set(repoRoot.resolve("crates/raster/assets/fonts/NOTICE"))
+            fontNotice.set(repoRoot.resolve("crates/engine/assets/fonts/NOTICE"))
             license.set(repoRoot.resolve("LICENSE"))
             notice.set(repoRoot.resolve("NOTICE"))
             trace.set(profileBuild)
@@ -328,10 +328,11 @@ abstract class CargoImpasto : DefaultTask() {
         }.assertNormalExitValue()
 
         val profile = if (release.get()) "release" else "debug"
-        val built = cargoOutput.get().asFile.resolve("$target/$profile/libimpasto.so")
-        if (!built.isFile) {
-            throw GradleException("cargo did not write ${built.path}")
-        }
+        val outputDir = cargoOutput.get().asFile.resolve("$target/$profile")
+        val built = listOf("libimpasto.so", "libimpasto_dev_host.so")
+            .map { outputDir.resolve(it) }
+            .firstOrNull { it.isFile }
+            ?: throw GradleException("cargo did not write ${outputDir.resolve("libimpasto.so").path}")
         output.mkdirs()
         built.copyTo(output.resolve("libimpasto.so"), overwrite = true)
     }

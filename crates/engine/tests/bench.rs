@@ -267,11 +267,17 @@ fn bench_hit_test_80_svg_clip_paths_20_polygons() {
             120.0 + dy,
             120.0 + dy
         );
-        let patch = style::StylePatch::parse([
-            ("position", style::StyleValue::Str("absolute")),
-            ("left", style::StyleValue::Number(0.0)),
-            ("top", style::StyleValue::Number(0.0)),
-            ("clipPath", style::StyleValue::Str(&path_str)),
+        let patch = impasto_engine::style::StylePatch::parse([
+            (
+                "position",
+                impasto_engine::style::StyleValue::Str("absolute"),
+            ),
+            ("left", impasto_engine::style::StyleValue::Number(0.0)),
+            ("top", impasto_engine::style::StyleValue::Number(0.0)),
+            (
+                "clipPath",
+                impasto_engine::style::StyleValue::Str(&path_str),
+            ),
         ])
         .expect("svg clip patch");
         tree.set_inline_style(node, Some(patch))
@@ -290,11 +296,17 @@ fn bench_hit_test_80_svg_clip_paths_20_polygons() {
             95 - off,
             90 - off
         );
-        let patch = style::StylePatch::parse([
-            ("position", style::StyleValue::Str("absolute")),
-            ("left", style::StyleValue::Number(0.0)),
-            ("top", style::StyleValue::Number(0.0)),
-            ("clipPath", style::StyleValue::Str(&poly_str)),
+        let patch = impasto_engine::style::StylePatch::parse([
+            (
+                "position",
+                impasto_engine::style::StyleValue::Str("absolute"),
+            ),
+            ("left", impasto_engine::style::StyleValue::Number(0.0)),
+            ("top", impasto_engine::style::StyleValue::Number(0.0)),
+            (
+                "clipPath",
+                impasto_engine::style::StyleValue::Str(&poly_str),
+            ),
         ])
         .expect("poly clip patch");
         tree.set_inline_style(node, Some(patch))

@@ -201,7 +201,7 @@ pub fn prepare_with_active_target(
         .any(|(_, name)| name == "impasto-intl")
     {
         let locales = intl_locales(app)?;
-        let blob = impasto_intl::datagen::export_data(&locales).map_err(anyhow::Error::msg)?;
+        let blob = super::intl_datagen::export_data(&locales).map_err(anyhow::Error::msg)?;
         write_blob(&registry.join("src/intl.postcard.deflate"), &blob)?;
         resolved
             .rust_features
@@ -617,21 +617,22 @@ pub(crate) fn write_entry(
     package: &str,
 ) -> Result<()> {
     fs::create_dir_all(entry.join("src"))?;
-    let host = path_literal(&framework.join("crates/embedder").join(target))?;
+    let impasto_path = path_literal(&framework.join("crates/impasto"))?;
+    let javascript_path = path_literal(&framework.join("crates/javascript"))?;
     let registry = path_literal(registry)?;
-    let extra = if target == "android" {
-        ", features = [\"app-entry\"]"
-    } else {
-        ""
-    };
     let product = match target {
         "macos" => "[lib]\nname = \"impasto_app\"\ncrate-type = [\"staticlib\"]",
         "ios" => "[lib]\nname = \"impasto_app\"\ncrate-type = [\"staticlib\"]",
         "android" => "[lib]\nname = \"impasto\"\ncrate-type = [\"cdylib\"]",
         _ => bail!("Unknown native entry for {target}"),
     };
+    let extra = if target == "android" {
+        ", \"android-app-entry\""
+    } else {
+        ""
+    };
     let config = format!(
-        "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{product}\n\n[dependencies]\nhost = {{ package = \"impasto-embedder-{target}\", path = {host}, default-features = false{extra} }}\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n"
+        "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{product}\n\n[dependencies]\nimpasto = {{ path = {impasto_path}, default-features = false, features = [\"host\"{extra}] }}\njavascript = {{ package = \"impasto-javascript\", path = {javascript_path} }}\nplugins = {{ package = {registry_name:?}, path = {registry} }}\n"
     );
     write(&entry.join("Cargo.toml"), &config)?;
     let build_rs = format!(
@@ -666,13 +667,15 @@ fn main() {{
 "#
     );
     write(&entry.join("build.rs"), &build_rs)?;
-    let bundle = "host::PluginBundle::verified(plugins::register, include_str!(env!(\"IMPASTO_EXPORTS_JSON_PATH\")))";
+    let bundle = "impasto::PluginBundle::verified(plugins::register, include_str!(env!(\"IMPASTO_EXPORTS_JSON_PATH\")))";
     let (file, source) = match target {
         "macos" => (
             "lib.rs",
             format!(
-                r#"fn run(open_url: Option<host::OpenUrl>, callbacks: Option<host::Callbacks>) -> u8 {{
-    host::exit_status_with_plugins(open_url, callbacks, Some({bundle}))
+                r#"use impasto::app::macos as host;
+
+fn run(open_url: Option<host::OpenUrl>, callbacks: Option<host::Callbacks>) -> u8 {{
+    host::exit_status_with_plugins(javascript::program_loader(), open_url, callbacks, Some({bundle}))
 }}
 
 #[unsafe(no_mangle)]
@@ -694,12 +697,17 @@ pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callback
         "ios" => (
             "lib.rs",
             format!(
-                "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_install_app_plugins() -> bool {{\n    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host::install_plugins({bundle}))).unwrap_or(false)\n}}\n"
+                "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_install_app_plugins() -> bool {{\n    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| impasto::app::ios::install_app(javascript::program_loader(), {bundle}))).unwrap_or(false)\n}}\n"
             ),
         ),
         "android" => (
             "lib.rs",
-            android_entry(framework, &format!("host::install_plugins({bundle})"))?,
+            android_entry(
+                framework,
+                &format!(
+                    "impasto::app::android::install_app(javascript::program_loader(), {bundle})"
+                ),
+            )?,
         ),
         _ => bail!("Unknown native entry for {target}"),
     };
@@ -720,9 +728,10 @@ fn android_entry(framework: &Path, install: &str) -> Result<String> {
         "a11y.rs",
     ];
 
-    let jni_dir = framework.join("crates/embedder/android/src/app/jni");
+    let jni_dir = framework.join("crates/embedder/src/android/app/jni");
     let mut source = format!(
-        r#"use host::app_jni::*;
+        r#"use impasto::app::android as host;
+use host::app_jni::*;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> jint {{
@@ -910,7 +919,7 @@ mod tests {
     #[test]
     fn android_entry_propagates_file_level_cfg() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let jni_dir = dir.path().join("crates/embedder/android/src/app/jni");
+        let jni_dir = dir.path().join("crates/embedder/src/android/app/jni");
         fs::create_dir_all(&jni_dir)?;
         for name in [
             "lifecycle.rs",

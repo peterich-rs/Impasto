@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::host::{
+use impasto::abi::{
     CreditPool, CreditUsage, Delivery, HostEvent, IoEvent, NativeResource, PluginValue, RequestKey,
     Route, RuntimeKey, Settle, StreamSink,
 };
@@ -31,12 +31,12 @@ pub(crate) mod quickjs;
 pub(crate) mod resources;
 pub(crate) mod scheduler;
 
-pub use crate::host::{
+pub use builder::RuntimeBuilder;
+pub use catalog::{CatalogError, ModuleCatalog};
+pub use impasto::abi::{
     JsGcResult, JsMemoryDetail, JsResourcesSnapshot, RuntimeCounts, SamplerConfig, StackSample,
     TimerKind, TimerSnapshot,
 };
-pub use builder::RuntimeBuilder;
-pub use catalog::{CatalogError, ModuleCatalog};
 pub use modules::NativeFactory;
 pub use quickjs::{ExtensionContext, JsDiagnostic, Saved, TrustedBytecode};
 pub use scheduler::{DrivePolicy, RuntimeLimits};
@@ -878,7 +878,7 @@ impl Runtime {
             .map(|resource| resource.route.clone());
         let reserved_terminal = delivery.event.is_terminal()
             && known.is_some()
-            && bytes <= crate::host::TERMINAL_PAYLOAD_LIMIT;
+            && bytes <= impasto::abi::TERMINAL_PAYLOAD_LIMIT;
         let credit_verified = delivery
             .credit
             .as_ref()

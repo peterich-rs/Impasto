@@ -80,12 +80,12 @@ pub(super) struct InteractionState {
     /// Innermost focus scope. Empty means the whole tree.
     pub(super) scopes: Vec<NodeId>,
     pub(super) focus_groups: FxHashMap<NodeId, FocusGroup>,
-    pub(super) cursors: FxHashMap<NodeId, style::Cursor>,
-    pub(super) app_regions: FxHashMap<NodeId, style::AppRegion>,
+    pub(super) cursors: FxHashMap<NodeId, crate::style::Cursor>,
+    pub(super) app_regions: FxHashMap<NodeId, crate::style::AppRegion>,
     pub(super) window_drag_regions_enabled: bool,
     pub(super) cursor_pointer: Option<(f32, f32)>,
     pub(super) cursor_hit: crate::input::HitPath,
-    pub(super) cursor_sent: style::Cursor,
+    pub(super) cursor_sent: crate::style::Cursor,
 }
 
 impl InteractionState {
@@ -102,7 +102,7 @@ impl InteractionState {
             window_drag_regions_enabled: false,
             cursor_pointer: None,
             cursor_hit: crate::input::HitPath::default(),
-            cursor_sent: style::Cursor::Default,
+            cursor_sent: crate::style::Cursor::Default,
         }
     }
 
@@ -126,7 +126,7 @@ impl InteractionState {
         self.scopes.last().copied()
     }
 
-    pub(super) fn set_cursor(&mut self, id: NodeId, cursor: Option<style::Cursor>) {
+    pub(super) fn set_cursor(&mut self, id: NodeId, cursor: Option<crate::style::Cursor>) {
         let previous = match cursor {
             Some(cursor) => self.cursors.insert(id, cursor),
             None => self.cursors.remove(&id),
@@ -134,7 +134,7 @@ impl InteractionState {
         self.pointers.hit_dirty |= previous != cursor;
     }
 
-    pub(super) fn set_app_region(&mut self, id: NodeId, region: Option<style::AppRegion>) {
+    pub(super) fn set_app_region(&mut self, id: NodeId, region: Option<crate::style::AppRegion>) {
         match region {
             Some(region) => {
                 self.app_regions.insert(id, region);

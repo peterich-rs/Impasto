@@ -1,4 +1,4 @@
-use ::style::tailwind::deps;
+use crate::style::tailwind::deps;
 use taffy::prelude::{AvailableSpace, Size, TaffyMaxContent};
 
 use super::constraints::AnchorBoundary;

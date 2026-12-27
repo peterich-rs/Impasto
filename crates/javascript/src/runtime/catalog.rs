@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use crate::host::{ModuleRegistry, RegistryError, valid_specifier};
+use impasto::abi::{ModuleRegistry, RegistryError, valid_specifier};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CatalogError {

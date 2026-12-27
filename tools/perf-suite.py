@@ -43,14 +43,14 @@ def run_cmd(cmd: list[str], cwd: Path, extra_env: dict[str, str] | None = None) 
 def build_test_binaries(repo: Path, include_raster: bool = True) -> dict[str, Path]:
     specs: list[tuple[str, list[str]]] = [
         ("javascript_bench", ["cargo", "test", "--release", "-p", "impasto-javascript", "--test", "bench", "--no-run", "--message-format=json"]),
-        ("engine_bench", ["cargo", "test", "--release", "-p", "impasto-runtime-js", "--test", "bench", "--no-run", "--message-format=json"]),
+        ("engine_bench", ["cargo", "test", "--release", "-p", "impasto-javascript", "--test", "session_bench", "--no-run", "--message-format=json"]),
         ("engine_lib", ["cargo", "test", "--release", "-p", "impasto-engine", "--lib", "--no-run", "--message-format=json"]),
-        ("style_bench", ["cargo", "test", "--release", "-p", "impasto-style", "--test", "bench", "--no-run", "--message-format=json"]),
-        ("reactive_lib", ["cargo", "test", "--release", "-p", "impasto-reactive", "--lib", "--no-run", "--message-format=json"]),
+        ("style_bench", ["cargo", "test", "--release", "-p", "impasto-engine", "--test", "style_bench", "--no-run", "--message-format=json"]),
+        ("reactive_lib", ["cargo", "test", "--release", "-p", "impasto-javascript", "--lib", "--no-run", "--message-format=json"]),
     ]
     if include_raster:
         specs.append(
-            ("raster_bench", ["cargo", "test", "--release", "-p", "impasto-raster", "--test", "bench", "--no-run", "--message-format=json"]),
+            ("raster_bench", ["cargo", "test", "--release", "-p", "impasto-engine", "--features", "raster", "--test", "raster_bench", "--no-run", "--message-format=json"]),
         )
 
     binaries: dict[str, Path] = {}

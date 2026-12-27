@@ -1,6 +1,6 @@
 //! The owned-value boundary shared by host methods, events and transports.
 
-use crate::host::PluginValue;
+use impasto::abi::PluginValue;
 use rquickjs::object::Property;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, IntoJs, Object, TypedArray, Value};
 

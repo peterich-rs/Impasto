@@ -78,16 +78,18 @@ jobs:
         with:
           shared-key: "linux-cli"
           cache-on-failure: true
-      - name: Install mold linker
+      - name: Install Fontconfig and mold linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang mold
-      - name: Build impasto CLI
-        run: cargo build --locked -p impasto-cli --bin impasto
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev clang mold
+      - name: Build impasto CLI and dev CLI
+        run: cargo build --locked -p impasto-cli --bin impasto -p impasto-dev-host --bin impasto-dev
       - uses: actions/upload-artifact@v4
         with:
           name: impasto-cli-linux
-          path: target/debug/impasto
+          path: |
+            target/debug/impasto
+            target/debug/impasto-dev
           retention-days: 1
 
   build-cli-macos:
@@ -129,9 +131,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig-dev clang mold
       - name: Rust logic tests
-        run: cargo nextest run --locked --workspace --exclude impasto-embedder-macos --exclude impasto-raster
+        run: cargo nextest run --locked --workspace --exclude impasto-dev-host
       - name: Rust doctests
-        run: cargo test --locked --doc --workspace --exclude impasto-embedder-macos --exclude impasto-raster
+        run: cargo test --locked --doc --workspace --exclude impasto-dev-host
 
   test-linux-examples:
     name: test examples & TS (linux)
@@ -142,6 +144,7 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       IMPASTO_CLI: ${{ github.workspace }}/.ci-bin/impasto
+      IMPASTO_DEV_CLI: ${{ github.workspace }}/.ci-bin/impasto-dev
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -162,7 +165,7 @@ jobs:
           path: .ci-bin
       - name: Prepare prebuilt CLI and mold linker
         run: |
-          chmod +x .ci-bin/impasto
+          chmod +x .ci-bin/impasto .ci-bin/impasto-dev
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang mold
       - name: Standard library contract
@@ -176,7 +179,7 @@ jobs:
       - name: Native Order example
         run: |
           app="examples/native-order"
-          "$IMPASTO_CLI" --project "$app" test
+          "$IMPASTO_DEV_CLI" --project "$app" test
           config="$app/.impasto/cargo"
           export CARGO_TARGET_DIR="$PWD/target/native-order"
           cargo clippy --manifest-path "$app/rust/Cargo.toml" --config "$config/.cargo/config.toml" --config "$config/Cargo.toml" --all-targets -- -D warnings
@@ -212,8 +215,8 @@ jobs:
             exit 1
           fi
           export VK_DRIVER_FILES="${icds[0]}"
-          cargo test --locked -p impasto-raster -- --test-threads=1
-          cargo test --locked -p impasto-testing --features headless-gpu -- gallery_gpu::gpu_tests:: --test-threads=1
+          cargo test --locked -p impasto-engine --features raster -- --test-threads=1
+          cargo test --locked -p impasto-cli --features headless-gpu -- gallery_gpu::gpu_tests:: --test-threads=1
       - name: Upload raster golden differences
         if: failure()
         uses: actions/upload-artifact@v4
@@ -229,6 +232,7 @@ jobs:
     timeout-minutes: 45
     env:
       IMPASTO_CLI: ${{ github.workspace }}/.ci-bin/impasto
+      IMPASTO_DEV_CLI: ${{ github.workspace }}/.ci-bin/impasto-dev
     steps:
       - uses: actions/checkout@v4
       - uses: extractions/setup-just@v2
@@ -250,9 +254,9 @@ jobs:
       - name: Prepare prebuilt CLI
         run: chmod +x .ci-bin/impasto
       - name: clippy macOS host
-        run: cargo clippy --locked -p impasto-embedder-macos --all-targets -- -D warnings
+        run: cargo clippy --locked -p impasto-dev-host --all-targets -- -D warnings
       - name: test macOS host
-        run: cargo test --locked -p impasto-embedder-macos
+        run: cargo test --locked -p impasto-dev-host
       - name: AppKit composition fixture
         run: tools/macos-composition-test.sh
       - name: Build media acceptance apps
@@ -267,6 +271,7 @@ jobs:
     timeout-minutes: 45
     env:
       IMPASTO_CLI: ${{ github.workspace }}/.ci-bin/impasto
+      IMPASTO_DEV_CLI: ${{ github.workspace }}/.ci-bin/impasto-dev
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

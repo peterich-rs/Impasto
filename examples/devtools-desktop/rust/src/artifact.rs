@@ -61,7 +61,7 @@ pub(super) async fn compare_recordings(
                 f64::from(b_stats.dropped_frames),
                 "",
             );
-            type FrameSample = fn(&devtools_protocol::FrameRecord) -> Option<f64>;
+            type FrameSample = fn(&impasto::diagnostics::devtools_protocol::FrameRecord) -> Option<f64>;
             let distributions: [(&str, FrameSample); 3] = [
                 ("UI", |frame| Some(frame.timing.ui_ms)),
                 ("Raster", |frame| Some(frame.timing.raster_ms)),

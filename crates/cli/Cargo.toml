@@ -5,61 +5,141 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Command-line interface and Cargo subcommand for building and running Impasto apps."
+description = "Command-line interface, Cargo subcommand, and test runner for Impasto apps."
 default-run = "impasto"
 
 [[bin]]
 name = "impasto"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "cargo-impasto"
 path = "src/bin/cargo-impasto.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "commands"
+path = "tests/commands.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "testing_assets"
+path = "tests/testing_assets.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "testing_hot"
+path = "tests/testing_hot.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "testing_toolchain_v2"
+path = "tests/testing_toolchain_v2.rs"
+required-features = ["cli"]
 
 [features]
-default = ["bundled-plugins"]
-bundled-plugins = ["dep:impasto-bundled-plugins"]
-headless-gpu = ["testing/headless-gpu"]
+default = ["cli"]
+cli = [
+    "impasto/devtools-symbols",
+    "javascript/bundler",
+    "dep:base64",
+    "dep:clap",
+    "dep:ctrlc",
+    "dep:flate2",
+    "dep:getrandom",
+    "dep:image",
+    "dep:notify",
+    "dep:oxc_sourcemap",
+    "dep:plist",
+    "dep:quote",
+    "dep:rustls",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:syn",
+    "dep:tar",
+    "dep:tempfile",
+    "dep:toml",
+    "dep:toml_edit",
+    "dep:ureq",
+    "dep:url",
+    "dep:icu",
+    "dep:icu_calendar_data",
+    "dep:icu_collator_data",
+    "dep:icu_datetime_data",
+    "dep:icu_decimal_data",
+    "dep:icu_experimental",
+    "dep:icu_experimental_data",
+    "dep:icu_locale_core",
+    "dep:icu_locale_fallback",
+    "dep:icu_locale_fallback_data",
+    "dep:icu_normalizer_data",
+    "dep:icu_pattern",
+    "dep:icu_plurals_data",
+    "dep:icu_provider",
+    "dep:icu_provider_blob",
+    "dep:miniz_oxide",
+    "dep:zerotrie",
+    "dep:zerovec",
+]
+headless-gpu = ["impasto/raster", "dep:png"]
 
 [dependencies]
-dev-protocol.workspace = true
-notify = "8.2"
-subtle = "2"
-ctrlc = { version = "3.5", features = ["termination"] }
-devtools-protocol.workspace = true
-devtools-symbols.workspace = true
-getrandom = "0.4"
-impasto.workspace = true
-quote = "1"
-syn = { version = "2", features = ["full"] }
 anyhow = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tempfile = "3"
-toml = "0.9"
-toml_edit = "0.25"
-url = "2"
-clap = { version = "4", features = ["derive"] }
-engine = { workspace = true, features = ["test-support"] }
-runtime-js = { workspace = true }
+impasto = { workspace = true, features = ["test-support"] }
 javascript = { workspace = true, features = ["runtime"] }
-bundler.workspace = true
-testing.workspace = true
-impasto-bundled-plugins = { workspace = true, optional = true }
-impasto-intl = { workspace = true, features = ["datagen"] }
-base64 = "0.22"
-oxc_sourcemap = "9"
-flate2 = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
-sha2 = "0.11"
-tar = { version = "0.4", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 
-plist = "1"
+# Optional CLI deps
+base64 = { version = "0.22", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+ctrlc = { version = "3.5", features = ["termination"], optional = true }
+flate2 = { version = "1", optional = true }
+getrandom = { version = "0.4", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+notify = { version = "8.2", optional = true }
+oxc_sourcemap = { version = "9", optional = true }
+plist = { version = "1", optional = true }
+png = { version = "0.18", optional = true }
+quote = { version = "1", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+subtle = { version = "2", optional = true }
+syn = { version = "2", features = ["full"], optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+tempfile = { version = "3", optional = true }
+toml = { version = "0.9", optional = true }
+toml_edit = { version = "0.25", optional = true }
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+url = { version = "2", optional = true }
+
+# ICU4X datagen dependencies for `intl` locale blob generation at build time
+icu = { version = "~2.3.0", features = ["serde", "sync", "datagen", "unstable"], optional = true }
+icu_calendar_data = { version = "~2.3.0", optional = true }
+icu_collator_data = { version = "~2.3.0", optional = true }
+icu_datetime_data = { version = "~2.3.0", optional = true }
+icu_decimal_data = { version = "~2.3.0", optional = true }
+icu_experimental = { version = "0.6", features = ["serde", "datagen"], optional = true }
+icu_experimental_data = { version = "0.6", optional = true }
+icu_locale_core = { version = "~2.3.0", optional = true }
+icu_locale_fallback = { version = "~2.3.0", optional = true }
+icu_locale_fallback_data = { version = "~2.3.0", optional = true }
+icu_normalizer_data = { version = "~2.3.0", optional = true }
+icu_pattern = { version = "0.5", optional = true }
+icu_plurals_data = { version = "~2.3.0", optional = true }
+icu_provider = { version = "~2.3.0", features = ["sync", "export", "baked"], optional = true }
+icu_provider_blob = { version = "~2.3.0", features = ["export"], optional = true }
+miniz_oxide = { version = "0.9", optional = true }
+zerotrie = { version = "0.2", optional = true }
+zerovec = { version = "0.11", optional = true }
 
 [dev-dependencies]
 pollster = "0.4"
+tempfile = "3"
 
 [lints]
 workspace = true

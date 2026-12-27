@@ -1,4 +1,4 @@
-use devtools_protocol::FrameRecord;
+use impasto::diagnostics::devtools_protocol::FrameRecord;
 use impasto::ImpastoType;
 
 use crate::store::{Recording, frames, network, views};
@@ -432,7 +432,7 @@ pub(crate) fn evidence(data: &Recording, finding: &str) -> Vec<crate::types::Row
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devtools_protocol::FrameRecord;
+    use impasto::diagnostics::devtools_protocol::FrameRecord;
     use serde_json::json;
 
     #[test]
@@ -444,7 +444,7 @@ mod tests {
                 .map(|id| FrameRecord {
                     id,
                     at_ms: id as f64 * 16.,
-                    timing: devtools_protocol::FrameTimingRecord {
+                    timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                         presented: true,
                         raster_ms: 23.,
                         budget_ms: 16.,
@@ -485,7 +485,7 @@ mod tests {
                 vec![
                     FrameRecord {
                         id: 1,
-                        timing: devtools_protocol::FrameTimingRecord {
+                        timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                             presented: true,
                             budget_ms: 16.,
                             ui_ms: 12.,
@@ -498,12 +498,12 @@ mod tests {
                     FrameRecord {
                         id: 2,
                         at_ms: span,
-                        timing: devtools_protocol::FrameTimingRecord {
+                        timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                             presented: true,
                             budget_ms: 16.,
                             ..Default::default()
                         },
-                        gpu: devtools_protocol::GpuTiming {
+                        gpu: impasto::diagnostics::devtools_protocol::GpuTiming {
                             frame_span_us: Some(25_000.),
                             ..Default::default()
                         },
@@ -537,22 +537,22 @@ mod tests {
                     .map(|id| FrameRecord {
                         id,
                         at_ms: id as f64 * interval,
-                        timing: devtools_protocol::FrameTimingRecord {
+                        timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                             presented: true,
                             budget_ms: 16.,
                             trigger: "wake".to_owned(),
                             raster_ms: 4.,
                             ..Default::default()
                         },
-                        script: devtools_protocol::ScriptBreakdownRecord {
+                        script: impasto::diagnostics::devtools_protocol::ScriptBreakdownRecord {
                             timer_ms: 0.5,
                             ..Default::default()
                         },
-                        layout: devtools_protocol::LayoutMetricsRecord {
+                        layout: impasto::diagnostics::devtools_protocol::LayoutMetricsRecord {
                             layout_cause: "timer".to_owned(),
                             ..Default::default()
                         },
-                        scene: devtools_protocol::SceneStatsRecord {
+                        scene: impasto::diagnostics::devtools_protocol::SceneStatsRecord {
                             repainted_view_count: (id % 2 == 0).then_some(3),
                             ..Default::default()
                         },

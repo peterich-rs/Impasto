@@ -10,13 +10,13 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
-use style::{
+use crate::style::{
     ResolveContext, ResolveInput, ResolvedClassStyle, StyleKey, StylePatch, Tokens,
     effects::{TimingFunction, Transition, TransitionProps},
     geometry::{px, size},
     tailwind::{self, ClassList, Context, Theme, deps, position, state},
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use taffy::Display;
 
 use crate::{Error, motion::AnimProp};
@@ -174,7 +174,7 @@ pub(super) struct StyleEngine {
     class_env: tailwind::ClassEnvironment,
     theme_rev: u64,
     keyboard_height: f32,
-    resolved: style::ResolvedStyleCache,
+    resolved: crate::style::ResolvedStyleCache,
     tailwind: tailwind::Tailwind,
     size_dependent: FxHashSet<NodeId>,
     gestures: Vec<Gesture>,
@@ -193,7 +193,7 @@ impl StyleEngine {
             class_env,
             theme_rev: 0,
             keyboard_height: 0.0,
-            resolved: style::ResolvedStyleCache::default(),
+            resolved: crate::style::ResolvedStyleCache::default(),
             tailwind,
             size_dependent: FxHashSet::default(),
             gestures: Vec::new(),
@@ -1085,8 +1085,8 @@ impl Tree {
     pub fn resolve_text_style(
         &mut self,
         id: NodeId,
-        base: style::TextStyle,
-    ) -> Result<style::TextStyle, Error> {
+        base: crate::style::TextStyle,
+    ) -> Result<crate::style::TextStyle, Error> {
         resolve::resolve_text_style(self, id, base)
     }
 

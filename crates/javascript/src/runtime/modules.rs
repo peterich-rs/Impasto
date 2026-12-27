@@ -197,7 +197,7 @@ pub(crate) fn normalize(base: &str, name: &str) -> Option<String> {
         return None;
     }
     if !name.starts_with("./") && !name.starts_with("../") {
-        return crate::host::valid_specifier(name).then(|| name.to_owned());
+        return impasto::abi::valid_specifier(name).then(|| name.to_owned());
     }
     let combined = match base.rsplit_once('/') {
         Some((dir, _)) if !dir.is_empty() => format!("{dir}/{name}"),
@@ -214,5 +214,5 @@ pub(crate) fn normalize(base: &str, name: &str) -> Option<String> {
         }
     }
     let resolved = parts.join("/");
-    crate::host::valid_specifier(&resolved).then_some(resolved)
+    impasto::abi::valid_specifier(&resolved).then_some(resolved)
 }

@@ -150,7 +150,7 @@ fn take_name(bytes: &[u8]) -> Option<(&str, &[u8])> {
     let length = usize::from(u16::from_le_bytes(length.try_into().ok()?));
     let (name, bytes) = bytes.split_at_checked(length)?;
     let name = std::str::from_utf8(name).ok()?;
-    crate::host::valid_specifier(name).then_some((name, bytes))
+    impasto::abi::valid_specifier(name).then_some((name, bytes))
 }
 
 /// # Safety

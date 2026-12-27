@@ -52,9 +52,25 @@ pub(crate) fn configure_workspace(
     );
 
     write(&index.join("config.json"), &json!({ "dl": dl }).to_string())?;
+    let mut effective_sources = sources.clone();
+    if effective_sources.contains_key("impasto") {
+        for (crate_name, rel) in [
+            ("impasto-macros", "crates/impasto-macros"),
+            ("impasto-engine", "crates/engine"),
+            ("impasto-embedder", "crates/embedder"),
+            ("impasto-javascript", "crates/javascript"),
+        ] {
+            let candidate = framework.join(rel);
+            if candidate.join("Cargo.toml").is_file() {
+                effective_sources
+                    .entry(crate_name.to_owned())
+                    .or_insert(candidate);
+            }
+        }
+    }
     let mut entries = BTreeSet::from([index.join("config.json")]);
     let mut patches = String::from("[patch.impasto]\n");
-    for (name, path) in sources {
+    for (name, path) in &effective_sources {
         let name_key = name.to_ascii_lowercase();
         let dir = match name_key.as_bytes() {
             [_] => PathBuf::from("1"),
@@ -69,7 +85,7 @@ pub(crate) fn configure_workspace(
         )?;
         write(
             &file,
-            &(entry(path, framework, &url, sources)?.to_string() + "\n"),
+            &(entry(path, framework, &url, &effective_sources)?.to_string() + "\n"),
         )?;
         entries.insert(file);
 
@@ -258,7 +274,12 @@ fn entry(
                     _ if get("path").is_some()
                         && (matches!(
                             resolved_name,
-                            "impasto" | "impasto-macros" | "javascript" | "impasto-javascript"
+                            "impasto"
+                                | "impasto-macros"
+                                | "impasto-engine"
+                                | "impasto-embedder"
+                                | "javascript"
+                                | "impasto-javascript"
                         ) || sources.contains_key(resolved_name)) =>
                     {
                         Some(index)

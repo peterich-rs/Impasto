@@ -103,7 +103,7 @@ fn chunk<'a>(
 pub(crate) fn write(
     output: Output<'_>,
     artifact: &Path,
-    linked: &bundler::Bundle,
+    linked: &javascript::bundler::Bundle,
     sizes: &BTreeMap<String, usize>,
 ) -> Result<()> {
     let framework = crate::project::toolchain::framework()?;

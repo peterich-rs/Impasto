@@ -88,7 +88,7 @@ impl TopoSlot {
     const POINTER_MASK: u16 = 0b0011_1000;
     const FLAGS_SHIFT: u32 = 8;
 
-    fn pack_meta(kind: Kind, pointer: style::PointerEvents, flags: TopoFlags) -> u16 {
+    fn pack_meta(kind: Kind, pointer: crate::style::PointerEvents, flags: TopoFlags) -> u16 {
         let kind_bits = match kind {
             Kind::View => 0,
             Kind::Stack => 1,
@@ -97,11 +97,11 @@ impl TopoSlot {
             Kind::Image => 4,
         };
         let ptr_bits = match pointer {
-            style::PointerEvents::Auto => 0,
-            style::PointerEvents::None => 1,
-            style::PointerEvents::BoxNone => 2,
-            style::PointerEvents::BoxOnly => 3,
-            style::PointerEvents::Opaque => 4,
+            crate::style::PointerEvents::Auto => 0,
+            crate::style::PointerEvents::None => 1,
+            crate::style::PointerEvents::BoxNone => 2,
+            crate::style::PointerEvents::BoxOnly => 3,
+            crate::style::PointerEvents::Opaque => 4,
         };
         kind_bits
             | (ptr_bits << Self::POINTER_SHIFT)
@@ -151,7 +151,7 @@ impl TopoSlot {
             state: crate::tree::NodeState::empty(),
             layout_flags,
             paint_flags,
-            meta: Self::pack_meta(kind, style::PointerEvents::Auto, flags),
+            meta: Self::pack_meta(kind, crate::style::PointerEvents::Auto, flags),
         }
     }
 
@@ -167,18 +167,18 @@ impl TopoSlot {
     }
 
     #[inline]
-    pub(in crate::tree) const fn pointer_events(&self) -> style::PointerEvents {
+    pub(in crate::tree) const fn pointer_events(&self) -> crate::style::PointerEvents {
         match (self.meta & Self::POINTER_MASK) >> Self::POINTER_SHIFT {
-            1 => style::PointerEvents::None,
-            2 => style::PointerEvents::BoxNone,
-            3 => style::PointerEvents::BoxOnly,
-            4 => style::PointerEvents::Opaque,
-            _ => style::PointerEvents::Auto,
+            1 => crate::style::PointerEvents::None,
+            2 => crate::style::PointerEvents::BoxNone,
+            3 => crate::style::PointerEvents::BoxOnly,
+            4 => crate::style::PointerEvents::Opaque,
+            _ => crate::style::PointerEvents::Auto,
         }
     }
 
     #[inline]
-    pub(in crate::tree) fn set_pointer_events(&mut self, value: style::PointerEvents) {
+    pub(in crate::tree) fn set_pointer_events(&mut self, value: crate::style::PointerEvents) {
         self.meta = Self::pack_meta(self.kind(), value, self.flags());
     }
 

@@ -285,7 +285,7 @@ impl Android {
         step.finish();
         if let Some(config) = config {
             let id = crate::diagnostics::devtools::register_device(
-                devtools_protocol::DeviceKind::Android,
+                impasto::diagnostics::devtools_protocol::DeviceKind::Android,
                 &self.serial,
                 &package,
                 config,

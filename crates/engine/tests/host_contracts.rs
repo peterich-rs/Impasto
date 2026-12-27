@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+use impasto_engine::abi::StreamEvent;
 use impasto_engine::session::{
     ImmediateExec, Invoke, IoEvent, Method, MethodExec, Module, ModuleConfig, ModuleRegistry,
     PluginResult, PluginValue, Settle, Work, document_relative, module_not_linked, shared,
     shared_read, shared_write,
 };
-use javascript::host::StreamEvent;
 
 fn require_err<T: std::fmt::Debug>(result: Result<T, String>) -> String {
     match result {
@@ -478,14 +478,14 @@ fn session_types_are_host_types() {
     }
     let (value, _) = same(
         PluginValue::Bytes(vec![1]),
-        javascript::host::PluginValue::Null,
+        impasto_engine::abi::PluginValue::Null,
     );
     assert_eq!(value, PluginValue::Bytes(vec![1]));
     let (result, _) = same(
         PluginResult::Failed {
             message: "x".into(),
         },
-        javascript::host::PluginResult::Done(javascript::host::PluginValue::Null),
+        impasto_engine::abi::PluginResult::Done(impasto_engine::abi::PluginValue::Null),
     );
     assert!(matches!(result, PluginResult::Failed { .. }));
     let (event, _host_event) = same(
@@ -493,15 +493,15 @@ fn session_types_are_host_types() {
             id: 3,
             event: StreamEvent::Item(PluginValue::Bytes(vec![9])),
         },
-        javascript::host::IoEvent::NativeStream {
+        impasto_engine::abi::IoEvent::NativeStream {
             id: 1,
             event: StreamEvent::Finished,
         },
     );
-    fn into_host(event: IoEvent) -> javascript::host::IoEvent {
+    fn into_host(event: IoEvent) -> impasto_engine::abi::IoEvent {
         event
     }
-    fn into_session(event: javascript::host::IoEvent) -> IoEvent {
+    fn into_session(event: impasto_engine::abi::IoEvent) -> IoEvent {
         event
     }
     let event = into_session(into_host(event));
@@ -514,7 +514,7 @@ fn session_types_are_host_types() {
     }
     let _ = same(
         ModuleRegistry::new(vec![]),
-        javascript::host::ModuleRegistry::new(vec![]),
+        impasto_engine::abi::ModuleRegistry::new(vec![]),
     );
 }
 

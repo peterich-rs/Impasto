@@ -1,4 +1,4 @@
-use devtools_protocol::SessionInfo;
+use impasto::diagnostics::devtools_protocol::SessionInfo;
 use impasto::ImpastoType;
 use serde_json::Value;
 

@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use rustc_hash::FxHashMap;
 
-use crate::host::{Delivery, IoEvent, MAX_SAFE_ID, Route, RuntimeKey};
+use impasto::abi::{Delivery, IoEvent, MAX_SAFE_ID, Route, RuntimeKey};
 
 /// Allocate a safe integer for each compatibility token. A naked late token
 /// cannot settle an operation in a newer instance, even through an old sink.
@@ -135,7 +135,7 @@ impl Resources {
             (Kind::Plugin, IoEvent::Plugin { .. }) => (true, None),
             (Kind::NativeStream, IoEvent::NativeStream { event, .. }) => (
                 true,
-                matches!(event, crate::host::StreamEvent::Item(_)).then_some(Kind::NativeStream),
+                matches!(event, impasto::abi::StreamEvent::Item(_)).then_some(Kind::NativeStream),
             ),
             _ => (false, None),
         };
@@ -156,11 +156,11 @@ pub(crate) fn failure(id: u64, kind: Kind, message: &str) -> IoEvent {
     match kind {
         Kind::NativeStream => IoEvent::NativeStream {
             id,
-            event: crate::host::StreamEvent::Failed(message.into()),
+            event: impasto::abi::StreamEvent::Failed(message.into()),
         },
         Kind::Plugin => IoEvent::Plugin {
             token: id,
-            result: crate::host::PluginResult::Failed {
+            result: impasto::abi::PluginResult::Failed {
                 message: message.into(),
             },
         },

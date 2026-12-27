@@ -156,7 +156,7 @@ if args.write:
 
 ### [P1] 04　自动操作缺少经过输入系统的实际路径
 
-旧脚本按帧调用 `scrollTo`。该 API 会钳制滚动位置，顶部传负数无法制造真实下拉。`fire.pointer` 等能力由 [测试运行器](../../crates/testing/src/lib.rs#L40-L48) 提供，正式 bundle 不能直接假设它们可用。
+旧脚本按帧调用 `scrollTo`。该 API 会钳制滚动位置，顶部传负数无法制造真实下拉。`fire.pointer` 等能力由 [测试运行器](../../crates/cli/src/testing/mod.rs#L40-L48) 提供，正式 bundle 不能直接假设它们可用。
 
 `examples/bench/src/jank-view.tsx` · L113-L119（审查基准 `2c514e57`，重构后已移除）
 
@@ -190,7 +190,7 @@ if (ox - x).abs() < f32::EPSILON && (oy - y).abs() < f32::EPSILON {
 
 在 macOS 14+ 的窗口 CADisplayLink 路径中，窗口显示回调运行于 AppKit 主线程，默认 JS 会迁移到该线程。独立 UI 开关受调试断言限制。
 
-[`crates/embedder/macos/src/app.rs` · L669-L676](../../crates/embedder/macos/src/app.rs#L669-L676)
+[`crates/embedder/src/macos/app.rs` · L669-L676](../../crates/embedder/src/macos/app.rs#L669-L676)
 
 ```rust
 let embedder_launch =
@@ -203,7 +203,7 @@ let embedder_launch =
     };
 ```
 
-[`crates/embedder/macos/src/vsync.rs` · L99-L106](../../crates/embedder/macos/src/vsync.rs#L99-L106)
+[`crates/embedder/src/macos/vsync.rs` · L99-L106](../../crates/embedder/src/macos/vsync.rs#L99-L106)
 
 ```rust
 define_class!(
@@ -250,13 +250,13 @@ if !snap && velocity.abs() >= 0.02 && super::program::axis_blocked(tree, id, pro
     }
 ```
 
-越出列表安全窗口、穿过阈值和轨道完成也可能返回 `None`。[Raster](../../crates/raster/src/submit.rs#L627-L634) 会退出本帧采样，[宿主](../../crates/embedder/common/src/host/compositor_animation.rs#L295-L307) 将控制权交回 UI。新程序只接收当前轨道的样本，无法自行决定下一段物理运动。
+越出列表安全窗口、穿过阈值和轨道完成也可能返回 `None`。[Raster](../../crates/engine/src/raster/submit.rs#L627-L634) 会退出本帧采样，[宿主](../../crates/engine/src/host/runtime/compositor_animation.rs#L295-L307) 将控制权交回 UI。新程序只接收当前轨道的样本，无法自行决定下一段物理运动。
 
 **建议**　在同一趟行程标注稳定滑行、已启动回弹、撞边转回弹和跨列表窗口。前两者验证自主采样，后两者记录交接时延和位置连续性。若要求撞边期间不依赖 UI，还需设计分段运动、剩余速度、吸附及滚动链的所有权。
 
 ### [P1] 07　真实页面中的 Canvas 和全局时钟可能阻止接管
 
-[`crates/runtime-js/src/player/vm/canvas.rs` · L1221-L1225](../../crates/runtime-js/src/player/vm/canvas.rs#L1221-L1225)
+[`crates/javascript/src/session/player/vm/canvas.rs` · L1221-L1225](../../crates/javascript/src/session/player/vm/canvas.rs#L1221-L1225)
 
 ```rust
 let defer_when_offscreen = match args.get(3) {
@@ -266,7 +266,7 @@ let defer_when_offscreen = match args.get(3) {
 };
 ```
 
-[`crates/runtime-js/src/player/session.rs` · L651-L659](../../crates/runtime-js/src/player/session.rs#L651-L659)
+[`crates/javascript/src/session/player/session.rs` · L651-L659](../../crates/javascript/src/session/player/session.rs#L651-L659)
 
 ```rust
 if host.observes_frame() {
@@ -280,13 +280,13 @@ if let Some(node) = canvas::compositor_observer(inner, &tree) {
 }
 ```
 
-[可见性检查](../../crates/runtime-js/src/player/vm/canvas.rs#L896-L908) 会扫描启用离屏延迟绘制的活动 Canvas。若它们处于运动子树中，滚动卡片上的静态封面也可能触发阻塞。全局逐帧驱动器、未停止的预览、待处理 UI 任务和滚动监听也会改变资格。
+[可见性检查](../../crates/javascript/src/session/player/vm/canvas.rs#L896-L908) 会扫描启用离屏延迟绘制的活动 Canvas。若它们处于运动子树中，滚动卡片上的静态封面也可能触发阻塞。全局逐帧驱动器、未停止的预览、待处理 UI 任务和滚动监听也会改变资格。
 
 **建议**　已准备完毕的静态封面可预绘或按需指定 `deferWhenOffscreen={false}`，动态画面按可见性启停。保留真实业务刷新与安全检查。记录完整页面实际接管比例和阻塞原因。对滚动容器之外的联动目标，统一检查平台视图、几何观察、Canvas 可见性及窗口拖动区域。
 
 ### [P1] 08　错误定位可以精确到节点，当前调度只能按整帧回退
 
-[`crates/embedder/common/src/host/ui_frame.rs` · L844-L851](../../crates/embedder/common/src/host/ui_frame.rs#L844-L851)
+[`crates/engine/src/host/runtime/ui_frame.rs` · L844-L851](../../crates/engine/src/host/runtime/ui_frame.rs#L844-L851)
 
 ```rust
 match session
@@ -299,7 +299,7 @@ match session
         let prefetch_wait =
 ```
 
-[`crates/embedder/common/src/host/ui_frame.rs` · L860-L862](../../crates/embedder/common/src/host/ui_frame.rs#L860-L862)
+[`crates/engine/src/host/runtime/ui_frame.rs` · L860-L862](../../crates/engine/src/host/runtime/ui_frame.rs#L860-L862)
 
 ```rust
         (None, prefetch_wait)
@@ -375,7 +375,7 @@ pub(super) fn can_patch_retained_values(tree: &Tree) -> bool {
 
 ### [P1] 11　增量提交与列表换窗可能重置 DiffClamp 历史
 
-[`crates/raster/src/submit.rs` · L570-L576](../../crates/raster/src/submit.rs#L570-L576)
+[`crates/engine/src/raster/submit.rs` · L570-L576](../../crates/engine/src/raster/submit.rs#L570-L576)
 
 ```rust
 frame.compositor_overrides.clear();
@@ -387,7 +387,7 @@ frame.program_runners = tree
     .collect();
 ```
 
-[`crates/embedder/common/src/host/compositor_animation.rs` · L442-L452](../../crates/embedder/common/src/host/compositor_animation.rs#L442-L452)
+[`crates/engine/src/host/runtime/compositor_animation.rs` · L442-L452](../../crates/engine/src/host/runtime/compositor_animation.rs#L442-L452)
 
 ```rust
 || submission.tree.as_ref().is_none_or(|tree| {
@@ -403,7 +403,7 @@ frame.program_runners = tree
             .any(|prog| !run.plan.tree.programs.iter().any(|old| old.id == prog.id))
 ```
 
-UI 准备新窗口期间，Raster 可能已多跑数帧。每次从新快照构造 runner 会丢失这段历史，尤其在饱和后反向滚动时。宿主当前核对的是 tracks 和 programs。换窗首帧也明确设置了[全屏重绘](../../crates/raster/src/submit.rs#L601-L614)。
+UI 准备新窗口期间，Raster 可能已多跑数帧。每次从新快照构造 runner 会丢失这段历史，尤其在饱和后反向滚动时。宿主当前核对的是 tracks 和 programs。换窗首帧也明确设置了[全屏重绘](../../crates/engine/src/raster/submit.rs#L601-L614)。
 
 **建议**　定义稳定程序身份、依赖版本和兼容条件。兼容时按逻辑 ValueId 转移最新历史并重新映射图层，不兼容时明确交接。若不改宿主，应在现有资格检查和 Raster 安装边界证明兼容，否则拒绝热替换。提交只接受匹配当前世代、已呈现的样本，先同步几何和源基值，恢复 DiffClamp 历史后一次求值。区分稳定窗口局部重绘和换窗首帧。
 
@@ -442,7 +442,7 @@ let (s_ms, spring) = *started.get_or_insert_with(|| {
     )
 ```
 
-手势拟合单位为 pt/ms，经 [nodes.rs](../../crates/runtime-js/src/player/nodes.rs#L185-L188) 和 [turns.rs](../../crates/runtime-js/src/player/vm/turns.rs#L254-L265) 原样传入 JS。弹簧接收每秒速度。用 MotionValue.set 跟手还会[清零源速度](../../crates/engine/src/motion/graph.rs#L425-L429)。
+手势拟合单位为 pt/ms，经 [nodes.rs](../../crates/javascript/src/session/player/nodes.rs#L185-L188) 和 [turns.rs](../../crates/javascript/src/session/player/vm/turns.rs#L254-L265) 原样传入 JS。弹簧接收每秒速度。用 MotionValue.set 跟手还会[清零源速度](../../crates/engine/src/motion/graph.rs#L425-L429)。
 
 **建议**　统一在交互适配层换算。Push 的 350 pt/s 对应原始 0.35 pt/ms。卡片弹簧显式传入 `vx * 1000`，归一化进度再除以有效行程并处理方向。测试相同 25% 位移的慢放取消与快甩提交、系统取消，以及旧卡未落定时的新触摸。
 
@@ -458,7 +458,7 @@ if m := MARK_RE.search(raw):
     name = m["name"]
 ```
 
-[`crates/embedder/common/src/host/compositor_animation.rs` · L583-L591](../../crates/embedder/common/src/host/compositor_animation.rs#L583-L591)
+[`crates/engine/src/host/runtime/compositor_animation.rs` · L583-L591](../../crates/engine/src/host/runtime/compositor_animation.rs#L583-L591)
 
 ```rust
 vsync_ns: Some(posted_ns),
@@ -472,13 +472,13 @@ compositor_only: true,
 ..ScheduleTiming::default()
 ```
 
-现有 [JSONL 输出](../../crates/embedder/common/src/timing.rs#L295-L320) 提供工作耗时、呈现调用完成时间和间隔，未包含探针、滚动程序身份及输出变化。120 Hz 下一次漏刷新可能只产生约 16.7 ms 间隔，低于原案的 50 ms 长帧线。重复提交静止画面也能产生良好的帧率。
+现有 [JSONL 输出](../../crates/engine/src/host/timing.rs#L295-L320) 提供工作耗时、呈现调用完成时间和间隔，未包含探针、滚动程序身份及输出变化。120 Hz 下一次漏刷新可能只产生约 16.7 ms 间隔，低于原案的 50 ms 长帧线。重复提交静止画面也能产生良好的帧率。
 
 **建议**　在同一单调时钟上关联动作、探针、所有权、轨道、采样输出和实际提交记录。覆盖探针两端跨界间隔。探针落在动画结束后或缺失采样时不得给出隔离通过结论。明确当前 present_done 观测的是宿主呈现调用完成，物理屏幕显示还需要平台显示反馈。
 
 ### [P2] 14　泄漏验证需要活跃对象计数和一致的检查点
 
-[`crates/runtime-js/src/player/mod.rs` · L312-L320](../../crates/runtime-js/src/player/mod.rs#L312-L320)
+[`crates/javascript/src/session/player/mod.rs` · L312-L320](../../crates/javascript/src/session/player/mod.rs#L312-L320)
 
 ```rust
 #[cfg(test)]
@@ -492,13 +492,13 @@ pub(crate) fn test_motion_counts(&self) -> (usize, usize, usize) {
 }
 ```
 
-[无头测试的 trace](../../crates/testing/src/test.d.ts#L21-L33) 目前有创建量和更新量，缺少活跃 MotionValue 等计数。完整应用常驻播放器和外壳也可能合法持有运动值。
+[无头测试的 trace](../../crates/cli/src/testing/test.d.ts#L21-L33) 目前有创建量和更新量，缺少活跃 MotionValue 等计数。完整应用常驻播放器和外壳也可能合法持有运动值。
 
 **建议**　TS 验证业务行为，Rust 在同一 VM 内重复执行挂载、打断和卸载，记录活跃节点、运动值、滚动绑定、timeline、resolver 与定时器。退出页面后比较该页拥有的资源，回到总览后比较同状态的多轮计数，销毁 VM 后检查最终释放。RSS 上升需结合缓存上限和对象存活趋势判断。
 
 ### [P2] 15　新旧入口与运行环境需要同步迁移
 
-[`crates/runtime-js/tests/bench.rs` · L160-L163](../../crates/runtime-js/tests/bench.rs#L160-L163)
+[`crates/javascript/tests/session_bench.rs` · L160-L163](../../crates/javascript/tests/session_bench.rs#L160-L163)
 
 ```rust
 fn bench_components() {
@@ -550,8 +550,8 @@ flowchart TD
 | `src/ios/theme.ts`、`widgets.tsx` | 固定种子、业务数据、排版、头像、插画、图表、玻璃及主题。避免玻璃嵌套 |
 | `tests/ios-layouts.test.tsx` 和共享旅程描述 | 同一完整路径的无头行为测试。断言页面间数据关系和资源回收 |
 | `jank/jank.py` 和输入适配器 | 组织完整重复、实机回放、收集时间线、校验和写入全局结果 |
-| `crates/runtime-js/tests/bench.rs` | 测量应用挂载、会话输入和 UI 帧成本，保留必要的 FFI 工程对照 |
-| `crates/raster` 测试 | 验证离线程采样、输出、状态转移和脏区，避免将 JsSession.frame 耗时误报为 GPU 时间 |
+| `crates/javascript/tests/session_bench.rs` | 测量应用挂载、会话输入和 UI 帧成本，保留必要的 FFI 工程对照 |
+| `crates/engine/src/raster` 测试 | 验证离线程采样、输出、状态转移和脏区，避免将 JsSession.frame 耗时误报为 GPU 时间 |
 
 **删除范围**　移除旧 buttons、grid、rows、positional、positional-view、ts-button、jank-view、旧 bench.test 和旧基线。旧 jank.tsx 与 jank-stall.ts 的职责迁入统一启动配置或驱动层，不新增独立页面 entries。保留 motion-lab.tsx、stall.tsx、motion-lab.test.tsx 和 README 的 `#motion-lab` 锚点。添加 `@impasto/glisse` 后通过 `impasto sync` 生成工程文件。
 
@@ -609,10 +609,10 @@ interface InputScriptStep {
 
 ### 4.3 引擎和 FFI 的保留项
 
-1. **六个滚动通道**　保留 OffsetX/Y、OverscrollX/Y、PaintX/Y。Paint 直接读取钳位偏移加实际橡皮筋位移。保留已有 ScrollSource 在离散阈值上的单通道语义。将 `{axis: "y", includeOverscroll: true}` 规范化为 PaintY。明确显式通道与布尔选项组合的行为，记录现有 [horizontal / vertical 别名](../../crates/runtime-js/src/player/vm/dom/motion.rs#L546-L552) 的兼容策略。
+1. **六个滚动通道**　保留 OffsetX/Y、OverscrollX/Y、PaintX/Y。Paint 直接读取钳位偏移加实际橡皮筋位移。保留已有 ScrollSource 在离散阈值上的单通道语义。将 `{axis: "y", includeOverscroll: true}` 规范化为 PaintY。明确显式通道与布尔选项组合的行为，记录现有 [horizontal / vertical 别名](../../crates/javascript/src/session/player/vm/dom/motion.rs#L546-L552) 的兼容策略。
 2. **编译与采样**　保留 ScrollProgramInput、CompositorScrollProgram、Runner 和 Snapshot 扩展。每个输入解析到唯一有效的驱动轨道，只有互补分量静止时使用 paint_base。多输入先全部写入再求值。源槽不存在、样本错配或非有限值时不得提交半帧结果。相同数值写入返回未变化，不能直接解释成错误。
 3. **覆盖与提交**　复用现有变换、透明度和 uniform 写入逻辑，保留同层不同属性和 pivot。把源基值与附加 offset 区分开，避免交接时重复相加。验证时在浮点图输出比较误差，量化后的 8 位透明度按对应精度比较。测试上下边界、跨零、打断、旧样本、换窗、DiffClamp 饱和反向和提前释放。
-4. **真实接入点**　当前 Raster 使用 [Frame](../../crates/raster/src/lib.rs#L243) 以及 [submit_scene](../../crates/raster/src/submit.rs#L323)、[submit_layer_delta](../../crates/raster/src/submit.rs#L505)。[bindScroll](../../crates/runtime-js/src/player/vm/dom/motion.js#L225-L240) 已有幂等清理，扩展参数时保留。同步更新声明和技能参考文档。
+4. **真实接入点**　当前 Raster 使用 [Frame](../../crates/engine/src/raster/mod.rs#L243) 以及 [submit_scene](../../crates/engine/src/raster/submit.rs#L323)、[submit_layer_delta](../../crates/engine/src/raster/submit.rs#L505)。[bindScroll](../../crates/javascript/src/session/player/vm/dom/motion.js#L225-L240) 已有幂等清理，扩展参数时保留。同步更新声明和技能参考文档。
 5. **FFI 证明**　按 [AGENTS.md](../../AGENTS.md) 验证异常传播、参数 getter 重入、GC 与终结器、跨上下文隔离、VM 销毁重建、线程交接、关闭清理和提前返回。性能采用同机、同工具链、同负载的 Release 交错对照。分开运行分配、value/atom dup 和 free 计数。复用 bench_calls、bench_list_scroll、bench_gc_animation，补充绑定创建、重复更新、释放。结果在噪声内时优先保留所有权清晰的简单实现。
 
 <a id="metrics"></a>
@@ -666,7 +666,7 @@ just bench-jank --json report.json
 | 工作做完了吗 | 完整旅程数、计划与成功动作数、业务断言、实际输入数、页面与回访覆盖 | 任何一次少跑必需动作都使整组无效 |
 | 用户等了多久 | 启动到首次提交、首次可交互、输入到首个相关视觉更新的 p50/p95/p99、旅程总耗时 | 需要输入与目标更新的因果标识。无法关联时明确记为未测 |
 | 运动是否连续 | 活跃区间呈现间隔 p50/p95/p99/max、超预算比例、最大连续漏刷新数、最差间隔的动作上下文 | 真实静止单列，按动作语义标定。预期运动中没有帧属于停顿，禁止自动归为静止 |
-| 成本在哪里 | UI、Raster、编码耗时分布、布局和文本次数、局部重绘比例、合成器接管占比与回退原因 | 当前 [work_ms](../../crates/embedder/common/src/timing.rs#L458-L469) 在拆分流水线时取 UI 和 Raster 的较大值。编码耗时不能直接当 GPU 执行时间 |
+| 成本在哪里 | UI、Raster、编码耗时分布、布局和文本次数、局部重绘比例、合成器接管占比与回退原因 | 当前 [work_ms](../../crates/engine/src/host/timing.rs#L458-L469) 在拆分流水线时取 UI 和 Raster 的较大值。编码耗时不能直接当 GPU 执行时间 |
 | 跑久后是否稳定 | 进程内存峰值、相同回访点的增长趋势、GC 停顿、存活节点与绑定、未完成任务数 | 部分指标需新增观测能力。记录采样来源和缺失值，禁止以零代替未测 |
 
 **计算原则**　每次运行从原始帧独立计算整体分位数，跨次报告中位数、范围和最差一次。禁止平均页面 p99 或合并多次样本掩盖失败。全局结果同时保留最差动作时间线，确保短促异常不会被长时间流畅动画稀释。固定预算下的工作耗时超标率与实际显示周期下的 over_pct 分列。8.33 ms 是 120 Hz 对应的参考周期，60 Hz 设备无法出具 120 Hz 结论。
@@ -723,6 +723,6 @@ just bench-jank --json report.json
 | `cargo test --locked -p impasto-runtime-js --lib motion_` | 13 项通过 |
 | `just check` | 复跑通过，输出 `check ok`。包含格式、声明、边界、Clippy、Rust 与 TypeScript 测试、标准契约和类型检查 |
 
-首次检查遇到 [native.rs 第 448 行](../../crates/embedder/macos/src/native.rs#L448) 的 `clippy::unnecessary_box_pin`。随后工作区出现独立的 `std::pin::pin!` 修改，完整检查在该工作区状态下通过。该修改不属于本次审查。
+首次检查遇到 [native.rs 第 448 行](../../crates/embedder/src/macos/native.rs#L448) 的 `clippy::unnecessary_box_pin`。随后工作区出现独立的 `std::pin::pin!` 修改，完整检查在该工作区状态下通过。该修改不属于本次审查。
 
 本次交付范围为规划审查。未修改应用、引擎、宿主和生成文件，未执行尚未实现的新全量旅程，也未生成新的 Metal 性能基线。

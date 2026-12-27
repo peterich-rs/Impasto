@@ -36,7 +36,7 @@ impl Platform {
 
     pub(super) fn permissions_for(
         &self,
-        linked: &bundler::Bundle,
+        linked: &javascript::bundler::Bundle,
         dependencies: &BTreeSet<String>,
         retained: &BTreeSet<String>,
     ) -> BTreeSet<String> {

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use devtools_protocol::{Channel, ChannelCursors, ChannelUpdate, FrameRecord, SessionInfo};
-use devtools_symbols::SymbolTable;
+use impasto::diagnostics::devtools_protocol::{Channel, ChannelCursors, ChannelUpdate, FrameRecord, SessionInfo};
+use impasto::diagnostics::devtools_symbols::SymbolTable;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1019,7 +1019,7 @@ mod tests {
         let frame = |id, at_ms| FrameRecord {
             id,
             at_ms,
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 presented: true,
                 ..Default::default()
             },
@@ -1060,7 +1060,7 @@ mod tests {
                     entries: vec![FrameRecord {
                         id: 1,
                         at_ms: 500.,
-                        timing: devtools_protocol::FrameTimingRecord {
+                        timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                             presented: true,
                             ..Default::default()
                         },
@@ -1150,7 +1150,7 @@ mod tests {
                     entries: vec![FrameRecord {
                         id: 1,
                         at_ms: 100.,
-                        timing: devtools_protocol::FrameTimingRecord {
+                        timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                             presented: true,
                             ..Default::default()
                         },
@@ -1173,7 +1173,7 @@ mod tests {
                     entries: vec![FrameRecord {
                         id: 2,
                         at_ms: 116.,
-                        timing: devtools_protocol::FrameTimingRecord {
+                        timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                             presented: true,
                             ..Default::default()
                         },
@@ -1245,7 +1245,7 @@ mod tests {
                 id,
                 revision: 1,
                 at_ms: id as f64 * 8.33,
-                timing: devtools_protocol::FrameTimingRecord {
+                timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                     budget_ms: 8.33,
                     ui_ms: 2.1,
                     script_ms: 0.8,
@@ -1354,7 +1354,7 @@ mod tests {
         let make_frame = |id: u64, input_events: u32, compositor_only: bool| FrameRecord {
             id,
             at_ms: id as f64 * 16.0,
-            timing: devtools_protocol::FrameTimingRecord {
+            timing: impasto::diagnostics::devtools_protocol::FrameTimingRecord {
                 presented: true,
                 input_events,
                 compositor_only,

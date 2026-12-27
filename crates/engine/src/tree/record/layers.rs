@@ -42,24 +42,24 @@ enum ClipPathCmd {
     },
 }
 
-fn resolve_clip_len(len: style::geometry::DefiniteLength, base: f32) -> f32 {
+fn resolve_clip_len(len: crate::style::geometry::DefiniteLength, base: f32) -> f32 {
     len.to_points(
-        style::geometry::AbsoluteLength::Points(style::geometry::px(base)),
-        style::geometry::REM_SIZE,
+        crate::style::geometry::AbsoluteLength::Points(crate::style::geometry::px(base)),
+        crate::style::geometry::REM_SIZE,
     )
     .0
 }
 
 pub(super) fn resolve_clip_inset(
-    inset: &style::effects::ClipInset,
+    inset: &crate::style::effects::ClipInset,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
 ) -> ([f32; 4], CornerShape) {
-    let (rect, radii) = inset.resolve(style::geometry::size(
-        style::geometry::px(w),
-        style::geometry::px(h),
+    let (rect, radii) = inset.resolve(crate::style::geometry::size(
+        crate::style::geometry::px(w),
+        crate::style::geometry::px(h),
     ));
     let bounds = [
         x + rect.origin.x.0,
@@ -84,7 +84,7 @@ fn resolve_clip_shape(
     w: f32,
     h: f32,
 ) -> ClipPathCmd {
-    use style::effects::{ClipRadius, ClipShape};
+    use crate::style::effects::{ClipRadius, ClipShape};
     let empty_inset = || ClipPathCmd::Inset {
         bounds: [0.0, 0.0, 0.0, 0.0],
         corners: CornerShape {

@@ -126,7 +126,7 @@ impl Tree {
     }
 
     /// Returns a new cursor only when the pointer's resolved shape changes.
-    pub fn take_cursor(&mut self) -> Option<style::Cursor> {
+    pub fn take_cursor(&mut self) -> Option<crate::style::Cursor> {
         if self.interaction.pointers.hit_dirty {
             let gestures = self.refresh_hover();
             self.interaction.push_pending(gestures);
@@ -139,7 +139,7 @@ impl Tree {
             .iter()
             .rev()
             .find_map(|entry| self.interaction.cursors.get(&entry.id).copied())
-            .unwrap_or(style::Cursor::Default);
+            .unwrap_or(crate::style::Cursor::Default);
         if next == self.interaction.cursor_sent {
             return None;
         }

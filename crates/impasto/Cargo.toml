@@ -5,30 +5,21 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Native Rust plugin SDK for Impasto applications."
+description = "Unified framework API and native Rust plugin SDK for Impasto applications."
 
 [features]
-network-observation = ["dep:openwire", "dep:http"]
+default = []
+host = ["engine/host"]
+android-app-entry = ["engine/android-app-entry"]
+raster = ["engine/raster"]
+devtools-symbols = ["engine/devtools-symbols"]
+network-observation = ["engine/network-observation"]
+test-support = ["engine/test-support"]
 
 [dependencies]
-openwire = { version = "0.1.2", default-features = false, optional = true }
-http = { version = "1", optional = true }
-javascript.workspace = true
+engine = { workspace = true }
 impasto-macros.workspace = true
-futures-channel = { version = "0.3", features = ["sink"] }
-futures-core = "0.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-jni = "=0.22.4"
-
-[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
-objc2 = "0.6.5"
-
-[dev-dependencies]
-javascript = { workspace = true, features = ["runtime"] }
 
 [lints]
 workspace = true

@@ -351,7 +351,10 @@ fn cell_origin_only_updates_layer_and_hit_geometry() -> Result<(), crate::Error>
     tree.set_class_str(label, "bg-blue-500")?;
     tree.set_inline_style(
         label,
-        Some(style::StylePatch::parse([("fontSize", style::StyleValue::Number(18.0))]).unwrap()),
+        Some(
+            crate::style::StylePatch::parse([("fontSize", crate::style::StyleValue::Number(18.0))])
+                .unwrap(),
+        ),
     )?;
     tree.flush_styles()?;
     pool.settle(&mut tree, &mut driver, |_| 20.)?;
@@ -817,8 +820,9 @@ fn reordered_equal_z_index_cells_rebuild_layers_and_debug_probe() -> Result<(), 
     let cell_b = tree.create_list_cell(ListAxis::Vertical)?;
     tree.add_child(content, cell_a)?;
     tree.add_child(content, cell_b)?;
-    let z_one = style::StylePatch::parse([("zIndex", style::StyleValue::Number(1.0))])
-        .map_err(|_| crate::Error::BadNumber)?;
+    let z_one =
+        crate::style::StylePatch::parse([("zIndex", crate::style::StyleValue::Number(1.0))])
+            .map_err(|_| crate::Error::BadNumber)?;
     for (cell, label, color) in [
         (cell_a, "red", [255, 0, 0, 255]),
         (cell_b, "blue", [0, 0, 255, 255]),
