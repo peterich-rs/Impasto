@@ -77,6 +77,7 @@ impl Rasterizer {
             plan,
             BackingPresentMode::Retained,
         );
+        drop(skia_surface);
 
         let flush_start = Instant::now();
         let flush_res = {
@@ -86,9 +87,8 @@ impl Rasterizer {
                 Some(crate::raster::GpuBackend::Metal(metal)) => metal,
                 None => return Err(Status::NotReady),
             };
-            metal.direct_context.flush_and_submit()
+            metal.flush_and_submit()
         };
-        drop(skia_surface);
         if flush_res.is_err() {
             self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
             return Err(Status::PresentFailed);
@@ -291,7 +291,7 @@ impl Rasterizer {
                 else {
                     return Err(Status::SurfaceLost);
                 };
-                metal_surface.configure(metal, pixels, true)?;
+                metal_surface.configure(metal, pixels, !metal.is_graphite())?;
                 let acquire_start = Instant::now();
                 let drawable = metal_surface
                     .layer
@@ -315,6 +315,7 @@ impl Rasterizer {
                 metal.wrap_render_target(&drawable_texture, pixels, ColorType::BGRA8888)?
             };
             let (out, encode_elapsed) = self.encode_direct_surface(&mut skia_surface, pixels);
+            drop(skia_surface);
             let flush_start = Instant::now();
             let post_flush = {
                 let device = self.device.as_ref().ok_or(Status::NotReady)?;
@@ -323,13 +324,11 @@ impl Rasterizer {
                     Some(crate::raster::GpuBackend::Metal(metal)) => metal,
                     None => return Err(Status::NotReady),
                 };
-                if metal.direct_context.flush_and_submit().is_err() {
-                    drop(skia_surface);
+                if metal.flush_and_submit().is_err() {
                     drop(gpu_ref);
                     self.finish_gpu_frame(CompletionPlan::RequiresGpuDrain);
                     return Err(Status::PresentFailed);
                 }
-                drop(skia_surface);
                 let flush_elapsed = flush_start.elapsed();
                 let submit_start = Instant::now();
                 let Some(command_buffer) = metal.queue.commandBuffer() else {

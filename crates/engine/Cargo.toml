@@ -100,7 +100,7 @@ cc = "1"
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
 libc = { version = "0.2", optional = true }
 oslog = { version = "0.2", default-features = false, optional = true }
-skia-safe = { version = "0.159.0", features = ["ganesh", "metal", "textlayout"], optional = true }
+skia-safe = { version = "0.159.0", features = ["ganesh", "graphite", "metal", "textlayout"], optional = true }
 objc2 = { version = "0.6.5", optional = true }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"], optional = true }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"], optional = true }

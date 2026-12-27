@@ -1,6 +1,8 @@
 //! Failure states and backend configuration of the Skia raster queue.
 
-pub use embedder::types::raster::{RasterBackend, RasterOptions, Status, ValidationMode};
+pub use embedder::types::raster::{
+    ActiveSkiaArchitecture, RasterBackend, RasterOptions, SkiaArchitecture, Status, ValidationMode,
+};
 
 #[cfg(test)]
 mod tests {
