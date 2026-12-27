@@ -20,7 +20,7 @@ Each invariant states one promise and the user harm prevented when it breaks:
 
 ## Coverage record & sync commit
 
-- **`sync_commit`**: `75d48ed84e5306dbbdc171aa3c5a5790157cdb98`
+- **`sync_commit`**: `cd404a7146b0ed4d99e06fa3866186e1d50d7c9b`
 
 Covered files and symbols:
 
@@ -50,7 +50,7 @@ tools/vsync-ownership/check.sh --check-drift
 Or inspect directly with:
 
 ```sh
-git diff 75d48ed84e5306dbbdc171aa3c5a5790157cdb98..HEAD -- \
+git diff cd404a7146b0ed4d99e06fa3866186e1d50d7c9b..HEAD -- \
   crates/engine/src/host/scheduler.rs \
   crates/engine/src/host/runtime/compositor_animation.rs \
   crates/engine/src/host/runtime.rs \
@@ -92,7 +92,7 @@ When TLC fails:
 ## Scope, bounds & exclusions
 
 - **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
-- **Baseline status at `75d48ed84e5306dbbdc171aa3c5a5790157cdb98`**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android `primedByTouch` / `consumedOrder` invalidation and Phase 7.1.7 `UiEngine` field grouping).
+- **Baseline status at `cd404a7146b0ed4d99e06fa3866186e1d50d7c9b`**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android `primedByTouch` / `consumedOrder` invalidation and Phase 7.1.7 `UiEngine` field grouping).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).
