@@ -2,6 +2,16 @@
 
 Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Android API 26+ (GLES / Vulkan). Each application maintains editable platform shells in `macos/`, `ios/`, and `android/` while `impasto sync` manages generated plugin bindings in `.impasto/`.
 
+## Metal renderer selection
+
+On macOS and iOS, the default `RasterOptions::architecture` setting
+(`SkiaArchitecture::Auto`) tries Graphite on supported GPUs and falls back to
+Ganesh if the GPU is unsupported or Graphite initialization fails. Rust embedders
+can request `SkiaArchitecture::Ganesh` for compatibility or
+`SkiaArchitecture::Graphite` to require Graphite. After device initialization,
+`Rasterizer::active_skia_architecture()` reports the active renderer.
+Building both Metal renderers from source requires Ninja.
+
 ## macOS
 
 - **Window config**: configure initial size, minimum size, title, and `autosave_name` in `app.toml` under `[macos.window]`.
