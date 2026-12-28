@@ -1,0 +1,6 @@
+{
+  "name": "libimpasto.so",
+  "types": "./index.d.ts",
+  "version": "0.1.0",
+  "description": "Type declarations for Impasto OHOS native N-API host library."
+}

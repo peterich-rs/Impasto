@@ -18,20 +18,32 @@ pub(crate) enum FrameCompletion {
     /// No asynchronous GPU work is still referencing external leases, so this
     /// frame can retire once earlier in-flight fences have completed.
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
-            reason = "immediate GPU frame completion is used by Apple, Android, and tests"
+            reason = "immediate GPU frame completion is used by GPU backends and tests"
         )
     )]
     Immediate,
     /// GPU work finishes asynchronously; the flag becomes `true` once all
     /// commands up through this frame have completed on the GPU.
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
-            reason = "async GPU frame completion is used by Apple, Android, and tests"
+            reason = "async GPU frame completion is used by GPU backends and tests"
         )
     )]
     Async(Arc<AtomicBool>),
@@ -40,7 +52,13 @@ pub(crate) enum FrameCompletion {
     /// remain held until [`RetirementQueue::note_device_drained`] or
     /// [`RetirementQueue::mark_all_completed`] runs.
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
             reason = "drain-blocked frame completion is used when GPU fence creation or sync fails"
@@ -59,10 +77,16 @@ struct CompletionWaiter {
 
 impl CompletionWaiter {
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
-            reason = "background completion waits are scheduled by Apple, Android, and tests"
+            reason = "background completion waits are scheduled by GPU backends and tests"
         )
     )]
     fn schedule(&mut self, task: Box<dyn FnOnce() + Send>) {
@@ -142,10 +166,16 @@ impl RetirementQueue {
     /// Runs `wait_fn` on the lazy background completion thread, then marks the
     /// returned flag complete and triggers the registered raster wakeup.
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
-            reason = "background completion waits are scheduled by Apple, Android, and tests"
+            reason = "background completion waits are scheduled by GPU backends and tests"
         )
     )]
     pub(crate) fn schedule_wait(

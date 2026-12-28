@@ -1,9 +1,14 @@
 [plugin]
-platforms = ["macos", "ios", "android"]
+platforms = ["macos", "ios", "android", "ohos"]
 min_impasto_version = "0.1.0"
 
 [rust]
 path = "rust"
+
+[ohos]
+path = "ohos"
+package = "@impasto/video-ohos"
+plugin_class = "VideoPlugin"
 
 [dependencies]
 "@impasto/media-session" = "builtin"

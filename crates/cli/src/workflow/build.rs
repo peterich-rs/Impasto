@@ -230,8 +230,32 @@ fn build_inner(app: &App, options: BuildOptions, target: BuildTarget<'_>) -> Res
             let sdk = crate::platforms::ios::xcframework(app, &options)?;
             println!("{}", sdk.display());
         }
+        "hap" => {
+            let artifact = crate::platforms::ohos::hvigor::build(
+                app,
+                &options,
+                crate::platforms::ohos::hvigor::OhosArtifactKind::Hap,
+            )?;
+            println!("{}", artifact.path.display());
+        }
+        "ohos-app" => {
+            let artifact = crate::platforms::ohos::hvigor::build(
+                app,
+                &options,
+                crate::platforms::ohos::hvigor::OhosArtifactKind::App,
+            )?;
+            println!("{}", artifact.path.display());
+        }
+        "har" => {
+            let artifact = crate::platforms::ohos::hvigor::build(
+                app,
+                &options,
+                crate::platforms::ohos::hvigor::OhosArtifactKind::Har,
+            )?;
+            println!("{}", artifact.path.display());
+        }
         _ => bail!(
-            "Unknown build target {target}. Choose bundle, apk, appbundle, aar, macos, ios, ios-archive, ipa, or ios-xcframework"
+            "Unknown build target {target}. Choose bundle, apk, appbundle, aar, macos, ios, ios-archive, ipa, ios-xcframework, hap, ohos-app, or har"
         ),
     }
     Ok(())
@@ -256,7 +280,9 @@ pub(crate) fn bundle_update(
     Ok(linked.code)
 }
 
-fn owned_exports(manifest: javascript::bundler::PluginManifest) -> Vec<(String, Vec<String>)> {
+pub(crate) fn owned_exports(
+    manifest: javascript::bundler::PluginManifest,
+) -> Vec<(String, Vec<String>)> {
     manifest
         .exports()
         .map(|(module, names)| {
@@ -268,7 +294,51 @@ fn owned_exports(manifest: javascript::bundler::PluginManifest) -> Vec<(String, 
         .collect()
 }
 
-fn write_bundle(
+fn compile_bundle_bytecode(
+    linked: &javascript::bundler::Bundle,
+    exports: &[(String, Vec<String>)],
+) -> Result<javascript::session::CompiledBytecode> {
+    let registry = impasto::session::ModuleRegistry::new(Vec::new());
+    let names = exports
+        .iter()
+        .filter_map(|(module, names)| {
+            let used = linked.native_use.get(module)?;
+            let required = names
+                .iter()
+                .filter(|name| used.as_ref().is_none_or(|used| used.contains(*name)))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            Some((module.as_str(), required))
+        })
+        .collect::<Vec<_>>();
+    let exports = names
+        .iter()
+        .map(|(module, names)| (*module, names.as_slice()))
+        .collect::<Vec<_>>();
+    if linked.chunks.is_empty() {
+        Ok(javascript::session::compile_with_native_exports(
+            &linked.code,
+            "app.js",
+            true,
+            registry,
+            &exports,
+        )?)
+    } else {
+        let sources = std::iter::once(("app.js".to_owned(), linked.code.clone()))
+            .chain(
+                linked
+                    .chunks
+                    .iter()
+                    .map(|(name, chunk)| (name.clone(), chunk.code.clone())),
+            )
+            .collect();
+        Ok(javascript::session::compile_archive(
+            "app.js", sources, registry, &exports,
+        )?)
+    }
+}
+
+pub(crate) fn write_bundle(
     options: &BuildOptions,
     target: Option<&str>,
     directory: &Path,
@@ -286,42 +356,7 @@ fn write_bundle(
         remove_file_if_exists(&bytecode)?;
         esm
     } else {
-        let registry = impasto::session::ModuleRegistry::new(Vec::new());
-        let names = exports
-            .iter()
-            .filter_map(|(module, names)| {
-                let used = linked.native_use.get(module)?;
-                let required = names
-                    .iter()
-                    .filter(|name| used.as_ref().is_none_or(|used| used.contains(*name)))
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
-                Some((module.as_str(), required))
-            })
-            .collect::<Vec<_>>();
-        let exports = names
-            .iter()
-            .map(|(module, names)| (*module, names.as_slice()))
-            .collect::<Vec<_>>();
-        let bytes = if linked.chunks.is_empty() {
-            javascript::session::compile_with_native_exports(
-                &linked.code,
-                "app.js",
-                true,
-                registry,
-                &exports,
-            )?
-        } else {
-            let sources = std::iter::once(("app.js".to_owned(), linked.code.clone()))
-                .chain(
-                    linked
-                        .chunks
-                        .iter()
-                        .map(|(name, chunk)| (name.clone(), chunk.code.clone())),
-                )
-                .collect();
-            javascript::session::compile_archive("app.js", sources, registry, &exports)?
-        };
+        let bytes = compile_bundle_bytecode(&linked, &exports)?;
         if report.is_some() {
             sizes.clone_from(bytes.module_sizes());
         }
@@ -452,15 +487,38 @@ pub(crate) fn pack(
         flavor.is_none() || app.is_some(),
         "--flavor requires app.toml"
     );
-    let linked = link_source_mode(project_root, app.as_ref(), &entry, options, None, false)?;
+    let is_bytecode = output.extension().and_then(|ext| ext.to_str()) == Some("bin");
+    let manifest = if is_bytecode {
+        app.as_ref()
+            .and_then(|app| app.targets.first().map(|target| (app, target.as_str())))
+            .map(|(app, target)| plugins::watch_manifest(app, target, options.verbose))
+            .transpose()?
+            .map(|native| native.linker_manifest())
+    } else {
+        None
+    };
+    let linked = link_source_mode(
+        project_root,
+        app.as_ref(),
+        &entry,
+        options,
+        manifest.clone(),
+        false,
+    )?;
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&output, linked.code)?;
-    if let Some(map) = linked.source_map {
-        let mut name = output.as_os_str().to_os_string();
-        name.push(".map");
-        fs::write(name, map)?;
+    if is_bytecode {
+        let exports = manifest.map_or_else(Vec::new, owned_exports);
+        let bytes = compile_bundle_bytecode(&linked, &exports)?;
+        fs::write(&output, &bytes)?;
+    } else {
+        fs::write(&output, linked.code)?;
+        if let Some(map) = linked.source_map {
+            let mut name = output.as_os_str().to_os_string();
+            name.push(".map");
+            fs::write(name, map)?;
+        }
     }
     Ok(())
 }

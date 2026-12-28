@@ -11,6 +11,8 @@ exclude = [
     "android/host/",
     "ios/ImpastoHost/",
     "macos/ImpastoHost/",
+    "ohos/hap/",
+    "ohos/host/",
 ]
 
 [features]
@@ -200,6 +202,10 @@ libc = { version = "0.2", optional = true }
 libloading = { version = "0.8", optional = true }
 ndk = { version = "=0.9.0", default-features = false, optional = true }
 ndk-sys = { version = "=0.6.0", optional = true }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+libc = { version = "0.2", optional = true }
+libloading = { version = "0.8", optional = true }
 
 [dev-dependencies]
 impasto-embedder = { path = ".", features = ["host"] }

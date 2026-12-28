@@ -56,6 +56,7 @@ pub enum TargetPlatform {
     Android,
     Ios,
     Macos,
+    Ohos,
 }
 
 impl TargetPlatform {
@@ -64,6 +65,7 @@ impl TargetPlatform {
             Self::Android => "android",
             Self::Ios => "ios",
             Self::Macos => "macos",
+            Self::Ohos => "ohos",
         }
     }
 
@@ -72,7 +74,8 @@ impl TargetPlatform {
             "android" => Ok(Self::Android),
             "ios" => Ok(Self::Ios),
             "macos" => Ok(Self::Macos),
-            _ => bail!("Unknown target platform {value:?}; expected android, ios, or macos"),
+            "ohos" => Ok(Self::Ohos),
+            _ => bail!("Unknown target platform {value:?}; expected android, ios, macos, or ohos"),
         }
     }
 }
@@ -121,12 +124,24 @@ pub struct DarwinProjectSpec {
     pub swift_features: Vec<SwiftFeature>,
 }
 
+/// HarmonyOS NEXT ArkTS HAR project associated with a plugin package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OhosProjectSpec {
+    pub path: PathBuf,
+    pub package: String,
+    pub module: String,
+    #[serde(default)]
+    pub plugin_class: Option<String>,
+}
+
 /// Platform-native library project keyed directly by `PackageId`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "platform", rename_all = "lowercase")]
 pub enum PlatformProjectRef {
     Android(AndroidProjectSpec),
     Darwin(DarwinProjectSpec),
+    Ohos(OhosProjectSpec),
 }
 
 /// Single resolved package entry in the graph (plugin or app-local Rust crate).
@@ -294,7 +309,7 @@ pub(crate) fn resolve_graph(
                 .plugin
                 .platforms
                 .iter()
-                .any(|item| !matches!(item.as_str(), "macos" | "ios" | "android"))
+                .any(|item| !matches!(item.as_str(), "macos" | "ios" | "android" | "ohos"))
         {
             bail!("Plugin {alias} has invalid targets");
         }
@@ -393,6 +408,7 @@ pub(crate) fn resolve_graph(
             TargetPlatform::Macos => plugin.macos,
             TargetPlatform::Ios => plugin.ios,
             TargetPlatform::Android => plugin.android,
+            TargetPlatform::Ohos => plugin.ohos,
         };
         let mut selected = platform_cfg.select_features(target_str, app, options)?;
         if let Some(extra) = required.get(alias) {
@@ -473,6 +489,12 @@ pub(crate) fn resolve_graph(
                             swift_features: project.swift_features,
                         })
                     }
+                    TargetPlatform::Ohos => PlatformProjectRef::Ohos(OhosProjectSpec {
+                        path: project.path,
+                        package: project.package,
+                        module: project.module,
+                        plugin_class: project.plugin_class,
+                    }),
                 };
                 platform_projects.insert(pkg_id.clone(), project_ref.clone());
                 Some(project_ref)

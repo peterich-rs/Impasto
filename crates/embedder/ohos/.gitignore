@@ -1,0 +1,12 @@
+.hvigor/
+build/
+oh_modules/
+oh-package-lock.json5
+hap/entry/build/
+hap/entry/libs/
+hap/entry/oh_modules/
+hap/entry/src/main/resources/rawfile/app.js
+host/build/
+host/oh_modules/
+host/.hvigor/
+**/BuildProfile.ets

@@ -71,7 +71,7 @@ NO_ENV_LIBRARY_ROOTS = (
     "crates/impasto/src",
     "crates/embedder/src",
 )
-EMBEDDER_PLATFORM_ENTRY_DIRS = {"macos", "ios", "android"}
+EMBEDDER_PLATFORM_ENTRY_DIRS = {"macos", "ios", "android", "ohos"}
 ENV_VAR_READ = re.compile(r"\b(?:std::)?env::var(?:_os)?\s*\(")
 CFG_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(")
 IMPL_TREE_BLOCK = re.compile(r"\bimpl(?:\s*<[^>]*>)?\s+Tree\s*\{")

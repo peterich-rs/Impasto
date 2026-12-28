@@ -141,7 +141,7 @@ Following Section 1, **defer** full migration of these three items unless a dedi
 ### 4D (Done): `crates/engine/src/raster` Playback Decomposition, Concrete Shared Helpers & Vulkan Cleanup
 - Split `crates/engine/src/raster/playback.rs` (3,010 lines) into cohesive submodules under `crates/engine/src/raster/playback/` (`mod.rs`, `shadow_cache.rs`, `commands.rs`, `primitives.rs`, `text.rs`, `filters.rs`, `tests.rs`) preserving all `pub(crate)` entry points.
 - Extracted concrete shared helpers across [present.rs](../../crates/engine/src/raster/present.rs) and [submit.rs](../../crates/engine/src/raster/submit.rs) with completion-plan lease safety, without forcing a leaky `GpuBackend` trait.
-- Split [android_vulkan/](../../crates/engine/src/raster/android_vulkan/mod.rs) (`ahb`, `swapchain`) with three-stage recovery and [metal/](../../crates/engine/src/raster/metal/mod.rs) (`import`, `present`, `slices`, `timing`).
+- Split [vulkan/](../../crates/engine/src/raster/vulkan/mod.rs) (`external_memory`, `swapchain`, `wsi`) with three-stage recovery and [metal/](../../crates/engine/src/raster/metal/mod.rs) (`import`, `present`, `slices`, `timing`).
 
 ### 4E (Done): `crates/engine/src/host` Encapsulation (Gated by `just vsync-check`)
 - Encapsulated `RasterEngine`'s state behind explicit transition methods, extracted inline `dispatch_command` arms into their command modules, and replaced implicit `use super::` imports.

@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "Impasto Gallery entry module" },
+    { "name": "EntryAbility_desc", "value": "Impasto Gallery" },
+    { "name": "EntryAbility_label", "value": "Impasto Gallery" }
+  ]
+}

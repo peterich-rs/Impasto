@@ -1,0 +1,10 @@
+.impasto/
+.cargo/config.toml
+rust/Cargo.lock
+build/
+.gradle/
+.build/
+.hvigor/
+oh_modules/
+oh-package-lock.json5
+local.properties

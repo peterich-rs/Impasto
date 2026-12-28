@@ -574,6 +574,91 @@ print(json.dumps(sorted(data.keys())))
         assert!(!example_gradle.contains("impasto_biometrics"));
         assert!(!example_gradle.contains("StageApkAssets"));
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(plugin.join("example/android/gradlew"))
+                .expect("gradlew metadata")
+                .permissions()
+                .mode();
+            assert!(
+                mode & 0o111 != 0,
+                "gradlew must be executable (mode={mode:o})"
+            );
+        }
+        assert!(
+            plugin
+                .join("example/android/app/src/main/res/values/colors.xml")
+                .is_file()
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn created_plugin_supports_ohos_template() {
+        let sandbox = unique_temp_dir("ohos-plugin");
+        let output = Command::new(env!("CARGO_BIN_EXE_impasto"))
+            .args([
+                "create",
+                "my-ohos-plugin",
+                "--plugin",
+                "--platforms",
+                "ohos",
+            ])
+            .current_dir(&sandbox)
+            .output()
+            .expect("create ohos plugin");
+        assert_success(&output, "create ohos plugin");
+
+        let plugin = sandbox.join("my-ohos-plugin");
+        let manifest = fs::read_to_string(plugin.join("plugin.toml")).expect("plugin.toml");
+        assert!(manifest.contains("[ohos]"), "{manifest}");
+        assert!(
+            manifest.contains("package = \"@plugins/my-ohos-plugin-ohos\""),
+            "{manifest}"
+        );
+        assert!(!plugin.join("ohos/Package.swift").exists());
+
+        let oh_pkg =
+            fs::read_to_string(plugin.join("ohos/oh-package.json5")).expect("oh-package.json5");
+        assert!(
+            oh_pkg.contains("\"@plugins/my-ohos-plugin-ohos\""),
+            "{oh_pkg}"
+        );
+        assert!(
+            !oh_pkg.contains("../../../../embedder/ohos/host"),
+            "{oh_pkg}"
+        );
+
+        let ets =
+            fs::read_to_string(plugin.join("ohos/src/main/ets/Plugin.ets")).expect("Plugin.ets");
+        assert!(
+            ets.contains("readonly prefix: string = '@plugins/my-ohos-plugin'"),
+            "{ets}"
+        );
+        let module_json = fs::read_to_string(plugin.join("ohos/src/main/module.json5"))
+            .expect("ohos module.json5");
+        assert!(
+            module_json.contains("\"name\": \"impasto_my_ohos_plugin_ohos\"")
+                && module_json.contains("\"type\": \"har\""),
+            "{module_json}"
+        );
+        assert!(plugin.join("ohos/build-profile.json5").is_file());
+        assert!(plugin.join("ohos/hvigorfile.ts").is_file());
+
+        let example_app = fs::read_to_string(plugin.join("example/ohos/AppScope/app.json5"))
+            .expect("example ohos app.json5");
+        assert!(
+            example_app.contains("dev.impasto.my_ohos_plugin_example"),
+            "{example_app}"
+        );
+        assert!(
+            plugin
+                .join("example/ohos/entry/src/main/resources/base/media/icon.png")
+                .is_file()
+        );
+
         let _ = fs::remove_dir_all(&sandbox);
     }
 

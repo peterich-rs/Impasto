@@ -63,6 +63,8 @@ struct Plugin {
     android: PlatformProject,
     #[serde(default)]
     macos: PlatformProject,
+    #[serde(default)]
+    ohos: PlatformProject,
     #[serde(default, rename = "dependencies")]
     _dependencies: BTreeMap<String, toml::Value>,
 }
@@ -359,6 +361,7 @@ impl BuildIdentity {
         let application_id = match platform {
             "android" => app.android_id(),
             "ios" => crate::platforms::ios::bundle_id(app),
+            "ohos" => app.ohos_bundle_name(),
             _ => app.macos_id(),
         };
         Some(Self {

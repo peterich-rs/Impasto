@@ -34,12 +34,24 @@ def skia_binaries_url():
 
 
 def sdk_home():
-    default = Path.home() / "Library/OpenHarmony/Sdk/5.0.0-Release"
-    configured = os.environ.get("OHOS_NDK_HOME")
-    home = Path(configured) if configured and Path(configured).is_dir() else default
-    if not (home / "native/llvm/bin" / f"{TARGET}-clang").is_file():
-        raise SystemExit("Set OHOS_NDK_HOME to the OpenHarmony SDK directory containing native/.")
-    return home.resolve()
+    candidates = []
+    for env_name in ("OHOS_NDK_HOME", "DEVECO_SDK_HOME"):
+        configured = os.environ.get(env_name)
+        if configured:
+            base = Path(configured)
+            candidates.extend((base, base / "default/openharmony", base / "openharmony"))
+    candidates.extend(
+        (
+            Path("/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony"),
+            Path.home() / "Library/OpenHarmony/Sdk/5.0.0-Release",
+        )
+    )
+    for home in candidates:
+        if (home / "native/llvm/bin" / f"{TARGET}-clang").is_file():
+            return home.resolve()
+    raise SystemExit(
+        "Set OHOS_NDK_HOME (or install DevEco Studio) to the OpenHarmony SDK directory containing native/."
+    )
 
 
 def build_env(sdk):
@@ -54,6 +66,7 @@ def build_env(sdk):
         CXX_aarch64_unknown_linux_ohos=f"{clang}++",
         AR_aarch64_unknown_linux_ohos=str(tools / "llvm-ar"),
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER=str(clang),
+        BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos=f"--sysroot={sdk / 'native/sysroot'}",
         SKIA_BINARIES_URL=skia_binaries_url(),
     )
     return env
@@ -78,12 +91,50 @@ def link_raster_tests(args, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("build", "check"))
+    parser.add_argument("action", choices=("build", "check", "dev-host"))
+    parser.add_argument(
+        "--profile",
+        choices=("debug", "release", "release-profile"),
+        default="debug",
+        help="Cargo build profile (default: debug)",
+    )
     options = parser.parse_args()
     sdk = sdk_home()
     print(f"OpenHarmony SDK: {sdk}", flush=True)
     env = build_env(sdk)
-    args = ["--locked", "--target", TARGET, "-p", "impasto-engine", "--features", "raster"]
+    profile_args = []
+    if options.profile == "release":
+        profile_args = ["--release"]
+    elif options.profile == "release-profile":
+        profile_args = ["--profile", "release-profile"]
+    if options.action == "dev-host":
+        raise SystemExit(
+            subprocess.call(
+                [
+                    "cargo",
+                    "build",
+                    "--locked",
+                    "--target",
+                    TARGET,
+                    *profile_args,
+                    "-p",
+                    "impasto-dev-host",
+                    "--lib",
+                ],
+                cwd=ROOT,
+                env=env,
+            )
+        )
+    args = [
+        "--locked",
+        "--target",
+        TARGET,
+        *profile_args,
+        "-p",
+        "impasto-engine",
+        "--features",
+        "raster",
+    ]
     if options.action == "build":
         raise SystemExit(subprocess.call(["cargo", "build", *args], cwd=ROOT, env=env))
 

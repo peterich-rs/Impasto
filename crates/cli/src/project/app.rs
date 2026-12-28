@@ -24,6 +24,8 @@ struct Manifest {
     #[serde(default)]
     macos: MacConfig,
     #[serde(default)]
+    ohos: OhosConfig,
+    #[serde(default)]
     dependencies: BTreeMap<String, toml::Value>,
     #[serde(default)]
     plugins: BTreeMap<String, PluginOptions>,
@@ -271,6 +273,85 @@ impl AndroidConfig {
         Ok(())
     }
 }
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OhosConfig {
+    pub bundle_name: Option<String>,
+    pub version_code: Option<u32>,
+    pub min_api_version: Option<u32>,
+    #[serde(default)]
+    pub abis: Vec<String>,
+    #[serde(default)]
+    pub deep_links: Vec<AndroidLink>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+impl OhosConfig {
+    fn validate_bundle_name(name: Option<&str>) -> Result<()> {
+        if let Some(name) = name
+            && (!name.contains('.')
+                || !name.split('.').all(|part| {
+                    part.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                }))
+        {
+            bail!("ohos.bundle_name must be a dot-separated HarmonyOS bundle name");
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        Self::validate_bundle_name(self.bundle_name.as_deref())?;
+        if self
+            .version_code
+            .is_some_and(|code| !(1..=2_100_000_000).contains(&code))
+        {
+            bail!("ohos.version_code must be between 1 and 2100000000");
+        }
+        if self.min_api_version.is_some_and(|api| api < 12) {
+            bail!("ohos.min_api_version must be 12 or higher");
+        }
+        if self
+            .abis
+            .iter()
+            .any(|abi| !matches!(abi.as_str(), "arm64-v8a" | "x86_64"))
+        {
+            bail!("ohos.abis accepts only arm64-v8a and x86_64");
+        }
+        for link in &self.deep_links {
+            if !link.scheme.starts_with(|c: char| c.is_ascii_lowercase())
+                || !link.scheme.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.')
+                })
+                || link.host.is_empty()
+                || !link
+                    .host
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+                || link.path_prefix.as_ref().is_some_and(|path| {
+                    !path.starts_with('/') || path.chars().any(char::is_control)
+                })
+            {
+                bail!(
+                    "ohos.deep_links requires a lowercase scheme, a host, and an optional path_prefix that starts with /"
+                );
+            }
+        }
+        for permission in &self.permissions {
+            if !permission.contains('.')
+                || !permission.split('.').all(|part| {
+                    part.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            {
+                bail!("ohos.permissions requires fully qualified HarmonyOS permission names");
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct App {
     pub root: PathBuf,
     pub name: String,
@@ -288,6 +369,7 @@ pub struct App {
     pub android: AndroidConfig,
     pub ios: IosConfig,
     pub macos: MacConfig,
+    pub ohos: OhosConfig,
     pub native: Option<crate::plugins::Local>,
     pub plugins: BTreeMap<String, crate::plugins::Dependency>,
     pub(crate) plugin_options: BTreeMap<String, PluginOptions>,
@@ -368,6 +450,7 @@ impl App {
             android: AndroidConfig::default(),
             ios: IosConfig::default(),
             macos: MacConfig::default(),
+            ohos: OhosConfig::default(),
             native: Some(native),
             plugins: discovered.plugins,
             plugin_options: BTreeMap::new(),
@@ -413,6 +496,7 @@ impl App {
         manifest.android.validate()?;
         manifest.ios.validate()?;
         manifest.macos.validate()?;
+        manifest.ohos.validate()?;
         validate_defines(&manifest.defines)?;
         manifest.branding.validate()?;
         for (name, config) in &manifest.flavors {
@@ -453,9 +537,9 @@ impl App {
             || manifest
                 .targets
                 .iter()
-                .any(|t| !["macos", "android", "ios"].contains(&t.as_str()))
+                .any(|t| !["macos", "android", "ios", "ohos"].contains(&t.as_str()))
         {
-            bail!("targets must contain one or more of macos, android, and ios");
+            bail!("targets must contain one or more of macos, android, ios, and ohos");
         }
         let entry = root.join("src/main.tsx");
         if !entry.is_file() {
@@ -494,6 +578,7 @@ impl App {
             android: manifest.android,
             ios: manifest.ios,
             macos: manifest.macos,
+            ohos: manifest.ohos,
             native,
             plugins: discovered.plugins,
             plugin_options: manifest.plugins,
@@ -518,6 +603,13 @@ impl App {
             .bundle_id
             .clone()
             .unwrap_or_else(|| format!("dev.impasto.{}", self.name.replace('_', "-")))
+    }
+
+    pub fn ohos_bundle_name(&self) -> String {
+        self.ohos
+            .bundle_name
+            .clone()
+            .unwrap_or_else(|| format!("dev.impasto.{}", self.name.replace('-', "_")))
     }
     pub fn modules(&self, target: &str) -> Result<String> {
         let mut modules = Vec::new();

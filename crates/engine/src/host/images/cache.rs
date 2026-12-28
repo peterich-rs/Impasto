@@ -688,6 +688,7 @@ mod tests {
             animated: false,
             pixels: Arc::from(vec![0u8; bytes.max(4)]),
             gpu: None,
+            hardware: None,
         }
     }
 

@@ -32,11 +32,16 @@ pub(crate) static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
 pub(crate) enum GpuBackend {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     Metal(crate::raster::metal::MetalContext),
-    #[cfg(target_os = "android")]
-    Vulkan(crate::raster::android_vulkan::VulkanContext),
-    #[cfg(target_os = "android")]
-    Gles(crate::raster::android_egl::EglContext),
-    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    Vulkan(crate::raster::vulkan::VulkanContext),
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    Gles(crate::raster::egl::EglContext),
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    )))]
     #[expect(
         dead_code,
         reason = "placeholder backend variant on unsupported targets"
@@ -44,23 +49,33 @@ pub(crate) enum GpuBackend {
     Unsupported,
 }
 
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "android",
+    target_env = "ohos"
+))]
 pub(crate) fn configure_context_options(options: &mut skia_safe::gpu::ContextOptions) {
     // Explicit glyph atlas and runtime shader cache budgets aligned with platform memory tiers.
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
     const GLYPH_ATLAS_MAX_BYTES: usize = 8 * 1024 * 1024;
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
     const GLYPH_ATLAS_MAX_BYTES: usize = 16 * 1024 * 1024;
 
     options.glyph_cache_texture_maximum_bytes = GLYPH_ATLAS_MAX_BYTES;
     options.runtime_program_cache_size = 512;
 }
 
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "android",
+    target_env = "ohos"
+))]
 pub(crate) fn configure_direct_context(ctx: &mut skia_safe::gpu::DirectContext) {
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
     const RESOURCE_CACHE_LIMIT_BYTES: usize = 48 * 1024 * 1024;
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
     const RESOURCE_CACHE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
     ctx.set_resource_cache_limit(RESOURCE_CACHE_LIMIT_BYTES);
@@ -71,9 +86,14 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => Some(metal.architecture()),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(_) | Self::Gles(_) => Some(ActiveSkiaArchitecture::Ganesh),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => None,
         }
     }
@@ -85,7 +105,7 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.make_render_target(info),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(vk) => skia_safe::gpu::surfaces::render_target(
                 &mut vk.direct_context,
                 skia_safe::gpu::Budgeted::Yes,
@@ -96,7 +116,7 @@ impl GpuBackend {
                 false,
                 false,
             ),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => skia_safe::gpu::surfaces::render_target(
                 &mut egl.direct_context,
                 skia_safe::gpu::Budgeted::Yes,
@@ -107,7 +127,12 @@ impl GpuBackend {
                 false,
                 false,
             ),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => {
                 let _ = info;
                 None
@@ -119,13 +144,18 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.trim_gpu(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(vk) => {
                 vk.direct_context.free_gpu_resources();
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => egl.trim_gpu(),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => {}
         }
     }
@@ -134,17 +164,28 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.sync_idle(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(vk) => vk.sync_idle(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => egl.sync_idle(),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => {}
         }
     }
 
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
             reason = "checked synchronous GPU drain is used by CompletionPlan::RequiresGpuDrain"
@@ -154,11 +195,16 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.try_sync_idle(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(vk) => vk.try_sync_idle(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => egl.try_sync_idle(),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => false,
         }
     }
@@ -167,11 +213,16 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.persist_pipeline_cache(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(vk) => vk.persist_pipeline_cache(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => egl.persist_pipeline_cache(),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => {}
         }
     }
@@ -180,11 +231,16 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.pipeline_cache_stats(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(vk) => vk.pipeline_cache_stats(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => egl.pipeline_cache_stats(),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => None,
         }
     }
@@ -193,11 +249,16 @@ impl GpuBackend {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.flush_pipeline_cache_writes(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Vulkan(vk) => vk.flush_pipeline_cache_writes(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => egl.flush_pipeline_cache_writes(),
-            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
             Self::Unsupported => {}
         }
     }
@@ -240,10 +301,16 @@ impl DeviceState {
     }
 
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
-            reason = "async frame completion is queried by Apple, Android, and tests"
+            reason = "async frame completion is queried by GPU backends and tests"
         )
     )]
     pub(crate) fn needs_async_frame_completion(&self) -> bool {
@@ -251,7 +318,13 @@ impl DeviceState {
     }
 
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
             reason = "checked synchronous GPU drain is used by CompletionPlan::RequiresGpuDrain"
@@ -265,10 +338,16 @@ impl DeviceState {
     }
 
     #[cfg_attr(
-        not(any(target_os = "ios", target_os = "macos", target_os = "android", test)),
+        not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos",
+            test
+        )),
         expect(
             dead_code,
-            reason = "frame completion is invoked by Apple, Android, and tests"
+            reason = "frame completion is invoked by GPU backends and tests"
         )
     )]
     pub(crate) fn finish_frame(&mut self, completion: retire::FrameCompletion) {

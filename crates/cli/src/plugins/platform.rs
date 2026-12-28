@@ -120,7 +120,7 @@ impl Platform {
             project
                 .required_entitlements
                 .extend(config.required_entitlements.clone());
-            if target != "android" {
+            if !matches!(target, "android" | "ohos") {
                 let product = config
                     .product
                     .as_ref()
@@ -259,16 +259,17 @@ impl Platform {
         if plugin_class
             .as_deref()
             .is_some_and(|name| !identifier(name))
-            || (target != "android" && plugin_class.is_none())
+            || (!matches!(target, "android" | "ohos") && plugin_class.is_none())
             || (target == "android" && !package.split('.').all(identifier))
-            || (target != "android" && (!identifier(&module) || !valid_package_name(&package)))
+            || (!matches!(target, "android" | "ohos")
+                && (!identifier(&module) || !valid_package_name(&package)))
         {
             bail!("Invalid platform plugin package, module, or registrar name");
         }
-        let required = if target == "android" {
-            "build.gradle.kts"
-        } else {
-            "Package.swift"
+        let required = match target {
+            "android" => "build.gradle.kts",
+            "ohos" => "oh-package.json5",
+            _ => "Package.swift",
         };
         if !path.join(required).is_file() {
             bail!("Missing {}", path.join(required).display());
@@ -331,6 +332,18 @@ impl PlatformProject {
                                 .infer_permissions
                                 .iter()
                                 .all(|name| app.android.permissions.contains(name)))
+                    {
+                        selected.insert(name.clone());
+                    }
+                    continue;
+                }
+                "ohos" => {
+                    if feature.default
+                        || (!feature.infer_permissions.is_empty()
+                            && feature
+                                .infer_permissions
+                                .iter()
+                                .all(|name| app.ohos.permissions.contains(name)))
                     {
                         selected.insert(name.clone());
                     }

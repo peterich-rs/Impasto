@@ -343,7 +343,83 @@ impl RasterEngine {
         true
     }
 
-    pub(super) fn apply_image_ready(&mut self, ready: ImageReady, decoded: bool) {
+    /// Unified Raster-thread materializer called by ALL THREE insertion paths:
+    /// `apply_image_ready`, `apply_prefetched_image`, and `replace_animated_frame`.
+    ///
+    /// Imports pending native hardware buffers (such as OHOS DMA `OH_NativeBuffer`) directly
+    /// via Vulkan external memory, falling back to `read_rgba_fallback` CPU readback when
+    /// external import is unavailable or returns `Ok(None)`.
+    fn materialize_hardware_image(&mut self, handle: &mut ImageHandle) {
+        let Some(hw) = handle.hardware.take() else {
+            return;
+        };
+        if handle.gpu.is_some() {
+            return;
+        }
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        {
+            let mut raster = self.raster.borrow_mut();
+            let hw_lease = Arc::clone(&hw);
+            #[expect(
+                unsafe_code,
+                reason = "importing retained platform DMA hardware image buffer into Vulkan external memory"
+            )]
+            // SAFETY: `hw_lease` keeps the underlying native hardware buffer alive until
+            // GPU retirement invokes the release closure.
+            let imported = unsafe {
+                raster.import_hardware_buffer_with_alpha(
+                    hw.handle(),
+                    None,
+                    hw.size(),
+                    hw.alpha_type(),
+                    move || drop(hw_lease),
+                )
+            };
+            match imported {
+                Ok(Some(mut gpu)) => {
+                    gpu.geometry = handle.geometry;
+                    gpu.set_original_size(handle.original_size);
+                    raster.note_external_upload(std::mem::take(&mut gpu.upload));
+                    handle.gpu = Some(embedder::GpuImageBox::new(gpu));
+                    handle.pixels = Arc::from([]);
+                    return;
+                }
+                Ok(None) => {}
+                Err(status) => {
+                    tracing::debug!(
+                        target: "impasto::render::image",
+                        %status,
+                        source = %images::source_log(&handle.source),
+                        "hardware image import failed; falling back to CPU pixels"
+                    );
+                }
+            }
+        }
+        if let Some(rgba) = hw.read_rgba_fallback() {
+            let expected = usize::try_from(
+                u64::from(handle.size[0])
+                    .saturating_mul(u64::from(handle.size[1]))
+                    .saturating_mul(4),
+            )
+            .unwrap_or(0);
+            if expected > 0 && rgba.len() == expected {
+                let bytes = rgba.len() as u64;
+                handle.pixels = Arc::from(rgba);
+                self.raster
+                    .borrow_mut()
+                    .note_external_upload(crate::raster::ImageUploadStats {
+                        external_cpu_readback: 1,
+                        source_bytes: bytes,
+                        resident_bytes: bytes,
+                        ..Default::default()
+                    });
+                return;
+            }
+        }
+        self.raster.borrow_mut().note_external_rejection();
+    }
+
+    pub(super) fn apply_image_ready(&mut self, mut ready: ImageReady, decoded: bool) {
         let request_id = match &ready {
             ImageReady::Decoded(handle) => handle.generation,
             ImageReady::Aliased { generation, .. }
@@ -359,9 +435,10 @@ impl RasterEngine {
             request_id
         );
         if decoded
-            && let ImageReady::Decoded(handle) = &ready
+            && let ImageReady::Decoded(handle) = &mut ready
             && self.images.accepts(&handle.source, handle.generation)
         {
+            self.materialize_hardware_image(handle);
             if handle.gpu.is_none() {
                 self.raster.borrow_mut().forget_texture(&handle.source);
             }
@@ -372,11 +449,18 @@ impl RasterEngine {
         }
     }
 
-    pub(super) fn apply_prefetched_image(&mut self, bucket: u8, handle: ImageHandle) {
+    pub(super) fn apply_prefetched_image(&mut self, bucket: u8, mut handle: ImageHandle) {
+        self.materialize_hardware_image(&mut handle);
         self.images.apply_prefetched(bucket, handle);
     }
 
-    pub(super) fn replace_animated_frame(&mut self, bucket: u8, handle: ImageHandle, source: &str) {
+    pub(super) fn replace_animated_frame(
+        &mut self,
+        bucket: u8,
+        mut handle: ImageHandle,
+        source: &str,
+    ) {
+        self.materialize_hardware_image(&mut handle);
         let forget = handle.gpu.is_none();
         if self.images.replace_animated_frame(bucket, handle) {
             if forget {
@@ -959,4 +1043,90 @@ fn note_step(runtime: &mut RasterEngine, step: FrameStep) {
     }
     runtime.last_step = Some((step, gpu));
     tracing::debug!(target: "impasto::render", ?step, ?gpu, "frame step");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedder::{HardwareAlphaType, HardwareImageBuffer, ManualTaskRunner};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingMockHw {
+        fallbacks: Arc<AtomicUsize>,
+    }
+
+    impl HardwareImageBuffer for CountingMockHw {
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        fn handle(&self) -> embedder::types::HardwareBufferHandle {
+            unreachable!("headless test uses read_rgba_fallback")
+        }
+        fn size(&self) -> embedder::types::PixelSize {
+            embedder::types::PixelSize::new(2, 2)
+        }
+        fn alpha_type(&self) -> HardwareAlphaType {
+            HardwareAlphaType::Opaque
+        }
+        fn read_rgba_fallback(&self) -> Option<Vec<u8>> {
+            self.fallbacks.fetch_add(1, Ordering::SeqCst);
+            Some(vec![200u8; 16])
+        }
+    }
+
+    #[test]
+    fn materialize_hardware_image_runs_on_ready_prefetch_and_animated_paths() {
+        let raster = Rc::new(RefCell::new(
+            crate::raster::Rasterizer::headless(
+                crate::raster::RasterOptions::default(),
+                crate::raster::FontLibrary::default(),
+            )
+            .expect("headless rasterizer"),
+        ));
+        let mut engine = RasterEngine::new(RasterEngineConfig {
+            aliases: Default::default(),
+            raster,
+            surfaces: SurfaceLifecycle::new(),
+            open_surface: Box::new(|_, _| Err(crate::raster::Status::NotReady)),
+            load_image: Arc::new(|_| true),
+            upload: Default::default(),
+            clock: Arc::new(ManualTaskRunner::default()),
+            busy: Arc::new(crate::host::watchdog::Busy::new()),
+            performance_hint: None,
+        });
+
+        let fallbacks = Arc::new(AtomicUsize::new(0));
+        let mk_handle = |source: &str, generation: u64, animated: bool| ImageHandle {
+            geometry: Default::default(),
+            source: Arc::from(source),
+            generation,
+            size: [2, 2],
+            original_size: [2, 2],
+            animated,
+            pixels: Arc::from([]),
+            gpu: None,
+            hardware: Some(Arc::new(CountingMockHw {
+                fallbacks: Arc::clone(&fallbacks),
+            })),
+        };
+
+        // Path 1: apply_image_ready
+        let req = engine
+            .request_image("asset:ready.png", 1)
+            .expect("pending ready request");
+        engine.apply_image_ready(
+            ImageReady::Decoded(mk_handle("asset:ready.png", req.generation, false)),
+            true,
+        );
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 1);
+        assert!(engine.contains_image("asset:ready.png", 1));
+
+        // Path 2: apply_prefetched_image
+        engine.apply_prefetched_image(1, mk_handle("asset:prefetch.png", 0, false));
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 2);
+        assert!(engine.contains_image("asset:prefetch.png", 1));
+
+        // Path 3: replace_animated_frame
+        engine.replace_animated_frame(1, mk_handle("asset:anim.gif", 0, true), "asset:anim.gif");
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 3);
+    }
 }

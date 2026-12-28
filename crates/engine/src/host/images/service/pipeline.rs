@@ -9,8 +9,8 @@ use super::jobs::{JobKey, JobOutcome, Loader};
 use super::{AnimatedSpec, lock};
 use crate::host::images::animated::{AnimatedDecoder, AnimatedStream, MIN_FRAME_DELAY_MS};
 use crate::host::images::{
-    DecodeTarget, ImageError, ImageHandle, ImageRequest, attach_upload, decode_data_image,
-    pixel_count_ok, remote,
+    DecodeTarget, ImageError, ImageHandle, ImageRequest, PackagedDecodeAttempt, attach_upload,
+    decode_data_image, pixel_count_ok, remote,
 };
 
 impl Loader {
@@ -93,6 +93,7 @@ impl Loader {
                     pixels: current.pixels,
                     geometry,
                     gpu: None,
+                    hardware: None,
                 };
                 let factory = lock(&upload).clone();
                 if !cancel_blocking.is_cancelled() {
@@ -406,41 +407,57 @@ impl Loader {
                     pixels: pixels.into(),
                     geometry,
                     gpu: None,
+                    hardware: None,
                 }
             }
             DecodeInput::Asset => {
-                if let Some(res) = self
-                    .decoder
-                    .load_asset_bytes(&request.source, request.scale_bucket)
-                {
-                    let bytes = res?;
-                    if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
-                        return Err(ImageError::coded(
-                            crate::session::ImageErrorCode::TooLarge,
-                            "image body exceeds limit",
-                        ));
+                let direct_attempt = self.decoder.try_decode_packaged_sized(
+                    &request.source,
+                    request.scale_bucket,
+                    request.target,
+                    MAX_ENCODED_IMAGE_BYTES,
+                );
+                match direct_attempt {
+                    Some(Ok(PackagedDecodeAttempt::Decoded(handle))) => handle,
+                    Some(Err(err)) => return Err(err),
+                    Some(Ok(PackagedDecodeAttempt::FallbackToBytes)) | None => {
+                        if let Some(res) = self
+                            .decoder
+                            .load_asset_bytes(&request.source, request.scale_bucket)
+                        {
+                            let bytes = res?;
+                            if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
+                                return Err(ImageError::coded(
+                                    crate::session::ImageErrorCode::TooLarge,
+                                    "image body exceeds limit",
+                                ));
+                            }
+                            if AnimatedDecoder::is_animated(&bytes) {
+                                let geometry = embedder::plugin::FrameGeometry::default();
+                                let (handle, stream, delay) =
+                                    decode_animated_frame0(&request, Arc::clone(&bytes), geometry)?;
+                                animated_spec = Some(AnimatedSpec {
+                                    bytes,
+                                    target: request.target,
+                                    geometry,
+                                });
+                                animation = Some((stream, delay, handle.geometry));
+                                handle
+                            } else {
+                                self.decoder.decode_bytes_sized(
+                                    &request.source,
+                                    &bytes,
+                                    request.target,
+                                )?
+                            }
+                        } else {
+                            self.decoder.decode_sized(
+                                &request.source,
+                                request.scale_bucket,
+                                request.target,
+                            )?
+                        }
                     }
-                    if AnimatedDecoder::is_animated(&bytes) {
-                        let geometry = embedder::plugin::FrameGeometry::default();
-                        let (handle, stream, delay) =
-                            decode_animated_frame0(&request, Arc::clone(&bytes), geometry)?;
-                        animated_spec = Some(AnimatedSpec {
-                            bytes,
-                            target: request.target,
-                            geometry,
-                        });
-                        animation = Some((stream, delay, handle.geometry));
-                        handle
-                    } else {
-                        self.decoder
-                            .decode_bytes_sized(&request.source, &bytes, request.target)?
-                    }
-                } else {
-                    self.decoder.decode_sized(
-                        &request.source,
-                        request.scale_bucket,
-                        request.target,
-                    )?
                 }
             }
         };
@@ -465,7 +482,9 @@ impl Loader {
         }
         handle.source = request.source;
         handle.generation = request.generation;
-        if let Some(factory) = factory {
+        if handle.hardware.is_none()
+            && let Some(factory) = factory
+        {
             let current = lock(&self.upload)
                 .as_ref()
                 .map(crate::raster::TextureFactory::device_generation);
@@ -489,6 +508,7 @@ impl Loader {
                 .gpu
                 .and_then(|gpu| gpu.downcast::<crate::raster::GpuImage>().ok())
                 .map(|gpu| *gpu),
+            hardware: handle.hardware,
             animation: Arc::new(Mutex::new(animation)),
         }))
     }
@@ -515,6 +535,7 @@ fn decode_animated_frame0(
         pixels: frame0.pixels,
         geometry,
         gpu: None,
+        hardware: None,
     };
     Ok((handle, stream, frame0.delay))
 }

@@ -17,28 +17,59 @@ pub struct PipelineCacheStats {
     pub preload_finished: bool,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub(crate) use store::MAX_VK_PIPELINE_CACHE_BYTES;
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "android",
+    target_env = "ohos"
+))]
 pub(crate) use store::PersistentCacheHandle;
 
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android", test))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "android",
+    target_env = "ohos",
+    test
+))]
 mod store {
     use std::collections::{HashMap, VecDeque};
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     use std::ffi::c_void;
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
     use std::time::SystemTime;
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     use skia_safe::gpu::ContextOptions;
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     use skia_safe::wrapper::NativeTransmutableWrapper;
 
     use super::PipelineCacheStats;
@@ -50,11 +81,16 @@ mod store {
     const ENTRY_HEADER_BYTES: usize = 4 + 2 + 2 + 4 + 4 + 32;
 
     const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     const DEFAULT_MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
     const DEFAULT_PENDING_WRITE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
     const DEFAULT_DISK_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub(crate) const MAX_VK_PIPELINE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
     type KeyHash = [u8; 32];
@@ -827,7 +863,12 @@ mod store {
         }
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     #[expect(
         unsafe_code,
         reason = "FFI declarations for the C++ GrContextOptions::PersistentCache bridge"
@@ -851,7 +892,12 @@ mod store {
         fn impasto_persistent_cache_delete(cache: *mut c_void);
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     #[expect(
         unsafe_code,
         reason = "C++ callback bridge invoking Rust PartitionCache::load and returning borrowed Arc<[u8]> with release callback"
@@ -896,7 +942,12 @@ mod store {
         matches!(result, Ok(Some(())))
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     #[expect(
         unsafe_code,
         reason = "releasing boxed Arc<[u8]> owned by SkData::MakeWithProc"
@@ -908,7 +959,12 @@ mod store {
         }
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     #[expect(
         unsafe_code,
         reason = "C++ callback bridge invoking Rust PartitionCache::store"
@@ -935,7 +991,12 @@ mod store {
         }));
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     #[expect(
         unsafe_code,
         reason = "releasing Arc<PartitionCache> owned by C++ ImpastoPersistentCache on delete"
@@ -950,13 +1011,23 @@ mod store {
     /// Owned handle to a C++ `GrContextOptions::PersistentCache` instance.
     ///
     /// MUST be dropped AFTER the `skia_safe::gpu::DirectContext` that references it.
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     pub(crate) struct PersistentCacheHandle {
         raw: NonNull<c_void>,
         partition: Arc<PartitionCache>,
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     impl PersistentCacheHandle {
         pub(crate) fn open(directory: &Path, backend: &str, fingerprint: &str) -> Option<Self> {
             let shared = PipelineCacheCoordinator::open(directory);
@@ -1003,7 +1074,12 @@ mod store {
         }
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     impl Drop for PersistentCacheHandle {
         fn drop(&mut self) {
             #[expect(

@@ -28,7 +28,7 @@ impl ProjectMigrator for DarwinXcodeBackendMigrator {
         match self.target {
             TargetPlatform::Ios => "darwin-xcode-backend-ios",
             TargetPlatform::Macos => "darwin-xcode-backend-macos",
-            TargetPlatform::Android => "darwin-xcode-backend",
+            TargetPlatform::Android | TargetPlatform::Ohos => "darwin-xcode-backend",
         }
     }
 

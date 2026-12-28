@@ -223,6 +223,7 @@ pub fn check_environment(
         platform,
         None | Some(TargetPlatform::Ios | TargetPlatform::Macos)
     );
+    let check_ohos = matches!(platform, None | Some(TargetPlatform::Ohos));
 
     if check_android {
         checks.extend(check_android_tools(compat));
@@ -232,6 +233,57 @@ pub fn check_environment(
         checks.push(check_xcode(compat));
     }
 
+    if check_ohos {
+        checks.extend(check_ohos_tools());
+    }
+
+    checks
+}
+
+fn check_ohos_tools() -> Vec<ToolCheck> {
+    let mut checks = Vec::new();
+    match crate::platforms::ohos::cargo::locate_ohos_sdk(None) {
+        Ok(sdk) => checks.push(ToolCheck {
+            name: "OHOS SDK / NDK".to_owned(),
+            status: CheckStatus::Ok,
+            detail: Some(sdk.display().to_string()),
+            fix: None,
+        }),
+        Err(_) => checks.push(ToolCheck {
+            name: "OHOS SDK / NDK".to_owned(),
+            status: CheckStatus::Missing,
+            detail: None,
+            fix: Some("Install DevEco Studio or set OHOS_NDK_HOME / DEVECO_SDK_HOME".to_owned()),
+        }),
+    }
+    match crate::platforms::ohos::hvigor::locate_hvigorw() {
+        Some(path) => checks.push(ToolCheck {
+            name: "hvigorw".to_owned(),
+            status: CheckStatus::Ok,
+            detail: Some(path.display().to_string()),
+            fix: None,
+        }),
+        None => checks.push(ToolCheck {
+            name: "hvigorw".to_owned(),
+            status: CheckStatus::Missing,
+            detail: None,
+            fix: Some("Install DevEco Studio or set HVIGORW_PATH".to_owned()),
+        }),
+    }
+    match crate::platforms::ohos::hdc::locate_hdc() {
+        Some(path) => checks.push(ToolCheck {
+            name: "hdc".to_owned(),
+            status: CheckStatus::Ok,
+            detail: Some(path.display().to_string()),
+            fix: None,
+        }),
+        None => checks.push(ToolCheck {
+            name: "hdc".to_owned(),
+            status: CheckStatus::Missing,
+            detail: None,
+            fix: Some("Install OpenHarmony toolchains or set HDC_PATH".to_owned()),
+        }),
+    }
     checks
 }
 

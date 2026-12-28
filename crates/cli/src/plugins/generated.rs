@@ -624,9 +624,10 @@ pub(crate) fn write_entry(
         "macos" => "[lib]\nname = \"impasto_app\"\ncrate-type = [\"staticlib\"]",
         "ios" => "[lib]\nname = \"impasto_app\"\ncrate-type = [\"staticlib\"]",
         "android" => "[lib]\nname = \"impasto\"\ncrate-type = [\"cdylib\"]",
+        "ohos" => "[lib]\nname = \"impasto\"\ncrate-type = [\"cdylib\"]",
         _ => bail!("Unknown native entry for {target}"),
     };
-    let extra = if target == "android" {
+    let extra = if matches!(target, "android" | "ohos") {
         ", \"android-app-entry\""
     } else {
         ""
@@ -708,6 +709,33 @@ pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callback
                     "impasto::app::android::install_app(javascript::program_loader(), {bundle})"
                 ),
             )?,
+        ),
+        "ohos" => (
+            "lib.rs",
+            format!(
+                r#"#[used]
+#[unsafe(link_section = ".init_array")]
+static IMPASTO_OHOS_INIT: extern "C" fn() = {{
+    extern "C" fn init() {{
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+            let _ = impasto::app::ohos::install_app(javascript::program_loader(), {bundle});
+            impasto::app::ohos::app_napi::register_module(c"impasto");
+        }}));
+    }}
+    init
+}};
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_register_module_v1(
+    env: impasto::app::ohos::app_napi::napi_env,
+    exports: impasto::app::ohos::app_napi::napi_value,
+) -> impasto::app::ohos::app_napi::napi_value {{
+    let _ = impasto::app::ohos::install_app(javascript::program_loader(), {bundle});
+    // SAFETY: `env` and `exports` are valid N-API handles passed by ArkTS module loading.
+    unsafe {{ impasto::app::ohos::app_napi::init_module(env, exports) }}
+}}
+"#
+            ),
         ),
         _ => bail!("Unknown native entry for {target}"),
     };

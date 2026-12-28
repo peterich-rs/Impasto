@@ -1,4 +1,4 @@
-export type PlatformName = "ios" | "macos" | "android" | "linux";
+export type PlatformName = "ios" | "macos" | "android" | "linux" | "ohos";
 export type InstallerStore = "appStore" | "testFlight" | "googlePlay" | "amazon" | "huawei" |
   "xiaomi" | "sideload" | "simulator" | "unknown";
 export type SystemInfoErrorCode = "host-unavailable" | "platform";

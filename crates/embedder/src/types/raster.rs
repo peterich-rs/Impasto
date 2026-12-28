@@ -1,6 +1,6 @@
 //! Raster status, pixel dimensions, backend selection, and raw OS surface handles.
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", target_env = "ohos"))]
 use std::{ffi::c_void, ptr::NonNull};
 
 use thiserror::Error;
@@ -77,11 +77,14 @@ pub enum RasterBackend {
 impl RasterBackend {
     /// Backends a platform tries when the caller did not force one, in order.
     pub fn candidates() -> &'static [Self] {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         {
             &[Self::Vulkan, Self::Gles]
         }
-        #[cfg(all(target_vendor = "apple", not(target_os = "android")))]
+        #[cfg(all(
+            target_vendor = "apple",
+            not(any(target_os = "android", target_env = "ohos"))
+        ))]
         {
             &[Self::Metal]
         }
@@ -89,7 +92,12 @@ impl RasterBackend {
         {
             &[Self::Dx12, Self::Vulkan]
         }
-        #[cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_env = "ohos",
+            target_vendor = "apple",
+            target_os = "windows"
+        )))]
         {
             &[Self::Gles, Self::Vulkan]
         }
@@ -158,7 +166,7 @@ pub enum ValidationMode {
 }
 
 /// Options for creating a rasterizer instance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RasterOptions {
     /// `None` tries the platform's default backends in order.
     pub backend: Option<RasterBackend>,
@@ -170,6 +178,38 @@ pub struct RasterOptions {
     /// Request pass timestamp support when creating the device.
     pub enable_gpu_timing: bool,
     pub validation: ValidationMode,
+    /// Dynamically bypass the retained offscreen backing during sustained full-screen
+    /// updates (scrolling/animations) and recover cleanly on localized damage.
+    pub adaptive_direct_present: bool,
+    /// Attach `VK_KHR_incremental_present` damage regions to `vkQueuePresentKHR` when
+    /// supported by the Vulkan driver and a partial swapchain blit region is proven exact.
+    pub incremental_present: bool,
+}
+
+impl Default for RasterOptions {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            architecture: SkiaArchitecture::Auto,
+            force_fallback_adapter: false,
+            enable_gpu_timing: false,
+            validation: ValidationMode::Auto,
+            adaptive_direct_present: true,
+            incremental_present: true,
+        }
+    }
+}
+
+/// Cross-platform native GPU hardware buffer handle imported into Vulkan external memory.
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+#[derive(Clone, Copy, Debug)]
+pub enum HardwareBufferHandle {
+    /// Android `AHardwareBuffer*` (`VK_ANDROID_external_memory_android_hardware_buffer`).
+    #[cfg(target_os = "android")]
+    AndroidAhb(NonNull<c_void>),
+    /// OpenHarmony `OH_NativeBuffer*` (`VK_OHOS_external_memory`).
+    #[cfg(target_env = "ohos")]
+    OhosNativeBuffer(NonNull<c_void>),
 }
 
 /// A native surface handle retained by the host for the life of the surface.
@@ -191,6 +231,14 @@ impl RawSurfaceHandle {
             window: raw_window_handle::AndroidNdkWindowHandle::new(window).into(),
         }
     }
+
+    #[cfg(target_env = "ohos")]
+    pub fn ohos(window: NonNull<c_void>) -> Self {
+        Self::Window {
+            display: Some(raw_window_handle::OhosDisplayHandle::new().into()),
+            window: raw_window_handle::OhosNdkWindowHandle::new(window).into(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -200,9 +248,9 @@ mod tests {
     #[test]
     fn candidates_start_with_the_platform_default() {
         let first = RasterBackend::candidates()[0];
-        if cfg!(target_vendor = "apple") && !cfg!(target_os = "android") {
+        if cfg!(target_vendor = "apple") && !cfg!(any(target_os = "android", target_env = "ohos")) {
             assert_eq!(first, RasterBackend::Metal);
-        } else if cfg!(target_os = "android") {
+        } else if cfg!(any(target_os = "android", target_env = "ohos")) {
             assert_eq!(first, RasterBackend::Vulkan);
         }
     }

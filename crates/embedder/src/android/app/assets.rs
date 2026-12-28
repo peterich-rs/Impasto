@@ -180,5 +180,6 @@ fn image_handle(source: &str, rgba: decode::Rgba) -> crate::ImageHandle {
         animated: false,
         pixels: Arc::from(rgba.pixels),
         gpu: None,
+        hardware: None,
     }
 }

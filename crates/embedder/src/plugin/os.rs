@@ -4,6 +4,19 @@ pub use crate::plugin::os_channel::{ChannelError, NativeChannel};
 pub use crate::plugin::os_events::{NativeEventChannel, NativeEventStream};
 pub use crate::plugin::os_plugin::{NativePlugin, NativePluginError};
 
+#[cfg(target_env = "ohos")]
+pub mod ohos {
+    /// Reads plain text from the HarmonyOS system pasteboard via `libpasteboard.so` + `libudmf.so`.
+    pub fn get_clipboard_text() -> Option<String> {
+        crate::ohos::native_plugins::pasteboard_get_plain_text()
+    }
+
+    /// Writes plain text to the HarmonyOS system pasteboard via `libpasteboard.so` + `libudmf.so`.
+    pub fn set_clipboard_text(text: &str) -> bool {
+        crate::ohos::native_plugins::pasteboard_set_plain_text(text)
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod android {
     use std::sync::Arc;

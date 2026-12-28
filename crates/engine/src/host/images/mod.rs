@@ -17,7 +17,7 @@ pub use cache::ImageCache;
 pub(crate) use service::{ImageService, ImageSink};
 pub use types::{
     DecodeTarget, ExternalFrame, IMAGE_BODY_LIMIT, ImageDecoder, ImageError, ImageHandle,
-    ImageReady, ImageRequest, ImportExternalFrame, scale_bucket, source_log,
+    ImageReady, ImageRequest, ImportExternalFrame, PackagedDecodeAttempt, scale_bucket, source_log,
 };
 pub(crate) use types::{ExternalGpuFrame, ImageLoader, display_pixel_size};
 #[cfg(test)]

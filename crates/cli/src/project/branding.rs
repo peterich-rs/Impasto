@@ -282,6 +282,15 @@ pub(crate) fn sync_native(root: &Path, options: SyncNativeOptions) -> Result<()>
                 write_macos_native_assets(&xcassets, &spec)?;
                 updated.push(xcassets);
             }
+            "ohos" => {
+                let ohos_dir = app.root.join("ohos");
+                ensure!(
+                    ohos_dir.is_dir(),
+                    "Missing ohos/ project directory; run `impasto sync --platform ohos` first"
+                );
+                write_ohos_native_assets(&ohos_dir, &spec)?;
+                updated.push(ohos_dir);
+            }
             other => bail!("Unsupported platform {other:?}"),
         }
     }
@@ -354,6 +363,31 @@ pub(crate) fn write_android_native_assets(res_dir: &Path, spec: &NativeAssetsSpe
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"launch_background\">{}</color>\n</resources>\n",
             format_hex_color(spec.launch_background_dark)
         ),
+    )?;
+    Ok(())
+}
+
+/// Writes app icons and start-window background color into an editable `ohos/` project directory.
+pub(crate) fn write_ohos_native_assets(ohos_dir: &Path, spec: &NativeAssetsSpec) -> Result<()> {
+    let icon = scaled(&spec.icon, 192);
+    png(
+        &ohos_dir.join("AppScope/resources/base/media/app_icon.png"),
+        &icon,
+    )?;
+    png(
+        &ohos_dir.join("entry/src/main/resources/base/media/icon.png"),
+        &icon,
+    )?;
+    plugins::write(
+        &ohos_dir.join("entry/src/main/resources/base/element/color.json"),
+        &serde_json::to_string_pretty(&json!({
+            "color": [
+                {
+                    "name": "start_window_background",
+                    "value": format_hex_color(spec.launch_background),
+                }
+            ]
+        }))?,
     )?;
     Ok(())
 }
@@ -631,10 +665,14 @@ fn write_android_theme(directory: &Path, attributes: &str) -> Result<()> {
 }
 
 pub(crate) fn android_icon(app: &App) -> Option<&'static str> {
-    app.branding
-        .icon
-        .as_ref()
-        .map(|_| "@mipmap/impasto_brand_icon")
+    app.branding.icon.as_ref()?;
+    let manifest = app.root.join("android/app/src/main/AndroidManifest.xml");
+    if let Ok(xml) = fs::read_to_string(manifest)
+        && xml.contains("android:icon=")
+    {
+        return None;
+    }
+    Some("@mipmap/impasto_brand_icon")
 }
 
 pub(crate) fn android_theme(app: &App) -> &'static str {
@@ -684,10 +722,19 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
         return Ok(plist);
     }
     let project = fs::read_to_string(app.root.join("ios/Runner.xcodeproj/project.pbxproj"))?;
-    ensure!(
-        !project.contains(".xcassets"),
-        "The iOS Runner and generated branding share Assets.car. Configure the branding in the Runner asset catalog"
-    );
+    if project.contains(".xcassets") {
+        if !app.branding.has_launch_color()
+            && app
+                .root
+                .join("ios/Runner/Assets.xcassets/AppIcon.appiconset")
+                .is_dir()
+        {
+            return Ok(plist);
+        }
+        bail!(
+            "The iOS Runner and generated branding share Assets.car. Configure the branding in the Runner asset catalog"
+        );
+    }
     ensure!(
         !app.branding.has_launch_color() || app.ios.launch_storyboard.is_none(),
         "branding.launch_background conflicts with ios.launch_storyboard"
@@ -762,6 +809,16 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
 pub(crate) fn macos(app: &App, resources: &Path) -> Result<Dictionary> {
     let mut plist = Dictionary::new();
     if let Some(icon) = app.branding.load_icon(&app.root)? {
+        let project = fs::read_to_string(app.root.join("macos/Runner.xcodeproj/project.pbxproj"))
+            .unwrap_or_default();
+        if project.contains(".xcassets")
+            && app
+                .root
+                .join("macos/Runner/Assets.xcassets/AppIcon.appiconset")
+                .is_dir()
+        {
+            return Ok(plist);
+        }
         fs::create_dir_all(resources)?;
         let temp = tempfile::tempdir_in(
             resources
@@ -1077,6 +1134,47 @@ mod tests {
         assert!(resources.join("Assets.car").is_file());
         assert!(plist.contains_key("CFBundleIcons"));
         assert!(plist.contains_key("UILaunchScreen"));
+        Ok(())
+    }
+
+    #[test]
+    fn ios_and_macos_yield_icon_to_native_runner_asset_catalog() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path();
+        let mut manifest = fs::read_to_string(root.join("app.toml"))?;
+        manifest.push_str("\n[branding]\nicon = 'icon.png'\n");
+        fs::write(root.join("app.toml"), manifest)?;
+        let pixels = RgbaImage::from_pixel(1024, 1024, Rgba([96, 140, 190, 255]));
+        png(&root.join("icon.png"), &pixels)?;
+
+        for platform in ["ios", "macos"] {
+            fs::create_dir_all(root.join(format!("{platform}/Runner.xcodeproj")))?;
+            fs::write(
+                root.join(format!("{platform}/Runner.xcodeproj/project.pbxproj")),
+                "path = Assets.xcassets;",
+            )?;
+            fs::create_dir_all(root.join(format!(
+                "{platform}/Runner/Assets.xcassets/AppIcon.appiconset"
+            )))?;
+        }
+
+        let app = App::load(root)?;
+        let ios_out = root.join("ios-resources");
+        assert!(ios(&app, "iphonesimulator", &ios_out)?.is_empty());
+        assert!(!ios_out.exists());
+
+        let mac_out = root.join("mac-resources");
+        assert!(macos(&app, &mac_out)?.is_empty());
+        assert!(!mac_out.exists());
+
+        // Custom .xcassets without launch-color support in Runner still rejects launch_background.
+        let mut with_launch = fs::read_to_string(root.join("app.toml"))?;
+        with_launch.push_str("launch_background = '#f3f1ec'\n");
+        fs::write(root.join("app.toml"), with_launch)?;
+        let Err(error) = ios(&App::load(root)?, "iphonesimulator", &ios_out) else {
+            bail!("expected launch_background + .xcassets to fail");
+        };
+        assert!(error.to_string().contains("share Assets.car"), "{error}");
         Ok(())
     }
 }

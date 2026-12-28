@@ -171,6 +171,7 @@ fn decode(
         animated: false,
         pixels: Arc::from(pixels),
         gpu: None,
+        hardware: None,
     })
 }
 

@@ -7,6 +7,13 @@
 )]
 mod android;
 
+#[cfg(target_env = "ohos")]
+#[allow(
+    unsafe_code,
+    reason = "OHOS N-API module registration requires init_array and no_mangle"
+)]
+mod ohos;
+
 /// Registers the complete development-host catalog.
 pub fn register(registrar: &mut impasto::PluginRegistrar) {
     impasto_app_state::register(registrar);

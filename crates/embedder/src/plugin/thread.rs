@@ -470,7 +470,67 @@ fn build_cpu_mask(cpus: &[usize]) -> Option<[usize; CPU_SET_WORDS]> {
     any.then_some(mask)
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(target_env = "ohos")]
+fn apply_current_thread(role: ThreadRole) {
+    // OpenHarmony NDK <qos/qos.h> QoS_Level enum values (@since 12).
+    const QOS_BACKGROUND: std::ffi::c_int = 0;
+    const QOS_UTILITY: std::ffi::c_int = 1;
+    const QOS_USER_INITIATED: std::ffi::c_int = 3;
+    const QOS_USER_INTERACTIVE: std::ffi::c_int = 5;
+
+    type SetThreadQosFn = unsafe extern "C" fn(std::ffi::c_int) -> std::ffi::c_int;
+
+    #[cfg(feature = "host")]
+    {
+        struct QosApi {
+            _lib: libloading::Library,
+            set_thread_qos: SetThreadQosFn,
+        }
+        static QOS_API: OnceLock<Option<QosApi>> = OnceLock::new();
+        let api = QOS_API.get_or_init(|| {
+            #[expect(unsafe_code, reason = "dynamically loads OHOS system libqos.so")]
+            // SAFETY: `libqos.so` is an OpenHarmony NDK system library kept alive in `QOS_API`.
+            unsafe {
+                let lib = libloading::Library::new("libqos.so").ok()?;
+                let set_thread_qos = *lib.get::<SetThreadQosFn>(b"OH_QoS_SetThreadQoS\0").ok()?;
+                Some(QosApi {
+                    _lib: lib,
+                    set_thread_qos,
+                })
+            }
+        });
+        let Some(api) = api.as_ref() else {
+            return;
+        };
+        let level = match role {
+            ThreadRole::Render | ThreadRole::UiBoot => QOS_USER_INTERACTIVE,
+            ThreadRole::UserInitiated => QOS_USER_INITIATED,
+            ThreadRole::Utility => QOS_UTILITY,
+            ThreadRole::Background => QOS_BACKGROUND,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "sets OpenHarmony QoS level on the calling thread"
+        )]
+        // SAFETY: `level` is a valid `QoS_Level` discriminant defined by `<qos/qos.h>`.
+        let status = unsafe { (api.set_thread_qos)(level) };
+        if status != 0 {
+            tracing::debug!(?role, status, "could not set OHOS thread QoS");
+        }
+    }
+    #[cfg(not(feature = "host"))]
+    {
+        let _ = (
+            role,
+            QOS_BACKGROUND,
+            QOS_UTILITY,
+            QOS_USER_INITIATED,
+            QOS_USER_INTERACTIVE,
+        );
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
 fn apply_current_thread(_role: ThreadRole) {}
 
 #[cfg(test)]

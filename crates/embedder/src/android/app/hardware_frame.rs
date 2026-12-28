@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crate::types::{PixelSize, Status};
+use crate::types::{HardwareBufferHandle, PixelSize, Status};
 use crate::{GpuImageBox, RasterBackendHost};
 use jni::{
     Env, JavaVM,
@@ -110,8 +110,9 @@ impl HardwareFrame {
                     // SAFETY: Kotlin awaited the producer fence and the global
                     // Image lease preserves the native frame for the texture's lifetime.
                     match unsafe {
-                        raster.import_android_texture(
-                            buffer,
+                        raster.import_hardware_buffer(
+                            HardwareBufferHandle::AndroidAhb(buffer),
+                            None,
                             self.size,
                             Box::new(move || drop(hold)),
                         )

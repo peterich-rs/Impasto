@@ -75,6 +75,27 @@ pub fn run_in(project_root: &Path, options: RunOptions, flavor: Option<&str>) ->
             &sink,
         );
     }
+    if device == "ohos" || device.starts_with("ohos:") {
+        let serial = crate::platforms::ohos::hdc::resolve_serial(device.strip_prefix("ohos:"))?;
+        let artifact = crate::platforms::ohos::hvigor::build(
+            &app,
+            &settings,
+            crate::platforms::ohos::hvigor::OhosArtifactKind::Hap,
+        )?;
+        crate::platforms::ohos::hdc::install_and_launch(
+            &serial,
+            &artifact.path,
+            &app.ohos_bundle_name(),
+            None,
+            options.verbose,
+        )?;
+        sink.emit(&IdeEvent::AppStarted {
+            app_id: app.name,
+            platform: "ohos".to_owned(),
+            artifact: artifact.path,
+        });
+        return Ok(());
+    }
     if device != "macos" {
         let serial = if device == "android" {
             crate::diagnostics::devtools::android_serial()?

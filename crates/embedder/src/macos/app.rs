@@ -1021,6 +1021,7 @@ fn image_handle(source: &str, rgba: crate::macos::pixels::Rgba) -> crate::ImageH
         animated: false,
         pixels: Arc::from(rgba.pixels),
         gpu: None,
+        hardware: None,
     }
 }
 

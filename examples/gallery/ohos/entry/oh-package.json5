@@ -1,0 +1,13 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "Impasto Gallery entry module.",
+  "main": "",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@impasto/host": "file:../../../../crates/embedder/ohos/host",
+    "@impasto/clipboard-ohos": "file:../../../../packages/clipboard/ohos",
+    "@impasto/linking-ohos": "file:../../../../packages/linking/ohos",
+    "@impasto/storage-ohos": "file:../../../../packages/storage/ohos"
+  }
+}

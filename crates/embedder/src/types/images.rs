@@ -23,7 +23,38 @@ pub struct ExternalFrame {
     pub pixels: Vec<u8>,
 }
 
-/// Decoded image. `gpu` is set when `io` already uploaded the texture.
+/// Premultiplication state of a pending native hardware image buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareAlphaType {
+    Opaque,
+    Premultiplied,
+    Unpremultiplied,
+}
+
+/// Platform-owned native hardware buffer produced on the `io` thread and materialized
+/// into a GPU texture on the `raster` thread without CPU pixel staging.
+pub trait HardwareImageBuffer: Send + Sync + std::fmt::Debug {
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    fn handle(&self) -> crate::types::HardwareBufferHandle;
+    fn size(&self) -> crate::types::PixelSize;
+    fn alpha_type(&self) -> HardwareAlphaType;
+    /// Straight-alpha sRGB RGBA8 CPU readback fallback when GPU external import
+    /// is unavailable or returns `Ok(None)`.
+    fn read_rgba_fallback(&self) -> Option<Vec<u8>>;
+}
+
+/// Outcome of trying to decode a packaged static image directly from a native asset descriptor.
+#[derive(Debug)]
+pub enum PackagedDecodeAttempt {
+    /// Decoded static image directly without reading the encoded file into a `Vec<u8>`.
+    Decoded(ImageHandle),
+    /// Multi-frame animated asset, active dev hot-reload override, or compressed/unsupported
+    /// descriptor: instructs `pipeline.rs` to fall back to `load_asset_bytes`.
+    FallbackToBytes,
+}
+
+/// Decoded image. `gpu` is set when `io` already uploaded the texture, and `hardware`
+/// holds an unmaterialized native DMA buffer awaiting Raster-thread GPU import.
 #[derive(Debug)]
 pub struct ImageHandle {
     pub geometry: FrameGeometry,
@@ -35,6 +66,9 @@ pub struct ImageHandle {
     pub pixels: Arc<[u8]>,
     /// Present blits this. Empty pixels are fine once it is set.
     pub gpu: Option<GpuImageBox>,
+    /// Pending platform hardware buffer (e.g. OHOS DMA `OH_NativeBuffer`) to be imported
+    /// directly into the GPU on the raster thread, avoiding application-side CPU pixel copies.
+    pub hardware: Option<Arc<dyn HardwareImageBuffer>>,
 }
 
 impl ImageHandle {
@@ -218,6 +252,19 @@ pub trait ImageDecoder: Send + Sync {
         _source: &str,
         _scale_bucket: u8,
     ) -> Option<Result<Arc<[u8]>, ImageError>> {
+        None
+    }
+
+    /// Attempts to decode a packaged static image directly from a native asset descriptor
+    /// without reading the encoded file into memory. Returns `None` when not supported by
+    /// the platform decoder or when the asset is missing.
+    fn try_decode_packaged_sized(
+        &self,
+        _source: &str,
+        _scale_bucket: u8,
+        _target: Option<DecodeTarget>,
+        _max_encoded_bytes: usize,
+    ) -> Option<Result<PackagedDecodeAttempt, ImageError>> {
         None
     }
 }

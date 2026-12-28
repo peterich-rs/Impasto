@@ -1,0 +1,3 @@
+#include "AppInfo.xcconfig"
+#include "../../.impasto/darwin/ios/Generated.xcconfig"
+#include? "../../.impasto/darwin/ios/Release.xcconfig"

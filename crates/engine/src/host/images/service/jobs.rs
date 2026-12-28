@@ -31,6 +31,7 @@ pub(super) enum JobOutcome {
         pixels: Arc<[u8]>,
         geometry: embedder::plugin::FrameGeometry,
         gpu: Option<crate::raster::GpuImage>,
+        hardware: Option<Arc<dyn embedder::HardwareImageBuffer>>,
         animation: Arc<Mutex<Option<PendingAnimation>>>,
     },
     Aliased {
@@ -357,6 +358,7 @@ impl Loader {
                 pixels,
                 geometry,
                 gpu,
+                hardware,
                 animation,
             } => {
                 if start_animation
@@ -373,6 +375,7 @@ impl Loader {
                     pixels: Arc::clone(pixels),
                     geometry: *geometry,
                     gpu: gpu.clone().map(embedder::GpuImageBox::new),
+                    hardware: hardware.clone(),
                 }))
             }
         }

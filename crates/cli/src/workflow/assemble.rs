@@ -199,6 +199,9 @@ pub fn run_cli(args: AssembleArgs) -> Result<FrameworkOutputs> {
             },
             min_macos: args.min_os.unwrap_or_else(|| "13.0".to_owned()),
         }),
+        TargetPlatform::Ohos => {
+            bail!("Use `impasto build hap` to assemble HarmonyOS NEXT targets")
+        }
     };
 
     let assets_subdir = if platform == TargetPlatform::Android {

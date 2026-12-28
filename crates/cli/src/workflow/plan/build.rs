@@ -261,6 +261,7 @@ pub fn build_configuration_plan(
             };
             (None, Some(view))
         }
+        TargetPlatform::Ohos => (None, None),
     };
 
     Ok(ConfigurationPlan {

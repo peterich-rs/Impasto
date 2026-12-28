@@ -7,16 +7,16 @@
 use std::any::Any;
 use std::fmt;
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::ffi::c_void;
-#[cfg(target_os = "android")]
-use std::ptr::NonNull;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::time::Duration;
 
 use crate::plugin::FrameGeometry;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use crate::plugin::{MetalNv12Chroma, MetalTexture};
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+use crate::types::raster::HardwareBufferHandle;
 use crate::types::raster::{PixelSize, RawSurfaceHandle, Status};
 
 /// Language-agnostic packaged program payload handed by a platform shell to the engine launcher.
@@ -167,33 +167,20 @@ pub trait RasterBackendHost {
         converted: bool,
     ) -> Option<GpuImageBox>;
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn supports_hardware_buffers(&self) -> bool;
 
     /// # Safety
-    /// `buffer` must point to a live `AHardwareBuffer` retained until `release` runs.
-    #[cfg(target_os = "android")]
+    /// `buffer` must wrap a live, immutable, GPU-sampleable platform hardware buffer
+    /// retained until `release` runs.
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     #[expect(
         unsafe_code,
-        reason = "imports a foreign Android HardwareBuffer pointer"
+        reason = "imports a foreign native hardware buffer pointer with optional sync fence"
     )]
-    unsafe fn import_android_texture(
+    unsafe fn import_hardware_buffer(
         &self,
-        buffer: NonNull<c_void>,
-        size: PixelSize,
-        release: Box<dyn FnOnce() + Send + Sync>,
-    ) -> Result<Option<GpuImageBox>, Status>;
-
-    /// # Safety
-    /// `buffer` must point to a live `AHardwareBuffer` retained until `release` runs.
-    #[cfg(target_os = "android")]
-    #[expect(
-        unsafe_code,
-        reason = "imports a foreign Android HardwareBuffer pointer with sync fence"
-    )]
-    unsafe fn import_android_texture_fenced(
-        &self,
-        buffer: NonNull<c_void>,
+        buffer: HardwareBufferHandle,
         acquire_fence: Option<std::os::fd::OwnedFd>,
         size: PixelSize,
         release: Box<dyn FnOnce() + Send + Sync>,

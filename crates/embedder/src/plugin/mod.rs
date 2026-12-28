@@ -28,7 +28,9 @@ pub use path_registry::{
 };
 pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
 #[cfg(target_os = "android")]
-pub use texture::{AndroidHardwareBuffer, HardwareBufferRelease};
+pub use texture::AndroidHardwareBuffer;
+#[cfg(target_env = "ohos")]
+pub use texture::OhosNativeBuffer;
 pub use texture::{
     ExternalFrame, ExternalTexture, ExternalTextureRegistry, HardwareBufferCapabilities,
     TextureError,
@@ -36,6 +38,8 @@ pub use texture::{
 #[doc(hidden)]
 pub use texture::{ExternalTextureOp, TextureFrame};
 pub use texture::{FrameGeometry, Rotation, SurfaceTransform, YuvMatrix};
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub use texture::{HardwareBufferRelease, NativeHardwareBuffer};
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use texture::{MetalNv12Chroma, MetalTexture};
 pub use value::{
