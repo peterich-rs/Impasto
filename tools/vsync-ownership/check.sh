@@ -21,6 +21,7 @@ COVERED_FILES=(
   "crates/embedder/src/android/vsync.rs"
   "crates/embedder/src/macos/vsync.rs"
   "crates/embedder/src/ios/vsync.rs"
+  "crates/embedder/src/ohos/vsync.rs"
 )
 
 read_sync_commit() {
@@ -69,7 +70,7 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
 Usage:
   check.sh [SPEC] [CFG]                    Run TLC model checking on VsyncOwnership.tla
   check.sh --check-sync-commit             Verify SKILL.md sync_commit is an ancestor of HEAD
-  check.sh --check-drift                   Verify no unaudited diff in the 13 covered files since sync_commit
+  check.sh --check-drift                   Verify no unaudited diff in the 14 covered files since sync_commit
   check.sh --check-sync-commit --check-drift
 EOF
   exit 0

@@ -20,7 +20,7 @@ Each invariant states one promise and the user harm prevented when it breaks:
 
 ## Coverage record & sync commit
 
-- **`sync_commit`**: `cd404a7146b0ed4d99e06fa3866186e1d50d7c9b`
+- **`sync_commit`**: `cb9d3775e93168e4c98fa5cf0ebf9d9923e6d967`
 
 Covered files and symbols:
 
@@ -37,6 +37,7 @@ Covered files and symbols:
 - `crates/embedder/src/android/vsync.rs`: `FrameClock` (`on_vsync`, `publish`, `request_frame_with_rate`, `cancel_if_token`)
 - `crates/embedder/src/macos/vsync.rs`: `WindowClock` / `WindowTarget` (`tick`, `request_frame_with_rate`, `cancel_if_token`)
 - `crates/embedder/src/ios/vsync.rs`: `DisplayLink` (`frame`, `request_frame_with_rate`, `cancel_if_token`)
+- `crates/embedder/src/ohos/vsync.rs`: `OhosFrameClock` / `OhosVsyncDriver` (`on_vsync`, `publish`, `request_frame_with_rate`, `cancel_if_token`, `update`, `on_callback`)
 
 ### Check whether a change touches covered code
 
@@ -50,7 +51,7 @@ tools/vsync-ownership/check.sh --check-drift
 Or inspect directly with:
 
 ```sh
-git diff cd404a7146b0ed4d99e06fa3866186e1d50d7c9b..HEAD -- \
+git diff cb9d3775e93168e4c98fa5cf0ebf9d9923e6d967..HEAD -- \
   crates/engine/src/host/scheduler.rs \
   crates/engine/src/host/runtime/compositor_animation.rs \
   crates/engine/src/host/runtime.rs \
@@ -63,7 +64,8 @@ git diff cd404a7146b0ed4d99e06fa3866186e1d50d7c9b..HEAD -- \
   crates/engine/src/host/queue.rs \
   crates/embedder/src/android/vsync.rs \
   crates/embedder/src/macos/vsync.rs \
-  crates/embedder/src/ios/vsync.rs
+  crates/embedder/src/ios/vsync.rs \
+  crates/embedder/src/ohos/vsync.rs
 ```
 
 Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiEngine::compositor.generation`.
@@ -92,7 +94,7 @@ When TLC fails:
 ## Scope, bounds & exclusions
 
 - **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
-- **Baseline status at `cd404a7146b0ed4d99e06fa3866186e1d50d7c9b`**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android `primedByTouch` / `consumedOrder` invalidation and Phase 7.1.7 `UiEngine` field grouping).
+- **Baseline status at `cb9d3775e93168e4c98fa5cf0ebf9d9923e6d967`**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android/OHOS `primedByTouch` / `consumedOrder` invalidation, OHOS `OhosFrameClock` / `OhosVsyncDriver`, and `raster_engine.rs` hardware image materialization).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).

@@ -722,10 +722,19 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
         return Ok(plist);
     }
     let project = fs::read_to_string(app.root.join("ios/Runner.xcodeproj/project.pbxproj"))?;
-    ensure!(
-        !project.contains(".xcassets"),
-        "The iOS Runner and generated branding share Assets.car. Configure the branding in the Runner asset catalog"
-    );
+    if project.contains(".xcassets") {
+        if !app.branding.has_launch_color()
+            && app
+                .root
+                .join("ios/Runner/Assets.xcassets/AppIcon.appiconset")
+                .is_dir()
+        {
+            return Ok(plist);
+        }
+        bail!(
+            "The iOS Runner and generated branding share Assets.car. Configure the branding in the Runner asset catalog"
+        );
+    }
     ensure!(
         !app.branding.has_launch_color() || app.ios.launch_storyboard.is_none(),
         "branding.launch_background conflicts with ios.launch_storyboard"
@@ -800,6 +809,16 @@ pub(crate) fn ios(app: &App, sdk: &str, resources: &Path) -> Result<Dictionary> 
 pub(crate) fn macos(app: &App, resources: &Path) -> Result<Dictionary> {
     let mut plist = Dictionary::new();
     if let Some(icon) = app.branding.load_icon(&app.root)? {
+        let project = fs::read_to_string(app.root.join("macos/Runner.xcodeproj/project.pbxproj"))
+            .unwrap_or_default();
+        if project.contains(".xcassets")
+            && app
+                .root
+                .join("macos/Runner/Assets.xcassets/AppIcon.appiconset")
+                .is_dir()
+        {
+            return Ok(plist);
+        }
         fs::create_dir_all(resources)?;
         let temp = tempfile::tempdir_in(
             resources
@@ -1115,6 +1134,47 @@ mod tests {
         assert!(resources.join("Assets.car").is_file());
         assert!(plist.contains_key("CFBundleIcons"));
         assert!(plist.contains_key("UILaunchScreen"));
+        Ok(())
+    }
+
+    #[test]
+    fn ios_and_macos_yield_icon_to_native_runner_asset_catalog() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path();
+        let mut manifest = fs::read_to_string(root.join("app.toml"))?;
+        manifest.push_str("\n[branding]\nicon = 'icon.png'\n");
+        fs::write(root.join("app.toml"), manifest)?;
+        let pixels = RgbaImage::from_pixel(1024, 1024, Rgba([96, 140, 190, 255]));
+        png(&root.join("icon.png"), &pixels)?;
+
+        for platform in ["ios", "macos"] {
+            fs::create_dir_all(root.join(format!("{platform}/Runner.xcodeproj")))?;
+            fs::write(
+                root.join(format!("{platform}/Runner.xcodeproj/project.pbxproj")),
+                "path = Assets.xcassets;",
+            )?;
+            fs::create_dir_all(root.join(format!(
+                "{platform}/Runner/Assets.xcassets/AppIcon.appiconset"
+            )))?;
+        }
+
+        let app = App::load(root)?;
+        let ios_out = root.join("ios-resources");
+        assert!(ios(&app, "iphonesimulator", &ios_out)?.is_empty());
+        assert!(!ios_out.exists());
+
+        let mac_out = root.join("mac-resources");
+        assert!(macos(&app, &mac_out)?.is_empty());
+        assert!(!mac_out.exists());
+
+        // Custom .xcassets without launch-color support in Runner still rejects launch_background.
+        let mut with_launch = fs::read_to_string(root.join("app.toml"))?;
+        with_launch.push_str("launch_background = '#f3f1ec'\n");
+        fs::write(root.join("app.toml"), with_launch)?;
+        let Err(error) = ios(&App::load(root)?, "iphonesimulator", &ios_out) else {
+            bail!("expected launch_background + .xcassets to fail");
+        };
+        assert!(error.to_string().contains("share Assets.car"), "{error}");
         Ok(())
     }
 }
