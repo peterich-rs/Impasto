@@ -87,7 +87,9 @@ impl GpuBackend {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => Some(metal.architecture()),
             #[cfg(any(target_os = "android", target_env = "ohos"))]
-            Self::Vulkan(_) | Self::Gles(_) => Some(ActiveSkiaArchitecture::Ganesh),
+            Self::Vulkan(vk) => Some(vk.architecture()),
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
+            Self::Gles(_) => Some(ActiveSkiaArchitecture::Ganesh),
             #[cfg(not(any(
                 target_os = "ios",
                 target_os = "macos",
@@ -106,16 +108,7 @@ impl GpuBackend {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.make_render_target(info),
             #[cfg(any(target_os = "android", target_env = "ohos"))]
-            Self::Vulkan(vk) => skia_safe::gpu::surfaces::render_target(
-                &mut vk.direct_context,
-                skia_safe::gpu::Budgeted::Yes,
-                info,
-                None,
-                skia_safe::gpu::SurfaceOrigin::TopLeft,
-                None,
-                false,
-                false,
-            ),
+            Self::Vulkan(vk) => vk.make_render_target(info),
             #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => skia_safe::gpu::surfaces::render_target(
                 &mut egl.direct_context,
@@ -145,9 +138,7 @@ impl GpuBackend {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Metal(metal) => metal.trim_gpu(),
             #[cfg(any(target_os = "android", target_env = "ohos"))]
-            Self::Vulkan(vk) => {
-                vk.direct_context.free_gpu_resources();
-            }
+            Self::Vulkan(vk) => vk.trim_gpu(),
             #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::Gles(egl) => egl.trim_gpu(),
             #[cfg(not(any(

@@ -11,13 +11,16 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-linux-ohos"
-FEATURES = "ganesh-gl-jpegd-jpege-pdf-textlayout-vulkan"
+FEATURES = "ganesh-gl-graphite-jpegd-jpege-pdf-textlayout-vulkan"
 ARCHIVE = f"skia-binaries-3efd44b091e3bab76a56-{TARGET}-{FEATURES}.tar.gz"
-SHA256 = "68c9eea61902f6346b8558c7e7b715c76b88250b283357e34456a0e09b7dd0f6"
+SHA256 = "b549f2970540c3ff41273716da88813eb3eb68222e62a5575c0a821f85366a52"
 GPU_SYMBOLS = (
     "C_GrGLInterface_MakeNativeInterface",
     "C_GrDirectContext_MakeGL",
     "C_GrDirectContexts_MakeVulkan",
+    "C_ContextFactory_MakeVulkan",
+    "C_Context_makeRecorder",
+    "C_Context_submit",
 )
 
 
@@ -43,6 +46,7 @@ def sdk_home():
     candidates.extend(
         (
             Path("/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony"),
+            Path.home() / "Library/OpenHarmony/Sdk/6.1.1-LTS",
             Path.home() / "Library/OpenHarmony/Sdk/5.0.0-Release",
         )
     )
@@ -73,7 +77,7 @@ def build_env(sdk):
 
 
 def link_raster_tests(args, env):
-    # Keep the Ganesh entry points even though headless tests need no GPU.
+    # Keep the Ganesh and Graphite entry points even though headless tests need no GPU.
     command = [
         "cargo", "rustc", *args, "--test", "raster_golden_suite",
         "--message-format=json-render-diagnostics", "--",
@@ -147,7 +151,7 @@ def main():
     missing = required.difference(symbols.splitlines())
     if missing:
         raise SystemExit(f"Missing Skia symbols: {sorted(missing)}")
-    print(f"Linked OHOS raster tests with SkParagraph, GL and Vulkan: {binary}")
+    print(f"Linked OHOS raster tests with SkParagraph, GL, Ganesh Vulkan and Graphite Vulkan: {binary}")
 
 
 if __name__ == "__main__":

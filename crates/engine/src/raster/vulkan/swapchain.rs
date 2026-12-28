@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ash::vk;
 use skia_safe::{ColorType, Surface};
@@ -10,7 +11,7 @@ use super::{
     VulkanContext, VulkanCore, build_vulkan_context, create_vulkan_instance, select_physical_device,
 };
 use crate::raster::present::{AdaptiveBackingPolicy, DrawableDamageHistory, RetainedBackingState};
-use crate::raster::{PixelSize, RasterBackend, RawSurfaceHandle, Status};
+use crate::raster::{PixelSize, RasterBackend, RawSurfaceHandle, SkiaArchitecture, Status};
 
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
@@ -28,9 +29,141 @@ pub(super) struct AcquiredFrame {
     pub(super) vk_image: vk::Image,
 }
 
-/// Persistent Ganesh offscreen surface backing retained partial redraws across swapchain frames.
+/// Persistent device-local `VkImage` backing retained partial redraws under Skia Graphite.
+///
+/// Storing the raw Vulkan image instead of a Graphite `Surface` ensures `VulkanWindowSurface`
+/// never outlives `graphite::Recorder` during teardown or device recovery.
+pub(super) struct GraphiteBackingImage {
+    core: Arc<VulkanCore>,
+    pub(super) image: vk::Image,
+    memory: vk::DeviceMemory,
+    pub(super) format: vk::Format,
+    pub(super) usage: vk::ImageUsageFlags,
+    pub(super) layout: vk::ImageLayout,
+    pub(super) last_used_epoch: u64,
+}
+
+impl GraphiteBackingImage {
+    pub(super) fn new(
+        core: &Arc<VulkanCore>,
+        pixels: PixelSize,
+        format: vk::Format,
+    ) -> Option<Self> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::INPUT_ATTACHMENT
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        let image_ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: pixels.width,
+                height: pixels.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        #[expect(
+            unsafe_code,
+            reason = "allocating device-local VkImage and VkDeviceMemory for Graphite retained backing"
+        )]
+        // SAFETY: `core.device` and `core.physical_device` are live validated Vulkan handles.
+        unsafe {
+            let image = core.device.create_image(&image_ci, None).ok()?;
+            let mem_req = core.device.get_image_memory_requirements(image);
+            let mem_props = core
+                .instance
+                .get_physical_device_memory_properties(core.physical_device);
+            let mem_type_idx = (0..mem_props.memory_type_count)
+                .find(|&i| {
+                    (mem_req.memory_type_bits & (1 << i)) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .or_else(|| {
+                    (0..mem_props.memory_type_count)
+                        .find(|&i| (mem_req.memory_type_bits & (1 << i)) != 0)
+                });
+            let Some(mem_type_idx) = mem_type_idx else {
+                core.device.destroy_image(image, None);
+                return None;
+            };
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let alloc_ci = vk::MemoryAllocateInfo::default()
+                .allocation_size(mem_req.size)
+                .memory_type_index(mem_type_idx)
+                .push_next(&mut dedicated);
+            let memory = match core.device.allocate_memory(&alloc_ci, None) {
+                Ok(mem) => mem,
+                Err(_) => {
+                    core.device.destroy_image(image, None);
+                    return None;
+                }
+            };
+            if core.device.bind_image_memory(image, memory, 0).is_err() {
+                core.device.destroy_image(image, None);
+                core.device.free_memory(memory, None);
+                return None;
+            }
+            Some(Self {
+                core: Arc::clone(core),
+                image,
+                memory,
+                format,
+                usage,
+                layout: vk::ImageLayout::UNDEFINED,
+                last_used_epoch: 0,
+            })
+        }
+    }
+}
+
+impl Drop for GraphiteBackingImage {
+    fn drop(&mut self) {
+        let current_epoch = self.core.skia_submit_epoch.load(Ordering::Acquire);
+        let maybe_in_flight = self.last_used_epoch != 0
+            && current_epoch.saturating_sub(self.last_used_epoch) < MAX_FRAMES_IN_FLIGHT as u64;
+        #[expect(
+            unsafe_code,
+            reason = "destroying Graphite retained backing VkImage and VkDeviceMemory safely"
+        )]
+        // SAFETY: `self.core` retains `vk::Device`; wait for GPU idle whenever the backing
+        // could still be referenced by an in-flight submission.
+        unsafe {
+            if maybe_in_flight {
+                let _guard = self
+                    .core
+                    .queue_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = self.core.device.device_wait_idle();
+            }
+            if self.image != vk::Image::null() {
+                self.core.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.core.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+/// Backend-specific storage for a persistent Vulkan retained offscreen backing target.
+pub(super) enum VulkanBackingTarget {
+    Ganesh(Surface),
+    Graphite(GraphiteBackingImage),
+}
+
+/// Persistent offscreen backing enabling retained partial redraws across swapchain frames.
 pub(super) struct VulkanBackingSurface {
-    pub(super) surface: Surface,
+    pub(super) target: VulkanBackingTarget,
     pub(super) pixels: PixelSize,
     pub(super) color_type: ColorType,
     pub(super) device_generation: u64,
@@ -303,6 +436,7 @@ unsafe fn create_swapchain(
         return Err(Status::PresentFailed);
     }
     let desired_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::INPUT_ATTACHMENT
         | vk::ImageUsageFlags::TRANSFER_SRC
         | vk::ImageUsageFlags::TRANSFER_DST
         | vk::ImageUsageFlags::SAMPLED;
@@ -378,12 +512,13 @@ impl VulkanWindowSurface {
     /// The native window inside `handle` must remain live through the surface lifetime.
     #[expect(
         unsafe_code,
-        reason = "initializing Vulkan 1.1+ instance, device, swapchain, and Skia DirectContext"
+        reason = "initializing Vulkan 1.1+ instance, device, swapchain, and Skia GPU context"
     )]
     pub(crate) unsafe fn open_with_context(
         handle: RawSurfaceHandle,
         pixels: PixelSize,
         cache_dir: Option<&Path>,
+        requested: SkiaArchitecture,
     ) -> Result<(VulkanContext, Self), Status> {
         let entry = super::wsi::load_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan loader.
@@ -417,6 +552,7 @@ impl VulkanWindowSurface {
                 selected,
                 Some(vk_surface),
                 cache_dir,
+                requested,
             )
         }?;
 
@@ -429,6 +565,13 @@ impl VulkanWindowSurface {
                 return Err(err);
             }
         };
+        if ctx.is_graphite()
+            && !win_surface
+                .usage
+                .contains(vk::ImageUsageFlags::INPUT_ATTACHMENT)
+        {
+            return Err(Status::NoDevice(RasterBackend::Vulkan));
+        }
         Ok((ctx, win_surface))
     }
 
@@ -467,6 +610,13 @@ impl VulkanWindowSurface {
         // SAFETY: `core` and `vk_surface` are valid live Vulkan handles.
         match unsafe { Self::finish_surface(core, vk_surface, pixels) } {
             Ok(surface) => {
+                if vk_ctx.is_graphite()
+                    && !surface
+                        .usage
+                        .contains(vk::ImageUsageFlags::INPUT_ATTACHMENT)
+                {
+                    return Err(Status::NoDevice(RasterBackend::Vulkan));
+                }
                 vk_ctx.surface_verified = true;
                 Ok(surface)
             }

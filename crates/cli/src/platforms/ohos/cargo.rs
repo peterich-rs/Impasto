@@ -63,6 +63,7 @@ pub fn locate_ohos_sdk(explicit: Option<&Path>) -> Result<PathBuf> {
         ));
         if let Some(home) = env::var_os("HOME") {
             let home = PathBuf::from(home);
+            candidates.push(home.join("Library/OpenHarmony/Sdk/6.1.1-LTS"));
             candidates.push(home.join("Library/OpenHarmony/Sdk/5.0.0-Release"));
             candidates.push(home.join("Library/Huawei/Sdk/openharmony"));
         }

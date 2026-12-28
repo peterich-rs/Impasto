@@ -6,6 +6,8 @@ use skia_safe::{AlphaType, Color, ColorSpace, ColorType, ImageInfo, Surface, ima
 
 pub use embedder::types::raster::RawSurfaceHandle;
 
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+use crate::raster::SkiaArchitecture;
 use crate::raster::present::{BackingPresentMode, PresentOutcome, RetainedBackingState};
 use crate::raster::{PixelSize, RasterBackend, Rasterizer, Status};
 
@@ -164,7 +166,10 @@ impl Rasterizer {
             for &candidate in candidates {
                 match candidate {
                     RasterBackend::Vulkan => {
-                        match crate::raster::vulkan::VulkanContext::new(cache_dir) {
+                        match crate::raster::vulkan::VulkanContext::new(
+                            cache_dir,
+                            self.options.architecture,
+                        ) {
                             Ok(vk_ctx) => {
                                 *gpu_ref = Some(crate::raster::GpuBackend::Vulkan(vk_ctx));
                                 return Ok(());
@@ -179,20 +184,26 @@ impl Rasterizer {
                             }
                         }
                     }
-                    RasterBackend::Gles => match crate::raster::egl::EglContext::new(cache_dir) {
-                        Ok(egl_ctx) => {
-                            *gpu_ref = Some(crate::raster::GpuBackend::Gles(egl_ctx));
-                            return Ok(());
+                    RasterBackend::Gles => {
+                        if self.options.architecture == SkiaArchitecture::Graphite {
+                            last_error = Status::NoDevice(RasterBackend::Gles);
+                            continue;
                         }
-                        Err(err) => {
-                            tracing::info!(
-                                target: "impasto::gpu",
-                                %err,
-                                "eager EGL init unavailable; will retry on surface attach"
-                            );
-                            last_error = err;
+                        match crate::raster::egl::EglContext::new(cache_dir) {
+                            Ok(egl_ctx) => {
+                                *gpu_ref = Some(crate::raster::GpuBackend::Gles(egl_ctx));
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                tracing::info!(
+                                    target: "impasto::gpu",
+                                    %err,
+                                    "eager EGL init unavailable; will retry on surface attach"
+                                );
+                                last_error = err;
+                            }
                         }
-                    },
+                    }
                     RasterBackend::Metal | RasterBackend::Dx12 => {}
                 }
             }
@@ -361,7 +372,10 @@ impl Rasterizer {
                     // SAFETY: `handle` holds a retained live native window.
                     match unsafe {
                         crate::raster::vulkan::VulkanWindowSurface::open_with_context(
-                            handle, pixels, cache_dir,
+                            handle,
+                            pixels,
+                            cache_dir,
+                            self.options.architecture,
                         )
                     } {
                         Ok((vk_ctx, surface)) => {
@@ -379,6 +393,10 @@ impl Rasterizer {
                     }
                 }
                 RasterBackend::Gles => {
+                    if self.options.architecture == SkiaArchitecture::Graphite {
+                        last_error = Status::NoDevice(RasterBackend::Gles);
+                        continue;
+                    }
                     #[expect(
                         unsafe_code,
                         reason = "host guarantees native window pointer stays valid through surface drop"

@@ -9,6 +9,13 @@ mod egl;
 mod fonts;
 mod geometry;
 mod gpu_view;
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "android",
+    target_env = "ohos"
+))]
+mod graphite_provider;
 mod inline_image;
 mod lru;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
