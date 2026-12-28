@@ -105,6 +105,8 @@ enum Clipboard {
     Android(impasto::os::android::AndroidContext),
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     Apple,
+    #[cfg(target_env = "ohos")]
+    Ohos(Mutex<String>),
 }
 
 #[cfg(target_os = "android")]
@@ -131,6 +133,8 @@ impl Clipboard {
             Self::Android(_) => None,
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Self::Apple => None,
+            #[cfg(target_env = "ohos")]
+            Self::Ohos(_) => None,
         }
     }
 }
@@ -162,6 +166,10 @@ impl ClipboardPlugin {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         if ctx.is_hosted() {
             return Clipboard::Apple;
+        }
+        #[cfg(target_env = "ohos")]
+        if ctx.is_hosted() {
+            return Clipboard::Ohos(Mutex::default());
         }
         let _ = ctx;
         Clipboard::Memory(Mutex::default())
@@ -200,6 +208,15 @@ impl ClipboardPlugin {
             Clipboard::Android(platform) => android::get(platform),
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             Clipboard::Apple => apple::get(),
+            #[cfg(target_env = "ohos")]
+            Clipboard::Ohos(cached) => {
+                impasto::os::ohos::get_clipboard_text().unwrap_or_else(|| {
+                    cached
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone()
+                })
+            }
         }
     }
 
@@ -217,6 +234,11 @@ impl ClipboardPlugin {
             Clipboard::Apple => apple::set(text),
             #[cfg(target_os = "macos")]
             Clipboard::Apple => apple::set(text)?,
+            #[cfg(target_env = "ohos")]
+            Clipboard::Ohos(cached) => {
+                let _ = impasto::os::ohos::set_clipboard_text(text);
+                *cached.lock().unwrap_or_else(|error| error.into_inner()) = text.to_owned();
+            }
         }
         Ok(())
     }

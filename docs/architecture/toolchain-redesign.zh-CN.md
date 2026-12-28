@@ -16,10 +16,10 @@
 |---|---|---|
 | 依赖解析 | [App::load_flavor](../../crates/cli/src/project/app.rs#L354) 调用 [discover](../../crates/cli/src/plugins/resolution.rs#L14)，结合 app.toml、package.json、锁文件与本地包查找插件，检查重名、依赖顺序、平台及功能 | 已有跨平台解析器，适合继续作为唯一决策点 |
 | 准备工程 | [prepare](../../crates/cli/src/plugins/generated.rs#L17) 写平台文件、生成 Cargo workspace、本机运行描述符导出程序、验证导出并写类型和清单 | 工程同步、类型生成和构建共享可变文件，IDE 同步也可能触发 Cargo |
-| Android | [sync::android](../../crates/cli/src/project/sync.rs#L270) 生成 settings 脚本、properties、Kotlin 注册器，按需生成权限及品牌资源库。[settings 模板](../../crates/cli/templates/android/settings.gradle.kts) 加载这些文件 | 正常应用已经自动发现模块。settings 的 include、应用的 implementation、运行时 register 是三件事 |
+| Android | [sync::android](../../crates/cli/src/project/sync.rs#L270) 生成 settings 脚本、properties、Kotlin 注册器，按需生成权限及品牌资源库。[settings 模板](../../crates/cli/templates/app/android/settings.gradle.kts) 加载这些文件 | 正常应用已经自动发现模块。settings 的 include、应用的 implementation、运行时 register 是三件事 |
 | 应用模板 | [create::android](../../crates/cli/src/project/create.rs#L104) 复制 [embedder 测试 APK 的脚本](../../crates/embedder/android/apk/app/build.gradle.kts#L35)。缺少 framework 配置才走硬编码列表，正常应用循环读取 plugin.modules | 新建应用继承测试分支、NDK 查找、Cargo、签名、打包等 424 行实现。四个已提交示例的 app 脚本共 1,661 行、三份不同内容。已有 android/ 会直接跳过 |
 | Android 构建 | [workflow::build::android](../../crates/cli/src/workflow/build.rs#L433) 先链接、放置资源、设置导出环境，再启动 Gradle。脚本通过 onVariants 接入 JNI，应用资源只作为静态目录读取 | Gradle 知道如何构建 Rust 库，看不到生成 app.js 或 app.bin 的生产任务 |
-| Apple | [sync::darwin](../../crates/cli/src/project/sync.rs#L505) 生成 SwiftPM 聚合包、注册器和基本 xcconfig。[iOS](../../crates/cli/src/platforms/ios/mod.rs#L129) 和 [macOS](../../crates/cli/src/workflow/build.rs#L672) 在调用 Xcode 前分别编译静态库、填链接参数和资源。[Runner](../../crates/cli/templates/darwin/project.pbxproj#L53) 的脚本只复制资源 | Swift 包已自动接入。首次同步后直接构建缺少输入。使用过 CLI 的工程还可能读到上次的文件 |
+| Apple | [sync::darwin](../../crates/cli/src/project/sync.rs#L505) 生成 SwiftPM 聚合包、注册器和基本 xcconfig。[iOS](../../crates/cli/src/platforms/ios/mod.rs#L129) 和 [macOS](../../crates/cli/src/workflow/build.rs#L672) 在调用 Xcode 前分别编译静态库、填链接参数和资源。[Runner](../../crates/cli/templates/app/ios/Runner.xcodeproj/project.pbxproj) 的脚本只复制资源 | Swift 包已自动接入。首次同步后直接构建缺少输入。使用过 CLI 的工程还可能读到上次的文件 |
 | 交付 | [package_aar](../../crates/cli/src/workflow/build.rs#L588) 复制 host AAR，追加 JNI 和 assets，另发插件 AAR。[Apple delivery](../../crates/cli/src/platforms/ios/delivery.rs) 负责归档、IPA 和 XCFramework | CLI 依赖具体目录和任务名。嵌入式消费要单独验证传递依赖与注册，不能从 Runner 构建成功推出 |
 
 ### 可复现的检查

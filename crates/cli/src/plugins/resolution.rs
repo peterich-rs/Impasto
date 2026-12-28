@@ -284,6 +284,7 @@ pub(super) fn dependency_features(
             "ios" => &plugin.ios,
             "android" => &plugin.android,
             "macos" => &plugin.macos,
+            "ohos" => &plugin.ohos,
             _ => bail!("Unknown plugin target {target}"),
         };
         let mut features = project
@@ -337,7 +338,7 @@ fn resolve_plugin(
     if let Some(features) = options.and_then(|options| options.enabled.as_ref()) {
         for feature in features {
             if !plugin.rust.optional_features.contains_key(feature)
-                && ![&plugin.ios, &plugin.macos, &plugin.android]
+                && ![&plugin.ios, &plugin.macos, &plugin.android, &plugin.ohos]
                     .iter()
                     .any(|project| project.features.contains_key(feature))
             {
@@ -350,7 +351,7 @@ fn resolve_plugin(
             .plugin
             .platforms
             .iter()
-            .any(|target| !matches!(target.as_str(), "macos" | "ios" | "android"))
+            .any(|target| !matches!(target.as_str(), "macos" | "ios" | "android" | "ohos"))
     {
         bail!("Plugin {alias} has invalid targets");
     }
@@ -413,6 +414,7 @@ fn resolve_plugin(
         "macos" => plugin.macos,
         "ios" => plugin.ios,
         "android" => plugin.android,
+        "ohos" => plugin.ohos,
         _ => bail!("Unknown plugin target {target}"),
     };
     let mut selected = platform.select_features(target, app, options)?;

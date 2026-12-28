@@ -214,7 +214,7 @@ pub(crate) fn external_textures(inbox: &Arc<Inbox>) -> embedder::plugin::Externa
                     frame: Some(metal_frame(texture, chroma, size, geometry, false)),
                 });
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             embedder::plugin::ExternalTextureOp::Publish(
                 embedder::plugin::TextureFrame::HardwareBuffer {
                     buffer,
@@ -260,13 +260,13 @@ fn plugin_error(error: impl std::fmt::Display) -> BootError {
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use embedder::bridge::metal_frame;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[expect(
     unsafe_code,
-    reason = "the SDK retains immutable AndroidHardwareBuffer leases until GPU retirement"
+    reason = "the SDK retains immutable NativeHardwareBuffer leases until GPU retirement"
 )]
 fn hardware_buffer_frame(
-    buffer: embedder::plugin::AndroidHardwareBuffer,
+    buffer: embedder::plugin::NativeHardwareBuffer,
     acquire_fence: Option<Arc<std::os::fd::OwnedFd>>,
     size: [u32; 2],
     geometry: embedder::plugin::FrameGeometry,
@@ -277,13 +277,17 @@ fn hardware_buffer_frame(
             None => None,
         };
         let ptr = std::ptr::NonNull::new(buffer.as_ptr().cast_mut())?;
+        #[cfg(target_os = "android")]
+        let handle = embedder::types::HardwareBufferHandle::AndroidAhb(ptr);
+        #[cfg(target_env = "ohos")]
+        let handle = embedder::types::HardwareBufferHandle::OhosNativeBuffer(ptr);
         let lease = buffer.clone();
-        // SAFETY: the SDK constructor guarantees a live, GPU-sampleable AHardwareBuffer
+        // SAFETY: the SDK constructor guarantees a live, GPU-sampleable hardware buffer
         // whose backing storage remains immutable until `lease` drops after GPU retirement.
         let mut boxed = unsafe {
             raster
-                .import_android_texture_fenced(
-                    ptr,
+                .import_hardware_buffer(
+                    handle,
                     fence,
                     crate::raster::PixelSize::new(size[0], size[1]),
                     Box::new(move || {

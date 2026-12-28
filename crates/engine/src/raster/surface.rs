@@ -9,14 +9,19 @@ pub use embedder::types::raster::RawSurfaceHandle;
 use crate::raster::present::{BackingPresentMode, PresentOutcome, RetainedBackingState};
 use crate::raster::{PixelSize, RasterBackend, Rasterizer, Status};
 
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "android",
+    target_env = "ohos"
+))]
 pub(crate) enum SurfaceBackend {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     Metal(crate::raster::metal::MetalWindowSurface),
-    #[cfg(target_os = "android")]
-    Vulkan(Box<crate::raster::android_vulkan::VulkanWindowSurface>),
-    #[cfg(target_os = "android")]
-    Gles(crate::raster::android_egl::EglWindowSurface),
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    Vulkan(Box<crate::raster::vulkan::VulkanWindowSurface>),
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    Gles(crate::raster::egl::EglWindowSurface),
 }
 
 /// A window surface owned by the raster queue.
@@ -24,7 +29,12 @@ pub struct RenderSurface {
     handle: RawSurfaceHandle,
     pub(crate) pixels: PixelSize,
     device: u64,
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     pub(crate) backend: Option<SurfaceBackend>,
 }
 
@@ -137,7 +147,7 @@ impl Rasterizer {
             }
             Ok(())
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         {
             let cache_dir = self.pipeline_cache_dir.as_deref();
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
@@ -154,7 +164,7 @@ impl Rasterizer {
             for &candidate in candidates {
                 match candidate {
                     RasterBackend::Vulkan => {
-                        match crate::raster::android_vulkan::VulkanContext::new(cache_dir) {
+                        match crate::raster::vulkan::VulkanContext::new(cache_dir) {
                             Ok(vk_ctx) => {
                                 *gpu_ref = Some(crate::raster::GpuBackend::Vulkan(vk_ctx));
                                 return Ok(());
@@ -163,34 +173,37 @@ impl Rasterizer {
                                 tracing::info!(
                                     target: "impasto::gpu",
                                     %err,
-                                    "eager Android Vulkan init unavailable, checking fallback"
+                                    "eager Vulkan init unavailable, checking fallback"
                                 );
                                 last_error = err;
                             }
                         }
                     }
-                    RasterBackend::Gles => {
-                        match crate::raster::android_egl::EglContext::new(cache_dir) {
-                            Ok(egl_ctx) => {
-                                *gpu_ref = Some(crate::raster::GpuBackend::Gles(egl_ctx));
-                                return Ok(());
-                            }
-                            Err(err) => {
-                                tracing::info!(
-                                    target: "impasto::gpu",
-                                    %err,
-                                    "eager Android EGL init unavailable; will retry on surface attach"
-                                );
-                                last_error = err;
-                            }
+                    RasterBackend::Gles => match crate::raster::egl::EglContext::new(cache_dir) {
+                        Ok(egl_ctx) => {
+                            *gpu_ref = Some(crate::raster::GpuBackend::Gles(egl_ctx));
+                            return Ok(());
                         }
-                    }
+                        Err(err) => {
+                            tracing::info!(
+                                target: "impasto::gpu",
+                                %err,
+                                "eager EGL init unavailable; will retry on surface attach"
+                            );
+                            last_error = err;
+                        }
+                    },
                     RasterBackend::Metal | RasterBackend::Dx12 => {}
                 }
             }
             Err(last_error)
         }
-        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        #[cfg(not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos"
+        )))]
         {
             Ok(())
         }
@@ -212,7 +225,12 @@ impl Rasterizer {
             return Err(Status::NotReady);
         }
         let generation = self.ensure_device();
-        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        #[cfg(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos"
+        ))]
         {
             let backend = self.open_surface_backend(handle, pixels)?;
             let device = self
@@ -226,7 +244,12 @@ impl Rasterizer {
                 backend: Some(backend),
             })
         }
-        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        #[cfg(not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos"
+        )))]
         {
             let _ = (handle, pixels, generation);
             Err(Status::NoDevice(RasterBackend::Gles))
@@ -263,20 +286,12 @@ impl Rasterizer {
         Ok(SurfaceBackend::Metal(surface))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn open_surface_backend(
         &mut self,
         handle: RawSurfaceHandle,
         pixels: PixelSize,
     ) -> Result<SurfaceBackend, Status> {
-        let RawSurfaceHandle::Window {
-            window: raw_window_handle::RawWindowHandle::AndroidNdk(ndk),
-            ..
-        } = handle
-        else {
-            return Err(Status::SurfaceLost);
-        };
-        let window = ndk.a_native_window;
         let retry_fallback = {
             let device = self.device.as_ref().ok_or(Status::NotReady)?;
             let mut gpu_ref = device.gpu.borrow_mut();
@@ -286,13 +301,11 @@ impl Rasterizer {
                     crate::raster::GpuBackend::Vulkan(vk_ctx) => {
                         #[expect(
                             unsafe_code,
-                            reason = "host retains ANativeWindow through surface drop"
+                            reason = "host retains native window handle through surface drop"
                         )]
-                        // SAFETY: `window` is a valid live `ANativeWindow` retained by the caller.
+                        // SAFETY: `handle` holds a valid live native window retained by the caller.
                         match unsafe {
-                            crate::raster::android_vulkan::VulkanWindowSurface::new(
-                                vk_ctx, window, pixels,
-                            )
+                            crate::raster::vulkan::VulkanWindowSurface::new(vk_ctx, handle, pixels)
                         } {
                             Ok(surface) => return Ok(SurfaceBackend::Vulkan(Box::new(surface))),
                             Err(err)
@@ -311,12 +324,11 @@ impl Rasterizer {
                     crate::raster::GpuBackend::Gles(egl_ctx) => {
                         #[expect(
                             unsafe_code,
-                            reason = "host retains ANativeWindow through surface drop"
+                            reason = "host retains native window handle through surface drop"
                         )]
-                        // SAFETY: `window` is a valid live `ANativeWindow` retained by the caller.
-                        let surface = unsafe {
-                            crate::raster::android_egl::EglWindowSurface::new(egl_ctx, window)?
-                        };
+                        // SAFETY: `handle` holds a valid live native window retained by the caller.
+                        let surface =
+                            unsafe { crate::raster::egl::EglWindowSurface::new(egl_ctx, handle)? };
                         return Ok(SurfaceBackend::Gles(surface));
                     }
                 }
@@ -344,12 +356,12 @@ impl Rasterizer {
                 RasterBackend::Vulkan => {
                     #[expect(
                         unsafe_code,
-                        reason = "host guarantees ANativeWindow pointer stays valid through surface drop"
+                        reason = "host guarantees native window pointer stays valid through surface drop"
                     )]
-                    // SAFETY: `window` points to a retained live `ANativeWindow`.
+                    // SAFETY: `handle` holds a retained live native window.
                     match unsafe {
-                        crate::raster::android_vulkan::VulkanWindowSurface::open_with_context(
-                            window, pixels, cache_dir,
+                        crate::raster::vulkan::VulkanWindowSurface::open_with_context(
+                            handle, pixels, cache_dir,
                         )
                     } {
                         Ok((vk_ctx, surface)) => {
@@ -360,7 +372,7 @@ impl Rasterizer {
                             tracing::info!(
                                 target: "impasto::gpu",
                                 %err,
-                                "Android Vulkan 1.1+ unavailable, checking fallback"
+                                "Vulkan 1.1+ unavailable, checking fallback"
                             );
                             last_error = err;
                         }
@@ -369,12 +381,12 @@ impl Rasterizer {
                 RasterBackend::Gles => {
                     #[expect(
                         unsafe_code,
-                        reason = "host guarantees ANativeWindow pointer stays valid through surface drop"
+                        reason = "host guarantees native window pointer stays valid through surface drop"
                     )]
-                    // SAFETY: `window` points to a retained live `ANativeWindow`.
+                    // SAFETY: `handle` holds a retained live native window.
                     match unsafe {
-                        crate::raster::android_egl::EglWindowSurface::open_with_context(
-                            window, pixels, cache_dir,
+                        crate::raster::egl::EglWindowSurface::open_with_context(
+                            handle, pixels, cache_dir,
                         )
                     } {
                         Ok((egl_ctx, surface)) => {
@@ -385,7 +397,7 @@ impl Rasterizer {
                             tracing::warn!(
                                 target: "impasto::gpu",
                                 %err,
-                                "Android EGL/GLES initialization failed"
+                                "EGL/GLES initialization failed"
                             );
                             last_error = err;
                         }
@@ -405,7 +417,12 @@ impl Rasterizer {
         surface: &mut RenderSurface,
         pixels: PixelSize,
     ) -> Result<(), Status> {
-        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        #[cfg(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos"
+        ))]
         drop(surface.backend.take());
         self.discard_device();
         #[expect(
@@ -453,15 +470,20 @@ impl Rasterizer {
         {
             self.present_metal(surface, pixels)
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         {
             match surface.backend {
-                Some(SurfaceBackend::Vulkan(_)) => self.present_android_vulkan(surface, pixels),
-                Some(SurfaceBackend::Gles(_)) => self.present_android_egl(surface, pixels),
+                Some(SurfaceBackend::Vulkan(_)) => self.present_vulkan(surface, pixels),
+                Some(SurfaceBackend::Gles(_)) => self.present_egl(surface, pixels),
                 None => Err(Status::SurfaceLost),
             }
         }
-        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        #[cfg(not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos"
+        )))]
         {
             let _ = (surface, pixels);
             Err(Status::NotReady)

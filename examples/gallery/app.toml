@@ -1,6 +1,6 @@
 name = "gallery"
 version = "0.1.0"
-targets = ["macos", "android", "ios"]
+targets = ["macos", "android", "ios", "ohos"]
 assets = "assets"
 
 [branding]
@@ -15,6 +15,9 @@ min_height = 640
 
 [android]
 application_id = "dev.impasto.gallery"
+
+[ohos]
+bundle_name = "dev.impasto.gallery"
 
 [dependencies]
 "@impasto/storage" = "builtin"

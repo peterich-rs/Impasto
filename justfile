@@ -206,6 +206,127 @@ ohos-engine:
 ohos-skia-check:
     python3 "{{root}}/tools/ohos-skia.py" check
 
+# Build the ARM64 OpenHarmony verification HAP (debug) and validate its ELF/package layout.
+ohos-build-check: gallery-dist
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sdk="${OHOS_NDK_HOME:-${DEVECO_SDK_HOME:-}}"
+    if [[ -z "$sdk" ]]; then
+      for candidate in \
+        "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony" \
+        "$HOME/Library/OpenHarmony/Sdk/5.0.0-Release"; do
+        if [[ -d "$candidate/native" ]]; then
+          sdk="$candidate"
+          break
+        fi
+      done
+    fi
+    if [[ -z "$sdk" || ! -d "$sdk/native" ]]; then
+      echo "OpenHarmony SDK not found; set OHOS_NDK_HOME or DEVECO_SDK_HOME" >&2
+      exit 1
+    fi
+    export OHOS_NDK_HOME="$sdk"
+    python3 "{{root}}/tools/ohos-skia.py" dev-host --profile debug
+    hap_root="{{root}}/examples/gallery/ohos"
+    mkdir -p "$hap_root/entry/libs/arm64-v8a" "$hap_root/entry/src/main/resources/rawfile"
+    cp "{{root}}/target/aarch64-unknown-linux-ohos/debug/libimpasto_dev_host.so" "$hap_root/entry/libs/arm64-v8a/libimpasto.so"
+    "$sdk/native/llvm/bin/llvm-strip" "$hap_root/entry/libs/arm64-v8a/libimpasto.so"
+    cp "$sdk/native/llvm/lib/aarch64-linux-ohos/libc++_shared.so" "$hap_root/entry/libs/arm64-v8a/libc++_shared.so"
+    rm -f "$hap_root/entry/src/main/resources/rawfile/app.bin"
+    cp "{{root}}/examples/gallery/dist/quotes.js" "$hap_root/entry/src/main/resources/rawfile/app.js"
+    deveco_tools="/Applications/DevEco-Studio.app/Contents/tools"
+    if [[ -d "$deveco_tools" ]]; then
+      export PATH="$deveco_tools/node/bin:$deveco_tools/ohpm/bin:$deveco_tools/hvigor/bin:$PATH"
+      export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk}"
+    fi
+    (cd "$hap_root" && ohpm install && hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon)
+    hap_file="$hap_root/entry/build/default/outputs/default/entry-default-signed.hap"
+    if [[ ! -f "$hap_file" ]]; then
+      hap_file="$hap_root/entry/build/default/outputs/default/entry-default-unsigned.hap"
+    fi
+    python3 "{{root}}/tools/check-ohos-package.py" "$hap_file" --max-needed-api 12 --expect-min-api 12 --expect-build-mode debug
+
+# Build the ARM64 OpenHarmony production Release HAP (opt-level=3, fat LTO, IQJS bytecode app.bin).
+ohos-release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{cli}}" --project "{{root}}/examples/gallery" pack src/quotes.tsx dist/quotes.bin --release
+    sdk="${OHOS_NDK_HOME:-${DEVECO_SDK_HOME:-}}"
+    if [[ -z "$sdk" ]]; then
+      for candidate in \
+        "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony" \
+        "$HOME/Library/OpenHarmony/Sdk/5.0.0-Release"; do
+        if [[ -d "$candidate/native" ]]; then
+          sdk="$candidate"
+          break
+        fi
+      done
+    fi
+    if [[ -z "$sdk" || ! -d "$sdk/native" ]]; then
+      echo "OpenHarmony SDK not found; set OHOS_NDK_HOME or DEVECO_SDK_HOME" >&2
+      exit 1
+    fi
+    export OHOS_NDK_HOME="$sdk"
+    python3 "{{root}}/tools/ohos-skia.py" dev-host --profile release
+    hap_root="{{root}}/examples/gallery/ohos"
+    mkdir -p "$hap_root/entry/libs/arm64-v8a" "$hap_root/entry/src/main/resources/rawfile"
+    cp "{{root}}/target/aarch64-unknown-linux-ohos/release/libimpasto_dev_host.so" "$hap_root/entry/libs/arm64-v8a/libimpasto.so"
+    "$sdk/native/llvm/bin/llvm-strip" "$hap_root/entry/libs/arm64-v8a/libimpasto.so"
+    cp "$sdk/native/llvm/lib/aarch64-linux-ohos/libc++_shared.so" "$hap_root/entry/libs/arm64-v8a/libc++_shared.so"
+    rm -f "$hap_root/entry/src/main/resources/rawfile/app.js"
+    cp "{{root}}/examples/gallery/dist/quotes.bin" "$hap_root/entry/src/main/resources/rawfile/app.bin"
+    deveco_tools="/Applications/DevEco-Studio.app/Contents/tools"
+    if [[ -d "$deveco_tools" ]]; then
+      export PATH="$deveco_tools/node/bin:$deveco_tools/ohpm/bin:$deveco_tools/hvigor/bin:$PATH"
+      export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk}"
+    fi
+    (cd "$hap_root" && ohpm install && hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon)
+    hap_file="$hap_root/entry/build/default/outputs/default/entry-default-signed.hap"
+    if [[ ! -f "$hap_file" ]]; then
+      hap_file="$hap_root/entry/build/default/outputs/default/entry-default-unsigned.hap"
+    fi
+    python3 "{{root}}/tools/check-ohos-package.py" "$hap_file" --max-needed-api 12 --expect-min-api 12 --expect-build-mode release --expect-bytecode
+
+# Build the ARM64 OpenHarmony Release-Profile HAP (opt-level=3 + line-tables-only for HiPerf/HiTrace).
+ohos-profile:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{cli}}" --project "{{root}}/examples/gallery" pack src/quotes.tsx dist/quotes.bin --release
+    sdk="${OHOS_NDK_HOME:-${DEVECO_SDK_HOME:-}}"
+    if [[ -z "$sdk" ]]; then
+      for candidate in \
+        "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony" \
+        "$HOME/Library/OpenHarmony/Sdk/5.0.0-Release"; do
+        if [[ -d "$candidate/native" ]]; then
+          sdk="$candidate"
+          break
+        fi
+      done
+    fi
+    if [[ -z "$sdk" || ! -d "$sdk/native" ]]; then
+      echo "OpenHarmony SDK not found; set OHOS_NDK_HOME or DEVECO_SDK_HOME" >&2
+      exit 1
+    fi
+    export OHOS_NDK_HOME="$sdk"
+    python3 "{{root}}/tools/ohos-skia.py" dev-host --profile release-profile
+    hap_root="{{root}}/examples/gallery/ohos"
+    mkdir -p "$hap_root/entry/libs/arm64-v8a" "$hap_root/entry/src/main/resources/rawfile"
+    cp "{{root}}/target/aarch64-unknown-linux-ohos/release-profile/libimpasto_dev_host.so" "$hap_root/entry/libs/arm64-v8a/libimpasto.so"
+    cp "$sdk/native/llvm/lib/aarch64-linux-ohos/libc++_shared.so" "$hap_root/entry/libs/arm64-v8a/libc++_shared.so"
+    rm -f "$hap_root/entry/src/main/resources/rawfile/app.js"
+    cp "{{root}}/examples/gallery/dist/quotes.bin" "$hap_root/entry/src/main/resources/rawfile/app.bin"
+    deveco_tools="/Applications/DevEco-Studio.app/Contents/tools"
+    if [[ -d "$deveco_tools" ]]; then
+      export PATH="$deveco_tools/node/bin:$deveco_tools/ohpm/bin:$deveco_tools/hvigor/bin:$PATH"
+      export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk}"
+    fi
+    (cd "$hap_root" && ohpm install && hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon)
+    hap_file="$hap_root/entry/build/default/outputs/default/entry-default-signed.hap"
+    if [[ ! -f "$hap_file" ]]; then
+      hap_file="$hap_root/entry/build/default/outputs/default/entry-default-unsigned.hap"
+    fi
+    python3 "{{root}}/tools/check-ohos-package.py" "$hap_file" --max-needed-api 12 --expect-min-api 12 --expect-build-mode release --expect-bytecode
+
 ios-build-check:
     "{{cli}}" --project "{{root}}/examples/gallery" build ios --ios-simulator --debug
 
@@ -269,7 +390,8 @@ media-build-check platform:
       macos) build=(build macos) ;;
       ios) build=(build ios --ios-simulator) ;;
       android) build=(build apk) ;;
-      *) echo "Expected macos, ios, or android" >&2; exit 2 ;;
+      ohos) build=(build hap) ;;
+      *) echo "Expected macos, ios, android, or ohos" >&2; exit 2 ;;
     esac
     for app in media-webview-acceptance native-camera; do
       cli=("{{cli}}" --project "{{root}}/examples/$app")

@@ -282,6 +282,15 @@ pub(crate) fn sync_native(root: &Path, options: SyncNativeOptions) -> Result<()>
                 write_macos_native_assets(&xcassets, &spec)?;
                 updated.push(xcassets);
             }
+            "ohos" => {
+                let ohos_dir = app.root.join("ohos");
+                ensure!(
+                    ohos_dir.is_dir(),
+                    "Missing ohos/ project directory; run `impasto sync --platform ohos` first"
+                );
+                write_ohos_native_assets(&ohos_dir, &spec)?;
+                updated.push(ohos_dir);
+            }
             other => bail!("Unsupported platform {other:?}"),
         }
     }
@@ -354,6 +363,31 @@ pub(crate) fn write_android_native_assets(res_dir: &Path, spec: &NativeAssetsSpe
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"launch_background\">{}</color>\n</resources>\n",
             format_hex_color(spec.launch_background_dark)
         ),
+    )?;
+    Ok(())
+}
+
+/// Writes app icons and start-window background color into an editable `ohos/` project directory.
+pub(crate) fn write_ohos_native_assets(ohos_dir: &Path, spec: &NativeAssetsSpec) -> Result<()> {
+    let icon = scaled(&spec.icon, 192);
+    png(
+        &ohos_dir.join("AppScope/resources/base/media/app_icon.png"),
+        &icon,
+    )?;
+    png(
+        &ohos_dir.join("entry/src/main/resources/base/media/icon.png"),
+        &icon,
+    )?;
+    plugins::write(
+        &ohos_dir.join("entry/src/main/resources/base/element/color.json"),
+        &serde_json::to_string_pretty(&json!({
+            "color": [
+                {
+                    "name": "start_window_background",
+                    "value": format_hex_color(spec.launch_background),
+                }
+            ]
+        }))?,
     )?;
     Ok(())
 }
@@ -631,10 +665,14 @@ fn write_android_theme(directory: &Path, attributes: &str) -> Result<()> {
 }
 
 pub(crate) fn android_icon(app: &App) -> Option<&'static str> {
-    app.branding
-        .icon
-        .as_ref()
-        .map(|_| "@mipmap/impasto_brand_icon")
+    app.branding.icon.as_ref()?;
+    let manifest = app.root.join("android/app/src/main/AndroidManifest.xml");
+    if let Ok(xml) = fs::read_to_string(manifest)
+        && xml.contains("android:icon=")
+    {
+        return None;
+    }
+    Some("@mipmap/impasto_brand_icon")
 }
 
 pub(crate) fn android_theme(app: &App) -> &'static str {

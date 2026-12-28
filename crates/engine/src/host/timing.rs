@@ -233,7 +233,14 @@ pub struct FpsReporter {
     gaps_ms: Vec<f64>,
     ui_ms_sum: f64,
     raster_ms_sum: f64,
+    encode_ms_sum: f64,
+    flush_ms_sum: f64,
+    present_ms_sum: f64,
     draws_sum: u64,
+    direct_count: u32,
+    partial_count: u32,
+    dma_imports_sum: u64,
+    cpu_readbacks_sum: u64,
     over_count: u32,
     interval_ms: f64,
     series_writer: Option<BufWriter<File>>,
@@ -284,7 +291,14 @@ impl FpsReporter {
             gaps_ms: Vec::new(),
             ui_ms_sum: 0.0,
             raster_ms_sum: 0.0,
+            encode_ms_sum: 0.0,
+            flush_ms_sum: 0.0,
+            present_ms_sum: 0.0,
             draws_sum: 0,
+            direct_count: 0,
+            partial_count: 0,
+            dma_imports_sum: 0,
+            cpu_readbacks_sum: 0,
             over_count: 0,
             interval_ms: 0.0,
             series_writer,
@@ -310,6 +324,9 @@ impl FpsReporter {
         let backdrop_passes = timing.raster.render.backdrop_passes;
         let shader_passes = timing.raster.render.shader_effect_passes;
         let partial = timing.raster.render.partial_redraw;
+        let direct = timing.raster.render.direct_present;
+        let dma_imports = timing.raster.image_upload.external_direct_import;
+        let cpu_readbacks = timing.raster.image_upload.external_cpu_readback;
         let compositor_only = timing.schedule.compositor_only;
         let over = timing.over_budget();
         let motion_digest = timing.schedule.motion_digest;
@@ -329,7 +346,7 @@ impl FpsReporter {
             .map_or_else(|| "null".to_owned(), |n| n.to_string());
         let write_res = writeln!(
             writer,
-            "{{\"frame\":{},\"wall_ms\":{wall_ms:.3},\"mono_ns\":{mono_ns},\"vsync_ns\":{vsync_field},\"present_ns\":{},\"work_ms\":{work_ms:.3},\"gap_ms\":{gap_field},\"ui_ms\":{ui_ms:.3},\"raster_ms\":{raster_ms:.3},\"encode_ms\":{encode_ms:.3},\"flush_ms\":{flush_ms:.3},\"present_ms\":{present_ms:.3},\"draws\":{draws},\"passes\":{passes},\"backdrop_passes\":{backdrop_passes},\"shader_passes\":{shader_passes},\"partial\":{partial},\"compositor_only\":{compositor_only},\"compositor_block\":{block_field},\"compositor_block_node\":{block_node_field},\"motion_digest\":{motion_digest},\"over\":{over},\"interval_ms\":{:.3}}}",
+            "{{\"frame\":{},\"wall_ms\":{wall_ms:.3},\"mono_ns\":{mono_ns},\"vsync_ns\":{vsync_field},\"present_ns\":{},\"work_ms\":{work_ms:.3},\"gap_ms\":{gap_field},\"ui_ms\":{ui_ms:.3},\"raster_ms\":{raster_ms:.3},\"encode_ms\":{encode_ms:.3},\"flush_ms\":{flush_ms:.3},\"present_ms\":{present_ms:.3},\"draws\":{draws},\"passes\":{passes},\"backdrop_passes\":{backdrop_passes},\"shader_passes\":{shader_passes},\"partial\":{partial},\"direct\":{direct},\"dma_imports\":{dma_imports},\"cpu_readbacks\":{cpu_readbacks},\"compositor_only\":{compositor_only},\"compositor_block\":{block_field},\"compositor_block_node\":{block_node_field},\"motion_digest\":{motion_digest},\"over\":{over},\"interval_ms\":{:.3}}}",
             timing.number, timing.schedule.present_done_ns, timing.interval_ms,
         );
         if write_res.is_ok() {
@@ -380,7 +397,22 @@ impl FpsReporter {
         self.frames_ms.push(work_ms);
         self.ui_ms_sum += timing.schedule.ui_ms();
         self.raster_ms_sum += timing.schedule.raster_ms();
+        self.encode_ms_sum += timing.raster.encode.as_secs_f64() * 1000.0;
+        self.flush_ms_sum += timing.raster.flush.as_secs_f64() * 1000.0;
+        self.present_ms_sum += timing.present_ms;
         self.draws_sum += u64::from(timing.raster.render.draws);
+        if timing.raster.render.direct_present {
+            self.direct_count = self.direct_count.saturating_add(1);
+        }
+        if timing.raster.render.partial_redraw {
+            self.partial_count = self.partial_count.saturating_add(1);
+        }
+        self.dma_imports_sum = self
+            .dma_imports_sum
+            .saturating_add(timing.raster.image_upload.external_direct_import);
+        self.cpu_readbacks_sum = self
+            .cpu_readbacks_sum
+            .saturating_add(timing.raster.image_upload.external_cpu_readback);
         if timing.over_budget() {
             self.over_count = self.over_count.saturating_add(1);
         }
@@ -423,13 +455,27 @@ impl FpsReporter {
         let over_pct = round_u32((f64::from(self.over_count) * 100.0) / count_f);
         let ui_mean = self.ui_ms_sum / count_f;
         let raster_mean = self.raster_ms_sum / count_f;
+        let encode_mean = self.encode_ms_sum / count_f;
+        let flush_mean = self.flush_ms_sum / count_f;
+        let present_mean = self.present_ms_sum / count_f;
         let draws_mean = (self.draws_sum as f64) / count_f;
+        let direct_count = self.direct_count;
+        let partial_count = self.partial_count;
+        let dma_imports = self.dma_imports_sum;
+        let cpu_readbacks = self.cpu_readbacks_sum;
 
         self.frames_ms.clear();
         self.gaps_ms.clear();
         self.ui_ms_sum = 0.0;
         self.raster_ms_sum = 0.0;
+        self.encode_ms_sum = 0.0;
+        self.flush_ms_sum = 0.0;
+        self.present_ms_sum = 0.0;
         self.draws_sum = 0;
+        self.direct_count = 0;
+        self.partial_count = 0;
+        self.dma_imports_sum = 0;
+        self.cpu_readbacks_sum = 0;
         self.over_count = 0;
         self.window_start = now;
         if let Some(writer) = self.series_writer.as_mut() {
@@ -438,7 +484,7 @@ impl FpsReporter {
         }
 
         format!(
-            "fps {fps}/{hz} frame {fp50:.2}/{fp95:.2}/{fmax:.2} gap {gp50:.2}/{gp95:.2}/{gmax:.2} over {over_pct}% ui {ui_mean:.2} raster {raster_mean:.2} draws {draws_mean:.1}"
+            "fps {fps}/{hz} frame {fp50:.2}/{fp95:.2}/{fmax:.2} gap {gp50:.2}/{gp95:.2}/{gmax:.2} over {over_pct}% ui {ui_mean:.2} raster {raster_mean:.2} draws {draws_mean:.1} enc {encode_mean:.2} fl {flush_mean:.2} pres {present_mean:.2} direct {direct_count}/{count} partial {partial_count}/{count} dma {dma_imports} cpu_rb {cpu_readbacks}"
         )
     }
 }

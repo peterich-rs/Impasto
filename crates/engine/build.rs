@@ -4,6 +4,7 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_vendor = env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
 
@@ -20,7 +21,7 @@ fn main() {
         let manifest = manifest_dir.join("src/raster/pipeline_cache/skia_headers/MANIFEST.sha256");
         println!("cargo:rerun-if-changed={}", bridge.display());
         println!("cargo:rerun-if-changed={}", manifest.display());
-        if matches!(target_os.as_str(), "macos" | "ios" | "android") {
+        if matches!(target_os.as_str(), "macos" | "ios" | "android") || target_env == "ohos" {
             let headers = manifest_dir.join("src/raster/pipeline_cache/skia_headers");
             let mut build = cc::Build::new();
             build
@@ -32,17 +33,21 @@ fn main() {
                 .define("SK_RELEASE", None)
                 .define("SK_GANESH", None)
                 .warnings(false);
-            match target_os.as_str() {
-                "macos" => {
-                    build.define("SK_BUILD_FOR_MAC", None);
+            if target_env == "ohos" {
+                build.define("SK_BUILD_FOR_UNIX", None);
+            } else {
+                match target_os.as_str() {
+                    "macos" => {
+                        build.define("SK_BUILD_FOR_MAC", None);
+                    }
+                    "ios" => {
+                        build.define("SK_BUILD_FOR_IOS", None);
+                    }
+                    "android" => {
+                        build.define("SK_BUILD_FOR_ANDROID", None);
+                    }
+                    _ => unreachable!(),
                 }
-                "ios" => {
-                    build.define("SK_BUILD_FOR_IOS", None);
-                }
-                "android" => {
-                    build.define("SK_BUILD_FOR_ANDROID", None);
-                }
-                _ => unreachable!(),
             }
             build.compile("impasto_skia_persistent_cache");
         }

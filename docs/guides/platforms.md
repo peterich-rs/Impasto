@@ -1,6 +1,6 @@
-# Platform Targets (macOS, iOS, Android)
+# Platform Targets (macOS, iOS, Android, HarmonyOS / OpenHarmony)
 
-Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), and Android API 26+ (GLES / Vulkan). Each application maintains editable platform shells in `macos/`, `ios/`, and `android/` while `impasto sync` manages generated plugin bindings in `.impasto/`.
+Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), Android API 26+ (GLES / Vulkan), and HarmonyOS NEXT / OpenHarmony API 13+ (Vulkan / GLES via Stage Model + XComponent). Each application maintains editable platform shells in `macos/`, `ios/`, `android/`, and `ohos/` while `impasto sync` manages generated plugin bindings in `.impasto/`.
 
 ## Metal renderer selection
 
@@ -53,31 +53,31 @@ Building both Metal renderers from source requires Ninja.
   just android-device-test
   ```
 
-## OpenHarmony ARM64 (engine only)
+## HarmonyOS NEXT / OpenHarmony (`ohos`)
 
-Run `just ohos-engine` to build `impasto-engine` with the `raster` feature for
-`aarch64-unknown-linux-ohos`. The link check verifies CPU raster, SkParagraph and
-Ganesh GL/Vulkan symbols in the executable. It does not run the tests on a
-device. Window presentation, an application host and HAP packaging remain outside
-this check.
-
-1. Install the Rust target with `rustup target add aarch64-unknown-linux-ohos`.
-2. Install Python 3.11+, CMake and the OpenHarmony native SDK (tested on API 12). Set
-   `OHOS_NDK_HOME` to the directory containing `native/`. If that directory is
-   missing, the check tries `~/Library/OpenHarmony/Sdk/5.0.0-Release`.
-3. Run `just ohos-engine` from the repository root. Run `just ohos-skia-check`
-   to cross-link `raster_golden_suite` and check its symbols.
-
-Git includes the [ARM64 Skia archive](../../tools/ohos-skia/0.159.0/).
-The [build script](../../tools/ohos-skia.py) checks its SHA-256 and passes a
-local URL to Cargo. A clean checkout needs no separate rust-skia source tree.
-ARM64 OHOS disables fallback to an unpatched source build.
-
-The archive was built from rust-skia `25e3ffb07f184be28da9` with local OHOS
-patches. Its filename uses the published `skia-bindings` 0.159.0 revision
-`3efd44b091e3bab76a56` so the crate can resolve its exact version, target and
-feature set. When upgrading, verify binding compatibility, replace the archive
-and update the checksum and revision information together.
+- **Minimum API baseline**: HarmonyOS NEXT / OpenHarmony API 13+ (`aarch64-unknown-linux-ohos`), sharing the unified Vulkan 1.1+ (`VK_OHOS_surface` + `VK_OHOS_external_memory` / `OH_NativeBuffer`) and EGL/GLES 3.0 raster backends with Android.
+- **Toolchain**:
+  1. Install the Rust target: `rustup target add aarch64-unknown-linux-ohos`.
+  2. Install DevEco Studio (or the standalone OpenHarmony SDK with `native/`, `hvigorw`, `ohpm`, and `hdc`). Set `DEVECO_SDK_HOME` or `OHOS_NDK_HOME` if installed outside `/Applications/DevEco-Studio.app/Contents/sdk`.
+  3. Verify your setup with `impasto doctor --platform ohos` and `impasto devices`.
+- **Manifest & scaffolding**:
+  - Configure `[ohos]` in `app.toml` (`bundle_name`, `module_name`, `ability_name`, `compatible_sdk_version`, `target_sdk_version`, `permissions`, `deep_links`, `version_code`, `version_name`).
+  - Scaffold a new project with `impasto create my_app --platforms ohos` (or add `"ohos"` to `targets` and run `impasto sync --platform ohos`).
+  - The ArkTS Stage host module lives in `@impasto/host` (`crates/embedder/ohos/host/`) and embeds Impasto inside `XComponent` + `NodeContainer` (`PlatformViewLayer`).
+- **Build & run**:
+  ```sh
+  impasto sync --platform ohos
+  impasto build hap          # unsigned/signed .hap (also supports: ohos-app, har)
+  impasto run -d ohos        # or -d ohos:<serial>
+  ```
+- **Device signing**: HarmonyOS NEXT real devices enforce signature verification on `hdc install`. Open `ohos/` (for example `examples/gallery/ohos/`) in DevEco Studio and enable automatic signing under `File -> Project Structure -> Signing Configs` before installing on a physical device.
+- **Prebuilt Skia archive**: Git includes the [ARM64 Skia archive](../../tools/ohos-skia/0.159.0/). The [build script](../../tools/ohos-skia.py) verifies its SHA-256 and passes a local URL to Cargo (`SKIA_OFFLINE_SOURCE_DIR` / `SKIA_BINARIES_URL`), disabling unpatched source-build fallback. When upgrading `skia-bindings`, replace the archive and update the checksum and revision together.
+- **Repository verification**:
+  ```sh
+  just ohos-engine
+  just ohos-skia-check
+  just ohos-build-check
+  ```
 
 ## Cross-Compilation (CLI & Release Targets)
 

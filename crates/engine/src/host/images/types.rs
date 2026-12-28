@@ -3,7 +3,8 @@ use std::sync::Arc;
 pub use embedder::bridge::ImportExternalFrame;
 pub use embedder::types::images::{
     DecodeTarget, ExternalFrame, IMAGE_BODY_LIMIT, ImageDecoder, ImageError, ImageHandle,
-    ImageReady, ImageRequest, covers, display_pixel_size, scale_bucket, source_log,
+    ImageReady, ImageRequest, PackagedDecodeAttempt, covers, display_pixel_size, scale_bucket,
+    source_log,
 };
 
 pub(crate) struct ExternalGpuFrame {

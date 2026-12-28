@@ -9,7 +9,9 @@ pub use engine::plugin::runtime;
 pub use engine::plugin::thread;
 
 #[cfg(target_os = "android")]
-pub use engine::plugin::{AndroidHardwareBuffer, HardwareBufferRelease};
+pub use engine::plugin::AndroidHardwareBuffer;
+#[cfg(target_env = "ohos")]
+pub use engine::plugin::OhosNativeBuffer;
 pub use engine::plugin::{
     AppPaths, BlockingTask, BoundResource, Bytes, CancelToken, CanonicalPathLease,
     CanonicalPathRegistry, DiagnosticsSink, DiagnosticsSource, EventEmitter, ExternalFrame,
@@ -21,6 +23,8 @@ pub use engine::plugin::{
     Task, TaskError, TextureError, TextureFrame, TsTypes, TypedSendError, TypedSink, WindowState,
     YuvMatrix, canonicalize_target, normalize_lexical_path,
 };
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub use engine::plugin::{HardwareBufferRelease, NativeHardwareBuffer};
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use engine::plugin::{MetalNv12Chroma, MetalTexture};
 pub use impasto_macros::{
@@ -209,6 +213,22 @@ pub mod app {
         use crate::app::HostEngineLauncher;
         use crate::session::ProgramLoader;
 
+        pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
+            HostEngineLauncher::install(loader);
+            install_plugins(plugins)
+        }
+    }
+
+    #[cfg(target_env = "ohos")]
+    pub mod ohos {
+        use std::sync::Arc;
+
+        pub use engine::embedder::ohos::*;
+
+        use crate::app::HostEngineLauncher;
+        use crate::session::ProgramLoader;
+
+        /// Installs both the language runtime launcher and the application plugin bundle.
         pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
             HostEngineLauncher::install(loader);
             install_plugins(plugins)

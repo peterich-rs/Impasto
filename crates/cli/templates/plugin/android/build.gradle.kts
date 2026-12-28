@@ -6,7 +6,7 @@ plugins {
 kotlin { jvmToolchain(17) }
 
 android {
-    namespace = "@PACKAGE@"
+    namespace = "dev.impasto.plugins.template"
     compileSdk = 35
     defaultConfig {
         minSdk = 26

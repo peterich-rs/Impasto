@@ -737,20 +737,12 @@ fn memory_warning_drops_installed_list_and_trims_images() {
         .local()
         .request_image("asset:logo", 1)
         .expect("pending decode");
+    let img = test_rgba_handle("asset:logo", request.generation, false, [0; 4]);
     harness
         .runtime
         .graphics
         .local()
-        .apply_image_for_test(ImageReady::Decoded(ImageHandle {
-            geometry: Default::default(),
-            source: Arc::from("asset:logo"),
-            generation: request.generation,
-            size: [1, 1],
-            original_size: [1, 1],
-            animated: false,
-            pixels: Arc::from([0u8, 0, 0, 0]),
-            gpu: None,
-        }));
+        .apply_image_for_test(ImageReady::Decoded(img));
     assert!(
         harness
             .runtime
@@ -1881,16 +1873,7 @@ fn closed_inbox_stops_animation_frame_sink_immediately() {
 
     let inbox = Arc::new(Inbox::new());
     let sink = InboxImageSink::new(Arc::downgrade(&inbox));
-    let make_handle = || ImageHandle {
-        geometry: Default::default(),
-        source: Arc::from("asset:anim.gif"),
-        generation: 1,
-        size: [1, 1],
-        original_size: [1, 1],
-        animated: true,
-        pixels: Arc::from([0u8, 0, 0, 255]),
-        gpu: None,
-    };
+    let make_handle = || test_rgba_handle("asset:anim.gif", 1, true, [0u8, 0, 0, 255]);
     let token = Arc::new(embedder::plugin::CancelToken::new());
     assert!(sink.on_animation_frame(1, make_handle(), Arc::clone(&token)));
     inbox.close();
@@ -2108,6 +2091,20 @@ fn shutdown_during_pending_platform_handoff_drops_ui_on_eligible_thread() {
             .is_ok()
     );
     boot_thread.shutdown_and_join().unwrap();
+}
+
+fn test_rgba_handle(source: &str, generation: u64, animated: bool, px: [u8; 4]) -> ImageHandle {
+    ImageHandle {
+        geometry: Default::default(),
+        source: Arc::from(source),
+        generation,
+        size: [1, 1],
+        original_size: [1, 1],
+        animated,
+        pixels: Arc::from(px),
+        gpu: None,
+        hardware: None,
+    }
 }
 
 mod external_images;

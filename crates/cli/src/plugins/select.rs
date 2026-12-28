@@ -228,6 +228,7 @@ pub(crate) fn select(
             match project {
                 PlatformProjectRef::Android(spec) => retained_android_projects.push(spec.clone()),
                 PlatformProjectRef::Darwin(spec) => retained_darwin_projects.push(spec.clone()),
+                PlatformProjectRef::Ohos(_) => {}
             }
         }
     }

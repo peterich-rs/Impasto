@@ -124,13 +124,13 @@ pub struct HardwareBufferCapabilities {
     pub native_fence: bool,
 }
 
-/// Outcome delivered to an Android `AHardwareBuffer` producer when Impasto
-/// releases its lease on a published frame.
+/// Outcome delivered to a native hardware buffer producer (`AHardwareBuffer` / `OH_NativeBuffer`)
+/// when Impasto releases its lease on a published frame.
 ///
 /// Release callbacks must remain lightweight and non-blocking: update atomic
 /// slot state or notify the producer's render thread rather than destroying
 /// GL/Vulkan objects or synchronously calling back into [`ExternalTexture`].
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[derive(Debug)]
 pub enum HardwareBufferRelease {
     /// The frame was never sampled by the consumer GPU (for example, it was
@@ -142,7 +142,7 @@ pub enum HardwareBufferRelease {
     /// back to the foreign queue family; the producer may reuse the buffer.
     Completed,
     /// The consumer submitted its last GPU read and external ownership release
-    /// with the attached Android sync_file fence fd. The producer must wait for
+    /// with the attached native sync_file fence fd. The producer must wait for
     /// this fence before overwriting the buffer.
     Fence(std::os::fd::OwnedFd),
     /// The consumer GPU device or context was lost. Normal synchronization
@@ -179,32 +179,38 @@ pub enum TextureFrame {
         size: [u32; 2],
         geometry: FrameGeometry,
     },
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     HardwareBuffer {
-        buffer: AndroidHardwareBuffer,
+        buffer: NativeHardwareBuffer,
         acquire_fence: Option<Arc<std::os::fd::OwnedFd>>,
         size: [u32; 2],
         geometry: FrameGeometry,
     },
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[derive(Clone)]
-pub struct AndroidHardwareBuffer(Arc<HardwareBufferOwner>);
+pub struct NativeHardwareBuffer(Arc<HardwareBufferOwner>);
 
 #[cfg(target_os = "android")]
+pub type AndroidHardwareBuffer = NativeHardwareBuffer;
+
+#[cfg(target_env = "ohos")]
+pub type OhosNativeBuffer = NativeHardwareBuffer;
+
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 struct HardwareBufferReleaseState {
     outcome: HardwareBufferRelease,
     callback: Option<Box<dyn FnOnce(HardwareBufferRelease) + Send + Sync>>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 struct HardwareBufferOwner {
     address: usize,
     release: Mutex<HardwareBufferReleaseState>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 impl Drop for HardwareBufferOwner {
     fn drop(&mut self) {
         let (callback, outcome) = {
@@ -223,20 +229,19 @@ impl Drop for HardwareBufferOwner {
     }
 }
 
-#[cfg(target_os = "android")]
-impl AndroidHardwareBuffer {
-    /// Wraps a producer-owned Android `AHardwareBuffer` published to Impasto.
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+impl NativeHardwareBuffer {
+    /// Wraps a producer-owned native hardware buffer (`AHardwareBuffer` / `OH_NativeBuffer`)
+    /// published to Impasto.
     ///
     /// # Safety
     ///
-    /// `buffer` must name a live `AHardwareBuffer` with
-    /// `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE` and without
-    /// `AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT`. All producer writes must be
-    /// submitted before publication (synchronized by any supplied acquire fence)
-    /// and the backing storage must remain immutable until `release` runs.
+    /// `buffer` must name a live, GPU-sampleable, non-protected platform hardware buffer.
+    /// All producer writes must be submitted before publication (synchronized by any
+    /// supplied acquire fence) and the backing storage must remain immutable until `release` runs.
     #[expect(
         unsafe_code,
-        reason = "the platform producer establishes the AHardwareBuffer lifetime and synchronization contract"
+        reason = "the platform producer establishes the hardware buffer lifetime and synchronization contract"
     )]
     pub unsafe fn from_raw(
         buffer: std::ptr::NonNull<std::ffi::c_void>,
@@ -273,10 +278,10 @@ impl AndroidHardwareBuffer {
     }
 }
 
-#[cfg(target_os = "android")]
-impl fmt::Debug for AndroidHardwareBuffer {
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+impl fmt::Debug for NativeHardwareBuffer {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.debug_struct("AndroidHardwareBuffer")
+        out.debug_struct("NativeHardwareBuffer")
             .finish_non_exhaustive()
     }
 }
@@ -461,10 +466,10 @@ impl ExternalTexture {
         }))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub fn publish_hardware_buffer(
         &self,
-        buffer: AndroidHardwareBuffer,
+        buffer: NativeHardwareBuffer,
         acquire_fence: Option<std::os::fd::OwnedFd>,
         size: [u32; 2],
         geometry: FrameGeometry,

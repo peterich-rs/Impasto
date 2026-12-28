@@ -49,6 +49,7 @@ pub(super) fn local_dependencies(
             "x86_64-apple-ios",
         ],
         "android" => &["aarch64-linux-android", "x86_64-linux-android"],
+        "ohos" => &["aarch64-unknown-linux-ohos"],
         _ => bail!("Unknown Cargo target {target}"),
     };
     let mut roots = BTreeSet::new();

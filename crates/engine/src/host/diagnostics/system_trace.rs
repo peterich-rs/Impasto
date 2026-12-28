@@ -74,6 +74,94 @@ mod android {
     }
 }
 
+#[cfg(target_env = "ohos")]
+mod ohos {
+    use std::ffi::{CStr, c_char};
+    use std::sync::OnceLock;
+
+    type StartTraceFn = unsafe extern "C" fn(*const c_char);
+    type FinishTraceFn = unsafe extern "C" fn();
+    type IsTraceEnabledFn = unsafe extern "C" fn() -> bool;
+
+    struct HiTraceApi {
+        _lib: libloading::Library,
+        start: StartTraceFn,
+        finish: FinishTraceFn,
+        is_enabled: Option<IsTraceEnabledFn>,
+    }
+
+    fn api() -> Option<&'static HiTraceApi> {
+        static API: OnceLock<Option<HiTraceApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            #[expect(unsafe_code, reason = "dynamically loads OHOS libhitrace_ndk.z.so")]
+            // SAFETY: `libhitrace_ndk.z.so` is an OpenHarmony NDK system library kept alive in `API`.
+            unsafe {
+                let lib = libloading::Library::new("libhitrace_ndk.z.so").ok()?;
+                let start = *lib.get::<StartTraceFn>(b"OH_HiTrace_StartTrace\0").ok()?;
+                let finish = *lib.get::<FinishTraceFn>(b"OH_HiTrace_FinishTrace\0").ok()?;
+                let is_enabled = lib
+                    .get::<IsTraceEnabledFn>(b"OH_HiTrace_IsTraceEnabled\0")
+                    .ok()
+                    .map(|sym| *sym);
+                Some(HiTraceApi {
+                    _lib: lib,
+                    start,
+                    finish,
+                    is_enabled,
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    pub(super) fn enabled() -> bool {
+        let Some(api) = api() else {
+            return false;
+        };
+        let Some(is_enabled) = api.is_enabled else {
+            return false;
+        };
+        #[expect(unsafe_code, reason = "queries OpenHarmony HiTrace active status")]
+        // SAFETY: `OH_HiTrace_IsTraceEnabled` takes no arguments and is thread-safe.
+        unsafe {
+            is_enabled()
+        }
+    }
+
+    pub(super) fn begin(name: &CStr) -> u64 {
+        let Some(api) = api() else {
+            return 0;
+        };
+        if !enabled() {
+            return 0;
+        }
+        #[expect(
+            unsafe_code,
+            reason = "starts an OpenHarmony HiTrace synchronous section"
+        )]
+        // SAFETY: `name` is NUL-terminated and live across `OH_HiTrace_StartTrace`.
+        unsafe {
+            (api.start)(name.as_ptr());
+        }
+        1
+    }
+
+    pub(super) fn end(token: u64) {
+        if token != 0
+            && let Some(api) = api()
+        {
+            #[expect(
+                unsafe_code,
+                reason = "finishes an OpenHarmony HiTrace synchronous section"
+            )]
+            // SAFETY: `begin` opened a paired trace section on this thread.
+            unsafe {
+                (api.finish)();
+            }
+        }
+    }
+}
+
 fn platform_enabled() -> bool {
     #[cfg(target_vendor = "apple")]
     {
@@ -83,7 +171,11 @@ fn platform_enabled() -> bool {
     {
         android::enabled()
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    #[cfg(target_env = "ohos")]
+    {
+        ohos::enabled()
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
     {
         false
     }
@@ -98,7 +190,11 @@ fn begin_section(_name: &CStr) -> u64 {
     {
         android::begin(_name)
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    #[cfg(target_env = "ohos")]
+    {
+        ohos::begin(_name)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
     {
         0
     }
@@ -112,6 +208,10 @@ fn end_section(_token: u64) {
     #[cfg(target_os = "android")]
     if _token != 0 {
         android::end(_token);
+    }
+    #[cfg(target_env = "ohos")]
+    if _token != 0 {
+        ohos::end(_token);
     }
 }
 
@@ -151,7 +251,12 @@ impl<S> Filter<S> for SystemTraceFilter {
     }
 
     fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if cfg!(any(target_vendor = "apple", target_os = "android")) && interested(metadata) {
+        if cfg!(any(
+            target_vendor = "apple",
+            target_os = "android",
+            target_env = "ohos"
+        )) && interested(metadata)
+        {
             Interest::sometimes()
         } else {
             Interest::never()
@@ -183,8 +288,8 @@ where
             let Some(index) = stack.iter().rposition(|&(span, _)| span == id.into_u64()) else {
                 return;
             };
-            if cfg!(target_os = "android") {
-                // ATrace sections use a native thread-local stack. Close any
+            if cfg!(any(target_os = "android", target_env = "ohos")) {
+                // ATrace / HiTrace sections use a native thread-local stack. Close any
                 // intervening sections to keep begin/end pairs balanced.
                 for (_, token) in stack.drain(index..).rev() {
                     end_section(token);

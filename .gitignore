@@ -12,6 +12,11 @@ crates/embedder/android/apk/app/src/main/assets/
 crates/embedder/android/apk/app/src/main/jniLibs/
 third_party/quickjs/
 .gradle/
+.hvigor/
+oh_modules/
+oh-package-lock.json5
+**/BuildProfile.ets
+.idea/
 .DS_Store
 cmake-build-*/
 compile_commands.json

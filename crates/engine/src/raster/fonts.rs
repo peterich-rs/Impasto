@@ -1,10 +1,38 @@
 //! Thread-safe font library shared between the UI shaper and Skia rasterizer.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::scene::FontFaceId;
 use rustc_hash::FxHashMap;
 use skia_safe::{Data, FontMgr, Typeface};
+
+/// Process-wide shared default Skia [`FontMgr`].
+///
+/// On directory-scanning backends such as OpenHarmony (`SkFontMgr_New_Custom_Directory("/system/fonts")`),
+/// calling `FontMgr::new()` repeatedly re-parses every system font file; caching one handle
+/// avoids redundant cold-start I/O across `FontLibrary` and `SkiaShaper`.
+pub(crate) fn default_font_mgr() -> FontMgr {
+    struct SharedFontMgr(FontMgr);
+    #[expect(
+        unsafe_code,
+        reason = "Skia SkFontMgr uses atomic SkRefCnt and immutable/synchronized family lookup after creation"
+    )]
+    // SAFETY: Skia's system `SkFontMgr` instances (CoreText, Android, OHOS Custom_Directory)
+    // use atomic reference counting (`SkNVRefCnt`) and are thread-safe for concurrent lookups.
+    unsafe impl Send for SharedFontMgr {}
+    #[expect(
+        unsafe_code,
+        reason = "Skia SkFontMgr uses atomic SkRefCnt and immutable/synchronized family lookup after creation"
+    )]
+    // SAFETY: Concurrent cloning and read-only font matching on `SkFontMgr` are thread-safe.
+    unsafe impl Sync for SharedFontMgr {}
+
+    static DEFAULT: OnceLock<SharedFontMgr> = OnceLock::new();
+    DEFAULT
+        .get_or_init(|| SharedFontMgr(FontMgr::new()))
+        .0
+        .clone()
+}
 
 /// Registered font family and parsed typeface kept readable across UI and raster queues.
 #[derive(Clone)]
@@ -98,7 +126,7 @@ impl FontLibrary {
             return false;
         }
         let data = Data::new_with_owner(Arc::clone(&bytes));
-        let Some(typeface) = FontMgr::new().new_from_data(data, None) else {
+        let Some(typeface) = default_font_mgr().new_from_data(data, None) else {
             return false;
         };
         self.register_typeface(family, bytes, typeface)

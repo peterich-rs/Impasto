@@ -1,13 +1,11 @@
 //! Skia-backed 2D rasterizer and SkParagraph typography for [`crate::scene::LayerTree`].
 
-#[cfg(target_os = "android")]
-mod android_egl;
-#[cfg(target_os = "android")]
-mod android_vulkan;
 mod canvas2d;
 mod color;
 mod damage;
 mod damage_incremental;
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+mod egl;
 mod fonts;
 mod geometry;
 mod gpu_view;
@@ -27,13 +25,15 @@ mod status;
 mod submit;
 mod surface;
 mod textures;
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+mod vulkan;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::VecDeque;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,7 +46,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub(crate) use submit::DeviceState;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use submit::build_picture_index;
-#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "android",
+    target_env = "ohos"
+))]
 pub(crate) use submit::{GpuBackend, configure_context_options, configure_direct_context};
 
 pub use damage::{DamageRect, PARTIAL_REDRAW_MAX_FRACTION};
@@ -292,7 +297,12 @@ pub struct Rasterizer {
     pub(crate) render_time_ms: f64,
     first_render_ms: Option<f64>,
     pub(crate) retirement_wakeup: Option<retire::Wakeup>,
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    ))]
     pipeline_cache_dir: Option<std::path::PathBuf>,
     next_handle_id: u64,
     hosted_surfaces: FxHashMap<embedder::RenderSurfaceId, RenderSurface>,
@@ -324,7 +334,12 @@ impl Rasterizer {
             render_time_ms: 0.0,
             first_render_ms: None,
             retirement_wakeup: None,
-            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+            #[cfg(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            ))]
             pipeline_cache_dir: None,
             next_handle_id: 1,
             hosted_surfaces: FxHashMap::default(),
@@ -388,11 +403,21 @@ impl Rasterizer {
         reason = "retains the public cache-directory contract for embedders"
     )]
     pub unsafe fn set_pipeline_cache_directory(&mut self, directory: std::path::PathBuf) {
-        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        #[cfg(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos"
+        ))]
         {
             self.pipeline_cache_dir = Some(directory);
         }
-        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        #[cfg(not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "android",
+            target_env = "ohos"
+        )))]
         {
             let _ = directory;
         }
@@ -702,7 +727,7 @@ impl Rasterizer {
     }
 
     pub fn hardware_buffer_capabilities(&self) -> embedder::plugin::HardwareBufferCapabilities {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         {
             self.device.as_ref().map_or_else(
                 embedder::plugin::HardwareBufferCapabilities::default,
@@ -720,7 +745,7 @@ impl Rasterizer {
                 },
             )
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
         {
             embedder::plugin::HardwareBufferCapabilities::default()
         }
@@ -730,56 +755,93 @@ impl Rasterizer {
         self.hardware_buffer_capabilities().rgba8
     }
 
-    /// Imports an Android hardware buffer frame.
+    /// Imports a native hardware buffer frame (`AHardwareBuffer` / `OH_NativeBuffer`) with an
+    /// optional producer sync fence fd waited asynchronously on the GPU via
+    /// `VK_KHR_external_semaphore_fd`.
     ///
     /// # Safety
     ///
     /// The buffer must remain live, GPU-sampleable and exclusively leased
     /// from the producer until `release` runs.
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     #[expect(
         unsafe_code,
-        reason = "retains the Android hardware buffer import contract"
+        reason = "retains the native hardware buffer import contract with optional sync fence"
     )]
-    pub unsafe fn import_android_texture(
+    pub unsafe fn import_hardware_buffer(
         &self,
-        buffer: NonNull<c_void>,
-        size: PixelSize,
-        release: impl FnOnce() + Send + Sync + 'static,
-    ) -> Result<Option<GpuImage>, Status> {
-        #[cfg(target_os = "android")]
-        {
-            // SAFETY: caller guarantees the buffer lifetime, GPU-sampleable usage, and lease.
-            unsafe { self.import_android_vulkan_texture(buffer, None, size, Box::new(release)) }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = (buffer, size, release);
-            Ok(None)
-        }
-    }
-
-    /// Imports an Android hardware buffer frame with an optional producer sync fence fd
-    /// waited asynchronously on the GPU via `VK_KHR_external_semaphore_fd`.
-    ///
-    /// # Safety
-    ///
-    /// The buffer must remain live, GPU-sampleable and exclusively leased
-    /// from the producer until `release` runs.
-    #[cfg(target_os = "android")]
-    #[expect(
-        unsafe_code,
-        reason = "retains the Android hardware buffer import contract with sync fence"
-    )]
-    pub unsafe fn import_android_texture_fenced(
-        &self,
-        buffer: NonNull<c_void>,
+        buffer: embedder::types::HardwareBufferHandle,
         acquire_fence: Option<std::os::fd::OwnedFd>,
         size: PixelSize,
         release: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<Option<GpuImage>, Status> {
         // SAFETY: caller guarantees the buffer lifetime, GPU-sampleable usage, and lease.
         unsafe {
-            self.import_android_vulkan_texture(buffer, acquire_fence, size, Box::new(release))
+            #[cfg(target_env = "ohos")]
+            if self
+                .device
+                .as_ref()
+                .is_some_and(|d| matches!(*d.gpu.borrow(), Some(GpuBackend::Gles(_))))
+            {
+                return self.import_egl_hardware_buffer_with_alpha(
+                    buffer,
+                    acquire_fence,
+                    size,
+                    skia_safe::AlphaType::Premul,
+                    Box::new(release),
+                );
+            }
+            self.import_vulkan_hardware_buffer(buffer, acquire_fence, size, Box::new(release))
+        }
+    }
+
+    /// Imports a native hardware buffer image with explicit [`embedder::HardwareAlphaType`]
+    /// semantics (used by static image DMA zero-copy materialization).
+    ///
+    /// # Safety
+    ///
+    /// The buffer must remain live, GPU-sampleable and exclusively leased until `release` runs.
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    #[expect(
+        unsafe_code,
+        reason = "retains the native hardware buffer import contract with explicit alpha type"
+    )]
+    pub unsafe fn import_hardware_buffer_with_alpha(
+        &self,
+        buffer: embedder::types::HardwareBufferHandle,
+        acquire_fence: Option<std::os::fd::OwnedFd>,
+        size: PixelSize,
+        alpha_type: embedder::HardwareAlphaType,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<Option<GpuImage>, Status> {
+        let sk_alpha = match alpha_type {
+            embedder::HardwareAlphaType::Opaque => skia_safe::AlphaType::Opaque,
+            embedder::HardwareAlphaType::Premultiplied => skia_safe::AlphaType::Premul,
+            embedder::HardwareAlphaType::Unpremultiplied => skia_safe::AlphaType::Unpremul,
+        };
+        // SAFETY: caller guarantees the buffer lifetime, GPU-sampleable usage, and lease.
+        unsafe {
+            #[cfg(target_env = "ohos")]
+            if self
+                .device
+                .as_ref()
+                .is_some_and(|d| matches!(*d.gpu.borrow(), Some(GpuBackend::Gles(_))))
+            {
+                return self.import_egl_hardware_buffer_with_alpha(
+                    buffer,
+                    acquire_fence,
+                    size,
+                    sk_alpha,
+                    Box::new(release),
+                );
+            }
+            self.import_vulkan_hardware_buffer_with_alpha(
+                buffer,
+                acquire_fence,
+                size,
+                sk_alpha,
+                Box::new(release),
+            )
         }
     }
 }
@@ -962,44 +1024,26 @@ impl embedder::RasterBackendHost for Rasterizer {
         Some(embedder::GpuImageBox::new(image))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn supports_hardware_buffers(&self) -> bool {
         Rasterizer::supports_hardware_buffers(self)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     #[expect(
         unsafe_code,
-        reason = "forwards Android hardware buffer import to Rasterizer::import_android_texture"
+        reason = "forwards native hardware buffer import to Rasterizer::import_hardware_buffer"
     )]
-    unsafe fn import_android_texture(
+    unsafe fn import_hardware_buffer(
         &self,
-        buffer: NonNull<c_void>,
-        size: PixelSize,
-        release: Box<dyn FnOnce() + Send + Sync>,
-    ) -> Result<Option<embedder::GpuImageBox>, Status> {
-        // SAFETY: caller guarantees buffer lifetime until `release` runs.
-        unsafe { Rasterizer::import_android_texture(self, buffer, size, release) }
-            .map(|opt| opt.map(embedder::GpuImageBox::new))
-    }
-
-    #[cfg(target_os = "android")]
-    #[expect(
-        unsafe_code,
-        reason = "forwards Android fenced hardware buffer import to Rasterizer::import_android_texture_fenced"
-    )]
-    unsafe fn import_android_texture_fenced(
-        &self,
-        buffer: NonNull<c_void>,
+        buffer: embedder::types::HardwareBufferHandle,
         acquire_fence: Option<std::os::fd::OwnedFd>,
         size: PixelSize,
         release: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Option<embedder::GpuImageBox>, Status> {
         // SAFETY: caller guarantees buffer lifetime until `release` runs.
-        unsafe {
-            Rasterizer::import_android_texture_fenced(self, buffer, acquire_fence, size, release)
-        }
-        .map(|opt| opt.map(embedder::GpuImageBox::new))
+        unsafe { Rasterizer::import_hardware_buffer(self, buffer, acquire_fence, size, release) }
+            .map(|opt| opt.map(embedder::GpuImageBox::new))
     }
 
     fn upload_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Option<embedder::GpuImageBox> {

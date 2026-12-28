@@ -2,12 +2,12 @@
 //! once and fans out to the platform-native log channel and diagnostics stores.
 
 use std::fmt::Write as _;
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
 use std::io::{self, Write as _};
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
 use std::thread;
 
 #[cfg(target_vendor = "apple")]
@@ -27,10 +27,10 @@ use crate::host::diagnostics::{DiagnosticsStore, LogEntry, LogSource};
 #[cfg(target_vendor = "apple")]
 const APPLE_LOG_SUBSYSTEM: &str = "org.impasto";
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_env = "ohos"))]
 const ANDROID_MAX_LOG_BYTES: usize = 4000;
 
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
 const CONSOLE_QUEUE: usize = 1024;
 
 /// One filtered event. Sinks must not filter again.
@@ -197,7 +197,10 @@ impl FieldVisitor {
     }
 }
 
-#[cfg(any(test, not(any(target_vendor = "apple", target_os = "android"))))]
+#[cfg(any(
+    test,
+    not(any(target_vendor = "apple", target_os = "android", target_env = "ohos"))
+))]
 fn format_line(record: &LogRecord) -> String {
     let mut out = String::new();
     let _ = write!(
@@ -273,6 +276,7 @@ fn message_with_fields(record: &LogRecord) -> String {
 /// Platform-native system log sink:
 /// - macOS / iOS: Apple Unified Logging (`os_log`) via `oslog`
 /// - Android: `logcat` via `android_log-sys`
+/// - OpenHarmony: HiLog via `libhilog_ndk.z.so`
 /// - Other platforms: non-blocking stdout / stderr
 struct PlatformLogSink;
 
@@ -287,7 +291,12 @@ impl LogSink for PlatformLogSink {
         android_log(record);
     }
 
-    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    #[cfg(target_env = "ohos")]
+    fn write(&self, record: &LogRecord) {
+        ohos_log(record);
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
     fn write(&self, record: &LogRecord) {
         #[cfg(debug_assertions)]
         if crate::host::dev_channel::current().is_some_and(|development| {
@@ -373,14 +382,113 @@ fn android_log(record: &LogRecord) {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(target_env = "ohos")]
+const OHOS_LOG_QUEUE: usize = 512;
+
+#[cfg(target_env = "ohos")]
+#[allow(unsafe_code, reason = "HiLog uses NDK libhilog_ndk.z.so OH_LOG_Print")]
+fn ohos_log_write_sync(level: Level, target: &'static str, body: &str) {
+    use std::ffi::{c_char, c_int, c_uint};
+
+    const LOG_APP: c_int = 0;
+    const LOG_DEBUG: c_int = 3;
+    const LOG_INFO: c_int = 4;
+    const LOG_WARN: c_int = 5;
+    const LOG_ERROR: c_int = 6;
+    const IMPASTO_DOMAIN: c_uint = 0xD001;
+
+    type OhLogPrintFn =
+        unsafe extern "C" fn(c_int, c_int, c_uint, *const c_char, *const c_char, ...) -> c_int;
+
+    struct HiLogApi {
+        _lib: libloading::Library,
+        print: OhLogPrintFn,
+    }
+
+    static HILOG: OnceLock<Option<HiLogApi>> = OnceLock::new();
+    let api = HILOG.get_or_init(|| {
+        // SAFETY: `libhilog_ndk.z.so` is an OpenHarmony NDK system library kept alive in `HILOG`.
+        unsafe {
+            let lib = libloading::Library::new("libhilog_ndk.z.so").ok()?;
+            let print = *lib.get::<OhLogPrintFn>(b"OH_LOG_Print\0").ok()?;
+            Some(HiLogApi { _lib: lib, print })
+        }
+    });
+    let Some(api) = api.as_ref() else {
+        return;
+    };
+
+    let hilog_level = match level {
+        Level::ERROR => LOG_ERROR,
+        Level::WARN => LOG_WARN,
+        Level::INFO => LOG_INFO,
+        Level::DEBUG | Level::TRACE => LOG_DEBUG,
+    };
+    let tag = c_bytes(if target.is_empty() { "impasto" } else { target });
+    for chunk in split_utf8_chunks(body, ANDROID_MAX_LOG_BYTES) {
+        let text = c_bytes(chunk);
+        // SAFETY: `tag`, format literal `%{public}s`, and `text` are valid NUL-terminated C strings.
+        unsafe {
+            (api.print)(
+                LOG_APP,
+                hilog_level,
+                IMPASTO_DOMAIN,
+                tag.as_ptr().cast(),
+                c"%{public}s".as_ptr(),
+                text.as_ptr().cast::<c_char>(),
+            );
+        }
+    }
+}
+
+#[cfg(target_env = "ohos")]
+fn ohos_log_sender() -> Option<&'static std::sync::mpsc::SyncSender<(Level, &'static str, String)>>
+{
+    static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<(Level, &'static str, String)>>> =
+        OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<(Level, &'static str, String)>(OHOS_LOG_QUEUE);
+            let spawned = std::thread::Builder::new()
+                .name("impasto-hilog".into())
+                .spawn(move || {
+                    embedder::plugin::thread::apply_thread_role(
+                        embedder::plugin::thread::ThreadRole::Background,
+                    );
+                    while let Ok((level, target, body)) = rx.recv() {
+                        ohos_log_write_sync(level, target, &body);
+                    }
+                });
+            spawned.ok().map(|_| tx)
+        })
+        .as_ref()
+}
+
+#[cfg(target_env = "ohos")]
+fn ohos_log(record: &LogRecord) {
+    let body = format_body(record);
+    // Write WARN/ERROR synchronously so crash context is never lost; offload INFO/DEBUG/TRACE
+    // to a bounded background thread so UI and Raster hot paths never stall on hilogd socket I/O.
+    if record.level <= Level::WARN {
+        ohos_log_write_sync(record.level, record.target, &body);
+        return;
+    }
+    if let Some(tx) = ohos_log_sender() {
+        let _ = tx.try_send((record.level, record.target, body));
+    } else {
+        ohos_log_write_sync(record.level, record.target, &body);
+    }
+}
+
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 fn c_bytes(text: &str) -> Vec<u8> {
     let mut bytes = text.replace('\0', " ").into_bytes();
     bytes.push(0);
     bytes
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_env = "ohos"))]
 fn split_utf8_chunks(mut text: &str, max_bytes: usize) -> Vec<&str> {
     if text.is_empty() || max_bytes == 0 {
         return vec![text];
@@ -405,7 +513,7 @@ fn split_utf8_chunks(mut text: &str, max_bytes: usize) -> Vec<&str> {
     chunks
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
 fn stdio_log(level: Level, line: &str) {
     let is_stderr = level <= Level::WARN;
     if let Some(tx) = console_sender() {
@@ -419,7 +527,7 @@ fn stdio_log(level: Level, line: &str) {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_env = "ohos")))]
 fn console_sender() -> Option<&'static SyncSender<(bool, String)>> {
     static SENDER: OnceLock<Option<SyncSender<(bool, String)>>> = OnceLock::new();
     SENDER
@@ -555,10 +663,17 @@ fn shared_filter() -> &'static Mutex<Targets> {
 }
 
 fn default_level() -> Level {
-    if cfg!(debug_assertions) {
-        Level::TRACE
-    } else {
+    #[cfg(target_env = "ohos")]
+    {
         Level::INFO
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        if cfg!(debug_assertions) {
+            Level::TRACE
+        } else {
+            Level::INFO
+        }
     }
 }
 

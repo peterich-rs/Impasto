@@ -1,5 +1,5 @@
 [plugin]
-platforms = ["macos", "ios", "android"]
+platforms = ["macos", "ios", "android", "ohos"]
 min_impasto_version = "0.1.0"
 
 [rust]
@@ -18,4 +18,9 @@ plugin_class = "ImpastoClipboardPlugin"
 [android]
 path = "android"
 package = "dev.impasto.plugins.clipboard"
+plugin_class = "ClipboardPlugin"
+
+[ohos]
+path = "ohos"
+package = "@impasto/clipboard-ohos"
 plugin_class = "ClipboardPlugin"

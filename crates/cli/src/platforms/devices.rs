@@ -61,6 +61,20 @@ pub(crate) fn run() {
         }
         Err(error) => eprintln!("impasto: Android devices unavailable: {error:#}"),
     }
+    if crate::platforms::ohos::hdc::locate_hdc().is_some() {
+        match crate::platforms::ohos::hdc::devices() {
+            Ok(devices) => {
+                for device in devices {
+                    let status = format!("{} (API {})", device.model, device.api_version);
+                    println!(
+                        "{:<10} {:<24} impasto run -d ohos:{}",
+                        "OHOS", status, device.serial
+                    );
+                }
+            }
+            Err(error) => eprintln!("impasto: OHOS devices unavailable: {error:#}"),
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         match crate::platforms::ios::simulators() {

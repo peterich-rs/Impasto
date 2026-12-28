@@ -1,0 +1,4 @@
+#include "AppInfo.xcconfig"
+CODE_SIGN_ENTITLEMENTS = Runner/Release.entitlements
+#include "../../.impasto/darwin/macos/Generated.xcconfig"
+#include? "../../.impasto/darwin/macos/Release.xcconfig"

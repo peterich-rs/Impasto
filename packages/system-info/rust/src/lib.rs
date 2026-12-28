@@ -14,6 +14,7 @@ pub enum PlatformName {
     Macos,
     Android,
     Linux,
+    Ohos,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, ImpastoType)]
@@ -174,11 +175,15 @@ fn fallback_app() -> AppInfo {
 }
 
 fn fallback_device() -> DeviceInfo {
-    let platform = match std::env::consts::OS {
-        "macos" => PlatformName::Macos,
-        "ios" => PlatformName::Ios,
-        "android" => PlatformName::Android,
-        _ => PlatformName::Linux,
+    let platform = if cfg!(target_env = "ohos") {
+        PlatformName::Ohos
+    } else {
+        match std::env::consts::OS {
+            "macos" => PlatformName::Macos,
+            "ios" => PlatformName::Ios,
+            "android" => PlatformName::Android,
+            _ => PlatformName::Linux,
+        }
     };
     let read = |path: &str| {
         std::fs::read_to_string(path)

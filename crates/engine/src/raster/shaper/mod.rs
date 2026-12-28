@@ -81,7 +81,7 @@ impl SkiaShaper {
             synced_revision: u64::MAX,
             registered_families: Vec::new(),
             default_families: Vec::new(),
-            font_mgr: FontMgr::new(),
+            font_mgr: crate::raster::fonts::default_font_mgr(),
             font_collection: FontCollection::new(),
             typeface_face_cache: FxHashMap::default(),
             scratch_glyph_boxes: Vec::new(),

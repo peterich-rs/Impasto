@@ -15,6 +15,8 @@ fn main() {
         "ANDROID_NDK_HOME",
         "ANDROID_NDK_ROOT",
         "NDK_HOME",
+        "OHOS_NDK_HOME",
+        "DEVECO_SDK_HOME",
         "CARGO_NDK_SYSROOT_PATH",
         "CLANG_PATH",
         "CXXSTDLIB",
@@ -38,6 +40,7 @@ fn main() {
     );
     let mmkv_dir = manifest_dir.join("mmkv");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     // Static archives are single-pass: the bridge must precede the core it
@@ -47,7 +50,7 @@ fn main() {
     if target_arch == "aarch64" {
         compile_aes_arm64_asm(&mmkv_dir, &target, &target_os);
     }
-    link_cxx_runtime(&target, &target_os);
+    link_cxx_runtime(&target, &target_os, &target_env);
 }
 
 fn compile_mmkv_core(mmkv_dir: &Path, target: &str, target_os: &str) {
@@ -165,7 +168,19 @@ fn is_ios_simulator(target: &str) -> bool {
         || target.starts_with("x86_64-apple-ios")
 }
 
-fn link_cxx_runtime(target: &str, target_os: &str) {
+fn link_cxx_runtime(target: &str, target_os: &str, target_env: &str) {
+    if target_env == "ohos" {
+        if let Some(lib_dir) = ohos_cxx_runtime_lib_dir(target) {
+            let isolated = isolate_cxx_libs(&lib_dir, "ohos-cxx-runtime");
+            println!("cargo:rustc-link-search=native={}", isolated.display());
+            println!("cargo:rustc-link-lib=static=c++_static");
+            println!("cargo:rustc-link-lib=static=c++abi");
+            return;
+        }
+        panic!(
+            "mmkv-sys: unable to locate OHOS NDK C++ runtime libraries (libc++_static.a) for {target}"
+        );
+    }
     match target_os {
         "android" => {
             let Some(lib_dir) = android_cxx_runtime_lib_dir(target) else {
@@ -173,7 +188,7 @@ fn link_cxx_runtime(target: &str, target_os: &str) {
                     "mmkv-sys: unable to locate Android NDK C++ runtime libraries (libc++_static.a) for {target}"
                 );
             };
-            let isolated = isolate_android_cxx_libs(&lib_dir);
+            let isolated = isolate_cxx_libs(&lib_dir, "android-cxx-runtime");
             println!("cargo:rustc-link-search=native={}", isolated.display());
             println!("cargo:rustc-link-lib=static=c++_static");
             println!("cargo:rustc-link-lib=static=c++abi");
@@ -191,11 +206,51 @@ fn link_cxx_runtime(target: &str, target_os: &str) {
     }
 }
 
-fn isolate_android_cxx_libs(lib_dir: &Path) -> PathBuf {
+fn ohos_cxx_runtime_lib_dir(target: &str) -> Option<PathBuf> {
+    let ohos_triple = if target.starts_with("aarch64-") {
+        "aarch64-linux-ohos"
+    } else if target.starts_with("x86_64-") {
+        "x86_64-linux-ohos"
+    } else if target.starts_with("armv7-") {
+        "arm-linux-ohos"
+    } else {
+        return None;
+    };
+    for env_name in [
+        format!("CXX_{target}"),
+        format!("CXX_{}", target.replace('-', "_")),
+    ] {
+        if let Ok(cxx) = env::var(&env_name)
+            && let Some(llvm_root) = PathBuf::from(cxx).parent().and_then(Path::parent)
+        {
+            let lib_dir = llvm_root.join("lib").join(ohos_triple);
+            if has_static_libcxx(&lib_dir) {
+                return Some(lib_dir);
+            }
+        }
+    }
+    for env_name in ["OHOS_NDK_HOME", "DEVECO_SDK_HOME"] {
+        if let Ok(root) = env::var(env_name) {
+            for suffix in [
+                "llvm/lib",
+                "native/llvm/lib",
+                "default/openharmony/native/llvm/lib",
+            ] {
+                let lib_dir = PathBuf::from(&root).join(suffix).join(ohos_triple);
+                if has_static_libcxx(&lib_dir) {
+                    return Some(lib_dir);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn isolate_cxx_libs(lib_dir: &Path, subdir: &str) -> PathBuf {
     let out_dir = PathBuf::from(
         env::var("OUT_DIR").unwrap_or_else(|_| panic!("mmkv-sys: OUT_DIR is not set")),
     );
-    let isolated_dir = out_dir.join("android-cxx-runtime");
+    let isolated_dir = out_dir.join(subdir);
     if let Err(err) = std::fs::create_dir_all(&isolated_dir) {
         panic!("mmkv-sys: failed to create isolated C++ runtime directory: {err}");
     }

@@ -208,6 +208,7 @@ impl ImageDecoder for BlockingAssetDecoder {
             pixels: vec![255; 16].into(),
             geometry: Default::default(),
             gpu: None,
+            hardware: None,
         })
     }
 }
@@ -365,4 +366,185 @@ async fn animated_gif_emits_frames_and_stops_on_zero_subscribers() {
 
     service.sync_active_animations(&[], 1.0);
     assert!(lock(&service.loader.animations).is_empty());
+}
+
+#[tokio::test]
+async fn packaged_static_decode_bypasses_bytes_read_and_preserves_hardware_buffer() {
+    use embedder::{HardwareAlphaType, HardwareImageBuffer, PackagedDecodeAttempt};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct MockHardwareBuffer {
+        size: [u32; 2],
+        rgba: Vec<u8>,
+    }
+
+    impl HardwareImageBuffer for MockHardwareBuffer {
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        fn handle(&self) -> embedder::types::HardwareBufferHandle {
+            unreachable!("unit test uses CPU fallback on host")
+        }
+        fn size(&self) -> embedder::types::PixelSize {
+            embedder::types::PixelSize::new(self.size[0], self.size[1])
+        }
+        fn alpha_type(&self) -> HardwareAlphaType {
+            HardwareAlphaType::Opaque
+        }
+        fn read_rgba_fallback(&self) -> Option<Vec<u8>> {
+            Some(self.rgba.clone())
+        }
+    }
+
+    struct PackagedFastPathDecoder {
+        bytes_reads: AtomicUsize,
+        packaged_calls: AtomicUsize,
+    }
+
+    impl ImageDecoder for PackagedFastPathDecoder {
+        fn decode(&self, _: &str) -> Result<ImageHandle, ImageError> {
+            Err(ImageError::Missing)
+        }
+        fn load_asset_bytes(&self, source: &str, _: u8) -> Option<Result<Arc<[u8]>, ImageError>> {
+            self.bytes_reads.fetch_add(1, Ordering::SeqCst);
+            if source == "asset:anim.gif" {
+                let mut gif_bytes = Vec::new();
+                let palette = [255, 0, 0, 0, 255, 0];
+                let mut enc = gif::Encoder::new(&mut gif_bytes, 2, 2, &palette).unwrap();
+                for color in [0u8, 1u8] {
+                    let mut frame =
+                        gif::Frame::from_palette_pixels(2, 2, vec![color; 4], Vec::new(), None);
+                    frame.delay = 2;
+                    enc.write_frame(&frame).unwrap();
+                }
+                drop(enc);
+                return Some(Ok(Arc::from(gif_bytes)));
+            }
+            if source == "asset:override.png" {
+                return Some(Ok(Arc::from(vec![1u8; 8])));
+            }
+            None
+        }
+        fn decode_bytes_sized(
+            &self,
+            source: &str,
+            _: &[u8],
+            _: Option<embedder::DecodeTarget>,
+        ) -> Result<ImageHandle, ImageError> {
+            Ok(ImageHandle {
+                geometry: Default::default(),
+                source: Arc::from(source),
+                generation: 0,
+                size: [1, 1],
+                original_size: [1, 1],
+                animated: false,
+                pixels: Arc::from([10u8, 20, 30, 255]),
+                gpu: None,
+                hardware: None,
+            })
+        }
+        fn try_decode_packaged_sized(
+            &self,
+            source: &str,
+            _: u8,
+            _: Option<embedder::DecodeTarget>,
+            max_encoded_bytes: usize,
+        ) -> Option<Result<PackagedDecodeAttempt, ImageError>> {
+            self.packaged_calls.fetch_add(1, Ordering::SeqCst);
+            match source {
+                "asset:static_dma.png" => Some(Ok(PackagedDecodeAttempt::Decoded(ImageHandle {
+                    geometry: Default::default(),
+                    source: Arc::from(source),
+                    generation: 0,
+                    size: [2, 2],
+                    original_size: [2, 2],
+                    animated: false,
+                    pixels: Arc::from([]),
+                    gpu: None,
+                    hardware: Some(Arc::new(MockHardwareBuffer {
+                        size: [2, 2],
+                        rgba: vec![255u8; 16],
+                    })),
+                }))),
+                "asset:anim.gif" | "asset:override.png" => {
+                    Some(Ok(PackagedDecodeAttempt::FallbackToBytes))
+                }
+                "asset:oversized.png" => Some(Err(ImageError::coded(
+                    crate::session::ImageErrorCode::TooLarge,
+                    format!("exceeds {max_encoded_bytes}"),
+                ))),
+                _ => None,
+            }
+        }
+    }
+
+    let decoder = Arc::new(PackagedFastPathDecoder {
+        bytes_reads: AtomicUsize::new(0),
+        packaged_calls: AtomicUsize::new(0),
+    });
+    let loader = Arc::new(Loader {
+        registry: Default::default(),
+        decoder: Arc::clone(&decoder) as _,
+        upload: Default::default(),
+        telemetry: None,
+        cache: None,
+        slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        prefetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PREFETCHES)),
+        jobs: Mutex::new(HashMap::new()),
+        sink: Arc::new(NoopImageSink),
+        handle: None,
+        animations: Mutex::new(HashMap::new()),
+        animated_sources: Mutex::new(HashMap::new()),
+        paused_animations: Mutex::new(Vec::new()),
+    });
+
+    let mut cache = images::ImageCache::new();
+
+    // 1. Static packaged image takes direct descriptor path: 0 load_asset_bytes reads, hardware preserved.
+    let req_static = cache
+        .request_at_scale("asset:static_dma.png", 1, 1.0)
+        .unwrap();
+    let ready_static = Arc::clone(&loader).load(req_static).await;
+    assert_eq!(decoder.bytes_reads.load(Ordering::SeqCst), 0);
+    match ready_static {
+        Some(ImageReady::Decoded(handle)) => {
+            assert!(handle.pixels.is_empty());
+            assert!(handle.hardware.is_some());
+            assert_eq!(handle.size, [2, 2]);
+        }
+        other => panic!("expected static hardware decode, got {other:?}"),
+    }
+
+    // 2. Oversized packaged image rejects immediately with TooLarge without reading bytes.
+    let req_big = cache
+        .request_at_scale("asset:oversized.png", 1, 1.0)
+        .unwrap();
+    let ready_big = Arc::clone(&loader).load(req_big).await;
+    assert_eq!(decoder.bytes_reads.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        ready_big,
+        Some(ImageReady::Failed {
+            code: crate::session::ImageErrorCode::TooLarge,
+            ..
+        })
+    ));
+
+    // 3. Multi-frame animated asset falls back to bytes + AnimatedDecoder.
+    let req_anim = cache.request_at_scale("asset:anim.gif", 1, 1.0).unwrap();
+    let ready_anim = Arc::clone(&loader).load(req_anim).await;
+    assert_eq!(decoder.bytes_reads.load(Ordering::SeqCst), 1);
+    match ready_anim {
+        Some(ImageReady::Decoded(handle)) => {
+            assert!(handle.animated);
+            assert_eq!(handle.size, [2, 2]);
+        }
+        other => panic!("expected animated fallback decode, got {other:?}"),
+    }
+
+    // 4. Dev override falls back to bytes cleanly.
+    let req_dev = cache
+        .request_at_scale("asset:override.png", 1, 1.0)
+        .unwrap();
+    let ready_dev = Arc::clone(&loader).load(req_dev).await;
+    assert_eq!(decoder.bytes_reads.load(Ordering::SeqCst), 2);
+    assert!(matches!(ready_dev, Some(ImageReady::Decoded(_))));
 }

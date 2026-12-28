@@ -1,0 +1,11 @@
+{
+  "module": {
+    "name": "impasto_plugin_template",
+    "type": "har",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ]
+  }
+}

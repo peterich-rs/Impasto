@@ -38,6 +38,9 @@ pub mod ios;
 #[cfg(feature = "host")]
 pub mod android;
 
+#[cfg(feature = "host")]
+pub mod ohos;
+
 #[cfg(all(feature = "host", any(target_os = "ios", target_os = "macos")))]
 pub use apple_compositor::{
     AppleCompositor, FrameAck, MAX_OVERLAYS, RetainedLayer, Targets, acquire_drawable,
@@ -79,10 +82,11 @@ pub use task_runner::{
 };
 #[cfg(feature = "host")]
 pub use types::images::{
-    DecodeTarget, ExternalFrame, IMAGE_BODY_LIMIT, IMAGE_PIXEL_LIMIT, ImageDecoder, ImageError,
-    ImageHandle, ImageReady, ImageRequest, asset_image_candidates, covers, decode_data_image,
-    display_pixel_size, load_packaged_asset_bytes, pixel_count_ok, read_packaged_file,
-    scale_bucket, source_log, unpremultiply_rgba,
+    DecodeTarget, ExternalFrame, HardwareAlphaType, HardwareImageBuffer, IMAGE_BODY_LIMIT,
+    IMAGE_PIXEL_LIMIT, ImageDecoder, ImageError, ImageHandle, ImageReady, ImageRequest,
+    PackagedDecodeAttempt, asset_image_candidates, covers, decode_data_image, display_pixel_size,
+    load_packaged_asset_bytes, pixel_count_ok, read_packaged_file, scale_bucket, source_log,
+    unpremultiply_rgba,
 };
 pub use types::platform_views::platform_views_value;
 pub use types::semantics_project::{ProjectedNode, content_extent, project, scroll_step};

@@ -1,0 +1,58 @@
+{
+  "app": {
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "compatibleSdkVersion": "5.0.0(12)",
+        "targetSdkVersion": "6.0.1(21)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "impasto_host",
+      "srcPath": "../../../crates/embedder/ohos/host"
+    },
+    {
+      "name": "impasto_clipboard_ohos",
+      "srcPath": "../../../packages/clipboard/ohos"
+    },
+    {
+      "name": "impasto_linking_ohos",
+      "srcPath": "../../../packages/linking/ohos"
+    },
+    {
+      "name": "impasto_storage_ohos",
+      "srcPath": "../../../packages/storage/ohos"
+    }
+  ]
+}

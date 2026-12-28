@@ -1,0 +1,10 @@
+{
+  "name": "@impasto/notifications-ohos",
+  "version": "0.1.0",
+  "description": "HarmonyOS NEXT local notifications plugin for Impasto.",
+  "main": "Index.ets",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@impasto/host": "file:../../../crates/embedder/ohos/host"
+  }
+}

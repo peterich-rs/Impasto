@@ -1,9 +1,14 @@
 [plugin]
-platforms = ["ios", "macos", "android"]
+platforms = ["ios", "macos", "android", "ohos"]
 min_impasto_version = "0.1.0"
 
 [rust]
 path = "rust"
+
+[ohos]
+path = "ohos"
+package = "@impasto/camera-ohos"
+plugin_class = "CameraPlugin"
 
 [android]
 path = "android"

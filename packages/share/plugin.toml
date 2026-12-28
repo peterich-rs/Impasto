@@ -1,5 +1,5 @@
 [plugin]
-platforms = ["macos", "ios", "android"]
+platforms = ["macos", "ios", "android", "ohos"]
 min_impasto_version = "0.1.0"
 
 [rust]
@@ -18,6 +18,11 @@ plugin_class = "ImpastoSharePlugin"
 [android]
 path = "android"
 package = "dev.impasto.plugins.share"
+plugin_class = "SharePlugin"
+
+[ohos]
+path = "ohos"
+package = "@impasto/share-ohos"
 plugin_class = "SharePlugin"
 
 [dependencies]
