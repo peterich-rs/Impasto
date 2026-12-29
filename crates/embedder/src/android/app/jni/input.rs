@@ -266,14 +266,24 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
                 return;
             }
             if !ime && let Some(text) = character {
-                host.link.post(crate::PlatformCommand::Input(EditEvent::Key(
+                let key_cmd = crate::PlatformCommand::Input(EditEvent::Key(
                     crate::types::KeyPress::with_modifiers(Key::Char(text), modifiers),
-                )));
+                ));
                 if ctrl || modifiers.contains(crate::types::Modifiers::META) || text == ' ' {
+                    host.link.post(key_cmd);
                     return;
                 }
-                let edits = host.ui(|ui| ui.ime.client.commit(&text.to_string()));
-                host.post_edits(edits);
+                let edits = host.ui(|ui| {
+                    let edits = ui.ime.client.commit(&text.to_string());
+                    if !edits.is_empty() {
+                        ui.ime.pending_user = Some(ui.ime.client.text());
+                    }
+                    edits
+                });
+                host.link
+                    .post_batch(std::iter::once(key_cmd).chain(edits.into_iter().filter_map(
+                        |edit| edit_event(edit, false).map(crate::PlatformCommand::Input),
+                    )));
                 return;
             }
         }

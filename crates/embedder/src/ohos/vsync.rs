@@ -615,12 +615,17 @@ mod native {
             self.arm_ticker_locked(&mut state.ticker);
         }
 
-        /// Touch-primed VSync: arms the next callback immediately on touch `DOWN`/`MOVE`.
+        /// Touch-primed VSync: arms the next callback immediately on touch `DOWN`/`MOVE`
+        /// when synchronous main-thread arming has not already populated `state.pending`
+        /// (for example during `ui-boot` handoff or while an earlier frame is in flight).
         pub(crate) fn prime_touch(&self) {
             if !self.config.prime_touch {
                 return;
             }
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pending.is_some() {
+                return;
+            }
             state.primed_by_touch = true;
             self.arm_ticker_locked(&mut state.ticker);
         }

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use super::cache_cmds::InboxImageSink;
@@ -25,7 +25,7 @@ use crate::host::task_runner::{ThreadBound, ThreadRole, WorkerTaskRunner};
 use crate::host::{Boot, Launch, SwitchableTaskRunner, TaskRunner, TaskRunners, ThreadTaskRunner};
 
 static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
-static PANIC_HUBS: std::sync::LazyLock<std::sync::RwLock<Vec<std::sync::Weak<DiagnosticsStore>>>> =
+static PANIC_HUBS: std::sync::LazyLock<std::sync::RwLock<Vec<Weak<DiagnosticsStore>>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(Vec::new()));
 
 fn dispatch_panic_to_hubs(payload: &str, backtrace: &str) {
@@ -33,7 +33,7 @@ fn dispatch_panic_to_hubs(payload: &str, backtrace: &str) {
         let guard = PANIC_HUBS
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.iter().filter_map(std::sync::Weak::upgrade).collect()
+        guard.iter().filter_map(Weak::upgrade).collect()
     };
     for hub in hubs {
         hub.error(
@@ -70,7 +70,7 @@ fn install_panic_hook(hub: Arc<DiagnosticsStore>) {
 }
 
 pub(crate) fn host_os_version() -> String {
-    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VERSION: OnceLock<String> = OnceLock::new();
     VERSION
         .get_or_init(|| {
             #[cfg(target_os = "macos")]
@@ -129,6 +129,7 @@ pub fn start(runtime: crate::host::WorkerPool, boot: Boot) -> Result<Link, BootE
         runtime,
         None,
         &link.shell,
+        &link.weak_shell,
         startup,
         guard,
         Box::new(|_| {}),
@@ -152,6 +153,7 @@ pub fn start_on(
         runtime,
         Some(runners),
         &link.shell,
+        &link.weak_shell,
         startup,
         guard,
         Box::new(|_| {}),
@@ -195,6 +197,7 @@ pub(super) fn new_link(on_started: StartupCallback) -> (Link, Startup, ExitGuard
         acks: Arc::clone(&acks),
         cancelled: Arc::clone(&cancelled),
         shell: Arc::default(),
+        weak_shell: Arc::new(OnceLock::new()),
     };
     (
         link,
@@ -230,6 +233,7 @@ pub fn start_async_with_exit(
     let worker = WorkerTaskRunner::new(runtime.handle());
     let (link, mut startup, guard) = new_link(Box::new(on_started));
     let slot = Arc::clone(&link.shell);
+    let weak_slot = Arc::clone(&link.weak_shell);
     worker.post(Box::new(move || {
         let prepare_started = Instant::now();
         let boot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -245,6 +249,7 @@ pub fn start_async_with_exit(
             runtime,
             None,
             &slot,
+            &weak_slot,
             startup,
             guard,
             Box::new(on_exit),
@@ -253,11 +258,16 @@ pub fn start_async_with_exit(
     Ok(link)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal boot launcher wiring both strong lifecycle and lock-free weak shell slots"
+)]
 fn launch_boot(
     boot: Result<Boot, BootError>,
     worker_pool: crate::host::WorkerPool,
     runners: Option<TaskRunners>,
     slot: &Mutex<Option<Arc<WindowRuntime>>>,
+    weak_slot: &OnceLock<Weak<WindowRuntime>>,
     mut startup: Startup,
     guard: ExitGuard,
     on_exit: StartupCallback,
@@ -292,11 +302,13 @@ fn launch_boot(
         owned_threads,
         worker_pool: Mutex::new(Some(worker_pool.clone())),
         cancelled: Arc::clone(&startup.cancelled),
+        ready: AtomicBool::new(false),
         queued: AtomicBool::new(false),
         draining: AtomicBool::new(false),
         exit: Mutex::new(Some((guard, on_exit))),
     });
     *lock(slot) = Some(Arc::clone(&shell));
+    let _ = weak_slot.set(Arc::downgrade(&shell));
     let initialize = move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             startup.checkpoint()?;
@@ -319,6 +331,7 @@ fn launch_boot(
                 *lock(&shell.remote_raster) = Some(Arc::clone(slot));
             }
             shell.ui.install(runtime);
+            shell.ready.store(true, Ordering::Release);
             Ok(())
         }))
         .unwrap_or(Err(BootError::Panicked));
@@ -425,12 +438,64 @@ pub(super) struct WindowRuntime {
     pub(super) owned_threads: Option<OwnedThreads>,
     pub(super) worker_pool: Mutex<Option<crate::host::WorkerPool>>,
     pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) ready: AtomicBool,
     pub(super) queued: AtomicBool,
     pub(super) draining: AtomicBool,
     pub(super) exit: Mutex<Option<(ExitGuard, StartupCallback)>>,
 }
 
 impl WindowRuntime {
+    #[inline]
+    pub(super) fn can_drain_inline(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+            && !self.draining.load(Ordering::Acquire)
+            && self.ui.runner().runs_on_current_thread()
+    }
+
+    pub(super) fn post_inline_or_schedule(self: &Arc<Self>, command: Command) -> bool {
+        if self.can_drain_inline() {
+            if !self.inbox.post_without_notify(command) {
+                return false;
+            }
+            self.drain(64);
+            true
+        } else {
+            self.inbox.post(command)
+        }
+    }
+
+    pub(super) fn post_batch(self: &Arc<Self>, commands: impl IntoIterator<Item = Command>) {
+        let mut iter = commands.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        if self.can_drain_inline() {
+            let mut any_interactive = false;
+            let any_accepted = self.inbox.post_batch_without_notify(iter.inspect(|cmd| {
+                if cmd.is_interactive_input() {
+                    any_interactive = true;
+                    self.inbox.note_input_entry();
+                }
+            }));
+            if any_accepted {
+                if any_interactive {
+                    self.drain(64);
+                } else {
+                    self.schedule();
+                }
+            }
+        } else {
+            for command in iter {
+                if command.is_interactive_input() {
+                    self.inbox.note_input_entry();
+                }
+                if !self.inbox.post(command) {
+                    break;
+                }
+            }
+        }
+    }
+
     pub(super) fn schedule(self: &Arc<Self>) {
         if !self.queued.swap(true, Ordering::AcqRel) {
             let shell = Arc::clone(self);
@@ -454,6 +519,7 @@ impl WindowRuntime {
             Some(Ok(true)) => self.finish(Ok(())),
             Some(Err(error)) => self.finish(Err(error)),
             Some(Ok(false)) if !self.migrate() && self.inbox.has_pending() => self.schedule(),
+            None if self.inbox.has_pending() => self.schedule(),
             _ => {}
         }
     }
@@ -664,6 +730,7 @@ impl WindowRuntime {
     }
 
     fn finish(&self, result: Result<(), BootError>) {
+        self.ready.store(false, Ordering::Release);
         let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui.clear()));
         let result = if retired.is_err() {
             Err(BootError::Panicked)
@@ -734,9 +801,7 @@ fn run_boot(
                 &boot.config.devtools,
                 boot.services.app_display_name(),
                 hub,
-                Poster {
-                    inbox: Arc::clone(inbox),
-                },
+                Poster::from_shell(Arc::clone(inbox), shell),
             ) {
                 Ok(server) => Some(server),
                 Err(error) => {
@@ -1055,7 +1120,7 @@ fn bind_vsync_routing(
     vsync.bind(Arc::new(move |token, mut time| {
         time.mono_ms = frame_clock.monotonic_ms();
         if compositor_animation::CompositorMode::is_raster_token(token) {
-            if let Some(slot) = render_queue.as_ref().and_then(std::sync::Weak::upgrade)
+            if let Some(slot) = render_queue.as_ref().and_then(Weak::upgrade)
                 && let Some(route_mode) = route_mode.upgrade()
             {
                 route_mode.route(&slot, &inbox_frames, token, time);
@@ -1122,9 +1187,7 @@ fn open_ui(
         log: console_log(),
     };
     let window_session = services.window_session();
-    let window = Arc::new(Poster {
-        inbox: Arc::clone(inbox),
-    });
+    let window = Arc::new(Poster::from_shell(Arc::clone(inbox), shell));
     window_session.connect(&Arc::new(crate::host::launcher::embedder_poster(
         (*window).clone(),
     )));

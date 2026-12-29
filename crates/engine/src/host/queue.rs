@@ -19,6 +19,7 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 pub struct Inbox {
     state: Mutex<State>,
     retired_surface: Arc<AtomicU64>,
+    pending_input_ns: AtomicU64,
 }
 
 struct State {
@@ -32,6 +33,7 @@ impl Inbox {
     pub fn new() -> Self {
         Self {
             retired_surface: Arc::new(AtomicU64::new(0)),
+            pending_input_ns: AtomicU64::new(0),
             state: Mutex::new(State {
                 commands: VecDeque::new(),
                 completions: VecDeque::new(),
@@ -39,6 +41,23 @@ impl Inbox {
                 notify: None,
             }),
         }
+    }
+
+    pub(crate) fn note_input_entry(&self) {
+        if self.pending_input_ns.load(Ordering::Relaxed) == 0 {
+            let now_ns = crate::host::diagnostics::telemetry::mono_ns().max(1);
+            let _ = self.pending_input_ns.compare_exchange(
+                0,
+                now_ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub(crate) fn take_pending_input_ns(&self) -> Option<u64> {
+        let recorded = self.pending_input_ns.swap(0, Ordering::Relaxed);
+        (recorded != 0).then_some(recorded)
     }
 
     pub fn bind(&self, notify: Notify) {
@@ -60,15 +79,43 @@ impl Inbox {
     // The platform is already executing the only consumer. It drains the
     // commands queued before this tick together with the tick itself.
     pub(crate) fn post_inline_frame(&self, command: Command) {
-        let dropped = {
+        let _ = self.post_without_notify(command);
+    }
+
+    pub(crate) fn post_without_notify(&self, command: Command) -> bool {
+        let (accepted, dropped) = {
             let mut state = lock(&self.state);
             if state.closed {
-                Some(command)
+                (false, Some(command))
             } else {
-                push_coalesced(&mut state.commands, command)
+                (true, push_coalesced(&mut state.commands, command))
             }
         };
         drop(dropped);
+        accepted
+    }
+
+    pub(crate) fn post_batch_without_notify(
+        &self,
+        commands: impl IntoIterator<Item = Command>,
+    ) -> bool {
+        let mut evicted = Vec::new();
+        let mut accepted = false;
+        {
+            let mut state = lock(&self.state);
+            for command in commands {
+                if state.closed {
+                    evicted.push(command);
+                } else {
+                    accepted = true;
+                    if let Some(dropped) = push_coalesced(&mut state.commands, command) {
+                        evicted.push(dropped);
+                    }
+                }
+            }
+        }
+        drop(evicted);
+        accepted
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -163,6 +210,7 @@ impl Inbox {
     }
 
     pub fn close(&self) {
+        self.pending_input_ns.store(0, Ordering::Relaxed);
         let commands = {
             let mut state = lock(&self.state);
             state.closed = true;
@@ -286,5 +334,38 @@ mod tests {
         });
 
         assert!(unlocked_on_drop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn silent_post_and_batch_do_not_fire_notify_and_preserve_earliest_input_timestamp() {
+        use std::sync::atomic::AtomicUsize;
+
+        let inbox = Arc::new(Inbox::new());
+        let notifies = Arc::new(AtomicUsize::new(0));
+        let notify_count = Arc::clone(&notifies);
+        inbox.bind(Arc::new(move || {
+            notify_count.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        inbox.note_input_entry();
+        let first_ts = inbox.pending_input_ns.load(Ordering::Relaxed);
+        assert!(first_ts > 0);
+        // Subsequent coalesced input before frame consumption preserves the earliest entry timestamp.
+        inbox.note_input_entry();
+        assert_eq!(inbox.pending_input_ns.load(Ordering::Relaxed), first_ts);
+
+        assert!(inbox.post_without_notify(Command::ImeDismissed));
+        assert!(inbox.post_batch_without_notify([
+            Command::Invalidate,
+            Command::PollRetiredTextures,
+            Command::PollRetiredTextures,
+        ]));
+        assert_eq!(
+            notifies.load(Ordering::Relaxed),
+            0,
+            "inline silent enqueue must not trigger async wakeup notification"
+        );
+        assert_eq!(inbox.take_pending_input_ns(), Some(first_ts));
+        assert_eq!(inbox.take_pending_input_ns(), None);
     }
 }

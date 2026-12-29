@@ -86,7 +86,10 @@ pub(super) fn on_frame(
             &mut schedule,
         );
     }
-    let (paused, gesture_ms) = deliver_frame_input(runtime, time);
+    let (paused, gesture_ms, input_received_ns) = deliver_frame_input(runtime, time);
+    if let (Some(schedule), Some(received_ns)) = (schedule.as_mut(), input_received_ns) {
+        schedule.input_received_ns = Some(received_ns);
+    }
     let session_started = Instant::now();
     let Some(SessionFrame {
         again,
@@ -631,8 +634,16 @@ pub(super) fn flush_frozen_input_on_pause(runtime: &mut UiEngine) {
     }
 }
 
-fn deliver_frame_input(runtime: &mut UiEngine, time: FrameTime) -> (bool, f64) {
+fn deliver_frame_input(runtime: &mut UiEngine, time: FrameTime) -> (bool, f64, Option<u64>) {
     let frame = runtime.host.input.begin_frame();
+    let input_received_ns = if !frame.events.is_empty() {
+        runtime.inbox.take_pending_input_ns()
+    } else {
+        if !frame.paused && !runtime.host.input.has_pointer_activity() {
+            let _ = runtime.inbox.take_pending_input_ns();
+        }
+        None
+    };
     if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| session.prepare_frame_input(time));
     }
@@ -677,7 +688,7 @@ fn deliver_frame_input(runtime: &mut UiEngine, time: FrameTime) -> (bool, f64) {
     }
     let gesture_ms = gesture_started.elapsed().as_secs_f64() * 1000.0;
     drop(input_trace);
-    (frame.paused, gesture_ms)
+    (frame.paused, gesture_ms, input_received_ns)
 }
 
 struct SessionFrame {

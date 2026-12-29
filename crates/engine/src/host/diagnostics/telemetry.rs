@@ -30,6 +30,9 @@ impl FrameTrigger {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScheduleTiming {
     pub trigger: FrameTrigger,
+    /// Monotonic process timestamp when the earliest unpresented interactive input
+    /// contributing to this frame entered the host link/poster on the platform thread.
+    pub input_received_ns: Option<u64>,
     pub vsync_ns: Option<u64>,
     /// Platform presentation target expressed in the process monotonic clock.
     pub target_present_ns: Option<u64>,
@@ -68,6 +71,17 @@ impl ScheduleTiming {
 
     pub fn queue_ms(self) -> f64 {
         duration_ms(self.ui_done_ns, self.raster_start_ns)
+    }
+
+    pub fn input_to_ui_start_ms(self) -> Option<f64> {
+        self.input_received_ns
+            .map(|received| duration_ms(received, self.ui_start_ns))
+    }
+
+    pub fn input_to_present_ms(self) -> Option<f64> {
+        self.input_received_ns
+            .filter(|_| self.present_done_ns > 0)
+            .map(|received| duration_ms(received, self.present_done_ns))
     }
 
     pub fn e2e_ns(self) -> u64 {

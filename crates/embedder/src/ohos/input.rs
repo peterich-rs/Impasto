@@ -427,6 +427,7 @@ pub(crate) fn dispatch_xcomponent_touch(
         return should_prime;
     }
 
+    let mut commands = Vec::with_capacity(points.len());
     for point in points {
         let Some(phase) = touch_phase(point.type_) else {
             continue;
@@ -448,11 +449,14 @@ pub(crate) fn dispatch_xcomponent_touch(
                 }
             }
             if !history.as_slice().is_empty() {
-                link.post(crate::PlatformCommand::PointerMoves { event, history });
+                commands.push(crate::PlatformCommand::PointerMoves { event, history });
                 continue;
             }
         }
-        link.post(crate::PlatformCommand::Pointer(event));
+        commands.push(crate::PlatformCommand::Pointer(event));
+    }
+    if !commands.is_empty() {
+        link.post_batch(commands);
     }
     should_prime
 }

@@ -93,10 +93,10 @@ impl Host {
         self.ui(|ui| {
             ui.ime.pending_user = Some(ui.ime.client.text());
         });
-        for edit in edits {
-            if let Some(event) = edit_event(edit, false) {
-                self.link.post(crate::PlatformCommand::Input(event));
-            }
-        }
+        self.link.post_batch(
+            edits
+                .into_iter()
+                .filter_map(|edit| edit_event(edit, false).map(crate::PlatformCommand::Input)),
+        );
     }
 }

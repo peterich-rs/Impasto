@@ -365,9 +365,33 @@ mod host_bridge {
         Shutdown,
     }
 
+    impl PlatformCommand {
+        /// Whether this command carries interactive user input that should arm vsync
+        /// synchronously when posted on the active UI/platform thread.
+        #[must_use]
+        pub const fn is_interactive_input(&self) -> bool {
+            matches!(
+                self,
+                Self::Pointer(_)
+                    | Self::PointerMoves { .. }
+                    | Self::PointerExit(_)
+                    | Self::Input(_)
+                    | Self::ImeDismissed
+                    | Self::BackGesture(_)
+                    | Self::SemanticsAction(_)
+            )
+        }
+    }
+
     /// Sink implemented by `impasto-engine::host` to receive [`PlatformCommand`]s.
     pub trait PlatformCommandSink: Send + Sync {
         fn post(&self, command: PlatformCommand);
+
+        fn post_batch(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
+            for command in commands {
+                self.post(command);
+            }
+        }
 
         #[cfg(debug_assertions)]
         fn post_development(&self, command: PlatformCommand) -> bool;
@@ -386,6 +410,14 @@ mod host_bridge {
 
         pub fn post(&self, command: PlatformCommand) {
             self.sink.post(command);
+        }
+
+        pub fn post_batch<I>(&self, commands: I)
+        where
+            I: IntoIterator<Item = PlatformCommand>,
+        {
+            let mut iter = commands.into_iter();
+            self.sink.post_batch(&mut iter);
         }
 
         #[cfg(debug_assertions)]
@@ -419,6 +451,12 @@ mod host_bridge {
     /// Running host link control interface implemented by `impasto-engine::host`.
     pub trait HostLinkHandle: Send + Sync {
         fn poster(&self) -> Poster;
+        fn post(&self, command: PlatformCommand) {
+            self.poster().post(command);
+        }
+        fn post_batch(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
+            self.poster().post_batch(commands);
+        }
         fn begin_destroy(&self, id: SurfaceId);
         fn poll_dropped(&self, id: SurfaceId) -> bool;
         fn drop_wait(&self) -> DropWait;
@@ -439,11 +477,19 @@ mod host_bridge {
         }
 
         pub fn post(&self, command: PlatformCommand) {
-            self.0.poster().post(command);
+            self.0.post(command);
+        }
+
+        pub fn post_batch<I>(&self, commands: I)
+        where
+            I: IntoIterator<Item = PlatformCommand>,
+        {
+            let mut iter = commands.into_iter();
+            self.0.post_batch(&mut iter);
         }
 
         pub fn reload_image(&self, source: &str) {
-            self.0.poster().reload_image(source);
+            self.0.post(PlatformCommand::ReloadImage(source.to_owned()));
         }
 
         pub fn begin_destroy(&self, id: SurfaceId) {

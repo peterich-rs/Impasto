@@ -151,6 +151,24 @@ pub enum Command {
     Shutdown,
 }
 
+impl Command {
+    /// Whether this command carries interactive user input that should arm vsync
+    /// synchronously when posted on the active UI/platform thread.
+    #[must_use]
+    pub const fn is_interactive_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Pointer(_)
+                | Self::PointerMoves { .. }
+                | Self::PointerExit(_)
+                | Self::Input(_)
+                | Self::ImeDismissed
+                | Self::BackGesture(_)
+                | Self::SemanticsAction(_)
+        )
+    }
+}
+
 impl From<embedder::PlatformCommand> for Command {
     fn from(command: embedder::PlatformCommand) -> Self {
         use embedder::PlatformCommand as P;

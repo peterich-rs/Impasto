@@ -986,6 +986,7 @@ unsafe extern "C" fn on_axis_event(
             input::build_axis_event(action, x_px, y_px, dx, dy, pinch, ts_ns, density, modifiers)
         {
             host_arc.link.post(crate::PlatformCommand::Pointer(pointer));
+            host_arc.vsync_driver.prime_touch();
         }
     }));
 }
@@ -1164,6 +1165,7 @@ unsafe extern "C" fn on_mouse_event(component: *mut sys::OH_NativeXComponent, wi
             density,
         ) {
             host_arc.link.post(crate::PlatformCommand::Pointer(event));
+            host_arc.vsync_driver.prime_touch();
         }
     }));
 }

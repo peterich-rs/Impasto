@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::session::FrameTime;
@@ -54,11 +54,58 @@ pub fn console_log() -> crate::host::ConsoleLog {
 #[derive(Clone)]
 pub struct Poster {
     inbox: Arc<Inbox>,
+    shell: Arc<OnceLock<Weak<WindowRuntime>>>,
 }
 
 impl Poster {
+    fn new(inbox: Arc<Inbox>, shell: Arc<OnceLock<Weak<WindowRuntime>>>) -> Self {
+        Self { inbox, shell }
+    }
+
+    fn from_shell(inbox: Arc<Inbox>, shell: &Arc<WindowRuntime>) -> Self {
+        let slot = OnceLock::new();
+        let _ = slot.set(Arc::downgrade(shell));
+        Self {
+            inbox,
+            shell: Arc::new(slot),
+        }
+    }
+
+    #[cfg(test)]
+    fn detached(inbox: Arc<Inbox>) -> Self {
+        Self {
+            inbox,
+            shell: Arc::new(OnceLock::new()),
+        }
+    }
+
     pub fn post(&self, command: Command) {
+        if command.is_interactive_input() {
+            self.inbox.note_input_entry();
+            if let Some(shell) = self.shell.get().and_then(Weak::upgrade) {
+                let _ = shell.post_inline_or_schedule(command);
+                return;
+            }
+        }
         self.inbox.post(command);
+    }
+
+    pub fn post_batch<I>(&self, commands: I)
+    where
+        I: IntoIterator<Item = Command>,
+    {
+        if let Some(shell) = self.shell.get().and_then(Weak::upgrade) {
+            shell.post_batch(commands);
+            return;
+        }
+        for command in commands {
+            if command.is_interactive_input() {
+                self.inbox.note_input_entry();
+            }
+            if !self.inbox.post(command) {
+                break;
+            }
+        }
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -207,17 +254,41 @@ pub struct Link {
     acks: Arc<Acks>,
     cancelled: Arc<AtomicBool>,
     shell: Arc<Mutex<Option<Arc<WindowRuntime>>>>,
+    weak_shell: Arc<OnceLock<Weak<WindowRuntime>>>,
 }
 
 impl Link {
     pub fn poster(&self) -> Poster {
-        Poster {
-            inbox: Arc::clone(&self.inbox),
-        }
+        Poster::new(Arc::clone(&self.inbox), Arc::clone(&self.weak_shell))
     }
 
     pub fn post(&self, command: Command) {
+        if command.is_interactive_input() {
+            self.inbox.note_input_entry();
+            if let Some(shell) = self.weak_shell.get().and_then(Weak::upgrade) {
+                let _ = shell.post_inline_or_schedule(command);
+                return;
+            }
+        }
         self.inbox.post(command);
+    }
+
+    pub fn post_batch<I>(&self, commands: I)
+    where
+        I: IntoIterator<Item = Command>,
+    {
+        if let Some(shell) = self.weak_shell.get().and_then(Weak::upgrade) {
+            shell.post_batch(commands);
+            return;
+        }
+        for command in commands {
+            if command.is_interactive_input() {
+                self.inbox.note_input_entry();
+            }
+            if !self.inbox.post(command) {
+                break;
+            }
+        }
     }
 
     /// Delete one image cache key and arm a single frame so the next paint requests it again.
@@ -881,13 +952,30 @@ fn on_command(
     if matches!(
         &command,
         Command::Input(_) | Command::BackGesture(_) | Command::PointerMoves { .. }
-    ) || matches!(&command, Command::Pointer(event)
-            if matches!(event.phase, crate::input::Phase::Down | crate::input::Phase::Wheel | crate::input::Phase::Zoom))
-    {
+    ) || matches!(
+        &command,
+        Command::Pointer(event)
+            if matches!(
+                event.phase,
+                crate::input::Phase::Down
+                    | crate::input::Phase::Move
+                    | crate::input::Phase::Up
+                    | crate::input::Phase::Wheel
+                    | crate::input::Phase::Zoom
+            )
+    ) {
         idle_gc::note_input_activity(runtime, Instant::now());
         if matches!(&command, Command::Input(_) | Command::BackGesture(_))
-            || matches!(&command, Command::Pointer(event)
-                if matches!(event.phase, crate::input::Phase::Down | crate::input::Phase::Wheel | crate::input::Phase::Zoom))
+            || matches!(
+                &command,
+                Command::Pointer(event)
+                    if matches!(
+                        event.phase,
+                        crate::input::Phase::Down
+                            | crate::input::Phase::Wheel
+                            | crate::input::Phase::Zoom
+                    )
+            )
         {
             static NEXT_INTERACTION: AtomicU64 = AtomicU64::new(1);
             let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
