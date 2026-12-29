@@ -1,32 +1,42 @@
-//! Native async WebSocket runner and platform transport contract.
+//! Native async WebSocket runner backed by `tokio-tungstenite` and shared `rustls`.
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::trace;
 use crate::{NativeWebSocketEvent, SocketData, SocketError};
 use bytes::Bytes;
 use futures_util::future::{Either, select};
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{Sink, SinkExt as _, StreamExt as _};
 use http::Uri;
+use impasto::network::{strip_ipv6_brackets, websocket_client_config};
 use impasto::{
     Bytes as JsBytes, CancelToken, DiagnosticsSink, ImpastoError, ImpastoType, TypedSink,
 };
+use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
-use tokio_tungstenite::connect_async_with_config;
+use tokio_rustls::TlsConnector as TokioRustlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::Error as TungsteniteError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Response as HandshakeResponse;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 pub const MAX_SOCKETS: usize = 8;
 pub const MAX_OUTBOUND_BUFFERED: usize = 256 << 10;
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 const CMD_CHANNEL_CAP: usize = 256;
-const BLOCKING_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const READY_CONNECTING: u8 = 0;
@@ -104,40 +114,6 @@ fn handshake_headers(headers: &[(String, String)]) -> Result<http::HeaderMap, So
     Ok(output)
 }
 
-type SentObserver<'a> = dyn FnMut(bool, &[u8]) + 'a;
-
-#[cfg_attr(
-    not(target_os = "ios"),
-    expect(
-        dead_code,
-        reason = "The native transport consuming these callbacks is iOS-only"
-    )
-)]
-pub(crate) struct TransportEvents<'a> {
-    pub emit: &'a mut dyn FnMut(WebSocketEvent) -> bool,
-    pub sent: Option<&'a mut SentObserver<'a>>,
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-pub(crate) trait WebSocketTransport: Send + Sync {
-    fn run(
-        &self,
-        url: &str,
-        protocols: &[String],
-        settings: &WebSocketSettings,
-        commands: mpsc::Receiver<WebSocketCommand>,
-        active: &dyn Fn() -> bool,
-        events: TransportEvents<'_>,
-    ) -> Result<(), SocketError>;
-}
-
 pub struct ConnectionLimiter(Arc<AtomicUsize>);
 
 impl Default for ConnectionLimiter {
@@ -191,8 +167,8 @@ struct PendingSocketRun {
     protocols: Vec<String>,
     settings: WebSocketSettings,
     rx: mpsc::Receiver<QueuedCommand>,
-    transport: Option<Arc<dyn WebSocketTransport>>,
     devtools: Option<Arc<dyn DiagnosticsSink>>,
+    tls_config: Option<Arc<ClientConfig>>,
 }
 
 #[derive(Debug, Clone)]
@@ -222,8 +198,18 @@ impl SocketSession {
         protocols: Vec<String>,
         settings: WebSocketSettings,
         limiter: &ConnectionLimiter,
-        transport: Option<Arc<dyn WebSocketTransport>>,
         devtools: Option<Arc<dyn DiagnosticsSink>>,
+    ) -> Result<Arc<Self>, SocketError> {
+        Self::open_with_tls(url, protocols, settings, limiter, devtools, None)
+    }
+
+    fn open_with_tls(
+        url: String,
+        protocols: Vec<String>,
+        settings: WebSocketSettings,
+        limiter: &ConnectionLimiter,
+        devtools: Option<Arc<dyn DiagnosticsSink>>,
+        tls_config: Option<Arc<ClientConfig>>,
     ) -> Result<Arc<Self>, SocketError> {
         validate_ws_url(&url)?;
         validate_subprotocols(&protocols)?;
@@ -256,8 +242,8 @@ impl SocketSession {
                     protocols,
                     settings,
                     rx,
-                    transport,
                     devtools,
+                    tls_config,
                 },
             ))),
         }))
@@ -388,7 +374,8 @@ impl SocketSession {
         sink: TypedSink<NativeWebSocketEvent>,
         cancel: CancelToken,
     ) -> Result<(), SocketError> {
-        self.start_stream_with_sink(sink, cancel).await
+        self.start_stream_with_sink(sink, cancel, CONNECT_TIMEOUT)
+            .await
     }
 
     #[cfg(test)]
@@ -401,16 +388,19 @@ impl SocketSession {
             ChannelSink {
                 tx,
                 cancel: cancel.clone(),
+                max_piece_bytes: 256 * 1024,
             },
             cancel,
+            CONNECT_TIMEOUT,
         )
         .await
     }
 
-    async fn start_stream_with_sink<S: BlockingEventSink>(
+    async fn start_stream_with_sink<S: AsyncEventSink>(
         &self,
-        sink: S,
+        mut sink: S,
         stream_cancel: CancelToken,
+        connect_timeout: Duration,
     ) -> Result<(), SocketError> {
         let (permit, run) = self
             .pending_run
@@ -420,8 +410,6 @@ impl SocketSession {
             .ok_or_else(|| {
                 SocketError::Closed("WebSocket event stream was already started or closed".into())
             })?;
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|error| SocketError::Network(error.to_string()))?;
         let shared = SocketShared {
             id: self.id,
             buffered_bytes: Arc::clone(&self.buffered_bytes),
@@ -432,9 +420,25 @@ impl SocketSession {
             stream_cancel,
             close_notify: Arc::clone(&self.close_notify),
             pending_close: Arc::clone(&self.pending_close),
+            close_emitted: AtomicBool::new(false),
             permit: Mutex::new(Some(permit)),
         };
-        run_socket(run, shared, sink, handle).await;
+        let _trace = run.devtools.as_ref().map(|sink| {
+            trace::SocketTrace::start(Arc::clone(sink), shared.id, &run.url, shared.cancel.clone())
+        });
+        run_native_async_with_timeout(
+            run.url,
+            run.protocols,
+            run.settings,
+            run.rx,
+            &shared,
+            &mut sink,
+            run.devtools,
+            run.tls_config,
+            connect_timeout,
+        )
+        .await;
+        shared.mark_closed();
         Ok(())
     }
 }
@@ -449,6 +453,7 @@ struct SocketShared {
     stream_cancel: CancelToken,
     close_notify: Arc<Notify>,
     pending_close: PendingClose,
+    close_emitted: AtomicBool,
     permit: Mutex<Option<ConnectionPermit>>,
 }
 
@@ -474,6 +479,26 @@ impl SocketShared {
         let _ = select(a, select(b, c)).await;
     }
 
+    fn take_pending_close(&self) -> Option<CloseRequest> {
+        self.pending_close
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    fn take_unqueued_close(&self) -> Option<(Option<u16>, String)> {
+        self.pending_close
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|req| {
+                (!req.queued).then(|| {
+                    req.queued = true;
+                    (req.code, req.reason.clone())
+                })
+            })
+    }
+
     fn record_event(&self, sink: Option<&dyn DiagnosticsSink>, url: &str, event: &WebSocketEvent) {
         if let Some(sink) = sink {
             trace::record(sink, self.id, url, event);
@@ -487,23 +512,23 @@ impl Drop for SocketShared {
     }
 }
 
-trait BlockingEventSink: Send + 'static {
+trait AsyncEventSink: Send + 'static {
     fn cancellation(&self) -> CancelToken;
-    fn send_blocking_event(&mut self, event: NativeWebSocketEvent) -> bool;
-    fn into_typed_sink(self) -> Option<TypedSink<NativeWebSocketEvent>>;
+    fn max_piece_bytes(&self) -> usize;
+    fn send_event(&mut self, event: NativeWebSocketEvent) -> impl Future<Output = bool> + Send;
 }
 
-impl BlockingEventSink for TypedSink<NativeWebSocketEvent> {
+impl AsyncEventSink for TypedSink<NativeWebSocketEvent> {
     fn cancellation(&self) -> CancelToken {
         Self::cancellation(self)
     }
 
-    fn send_blocking_event(&mut self, event: NativeWebSocketEvent) -> bool {
-        self.send_blocking(event, BLOCKING_SEND_TIMEOUT).is_ok()
+    fn max_piece_bytes(&self) -> usize {
+        Self::max_piece_bytes(self)
     }
 
-    fn into_typed_sink(self) -> Option<TypedSink<NativeWebSocketEvent>> {
-        Some(self)
+    async fn send_event(&mut self, event: NativeWebSocketEvent) -> bool {
+        self.send(event).await.is_ok()
     }
 }
 
@@ -511,90 +536,191 @@ impl BlockingEventSink for TypedSink<NativeWebSocketEvent> {
 struct ChannelSink {
     tx: std_mpsc::Sender<NativeWebSocketEvent>,
     cancel: CancelToken,
+    max_piece_bytes: usize,
 }
 
 #[cfg(test)]
-impl BlockingEventSink for ChannelSink {
+impl AsyncEventSink for ChannelSink {
     fn cancellation(&self) -> CancelToken {
         self.cancel.clone()
     }
 
-    fn send_blocking_event(&mut self, event: NativeWebSocketEvent) -> bool {
+    fn max_piece_bytes(&self) -> usize {
+        self.max_piece_bytes
+    }
+
+    async fn send_event(&mut self, event: NativeWebSocketEvent) -> bool {
         self.tx.send(event).is_ok()
     }
+}
 
-    fn into_typed_sink(self) -> Option<TypedSink<NativeWebSocketEvent>> {
-        None
+enum WsIo {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for WsIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
     }
 }
 
-async fn run_socket<S: BlockingEventSink>(
-    mut run: PendingSocketRun,
-    shared: SocketShared,
-    sink: S,
-    handle: tokio::runtime::Handle,
-) {
-    let _trace = run.devtools.as_ref().map(|sink| {
-        trace::SocketTrace::start(Arc::clone(sink), shared.id, &run.url, shared.cancel.clone())
-    });
-    if let Some(platform) = run.transport.take() {
-        run_blocking_transport(platform, run, shared, sink, handle).await;
-        return;
+impl AsyncWrite for WsIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
     }
-    let Some(mut sink) = sink.into_typed_sink() else {
-        shared.mark_closed();
-        return;
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn connect_ws_stream(
+    request: http::Request<()>,
+    config: WebSocketConfig,
+    tls_override: Option<Arc<ClientConfig>>,
+) -> Result<(WebSocketStream<WsIo>, HandshakeResponse), Box<TungsteniteError>> {
+    let uri = request.uri();
+    let is_tls = match uri.scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("wss") => true,
+        Some(scheme) if scheme.eq_ignore_ascii_case("ws") => false,
+        _ => {
+            return Err(Box::new(TungsteniteError::Url(
+                tokio_tungstenite::tungstenite::error::UrlError::UnsupportedUrlScheme,
+            )));
+        }
     };
-    let PendingSocketRun {
-        url,
-        protocols,
-        settings,
-        rx,
-        devtools,
-        ..
-    } = run;
-    run_native_async(url, protocols, settings, rx, &shared, &mut sink, devtools).await;
-    shared.mark_closed();
+    let raw_host = uri.host().ok_or_else(|| {
+        Box::new(TungsteniteError::Url(
+            tokio_tungstenite::tungstenite::error::UrlError::NoHostName,
+        ))
+    })?;
+    let host = strip_ipv6_brackets(raw_host);
+    let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+
+    let tcp = TcpStream::connect((host, port))
+        .await
+        .map_err(|err| Box::new(TungsteniteError::Io(err)))?;
+
+    let io = if is_tls {
+        let tls_config = match tls_override {
+            Some(config) => config,
+            None => websocket_client_config().map_err(|error| {
+                Box::new(TungsteniteError::Io(std::io::Error::other(
+                    error.to_string(),
+                )))
+            })?,
+        };
+        let server_name = ServerName::try_from(host.to_owned()).map_err(|_| {
+            Box::new(TungsteniteError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid TLS server name: {raw_host}"),
+            )))
+        })?;
+        let tls_stream = TokioRustlsConnector::from(tls_config)
+            .connect(server_name, tcp)
+            .await
+            .map_err(|err| Box::new(TungsteniteError::Io(err)))?;
+        WsIo::Tls(Box::new(tls_stream))
+    } else {
+        WsIo::Plain(tcp)
+    };
+
+    client_async_with_config(request, io, Some(config))
+        .await
+        .map_err(Box::new)
 }
 
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-
-async fn run_native_async(
-    url: String,
-    protocols: Vec<String>,
-    settings: WebSocketSettings,
-    rx: mpsc::Receiver<QueuedCommand>,
+async fn send_ws_cancellable<S>(
+    ws_tx: &mut S,
+    msg: Message,
     shared: &SocketShared,
-    sink: &mut TypedSink<NativeWebSocketEvent>,
-    devtools: Option<Arc<dyn DiagnosticsSink>>,
-) {
-    run_native_async_with_timeout(
-        url,
-        protocols,
-        settings,
-        rx,
-        shared,
-        sink,
-        devtools,
-        CONNECT_TIMEOUT,
-    )
-    .await;
+) -> Option<Result<(), TungsteniteError>>
+where
+    S: Sink<Message, Error = TungsteniteError> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = shared.cancelled() => None,
+        result = ws_tx.send(msg) => Some(result),
+    }
+}
+
+async fn flush_ws_cancellable<S>(
+    ws_tx: &mut S,
+    shared: &SocketShared,
+) -> Option<Result<(), TungsteniteError>>
+where
+    S: Sink<Message, Error = TungsteniteError> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = shared.cancelled() => None,
+        result = ws_tx.flush() => Some(result),
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper parameterized on connect timeout for deterministic tests"
+    reason = "internal helper parameterized on TLS config and connect timeout for deterministic tests"
 )]
-async fn run_native_async_with_timeout(
+async fn run_native_async_with_timeout<S: AsyncEventSink>(
     url: String,
     protocols: Vec<String>,
     settings: WebSocketSettings,
     mut rx: mpsc::Receiver<QueuedCommand>,
     shared: &SocketShared,
-    sink: &mut TypedSink<NativeWebSocketEvent>,
+    sink: &mut S,
     devtools: Option<Arc<dyn DiagnosticsSink>>,
+    tls_override: Option<Arc<ClientConfig>>,
     connect_timeout: Duration,
 ) {
+    if shared.is_cancelled() {
+        shared.mark_closed();
+        return;
+    }
+
+    // Register close_notify BEFORE checking pending_close so a concurrent close() cannot slip past.
+    let mut close_fut = std::pin::pin!(shared.close_notify.notified());
+    close_fut.as_mut().enable();
+    if let Some(CloseRequest { code, reason, .. }) = shared.take_pending_close() {
+        emit_close_once(
+            sink,
+            shared,
+            devtools.as_deref(),
+            &url,
+            code.unwrap_or(1000),
+            reason,
+            false,
+        )
+        .await;
+        return;
+    }
+
     let request = match build_ws_request(&url, &protocols).and_then(|mut request| {
         request.headers_mut().extend(handshake_headers(
             settings.headers.as_deref().unwrap_or_default(),
@@ -612,42 +738,41 @@ async fn run_native_async_with_timeout(
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(max_frame_bytes);
     config.max_frame_size = Some(max_frame_bytes);
+
     let connect_fut = std::pin::pin!(tokio::time::timeout(
         connect_timeout,
-        connect_async_with_config(request, Some(config), false),
+        connect_ws_stream(request, config, tls_override),
     ));
     let abort_fut = std::pin::pin!(shared.cancelled());
-    let close_fut = std::pin::pin!(shared.close_notify.notified());
 
     let (ws_stream, handshake_response) =
         match select(select(abort_fut, close_fut), connect_fut).await {
             Either::Left((Either::Left(((), _)), _)) => {
+                shared.mark_closed();
                 return;
             }
             Either::Left((Either::Right(((), _)), _)) => {
-                let CloseRequest { code, reason, .. } = shared
-                    .pending_close
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                    .unwrap_or(CloseRequest {
+                let CloseRequest { code, reason, .. } =
+                    shared.take_pending_close().unwrap_or(CloseRequest {
                         code: Some(1000),
                         reason: String::new(),
                         queued: false,
                     });
-                let ev = WebSocketEvent::Close {
-                    code: code.unwrap_or(1000),
+                emit_close_once(
+                    sink,
+                    shared,
+                    devtools.as_deref(),
+                    &url,
+                    code.unwrap_or(1000),
                     reason,
-                    clean: false,
-                };
-                shared.mark_closed();
-                shared.record_event(devtools.as_deref(), &url, &ev);
-                let _ = send_event_async(sink, ev).await;
+                    false,
+                )
+                .await;
                 return;
             }
             Either::Right((Ok(Ok(pair)), _)) => pair,
             Either::Right((Ok(Err(err)), _)) => {
-                let error = match &err {
+                let error = match err.as_ref() {
                     TungsteniteError::Http(_) | TungsteniteError::HttpFormat(_) => {
                         SocketError::Handshake(err.to_string())
                     }
@@ -672,56 +797,101 @@ async fn run_native_async_with_timeout(
             }
         };
 
-    let negotiated = handshake_response
-        .headers()
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .unwrap_or_default();
-    *shared.protocol.lock().unwrap_or_else(|p| p.into_inner()) = negotiated.clone();
-
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    let pending_close = shared
-        .pending_close
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    // Atomically transition CONNECTING -> OPEN so a concurrent close() cannot be overwritten.
+    let opened = shared
+        .ready_state
+        .compare_exchange(
+            READY_CONNECTING,
+            READY_OPEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
 
-    if pending_close.is_none() {
-        shared.ready_state.store(READY_OPEN, Ordering::Release);
+    let mut close_sent = false;
+    if opened {
+        let negotiated = handshake_response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        *shared.protocol.lock().unwrap_or_else(|p| p.into_inner()) = negotiated.clone();
         let open_ev = WebSocketEvent::Open {
             protocol: negotiated,
         };
         shared.record_event(devtools.as_deref(), &url, &open_ev);
         if !send_event_async(sink, open_ev).await {
-            let _ = ws_tx.close().await;
+            shared.mark_closed();
             return;
         }
+    } else {
+        let CloseRequest { code, reason, .. } =
+            shared.take_pending_close().unwrap_or(CloseRequest {
+                code: Some(1000),
+                reason: String::new(),
+                queued: false,
+            });
+        let _ =
+            send_ws_cancellable(&mut ws_tx, make_close_message(code, reason.clone()), shared).await;
+        emit_close_once(
+            sink,
+            shared,
+            devtools.as_deref(),
+            &url,
+            code.unwrap_or(1000),
+            reason,
+            false,
+        )
+        .await;
+        return;
     }
 
-    let mut close_sent = false;
-    if let Some(CloseRequest { code, reason, .. }) = pending_close {
-        close_sent = true;
-        shared.ready_state.store(READY_CLOSING, Ordering::Release);
-        let _ = ws_tx.send(make_close_message(code, reason)).await;
-    }
-
-    let mut close_deadline: Option<tokio::time::Instant> =
-        close_sent.then(|| tokio::time::Instant::now() + CLOSE_HANDSHAKE_TIMEOUT);
-
+    let mut close_deadline: Option<tokio::time::Instant> = None;
     let heartbeat = settings.heartbeat;
     let mut next_ping =
         heartbeat.map(|heartbeat| tokio::time::Instant::now() + heartbeat.interval());
     let mut pong_deadline = None;
+
     loop {
         if shared.is_cancelled() {
-            let _ = ws_tx.close().await;
+            shared.mark_closed();
             break;
+        }
+
+        // Register close_notify BEFORE checking an unqueued CloseRequest (full command queue).
+        let mut close_notified = std::pin::pin!(shared.close_notify.notified());
+        close_notified.as_mut().enable();
+        if !close_sent && let Some((code, reason)) = shared.take_unqueued_close() {
+            close_sent = true;
+            shared.ready_state.store(READY_CLOSING, Ordering::Release);
+            close_deadline = Some(tokio::time::Instant::now() + CLOSE_HANDSHAKE_TIMEOUT);
+            match send_ws_cancellable(&mut ws_tx, make_close_message(code, reason), shared).await {
+                None => {
+                    shared.mark_closed();
+                    break;
+                }
+                Some(Err(err)) => {
+                    emit_error_and_close(
+                        sink,
+                        shared,
+                        devtools.as_deref(),
+                        &url,
+                        SocketError::Network(err.to_string()),
+                        1006,
+                    )
+                    .await;
+                    break;
+                }
+                Some(Ok(())) => continue,
+            }
         }
 
         enum Step {
             Cancel,
+            CloseSignal,
             Incoming(Option<Result<Message, TungsteniteError>>),
             Command(Option<QueuedCommand>),
             CloseTimeout,
@@ -730,7 +900,9 @@ async fn run_native_async_with_timeout(
         }
 
         let step = tokio::select! {
+            biased;
             () = shared.cancelled() => Step::Cancel,
+            () = &mut close_notified, if !close_sent => Step::CloseSignal,
             () = until(close_deadline) => Step::CloseTimeout,
             () = until(next_ping.filter(|_| !close_sent && pong_deadline.is_none())) => Step::Ping,
             () = until(pong_deadline.filter(|_| !close_sent)) => Step::PongTimeout,
@@ -739,27 +911,40 @@ async fn run_native_async_with_timeout(
         };
 
         match step {
+            Step::CloseSignal => continue,
             Step::Ping => {
                 if let Some(heartbeat) = heartbeat {
-                    if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
-                        emit_error_and_close(
-                            sink,
-                            shared,
-                            devtools.as_deref(),
-                            &url,
-                            SocketError::Network("WebSocket ping failed".into()),
-                            1006,
-                        )
-                        .await;
-                        break;
+                    match send_ws_cancellable(&mut ws_tx, Message::Ping(Bytes::new()), shared).await
+                    {
+                        None => {
+                            shared.mark_closed();
+                            break;
+                        }
+                        Some(Err(_)) => {
+                            emit_error_and_close(
+                                sink,
+                                shared,
+                                devtools.as_deref(),
+                                &url,
+                                SocketError::Network("WebSocket ping failed".into()),
+                                1006,
+                            )
+                            .await;
+                            break;
+                        }
+                        Some(Ok(())) => {
+                            pong_deadline = Some(tokio::time::Instant::now() + heartbeat.timeout());
+                        }
                     }
-                    pong_deadline = Some(tokio::time::Instant::now() + heartbeat.timeout());
                 }
             }
             Step::PongTimeout => {
-                let _ = ws_tx
-                    .send(make_close_message(Some(1000), String::new()))
-                    .await;
+                let _ = send_ws_cancellable(
+                    &mut ws_tx,
+                    make_close_message(Some(1000), String::new()),
+                    shared,
+                )
+                .await;
                 emit_error_and_close(
                     sink,
                     shared,
@@ -772,18 +957,20 @@ async fn run_native_async_with_timeout(
                 break;
             }
             Step::Cancel => {
-                let _ = ws_tx.close().await;
+                shared.mark_closed();
                 break;
             }
             Step::CloseTimeout => {
-                let ev = WebSocketEvent::Close {
-                    code: 1006,
-                    reason: "close handshake timed out".to_owned(),
-                    clean: false,
-                };
-                shared.mark_closed();
-                shared.record_event(devtools.as_deref(), &url, &ev);
-                let _ = send_event_async(sink, ev).await;
+                emit_close_once(
+                    sink,
+                    shared,
+                    devtools.as_deref(),
+                    &url,
+                    1006,
+                    "close handshake timed out".to_owned(),
+                    false,
+                )
+                .await;
                 break;
             }
             Step::Command(None) => {
@@ -791,9 +978,12 @@ async fn run_native_async_with_timeout(
                 if !close_sent {
                     close_sent = true;
                     shared.ready_state.store(READY_CLOSING, Ordering::Release);
-                    let _ = ws_tx
-                        .send(make_close_message(Some(1000), String::new()))
-                        .await;
+                    let _ = send_ws_cancellable(
+                        &mut ws_tx,
+                        make_close_message(Some(1000), String::new()),
+                        shared,
+                    )
+                    .await;
                     close_deadline = Some(tokio::time::Instant::now() + CLOSE_HANDSHAKE_TIMEOUT);
                 }
             }
@@ -811,36 +1001,56 @@ async fn run_native_async_with_timeout(
                         match msg {
                             Ok(msg) => {
                                 let observed = devtools.is_some().then(|| msg.clone());
-                                let result = ws_tx
-                                    .send(msg)
-                                    .await
-                                    .map_err(|error| SocketError::Network(error.to_string()));
-                                if result.is_ok()
-                                    && let (Some(sink), Some(message)) =
-                                        (devtools.as_deref(), observed)
-                                {
-                                    trace::outbound(
-                                        sink,
-                                        shared.id,
-                                        &url,
-                                        text,
-                                        &message.into_data(),
-                                    );
+                                match send_ws_cancellable(&mut ws_tx, msg, shared).await {
+                                    None => {
+                                        if len > 0 {
+                                            shared.buffered_bytes.fetch_sub(len, Ordering::AcqRel);
+                                        }
+                                        shared.mark_closed();
+                                        break;
+                                    }
+                                    Some(result) => {
+                                        let mapped = result.map_err(|error| {
+                                            SocketError::Network(error.to_string())
+                                        });
+                                        if mapped.is_ok()
+                                            && let (Some(sink), Some(message)) =
+                                                (devtools.as_deref(), observed)
+                                        {
+                                            trace::outbound(
+                                                sink,
+                                                shared.id,
+                                                &url,
+                                                text,
+                                                &message.into_data(),
+                                            );
+                                        }
+                                        mapped
+                                    }
                                 }
-                                result
                             }
                             Err(err) => Err(err),
                         }
                     }
                     WebSocketCommand::Close { code, reason } => {
                         close_sent = true;
+                        let _ = shared.take_pending_close();
                         shared.ready_state.store(READY_CLOSING, Ordering::Release);
                         close_deadline =
                             Some(tokio::time::Instant::now() + CLOSE_HANDSHAKE_TIMEOUT);
-                        ws_tx
-                            .send(make_close_message(code, reason))
-                            .await
-                            .map_err(|e| SocketError::Network(e.to_string()))
+                        match send_ws_cancellable(
+                            &mut ws_tx,
+                            make_close_message(code, reason),
+                            shared,
+                        )
+                        .await
+                        {
+                            None => {
+                                shared.mark_closed();
+                                break;
+                            }
+                            Some(result) => result.map_err(|e| SocketError::Network(e.to_string())),
+                        }
                     }
                 };
                 if len > 0 {
@@ -852,14 +1062,16 @@ async fn run_native_async_with_timeout(
                 }
             }
             Step::Incoming(None) => {
-                let ev = WebSocketEvent::Close {
-                    code: 1006,
-                    reason: String::new(),
-                    clean: false,
-                };
-                shared.mark_closed();
-                shared.record_event(devtools.as_deref(), &url, &ev);
-                let _ = send_event_async(sink, ev).await;
+                emit_close_once(
+                    sink,
+                    shared,
+                    devtools.as_deref(),
+                    &url,
+                    1006,
+                    String::new(),
+                    false,
+                )
+                .await;
                 break;
             }
             Step::Incoming(Some(Err(err))) => {
@@ -883,9 +1095,12 @@ async fn run_native_async_with_timeout(
                 Message::Text(text) => {
                     let data = text.as_bytes().to_vec();
                     if data.len() > max_frame_bytes {
-                        let _ = ws_tx
-                            .send(make_close_message(Some(1009), "message too big".into()))
-                            .await;
+                        let _ = send_ws_cancellable(
+                            &mut ws_tx,
+                            make_close_message(Some(1009), "message too big".into()),
+                            shared,
+                        )
+                        .await;
                         emit_error_and_close(
                             sink,
                             shared,
@@ -902,15 +1117,18 @@ async fn run_native_async_with_timeout(
                     let ev = WebSocketEvent::Message { text: true, data };
                     shared.record_event(devtools.as_deref(), &url, &ev);
                     if !send_event_async(sink, ev).await {
-                        let _ = ws_tx.close().await;
+                        shared.mark_closed();
                         break;
                     }
                 }
                 Message::Binary(data) => {
                     if data.len() > max_frame_bytes {
-                        let _ = ws_tx
-                            .send(make_close_message(Some(1009), "message too big".into()))
-                            .await;
+                        let _ = send_ws_cancellable(
+                            &mut ws_tx,
+                            make_close_message(Some(1009), "message too big".into()),
+                            shared,
+                        )
+                        .await;
                         emit_error_and_close(
                             sink,
                             shared,
@@ -930,7 +1148,7 @@ async fn run_native_async_with_timeout(
                     };
                     shared.record_event(devtools.as_deref(), &url, &ev);
                     if !send_event_async(sink, ev).await {
-                        let _ = ws_tx.close().await;
+                        shared.mark_closed();
                         break;
                     }
                 }
@@ -940,21 +1158,15 @@ async fn run_native_async_with_timeout(
                         None => (1005, String::new()),
                     };
                     if !close_sent {
-                        let _ = ws_tx
-                            .send(make_close_message(
-                                (code != 1005).then_some(code),
-                                reason.clone(),
-                            ))
-                            .await;
+                        let _ = send_ws_cancellable(
+                            &mut ws_tx,
+                            make_close_message((code != 1005).then_some(code), reason.clone()),
+                            shared,
+                        )
+                        .await;
                     }
-                    shared.mark_closed();
-                    let ev = WebSocketEvent::Close {
-                        code,
-                        reason,
-                        clean: true,
-                    };
-                    shared.record_event(devtools.as_deref(), &url, &ev);
-                    let _ = send_event_async(sink, ev).await;
+                    emit_close_once(sink, shared, devtools.as_deref(), &url, code, reason, true)
+                        .await;
                     break;
                 }
                 Message::Pong(payload) if payload.is_empty() && pong_deadline.take().is_some() => {
@@ -962,7 +1174,10 @@ async fn run_native_async_with_timeout(
                         .map(|heartbeat| tokio::time::Instant::now() + heartbeat.interval());
                 }
                 Message::Ping(_) => {
-                    let _ = ws_tx.flush().await;
+                    if flush_ws_cancellable(&mut ws_tx, shared).await.is_none() {
+                        shared.mark_closed();
+                        break;
+                    }
                 }
                 Message::Pong(_) | Message::Frame(_) => {}
             },
@@ -977,214 +1192,30 @@ async fn until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-async fn run_blocking_transport<S: BlockingEventSink>(
-    transport: Arc<dyn WebSocketTransport>,
-    run: PendingSocketRun,
-    shared: SocketShared,
-    mut sink: S,
-    handle: tokio::runtime::Handle,
+async fn emit_close_once<S: AsyncEventSink>(
+    sink: &mut S,
+    shared: &SocketShared,
+    devtools: Option<&dyn DiagnosticsSink>,
+    url: &str,
+    code: u16,
+    reason: String,
+    clean: bool,
 ) {
-    let PendingSocketRun {
-        url,
-        protocols,
-        settings,
-        mut rx,
-        devtools,
-        ..
-    } = run;
-    if let Some(CloseRequest { code, reason, .. }) = shared
-        .pending_close
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()
-    {
-        let ev = WebSocketEvent::Close {
-            code: code.unwrap_or(1000),
-            reason,
-            clean: false,
-        };
-        shared.mark_closed();
-        shared.record_event(devtools.as_deref(), &url, &ev);
-        let _ = sink.send_blocking_event(encode_event(ev));
+    shared.mark_closed();
+    if shared.close_emitted.swap(true, Ordering::AcqRel) {
         return;
     }
-
-    let (forward_tx, cmd_rx) = mpsc::channel::<WebSocketCommand>(CMD_CHANNEL_CAP);
-    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
-    let forward_buffered = Arc::clone(&shared.buffered_bytes);
-    let close_notify = Arc::clone(&shared.close_notify);
-    let pending_close_for_forward = Arc::clone(&shared.pending_close);
-    let _forward_guard = AbortOnDrop(handle.spawn(async move {
-        loop {
-            let mut notified = std::pin::pin!(close_notify.notified());
-            notified.as_mut().enable();
-            let unqueued_close = pending_close_for_forward
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_mut()
-                .and_then(|req| {
-                    (!req.queued).then(|| {
-                        req.queued = true;
-                        (req.code, req.reason.clone())
-                    })
-                });
-            if let Some((code, reason)) = unqueued_close {
-                while let Ok(QueuedCommand { len, command }) = rx.try_recv() {
-                    let is_close = matches!(command, WebSocketCommand::Close { .. });
-                    let send_ok = tokio::select! {
-                        biased;
-                        _ = &mut done_rx => false,
-                        res = forward_tx.send(command) => res.is_ok(),
-                    };
-                    if len > 0 {
-                        forward_buffered.fetch_sub(len, Ordering::AcqRel);
-                    }
-                    if !send_ok || is_close {
-                        return;
-                    }
-                }
-                tokio::select! {
-                    biased;
-                    _ = &mut done_rx => {}
-                    _ = forward_tx.send(WebSocketCommand::Close { code, reason }) => {}
-                }
-                break;
-            }
-            enum ForwardStep {
-                Done,
-                Command(Option<QueuedCommand>),
-                Close,
-            }
-            let step = tokio::select! {
-                biased;
-                _ = &mut done_rx => ForwardStep::Done,
-                () = &mut notified => ForwardStep::Close,
-                cmd = rx.recv() => ForwardStep::Command(cmd),
-            };
-            match step {
-                ForwardStep::Done | ForwardStep::Command(None) => break,
-                ForwardStep::Close => continue,
-                ForwardStep::Command(Some(QueuedCommand { len, command })) => {
-                    let is_close = matches!(command, WebSocketCommand::Close { .. });
-                    let send_ok = tokio::select! {
-                        biased;
-                        _ = &mut done_rx => false,
-                        res = forward_tx.send(command) => res.is_ok(),
-                    };
-                    if len > 0 {
-                        forward_buffered.fetch_sub(len, Ordering::AcqRel);
-                    }
-                    if !send_ok || is_close {
-                        break;
-                    }
-                }
-            }
-        }
-    }));
-
-    let active_cancel = shared.cancel.clone();
-    let active_sink_cancel = shared.sink_cancel.clone();
-    let active_stream_cancel = shared.stream_cancel.clone();
-    let emit_cancel = shared.cancel.clone();
-    let emit_sink_cancel = shared.sink_cancel.clone();
-    let emit_stream_cancel = shared.stream_cancel.clone();
-
-    let join = handle.spawn_blocking(move || {
-        let mut emitted_close = false;
-        let outcome = {
-            let mut record_sent = |text, bytes: &[u8]| {
-                if let Some(diagnostics) = devtools.as_deref() {
-                    trace::outbound(diagnostics, shared.id, &url, text, bytes);
-                }
-            };
-            let observe = devtools
-                .is_some()
-                .then_some(&mut record_sent as &mut SentObserver<'_>);
-            transport.run(
-                &url,
-                &protocols,
-                &settings,
-                cmd_rx,
-                &|| {
-                    !active_cancel.is_cancelled()
-                        && !active_sink_cancel.is_cancelled()
-                        && !active_stream_cancel.is_cancelled()
-                },
-                TransportEvents {
-                    emit: &mut |event| {
-                        if emit_cancel.is_cancelled()
-                            || emit_sink_cancel.is_cancelled()
-                            || emit_stream_cancel.is_cancelled()
-                        {
-                            return false;
-                        }
-                        match &event {
-                            WebSocketEvent::Open { protocol } => {
-                                if shared
-                                    .ready_state
-                                    .compare_exchange(
-                                        READY_CONNECTING,
-                                        READY_OPEN,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_err()
-                                {
-                                    return true;
-                                }
-                                *shared.protocol.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    protocol.clone();
-                            }
-                            WebSocketEvent::Close { .. } => {
-                                emitted_close = true;
-                                shared.mark_closed();
-                            }
-                            WebSocketEvent::Message { .. } | WebSocketEvent::Error(_) => {}
-                        }
-                        shared.record_event(devtools.as_deref(), &url, &event);
-                        sink.send_blocking_event(encode_event(event))
-                    },
-                    sent: observe,
-                },
-            )
-        };
-        shared.mark_closed();
-        match outcome {
-            Err(message) if !emit_cancel.is_cancelled() && !emit_sink_cancel.is_cancelled() => {
-                let event = WebSocketEvent::Error(message);
-                shared.record_event(devtools.as_deref(), &url, &event);
-                let _ = sink.send_blocking_event(encode_event(event));
-            }
-            Ok(())
-                if !emitted_close
-                    && !emit_cancel.is_cancelled()
-                    && !emit_sink_cancel.is_cancelled() =>
-            {
-                if let Some(CloseRequest { code, reason, .. }) = shared
-                    .pending_close
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                {
-                    let ev = WebSocketEvent::Close {
-                        code: code.unwrap_or(1000),
-                        reason,
-                        clean: false,
-                    };
-                    shared.record_event(devtools.as_deref(), &url, &ev);
-                    let _ = sink.send_blocking_event(encode_event(ev));
-                }
-            }
-            _ => {}
-        }
-    });
-
-    let _ = join.await;
-    let _ = done_tx.send(());
+    let close_ev = WebSocketEvent::Close {
+        code,
+        reason,
+        clean,
+    };
+    shared.record_event(devtools, url, &close_ev);
+    let _ = send_event_async(sink, close_ev).await;
 }
 
-async fn emit_error_and_close(
-    sink: &mut TypedSink<NativeWebSocketEvent>,
+async fn emit_error_and_close<S: AsyncEventSink>(
+    sink: &mut S,
     shared: &SocketShared,
     devtools: Option<&dyn DiagnosticsSink>,
     url: &str,
@@ -1195,21 +1226,21 @@ async fn emit_error_and_close(
     shared.mark_closed();
     shared.record_event(devtools, url, &err_ev);
     if send_event_async(sink, err_ev).await {
-        let close_ev = WebSocketEvent::Close {
-            code: close_code,
-            reason: String::new(),
-            clean: false,
-        };
-        shared.record_event(devtools, url, &close_ev);
-        let _ = send_event_async(sink, close_ev).await;
+        emit_close_once(
+            sink,
+            shared,
+            devtools,
+            url,
+            close_code,
+            String::new(),
+            false,
+        )
+        .await;
     }
 }
 
-async fn send_event_async(
-    sink: &mut TypedSink<NativeWebSocketEvent>,
-    event: WebSocketEvent,
-) -> bool {
-    sink.send(encode_event(event)).await.is_ok()
+async fn send_event_async<S: AsyncEventSink>(sink: &mut S, event: WebSocketEvent) -> bool {
+    sink.send_event(encode_event(event)).await
 }
 
 fn encode_event(event: WebSocketEvent) -> NativeWebSocketEvent {
@@ -1320,6 +1351,7 @@ fn build_ws_request(url: &str, protocols: &[String]) -> Result<http::Request<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[test]
@@ -1328,6 +1360,7 @@ mod tests {
         assert!(validate_ws_url("ftp://example.test/ws").is_err());
         assert!(validate_ws_url("ws://127.0.0.1:8080/chat").is_ok());
         assert!(validate_ws_url("wss://example.test/chat").is_ok());
+        assert!(validate_ws_url("wss://[::1]:8443/chat").is_ok());
         assert!(validate_close_args(Some(1000), "bye").is_ok());
         assert!(validate_close_args(Some(3001), "app").is_ok());
         assert!(validate_close_args(Some(1006), "").is_err());
@@ -1351,8 +1384,7 @@ mod tests {
     #[test]
     fn native_async_websocket_echo_and_clean_close() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let handle = runtime.handle();
-        let addr = handle.block_on(async {
+        runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind ws test server");
@@ -1382,12 +1414,10 @@ mod tests {
                     }
                 }
             });
-            addr
-        });
 
-        let request = build_ws_request(&format!("ws://{addr}/socket"), &[]).expect("ws request");
-        handle.block_on(async move {
-            let (mut ws, _) = connect_async_with_config(request, None, false)
+            let request =
+                build_ws_request(&format!("ws://{addr}/socket"), &[]).expect("ws request");
+            let (mut ws, _) = connect_ws_stream(request, WebSocketConfig::default(), None)
                 .await
                 .expect("connect");
             ws.send(Message::Text("hi".into()))
@@ -1404,455 +1434,256 @@ mod tests {
     }
 
     #[test]
-    fn blocking_transport_pre_open_close_forwards_command_and_emits_close() {
-        struct PreOpenCloseTransport;
-
-        impl WebSocketTransport for PreOpenCloseTransport {
-            fn run(
-                &self,
-                _url: &str,
-                _protocols: &[String],
-                _settings: &WebSocketSettings,
-                mut commands: mpsc::Receiver<WebSocketCommand>,
-                _active: &dyn Fn() -> bool,
-                _events: TransportEvents<'_>,
-            ) -> Result<(), SocketError> {
-                match commands.blocking_recv() {
-                    Some(WebSocketCommand::Close { code, reason }) => {
-                        assert_eq!(code, Some(4002));
-                        assert_eq!(reason, "abort handshake");
-                        Ok(())
-                    }
-                    other => Err(SocketError::Network(format!(
-                        "expected Close command, got {other:?}"
-                    ))),
-                }
-            }
-        }
-
-        let limiter = ConnectionLimiter::default();
-        let session = SocketSession::open(
-            "ws://127.0.0.1:9/chat".to_owned(),
-            Vec::new(),
-            WebSocketSettings::default(),
-            &limiter,
-            Some(Arc::new(PreOpenCloseTransport)),
-            None,
-        )
-        .expect("open session");
-        let close_session = Arc::clone(&session);
-        let (tx, rx) = std_mpsc::channel();
+    fn close_before_start_stream_skips_network_connection_and_emits_single_close() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
-            let closer = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                close_session
-                    .close(Some(4002), "abort handshake".to_owned())
-                    .expect("close pre-open session");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let accepted = Arc::new(AtomicBool::new(false));
+            let accepted_flag = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                if listener.accept().await.is_ok() {
+                    accepted_flag.store(true, Ordering::Release);
+                }
             });
+
+            let limiter = ConnectionLimiter::default();
+            let session = SocketSession::open(
+                format!("ws://{addr}/chat"),
+                Vec::new(),
+                WebSocketSettings::default(),
+                &limiter,
+                None,
+            )
+            .expect("open session");
+            session
+                .close(Some(4004), "before stream".to_owned())
+                .expect("close before stream");
+            let (tx, rx) = std_mpsc::channel();
             session
                 .start_stream_for_test(tx, CancelToken::new())
                 .await
                 .expect("stream completes");
-            closer.await.expect("closer task");
-        });
-        assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(limiter.active_count(), 0);
-        let events: Vec<_> = rx.try_iter().collect();
-        assert!(
-            matches!(
-                events.as_slice(),
-                [NativeWebSocketEvent::Close {
-                    code: 4002,
-                    reason,
-                    clean: false,
-                }] if reason == "abort handshake"
-            ),
-            "unexpected events: {events:?}"
-        );
-    }
 
-    #[test]
-    fn blocking_transport_open_after_close_does_not_overwrite_closing_state() {
-        struct RacingOpenTransport {
-            entered: Arc<std::sync::atomic::AtomicBool>,
-        }
-
-        impl WebSocketTransport for RacingOpenTransport {
-            fn run(
-                &self,
-                _url: &str,
-                _protocols: &[String],
-                _settings: &WebSocketSettings,
-                mut commands: mpsc::Receiver<WebSocketCommand>,
-                _active: &dyn Fn() -> bool,
-                events: TransportEvents<'_>,
-            ) -> Result<(), SocketError> {
-                self.entered.store(true, Ordering::Release);
-                match commands.blocking_recv() {
-                    Some(WebSocketCommand::Close { .. }) => {
-                        assert!((events.emit)(WebSocketEvent::Open {
-                            protocol: "chat".to_owned(),
-                        }));
-                        Ok(())
-                    }
-                    other => Err(SocketError::Network(format!(
-                        "expected Close command, got {other:?}"
-                    ))),
-                }
-            }
-        }
-
-        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let limiter = ConnectionLimiter::default();
-        let session = SocketSession::open(
-            "ws://127.0.0.1:9/chat".to_owned(),
-            Vec::new(),
-            WebSocketSettings::default(),
-            &limiter,
-            Some(Arc::new(RacingOpenTransport {
-                entered: Arc::clone(&entered),
-            })),
-            None,
-        )
-        .expect("open session");
-        let close_session = Arc::clone(&session);
-        let (tx, rx) = std_mpsc::channel();
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(async {
-            let closer = tokio::spawn(async move {
-                while !entered.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                close_session
-                    .close(Some(4003), "raced".to_owned())
-                    .expect("close session");
-            });
-            session
-                .start_stream_for_test(tx, CancelToken::new())
-                .await
-                .expect("stream completes");
-            closer.await.expect("closer task");
-        });
-        assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(session.protocol(), "");
-        let events: Vec<_> = rx.try_iter().collect();
-        assert!(
-            matches!(
-                events.as_slice(),
-                [NativeWebSocketEvent::Close {
-                    code: 4003,
-                    reason,
-                    clean: false,
-                }] if reason == "raced"
-            ),
-            "unexpected events: {events:?}"
-        );
-    }
-
-    #[test]
-    fn blocking_transport_close_before_start_stream_skips_transport() {
-        struct PanicTransport;
-
-        impl WebSocketTransport for PanicTransport {
-            fn run(
-                &self,
-                _url: &str,
-                _protocols: &[String],
-                _settings: &WebSocketSettings,
-                _commands: mpsc::Receiver<WebSocketCommand>,
-                _active: &dyn Fn() -> bool,
-                _events: TransportEvents<'_>,
-            ) -> Result<(), SocketError> {
-                panic!("transport should not run after early close");
-            }
-        }
-
-        let limiter = ConnectionLimiter::default();
-        let session = SocketSession::open(
-            "ws://127.0.0.1:9/chat".to_owned(),
-            Vec::new(),
-            WebSocketSettings::default(),
-            &limiter,
-            Some(Arc::new(PanicTransport)),
-            None,
-        )
-        .expect("open session");
-        session
-            .close(Some(4004), "before stream".to_owned())
-            .expect("close session");
-        let (tx, rx) = std_mpsc::channel();
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(async {
-            session
-                .start_stream_for_test(tx, CancelToken::new())
-                .await
-                .expect("stream completes");
-        });
-        assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(limiter.active_count(), 0);
-        let events: Vec<_> = rx.try_iter().collect();
-        assert!(
-            matches!(
-                events.as_slice(),
-                [NativeWebSocketEvent::Close {
-                    code: 4004,
-                    reason,
-                    clean: false,
-                }] if reason == "before stream"
-            ),
-            "unexpected events: {events:?}"
-        );
-    }
-
-    #[test]
-    fn blocking_transport_local_close_after_open_emits_close_without_false_clean() {
-        struct LocalCloseTransport;
-
-        impl WebSocketTransport for LocalCloseTransport {
-            fn run(
-                &self,
-                _url: &str,
-                _protocols: &[String],
-                _settings: &WebSocketSettings,
-                mut commands: mpsc::Receiver<WebSocketCommand>,
-                _active: &dyn Fn() -> bool,
-                events: TransportEvents<'_>,
-            ) -> Result<(), SocketError> {
-                assert!((events.emit)(WebSocketEvent::Open {
-                    protocol: "chat".to_owned(),
-                }));
-                match commands.blocking_recv() {
-                    Some(WebSocketCommand::Close { code, reason }) => {
-                        assert_eq!(code, Some(4001));
-                        assert_eq!(reason, "bye");
-                        Ok(())
-                    }
-                    other => Err(SocketError::Network(format!(
-                        "expected Close command, got {other:?}"
-                    ))),
-                }
-            }
-        }
-
-        let limiter = ConnectionLimiter::default();
-        let session = SocketSession::open(
-            "ws://127.0.0.1:9/chat".to_owned(),
-            Vec::new(),
-            WebSocketSettings::default(),
-            &limiter,
-            Some(Arc::new(LocalCloseTransport)),
-            None,
-        )
-        .expect("open session");
-        let (tx, rx) = std_mpsc::channel();
-        let client_session = Arc::clone(&session);
-        let client = std::thread::spawn(move || {
-            let mut events = Vec::new();
-            while let Ok(event) = rx.recv() {
-                let is_open = matches!(event, NativeWebSocketEvent::Open { .. });
-                events.push(event);
-                if is_open {
-                    client_session
-                        .close(Some(4001), "bye".to_owned())
-                        .expect("close open session");
-                }
-            }
-            events
-        });
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(async {
-            session
-                .start_stream_for_test(tx, CancelToken::new())
-                .await
-                .expect("stream completes");
-        });
-        let events = client.join().expect("client thread");
-        assert_eq!(session.protocol(), "chat");
-        assert_eq!(session.ready_state(), READY_CLOSED);
-        assert_eq!(limiter.active_count(), 0);
-        assert!(
-            matches!(
-                events.as_slice(),
-                [
-                    NativeWebSocketEvent::Open { protocol },
-                    NativeWebSocketEvent::Close {
-                        code: 4001,
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            server.abort();
+            assert!(
+                !accepted.load(Ordering::Acquire),
+                "must not connect after early close"
+            );
+            assert_eq!(session.ready_state(), READY_CLOSED);
+            assert_eq!(limiter.active_count(), 0);
+            let events: Vec<_> = rx.try_iter().collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [NativeWebSocketEvent::Close {
+                        code: 4004,
                         reason,
                         clean: false,
-                    }
-                ] if protocol == "chat" && reason == "bye"
-            ),
-            "unexpected events: {events:?}"
-        );
+                    }] if reason == "before stream"
+                ),
+                "unexpected events: {events:?}"
+            );
+        });
     }
 
     #[test]
-    fn blocking_transport_full_command_channel_does_not_stall_single_threaded_tokio() {
-        struct StalledTransport {
-            opened: Arc<std::sync::atomic::AtomicBool>,
-            release: Arc<std::sync::atomic::AtomicBool>,
-        }
-
-        impl WebSocketTransport for StalledTransport {
-            fn run(
-                &self,
-                _url: &str,
-                _protocols: &[String],
-                _settings: &WebSocketSettings,
-                _commands: mpsc::Receiver<WebSocketCommand>,
-                active: &dyn Fn() -> bool,
-                events: TransportEvents<'_>,
-            ) -> Result<(), SocketError> {
-                let _ = (events.emit)(WebSocketEvent::Open {
-                    protocol: String::new(),
-                });
-                self.opened.store(true, Ordering::Release);
-                while active() && !self.release.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Ok(())
-            }
-        }
-
-        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let limiter = ConnectionLimiter::default();
-        let session = SocketSession::open(
-            "ws://127.0.0.1:9/chat".to_owned(),
-            Vec::new(),
-            WebSocketSettings::default(),
-            &limiter,
-            Some(Arc::new(StalledTransport {
-                opened: Arc::clone(&opened),
-                release: Arc::clone(&release),
-            })),
-            None,
-        )
-        .expect("open session");
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("single-thread tokio runtime");
-        let (tx, _rx) = std_mpsc::channel();
-        let cancel = CancelToken::new();
+    fn close_during_handshake_aborts_connect_without_entering_open() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let accepted = Arc::new(Notify::new());
+            let accepted_notify = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                if let Ok((_socket, _)) = listener.accept().await {
+                    accepted_notify.notify_one();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+
+            let limiter = ConnectionLimiter::default();
+            let session = SocketSession::open(
+                format!("ws://{addr}/chat"),
+                Vec::new(),
+                WebSocketSettings::default(),
+                &limiter,
+                None,
+            )
+            .expect("open session");
+            let close_session = Arc::clone(&session);
+            let (tx, rx) = std_mpsc::channel();
+            let closer = tokio::spawn(async move {
+                accepted.notified().await;
+                close_session
+                    .close(Some(4002), "abort handshake".to_owned())
+                    .expect("close during handshake");
+            });
+            session
+                .start_stream_for_test(tx, CancelToken::new())
+                .await
+                .expect("stream completes");
+            closer.await.expect("closer task");
+            server.abort();
+
+            assert_eq!(session.ready_state(), READY_CLOSED);
+            assert_eq!(session.protocol(), "");
+            assert_eq!(limiter.active_count(), 0);
+            let events: Vec<_> = rx.try_iter().collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [NativeWebSocketEvent::Close {
+                        code: 4002,
+                        reason,
+                        clean: false,
+                    }] if reason == "abort handshake"
+                ),
+                "unexpected events: {events:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn full_command_queue_still_delivers_close_and_releases_permit() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Message::Close(frame) = msg {
+                        let _ = ws.send(Message::Close(frame)).await;
+                        let _ = ws.flush().await;
+                        break;
+                    }
+                }
+            });
+
+            let limiter = ConnectionLimiter::default();
+            let session = SocketSession::open(
+                format!("ws://{addr}/chat"),
+                Vec::new(),
+                WebSocketSettings::default(),
+                &limiter,
+                None,
+            )
+            .expect("open session");
+            let (tx, rx) = std_mpsc::channel();
+            let stream_session = Arc::clone(&session);
+            let stream_task = tokio::spawn(async move {
+                stream_session
+                    .start_stream_for_test(tx, CancelToken::new())
+                    .await
+            });
+
+            // Wait for OPEN event.
+            let opened = tokio::task::spawn_blocking(move || {
+                let first = rx.recv_timeout(Duration::from_secs(2)).expect("open event");
+                (first, rx)
+            })
+            .await
+            .expect("recv open");
+            assert!(matches!(opened.0, NativeWebSocketEvent::Open { .. }));
+            let rx = opened.1;
+
+            // Saturate the command queue then call close() (which may record queued = false).
+            for _ in 0..(CMD_CHANNEL_CAP + 32) {
+                let _ = session.send_text("x".to_owned());
+            }
+            session
+                .close(Some(4001), "queue full".to_owned())
+                .expect("close with full queue");
+
+            tokio::time::timeout(Duration::from_secs(3), stream_task)
+                .await
+                .expect("stream exits promptly")
+                .expect("join")
+                .expect("stream ok");
+            server.abort();
+
+            assert_eq!(session.ready_state(), READY_CLOSED);
+            assert_eq!(limiter.active_count(), 0);
+            let remaining: Vec<_> = rx.try_iter().collect();
+            let close_count = remaining
+                .iter()
+                .filter(|ev| matches!(ev, NativeWebSocketEvent::Close { .. }))
+                .count();
+            assert_eq!(
+                close_count, 1,
+                "expected exactly one Close event: {remaining:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn cancel_token_interrupts_stalled_session_and_releases_permit() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let accepted = Arc::new(Notify::new());
+            let accepted_notify = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                // Hold the TCP socket open without reading so outbound writes back up.
+                let Ok(_ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                accepted_notify.notify_one();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+
+            let limiter = ConnectionLimiter::default();
+            let session = SocketSession::open(
+                format!("ws://{addr}/stall"),
+                Vec::new(),
+                WebSocketSettings::default(),
+                &limiter,
+                None,
+            )
+            .expect("open session");
+            let (tx, rx) = std_mpsc::channel();
+            let cancel = CancelToken::new();
             let stream_session = Arc::clone(&session);
             let stream_cancel = cancel.clone();
-            let stream_task = tokio::spawn(async move {
-                let _ = stream_session
+            let task = tokio::spawn(async move {
+                stream_session
                     .start_stream_for_test(tx, stream_cancel)
-                    .await;
+                    .await
             });
 
-            while !opened.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-
-            // Fill both the forward channel (CMD_CHANNEL_CAP) and push 16 more commands + close.
-            for _ in 0..(CMD_CHANNEL_CAP + 16) {
-                let _ = session.send_text("x".to_owned());
-                tokio::task::yield_now().await;
-            }
-            let _ = session.close(Some(1000), "done".to_owned());
-
-            // A sibling timer on the same single-threaded runtime must complete promptly (< 20ms).
-            let timer = tokio::time::timeout(
-                Duration::from_millis(20),
-                tokio::time::sleep(Duration::from_millis(2)),
-            )
-            .await;
-            assert!(
-                timer.is_ok(),
-                "forward_task must not block the single-threaded Tokio worker"
-            );
-
-            release.store(true, Ordering::Release);
-            cancel.cancel();
-            tokio::time::timeout(Duration::from_secs(2), stream_task)
+            accepted.notified().await;
+            let _ = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(2)))
                 .await
-                .expect("stream task exits cleanly")
-                .expect("stream task join");
-        });
-        assert_eq!(limiter.active_count(), 0);
-    }
+                .expect("wait open");
+            // Queue outbound traffic and immediately cancel.
+            let _ = session.send_binary(vec![0u8; 64 * 1024]);
+            cancel.cancel();
 
-    #[test]
-    fn start_stream_cancel_token_stops_blocked_stream_immediately() {
-        struct SlowTransport {
-            started: Arc<std::sync::atomic::AtomicBool>,
-        }
-
-        impl WebSocketTransport for SlowTransport {
-            fn run(
-                &self,
-                _url: &str,
-                _protocols: &[String],
-                _settings: &WebSocketSettings,
-                _commands: mpsc::Receiver<WebSocketCommand>,
-                active: &dyn Fn() -> bool,
-                _events: TransportEvents<'_>,
-            ) -> Result<(), SocketError> {
-                self.started.store(true, Ordering::Release);
-                while active() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Ok(())
-            }
-        }
-
-        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let limiter = ConnectionLimiter::default();
-        let session = SocketSession::open(
-            "ws://127.0.0.1:9/chat".to_owned(),
-            Vec::new(),
-            WebSocketSettings::default(),
-            &limiter,
-            Some(Arc::new(SlowTransport {
-                started: Arc::clone(&started),
-            })),
-            None,
-        )
-        .expect("open session");
-
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let (tx, _rx) = std_mpsc::channel();
-        let stream_cancel = CancelToken::new();
-        runtime.block_on(async {
-            let task = tokio::spawn({
-                let session = Arc::clone(&session);
-                let cancel = stream_cancel.clone();
-                async move {
-                    session
-                        .start_stream_with_sink(
-                            ChannelSink {
-                                tx,
-                                cancel: CancelToken::new(),
-                            },
-                            cancel,
-                        )
-                        .await
-                }
-            });
-            while !started.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            stream_cancel.cancel();
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await
-                .expect("cancel token must stop stream immediately")
-                .expect("task join")
-                .expect("stream exits cleanly");
+                .expect("cancel must stop stream promptly")
+                .expect("join")
+                .expect("stream ok");
+            server.abort();
+
+            assert_eq!(session.ready_state(), READY_CLOSED);
+            assert_eq!(limiter.active_count(), 0);
         });
-        assert_eq!(limiter.active_count(), 0);
     }
 
     #[test]
     fn native_connect_timeout_and_oversized_frame_rejection() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             // 1. Blackhole TCP listener that accepts without completing the WebSocket handshake.
@@ -1870,7 +1701,7 @@ mod tests {
             config.max_frame_size = Some(4096);
             let timed_out = tokio::time::timeout(
                 Duration::from_millis(80),
-                connect_async_with_config(request, Some(config), false),
+                connect_ws_stream(request, config, None),
             )
             .await;
             assert!(
@@ -1902,7 +1733,7 @@ mod tests {
                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                 );
                 stream.write_all(resp.as_bytes()).await.expect("write 101");
-                // Send unmasked binary frame header claiming 64 MiB payload (FIN=1, opcode=2, len=127 + 64-bit length).
+                // Send unmasked binary frame header claiming 64 MiB payload.
                 let mut header = [0u8; 10];
                 header[0] = 0x82;
                 header[1] = 127;
@@ -1916,18 +1747,344 @@ mod tests {
             let mut config = WebSocketConfig::default();
             config.max_message_size = Some(4096);
             config.max_frame_size = Some(4096);
-            let (mut ws, _) = connect_async_with_config(request, Some(config), false)
+            let (mut ws, _) = connect_ws_stream(request, config, None)
                 .await
                 .expect("handshake succeeds");
             let frame_res = ws.next().await.expect("frame result");
             assert!(
-                matches!(
-                    frame_res,
-                    Err(TungsteniteError::Capacity(_))
-                ),
+                matches!(frame_res, Err(TungsteniteError::Capacity(_))),
                 "oversized frame header must fail at framing layer without allocating 64 MiB: {frame_res:?}"
             );
             server.abort();
         });
+    }
+
+    mod wss_tls_tests {
+        use super::*;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+        use impasto::network::crypto_provider;
+        use rustls::RootCertStore;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use tokio_rustls::TlsAcceptor;
+
+        const OID_ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
+        const OID_CN: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
+        const OID_BC: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x13];
+        const OID_KU: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
+        const OID_EKU: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x25];
+        const OID_SERVER_AUTH: &[u8] =
+            &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+        const OID_SAN: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+
+        struct CertPair {
+            cert: CertificateDer<'static>,
+            pkcs8: Vec<u8>,
+            cn: String,
+            key: Ed25519KeyPair,
+        }
+
+        fn der_tlv(tag: u8, contents: &[u8]) -> Vec<u8> {
+            let len = contents.len();
+            let mut out = Vec::with_capacity(1 + 5 + len);
+            out.push(tag);
+            if let Ok(short) = u8::try_from(len)
+                && short < 0x80
+            {
+                out.push(short);
+            } else {
+                let len_bytes = len.to_be_bytes();
+                let start = len_bytes
+                    .iter()
+                    .position(|&b| b != 0)
+                    .unwrap_or(len_bytes.len() - 1);
+                let slice = &len_bytes[start..];
+                out.push(0x80 | u8::try_from(slice.len()).unwrap_or(0));
+                out.extend_from_slice(slice);
+            }
+            out.extend_from_slice(contents);
+            out
+        }
+
+        fn der_seq(c: &[u8]) -> Vec<u8> {
+            der_tlv(0x30, c)
+        }
+
+        fn cat(parts: &[&[u8]]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend_from_slice(p);
+            }
+            out
+        }
+
+        fn der_cn(cn: &str) -> Vec<u8> {
+            der_seq(&der_tlv(
+                0x31,
+                &der_seq(&cat(&[OID_CN, &der_tlv(0x0c, cn.as_bytes())])),
+            ))
+        }
+
+        fn der_ext(oid: &[u8], critical: bool, val: &[u8]) -> Vec<u8> {
+            let oct = der_tlv(0x04, val);
+            if critical {
+                der_seq(&cat(&[oid, &[0x01, 0x01, 0xff], &oct]))
+            } else {
+                der_seq(&cat(&[oid, &oct]))
+            }
+        }
+
+        fn der_bit_str(unused: u8, bytes: &[u8]) -> Vec<u8> {
+            let mut buf = Vec::with_capacity(1 + bytes.len());
+            buf.push(unused);
+            buf.extend_from_slice(bytes);
+            der_tlv(0x03, &buf)
+        }
+
+        fn make_cert(
+            cn: &str,
+            issuer: Option<&CertPair>,
+            serial: u8,
+            is_ca: bool,
+            ips: &[IpAddr],
+            not_before: &str,
+            not_after: &str,
+        ) -> CertPair {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
+                .expect("ed25519 key")
+                .as_ref()
+                .to_vec();
+            let key = Ed25519KeyPair::from_pkcs8(&pkcs8).expect("parse key");
+            let alg = der_seq(OID_ED25519);
+            let spki = der_seq(&cat(&[&alg, &der_bit_str(0, key.public_key().as_ref())]));
+            let subj = der_cn(cn);
+            let iss = issuer.map_or_else(|| subj.clone(), |c| der_cn(&c.cn));
+            let mut exts = Vec::new();
+            let bc = if is_ca {
+                der_seq(&[0x01, 0x01, 0xff])
+            } else {
+                der_seq(&[])
+            };
+            exts.push(der_ext(OID_BC, true, &bc));
+            let ku = if is_ca {
+                der_bit_str(1, &[0x06])
+            } else {
+                der_bit_str(7, &[0x80])
+            };
+            exts.push(der_ext(OID_KU, true, &ku));
+            if !is_ca {
+                exts.push(der_ext(OID_EKU, false, &der_seq(OID_SERVER_AUTH)));
+                if !ips.is_empty() {
+                    let mut san = Vec::new();
+                    for ip in ips {
+                        match ip {
+                            IpAddr::V4(v4) => san.extend_from_slice(&der_tlv(0x87, &v4.octets())),
+                            IpAddr::V6(v6) => san.extend_from_slice(&der_tlv(0x87, &v6.octets())),
+                        }
+                    }
+                    exts.push(der_ext(OID_SAN, false, &der_seq(&san)));
+                }
+            }
+            let mut ext_bytes = Vec::new();
+            for e in &exts {
+                ext_bytes.extend_from_slice(e);
+            }
+            let tbs = der_seq(&cat(&[
+                &der_tlv(0xa0, &der_tlv(0x02, &[2])),
+                &der_tlv(0x02, &[serial]),
+                &alg,
+                &iss,
+                &der_seq(&cat(&[
+                    &der_tlv(0x17, not_before.as_bytes()),
+                    &der_tlv(0x17, not_after.as_bytes()),
+                ])),
+                &subj,
+                &spki,
+                &der_tlv(0xa3, &der_seq(&ext_bytes)),
+            ]));
+            let sig = issuer.map_or(&key, |c| &c.key).sign(&tbs);
+            let cert_bytes = der_seq(&cat(&[&tbs, &alg, &der_bit_str(0, sig.as_ref())]));
+            CertPair {
+                cert: CertificateDer::from(cert_bytes),
+                pkcs8,
+                cn: cn.to_owned(),
+                key,
+            }
+        }
+
+        fn client_tls(root: &CertPair) -> Arc<ClientConfig> {
+            let mut store = RootCertStore::empty();
+            store.add(root.cert.clone()).expect("add root");
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(store),
+                crypto_provider(),
+            )
+            .build()
+            .expect("verifier");
+            Arc::new(
+                ClientConfig::builder_with_provider(crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .expect("versions")
+                    .with_webpki_verifier(verifier)
+                    .with_no_client_auth(),
+            )
+        }
+
+        fn spawn_wss_echo(listener: TcpListener, leaf: &CertPair) -> tokio::task::JoinHandle<()> {
+            let server_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf.cert.clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.pkcs8.clone())),
+                )
+                .expect("single cert");
+            let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+            tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+                            return;
+                        };
+                        while let Some(Ok(msg)) = ws.next().await {
+                            match msg {
+                                Message::Text(txt) => {
+                                    let _ =
+                                        ws.send(Message::Text(format!("tls:{txt}").into())).await;
+                                }
+                                Message::Close(frame) => {
+                                    let _ = ws.send(Message::Close(frame)).await;
+                                    let _ = ws.flush().await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            })
+        }
+
+        #[test]
+        fn wss_trusted_ipv4_untrusted_default_and_expired_cert_handling() {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            runtime.block_on(async {
+                let root = make_cert(
+                    "WS Root",
+                    None,
+                    1,
+                    true,
+                    &[],
+                    "250101000000Z",
+                    "350101000000Z",
+                );
+                let leaf = make_cert(
+                    "127.0.0.1",
+                    Some(&root),
+                    2,
+                    false,
+                    &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    "250101000000Z",
+                    "350101000000Z",
+                );
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let server = spawn_wss_echo(listener, &leaf);
+
+                // 1. Trusted CA succeeds and echoes over TLS.
+                let req = build_ws_request(&format!("wss://127.0.0.1:{}/ws", addr.port()), &[])
+                    .expect("req");
+                let (mut ws, _) =
+                    connect_ws_stream(req, WebSocketConfig::default(), Some(client_tls(&root)))
+                        .await
+                        .expect("wss connect");
+                ws.send(Message::Text("hello".into())).await.expect("send");
+                let reply = ws.next().await.expect("msg").expect("ok");
+                assert_eq!(reply, Message::Text("tls:hello".into()));
+                let _ = ws.close(None).await;
+
+                // 2. Default webpki-roots rejects untrusted test CA.
+                let req = build_ws_request(&format!("wss://127.0.0.1:{}/ws", addr.port()), &[])
+                    .expect("req");
+                let untrusted = connect_ws_stream(req, WebSocketConfig::default(), None).await;
+                assert!(
+                    untrusted.is_err(),
+                    "default webpki-roots must reject untrusted test CA"
+                );
+                server.abort();
+
+                // 3. Expired certificate rejected even under trusted CA.
+                let expired = make_cert(
+                    "127.0.0.1",
+                    Some(&root),
+                    3,
+                    false,
+                    &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    "200101000000Z",
+                    "210101000000Z",
+                );
+                let exp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let exp_addr = exp_listener.local_addr().expect("addr");
+                let exp_server = spawn_wss_echo(exp_listener, &expired);
+                let req =
+                    build_ws_request(&format!("wss://127.0.0.1:{}/expired", exp_addr.port()), &[])
+                        .expect("req");
+                let expired_res =
+                    connect_ws_stream(req, WebSocketConfig::default(), Some(client_tls(&root)))
+                        .await;
+                assert!(expired_res.is_err(), "expired certificate must be rejected");
+                exp_server.abort();
+            });
+        }
+
+        #[test]
+        fn wss_ipv6_literal_connects_and_echoes_over_rustls() {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            runtime.block_on(async {
+                let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+                    return;
+                };
+                let addr = listener.local_addr().expect("addr");
+                let root = make_cert(
+                    "WS IPv6 Root",
+                    None,
+                    10,
+                    true,
+                    &[],
+                    "250101000000Z",
+                    "350101000000Z",
+                );
+                let leaf = make_cert(
+                    "::1",
+                    Some(&root),
+                    11,
+                    false,
+                    &[IpAddr::V6(Ipv6Addr::LOCALHOST)],
+                    "250101000000Z",
+                    "350101000000Z",
+                );
+                let server = spawn_wss_echo(listener, &leaf);
+
+                let req = build_ws_request(&format!("wss://[::1]:{}/ws", addr.port()), &[])
+                    .expect("ipv6 req");
+                let (mut ws, _) =
+                    connect_ws_stream(req, WebSocketConfig::default(), Some(client_tls(&root)))
+                        .await
+                        .expect("wss ipv6 connect");
+                ws.send(Message::Text("v6".into())).await.expect("send");
+                let reply = ws.next().await.expect("msg").expect("ok");
+                assert_eq!(reply, Message::Text("tls:v6".into()));
+                let _ = ws.close(None).await;
+                server.abort();
+            });
+        }
     }
 }

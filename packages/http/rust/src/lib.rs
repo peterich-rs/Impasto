@@ -9,18 +9,13 @@ use impasto::{
 };
 
 mod client;
-#[cfg(target_os = "ios")]
-#[expect(unsafe_code, reason = "Foundation URL loading delegate")]
-mod ios;
 mod options;
 mod trace;
 mod transfer;
 mod wire;
 
 pub use client::{HttpChunk, HttpClient, HttpError, HttpRequest, HttpResponse, HttpStream};
-#[cfg(not(target_os = "ios"))]
-use wire::OpenWireClient;
-use wire::{HttpFailure, HttpPiece, RedirectMode, ResponseSink};
+use wire::{HttpFailure, HttpPiece, OpenWireClient, RedirectMode, ResponseSink};
 
 #[derive(ImpastoType)]
 struct NativeHttpRequest {
@@ -167,31 +162,19 @@ struct HttpPlugin {
     registry: Clients,
     next_client_id: Arc<std::sync::atomic::AtomicU64>,
     trace: Option<Arc<dyn DiagnosticsSink>>,
-    #[cfg(not(target_os = "ios"))]
     wire: Arc<OpenWireClient>,
-    #[cfg(target_os = "ios")]
-    wire: Arc<ios::Http>,
 }
 
 type Clients = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Arc<Configured>>>>;
 
 struct Configured {
-    #[cfg(not(target_os = "ios"))]
     transport: Arc<OpenWireClient>,
-    #[cfg(target_os = "ios")]
-    transport: Arc<dyn wire::HttpClient>,
     cookies: Option<Arc<options::CookieJar>>,
     _cookie_lifecycle: Option<impasto::Subscription>,
-    #[cfg(target_os = "ios")]
-    pins: Option<Arc<options::Pins>>,
 }
 impl Configured {
     fn apply(&self, request: &mut wire::HttpRequest) {
         request.extra.cookies = self.cookies.clone();
-        #[cfg(target_os = "ios")]
-        {
-            request.extra.pins = self.pins.clone();
-        }
     }
 }
 
@@ -239,21 +222,11 @@ impl NativeHttpClientHandle {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
 type Transport = Arc<OpenWireClient>;
-#[cfg(target_os = "ios")]
-type Transport = Arc<dyn wire::HttpClient>;
 
 impl HttpPlugin {
     fn default_transport(&self) -> Transport {
-        #[cfg(not(target_os = "ios"))]
-        {
-            Arc::clone(&self.wire)
-        }
-        #[cfg(target_os = "ios")]
-        {
-            Arc::clone(&self.wire) as _
-        }
+        Arc::clone(&self.wire)
     }
     fn transport(&self, id: u64, request: &mut wire::HttpRequest) -> Result<Transport, HttpError> {
         if id == 0 {
@@ -273,7 +246,6 @@ impl HttpPlugin {
         let diagnostics = ctx.diagnostics_sink();
         let send_trace = diagnostics.clone();
         let stream_trace = diagnostics.clone();
-        #[cfg(not(target_os = "ios"))]
         let (wire, client) = {
             let wire = Arc::new(OpenWireClient::new().map_err(PluginInitError::new)?);
             let send = Arc::clone(&wire);
@@ -325,7 +297,7 @@ impl HttpPlugin {
                             return Err(wire::HttpError::new(HttpFailure::Canceled, "AbortError"));
                         }
                         while let Some(chunk) = response.next_chunk().await? {
-                            trace::piece(&mut trace, &HttpPiece::Chunk(&chunk, false));
+                            trace::piece(&mut trace, &HttpPiece::Chunk(&chunk));
                             if !output.send(Ok(HttpChunk::Bytes(chunk.to_vec()))).await {
                                 return Err(wire::HttpError::new(
                                     HttpFailure::Canceled,
@@ -340,71 +312,6 @@ impl HttpPlugin {
                     if let Err(error) = result {
                         let _ = output.send(Err(error.into())).await;
                     }
-                }
-            });
-            (wire, client)
-        };
-        #[cfg(target_os = "ios")]
-        let (wire, client) = {
-            let wire = Arc::new(
-                ios::Http::new(None).map_err(|error| PluginInitError::new(error.message))?,
-            );
-            let transport: Arc<dyn wire::HttpClient> = Arc::clone(&wire) as _;
-            let send = Arc::clone(&transport);
-            let stream = Arc::clone(&transport);
-            let client = HttpClient::new(ctx.runtime().clone(), move |request, cancel| {
-                let mut request = transport_request(request, cancel);
-                let mut trace = trace::start(send_trace.as_ref(), &mut request, "rust-http");
-                let result = if trace.is_some() {
-                    wire::collect_response(&request, |output| {
-                        send.stream(&request, &mut |piece| {
-                            trace::piece(&mut trace, &piece);
-                            output(piece)
-                        })
-                    })
-                } else {
-                    send.perform(&request)
-                };
-                trace::finish(trace, &result);
-                let result = result?;
-                Ok(HttpResponse {
-                    status: result.status,
-                    url: result.url,
-                    redirected: result.redirected,
-                    headers: result.headers,
-                    body: result.body,
-                })
-            })
-            .with_stream(move |request, cancel, mut output| {
-                let mut request = transport_request(request, cancel);
-                let mut trace = trace::start(stream_trace.as_ref(), &mut request, "rust-http");
-                let result = stream.stream(&request, &mut |piece| {
-                    trace::piece(&mut trace, &piece);
-                    let piece = match piece {
-                        HttpPiece::Head {
-                            status,
-                            url,
-                            redirected,
-                            headers,
-                        } => HttpChunk::Head {
-                            status,
-                            url: url.into(),
-                            redirected,
-                            headers: headers.to_vec(),
-                        },
-                        HttpPiece::Upload { .. } => return true,
-                        HttpPiece::Chunk(bytes, last) => {
-                            if last && bytes.is_empty() {
-                                return true;
-                            }
-                            HttpChunk::Bytes(bytes.to_vec())
-                        }
-                    };
-                    pollster::block_on(output.send(Ok(piece)))
-                });
-                trace::finish(trace, &result);
-                if let Err(error) = result {
-                    let _ = pollster::block_on(output.send(Err(error.into())));
                 }
             });
             (wire, client)
@@ -447,9 +354,6 @@ impl HttpPlugin {
                     .map(options::Pins::new)
                     .transpose()?
                     .map(Arc::new);
-                #[cfg(target_os = "ios")]
-                let transport: Transport = Arc::new(ios::Http::new(config.proxy.as_ref())?);
-                #[cfg(not(target_os = "ios"))]
                 let transport: Transport =
                     Arc::new(OpenWireClient::with_config(config.proxy.as_ref(), pins)?);
                 let (cookies, _cookie_lifecycle) = match config.cookie_jar {
@@ -466,8 +370,6 @@ impl HttpPlugin {
                     transport,
                     cookies,
                     _cookie_lifecycle,
-                    #[cfg(target_os = "ios")]
-                    pins,
                 });
                 registry
                     .lock()
@@ -490,23 +392,10 @@ impl HttpPlugin {
         sink: TypedSink<NativeHttpEvent>,
         cancel: CancelToken,
     ) -> Result<(), HttpError> {
-        let mut request = request.request(cancel.clone())?;
+        let mut request = request.request(cancel)?;
         let transport = self.transport(id, &mut request)?;
         let diagnostics = self.trace.clone();
-        #[cfg(not(target_os = "ios"))]
-        {
-            transfer::stream_async(&transport, request, sink, diagnostics.as_ref()).await
-        }
-        #[cfg(target_os = "ios")]
-        {
-            self.context
-                .runtime()
-                .spawn_blocking_linked(cancel, move |_| {
-                    transfer::stream(&*transport, request, sink, diagnostics.as_ref())
-                })
-                .await
-                .map_err(task_error)?
-        }
+        transfer::stream_async(&transport, request, sink, diagnostics.as_ref()).await
     }
     pub async fn download(
         &self,
@@ -516,25 +405,11 @@ impl HttpPlugin {
         sink: TypedSink<NativeHttpEvent>,
         cancel: CancelToken,
     ) -> Result<(), HttpError> {
-        let mut request = request.request(cancel.clone())?;
+        let mut request = request.request(cancel)?;
         let transport = self.transport(id, &mut request)?;
         let ctx = self.context.clone();
         let diagnostics = self.trace.clone();
-        #[cfg(not(target_os = "ios"))]
-        {
-            transfer::download_async(&ctx, &transport, request, file, sink, diagnostics.as_ref())
-                .await
-        }
-        #[cfg(target_os = "ios")]
-        {
-            self.context
-                .runtime()
-                .spawn_blocking_linked(cancel, move |_| {
-                    transfer::download(&ctx, &*transport, request, file, sink, diagnostics.as_ref())
-                })
-                .await
-                .map_err(task_error)?
-        }
+        transfer::download_async(&ctx, &transport, request, file, sink, diagnostics.as_ref()).await
     }
     pub async fn upload(
         &self,
@@ -548,33 +423,19 @@ impl HttpPlugin {
         let transport = self.transport(id, &mut request)?;
         let ctx = self.context.clone();
         let diagnostics = self.trace.clone();
-        #[cfg(not(target_os = "ios"))]
-        {
-            let request = self
-                .context
-                .runtime()
-                .spawn_blocking_linked(cancel, move |cancel| {
-                    if cancel.is_cancelled() {
-                        return Err(options::error("canceled", "AbortError"));
-                    }
-                    transfer::upload(&ctx, &mut request, file)?;
-                    Ok(request)
-                })
-                .await
-                .map_err(task_error)??;
-            transfer::stream_async(&transport, request, sink, diagnostics.as_ref()).await
-        }
-        #[cfg(target_os = "ios")]
-        {
-            self.context
-                .runtime()
-                .spawn_blocking_linked(cancel, move |_| {
-                    transfer::upload(&ctx, &mut request, file)?;
-                    transfer::stream(&*transport, request, sink, diagnostics.as_ref())
-                })
-                .await
-                .map_err(task_error)?
-        }
+        let request = self
+            .context
+            .runtime()
+            .spawn_blocking_linked(cancel, move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err(options::error("canceled", "AbortError"));
+                }
+                transfer::upload(&ctx, &mut request, file)?;
+                Ok(request)
+            })
+            .await
+            .map_err(task_error)??;
+        transfer::stream_async(&transport, request, sink, diagnostics.as_ref()).await
     }
 
     pub async fn send(
@@ -583,44 +444,15 @@ impl HttpPlugin {
         sink: TypedSink<NativeHttpEvent>,
         cancel: CancelToken,
     ) -> Result<(), HttpError> {
-        let mut request = request.request(cancel.clone())?;
+        let mut request = request.request(cancel)?;
         if request.extra.progress {
             let transport = self.default_transport();
             let diagnostics = self.trace.clone();
-            #[cfg(not(target_os = "ios"))]
-            {
-                return transfer::stream_async(&transport, request, sink, diagnostics.as_ref())
-                    .await;
-            }
-            #[cfg(target_os = "ios")]
-            {
-                return self
-                    .context
-                    .runtime()
-                    .spawn_blocking_linked(cancel, move |_| {
-                        transfer::stream(&*transport, request, sink, diagnostics.as_ref())
-                    })
-                    .await
-                    .map_err(task_error)?;
-            }
+            return transfer::stream_async(&transport, request, sink, diagnostics.as_ref()).await;
         }
         let trace = trace::start(self.trace.as_ref(), &mut request, "fetch");
         let sink = ResponseSink::new(sink, trace);
-        #[cfg(target_os = "ios")]
-        {
-            let transport = Arc::clone(&self.wire);
-            self.context
-                .runtime()
-                .spawn_blocking_linked(cancel, move |_| {
-                    wire::stream_blocking_to_sink(&*transport, &request, sink)
-                })
-                .await
-                .map_err(task_error)?
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
-            self.wire.execute_to_sink(request, sink).await
-        }
+        self.wire.execute_to_sink(request, sink).await
     }
 }
 

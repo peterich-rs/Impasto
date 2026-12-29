@@ -36,9 +36,7 @@ pub(crate) fn piece(trace: &mut Option<RequestTrace>, piece: &HttpPiece<'_>) {
                 redirected,
                 headers,
             } => trace.head(status, url, redirected, headers),
-            HttpPiece::Chunk(bytes, _) => trace.chunk(bytes),
-            #[cfg(target_os = "ios")]
-            HttpPiece::Upload { .. } => {}
+            HttpPiece::Chunk(bytes) => trace.chunk(bytes),
         }
     }
 }
