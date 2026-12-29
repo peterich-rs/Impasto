@@ -51,5 +51,28 @@ fn main() {
             }
             build.compile("impasto_skia_persistent_cache");
         }
+
+        if target_os == "android" || target_env == "ohos" {
+            let graphite_bridge = manifest_dir.join("src/raster/vulkan/graphite_bridge.cpp");
+            println!("cargo:rerun-if-changed={}", graphite_bridge.display());
+            let headers = manifest_dir.join("src/raster/pipeline_cache/skia_headers");
+            let mut build = cc::Build::new();
+            build
+                .cpp(true)
+                .std("c++20")
+                .include(&headers)
+                .file(&graphite_bridge)
+                .define("NDEBUG", None)
+                .define("SK_RELEASE", None)
+                .define("SK_GRAPHITE", None)
+                .define("SK_VULKAN", None)
+                .warnings(false);
+            if target_env == "ohos" {
+                build.define("SK_BUILD_FOR_UNIX", None);
+            } else {
+                build.define("SK_BUILD_FOR_ANDROID", None);
+            }
+            build.compile("impasto_skia_graphite_vulkan");
+        }
     }
 }

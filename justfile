@@ -214,6 +214,7 @@ ohos-build-check: gallery-dist
     if [[ -z "$sdk" ]]; then
       for candidate in \
         "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony" \
+        "$HOME/Library/OpenHarmony/Sdk/6.1.1-LTS" \
         "$HOME/Library/OpenHarmony/Sdk/5.0.0-Release"; do
         if [[ -d "$candidate/native" ]]; then
           sdk="$candidate"
@@ -255,6 +256,7 @@ ohos-release:
     if [[ -z "$sdk" ]]; then
       for candidate in \
         "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony" \
+        "$HOME/Library/OpenHarmony/Sdk/6.1.1-LTS" \
         "$HOME/Library/OpenHarmony/Sdk/5.0.0-Release"; do
         if [[ -d "$candidate/native" ]]; then
           sdk="$candidate"
@@ -296,6 +298,7 @@ ohos-profile:
     if [[ -z "$sdk" ]]; then
       for candidate in \
         "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony" \
+        "$HOME/Library/OpenHarmony/Sdk/6.1.1-LTS" \
         "$HOME/Library/OpenHarmony/Sdk/5.0.0-Release"; do
         if [[ -d "$candidate/native" ]]; then
           sdk="$candidate"

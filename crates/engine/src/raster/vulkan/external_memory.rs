@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use ash::khr::external_semaphore_fd;
 use ash::vk::{self, Handle};
 use embedder::types::HardwareBufferHandle;
-use skia_safe::gpu::{self, SurfaceOrigin, ganesh};
+use skia_safe::gpu;
 use skia_safe::{AlphaType, ColorSpace, ColorType};
 
 use super::{VulkanCore, to_skia_format, vk_nondispatchable_handle};
@@ -1312,53 +1312,30 @@ impl Rasterizer {
                 gpu::vk::AllocFlag::empty(),
             )
         };
+        let crop_dims = (alloc_size.width > size.width || alloc_size.height > size.height)
+            .then_some((width, height));
         // SAFETY: `vk_image` and `skia_alloc` are live and remain owned by `VulkanAhbLease`.
-        let mut vk_info = unsafe {
-            gpu::vk::ImageInfo::new(
-                vk_nondispatchable_handle(vk_image.as_raw()),
-                skia_alloc,
-                gpu::vk::ImageTiling::OPTIMAL,
-                gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                to_skia_format(props.format),
-                1,
-                Some(core.queue_family_index),
-                ycbcr_info,
-                gpu::Protected::No,
-                gpu::vk::SharingMode::EXCLUSIVE,
-            )
-        };
-        vk_info.image_usage_flags = vk::ImageUsageFlags::SAMPLED.as_raw();
-        // SAFETY: dimensions and `vk_info` describe the live bound external image.
-        let backend_tex = unsafe {
-            ganesh::vk::backend_textures::make_vk(
+        let Some(skia_image) = (unsafe {
+            vk_ctx.wrap_external_image(
                 (alloc_width, alloc_height),
-                &vk_info,
+                crop_dims,
+                props.format,
+                vk::ImageUsageFlags::SAMPLED,
+                vk_image,
+                skia_alloc,
+                ycbcr_info,
+                color_type,
+                alpha_type,
+                color_space,
                 platform::TEXTURE_LABEL,
             )
-        };
-        let Some(mut skia_image) = ganesh::images::borrow_texture_from(
-            &mut vk_ctx.direct_context,
-            &backend_tex,
-            SurfaceOrigin::TopLeft,
-            color_type,
-            alpha_type,
-            color_space,
-        ) else {
+        }) else {
             // Skia did not adopt the texture: mark `ready_sem` for replacement once its transfer
             // fence completes, and let `lease` drop (deferring image/memory/buffer release until
             // `transfer_fence` signals).
             core.mark_external_semaphores_unaccepted(&[ready_sem]);
             return Ok(None);
         };
-        if alloc_size.width > size.width || alloc_size.height > size.height {
-            if let Some(cropped) = ganesh::images::subset_texture_from(
-                &mut vk_ctx.direct_context,
-                &skia_image,
-                skia_safe::IRect::from_wh(width, height),
-            ) {
-                skia_image = cropped;
-            }
-        }
 
         // Queue GPU semaphore wait for Skia's next surface flush on `core.queue`.
         vk_ctx.pending_external_wait_sems.push(ready_sem);

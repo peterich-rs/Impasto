@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use ash::khr::external_semaphore_fd;
 use ash::vk::{self, Handle as _};
 use embedder::types::HardwareBufferHandle;
-use skia_safe::gpu::{self, SurfaceOrigin, ganesh};
+use skia_safe::gpu;
 use skia_safe::{AlphaType, ColorSpace, ColorType};
 
 use crate::raster::textures::GpuImage;
@@ -825,7 +825,7 @@ pub(super) unsafe fn import_ohos_external_format_ycbcr(
             }
         }));
 
-    // 5. Hand the pure RGBA8 `dst_image` to Skia Ganesh (zero Skia externalFormat dependency).
+    // 5. Hand the pure RGBA8 `dst_image` to Skia (Graphite or Ganesh, zero externalFormat dependency).
     let lease: Arc<dyn Any + Send + Sync> = Arc::new(VulkanAhbLease {
         core: Arc::clone(&core),
         reaper: vk_ctx.transfer_reaper.handle(),
@@ -842,37 +842,22 @@ pub(super) unsafe fn import_ohos_external_format_ycbcr(
             gpu::vk::AllocFlag::empty(),
         )
     };
-    let mut vk_info = unsafe {
-        gpu::vk::ImageInfo::new(
-            vk_nondispatchable_handle(dst_image.as_raw()),
-            skia_alloc,
-            gpu::vk::ImageTiling::OPTIMAL,
-            gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            gpu::vk::Format::R8G8B8A8_UNORM,
-            1,
-            Some(core.queue_family_index),
-            None,
-            gpu::Protected::No,
-            gpu::vk::SharingMode::EXCLUSIVE,
-        )
-    };
-    vk_info.image_usage_flags =
-        (vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED).as_raw();
-    let backend_tex = unsafe {
-        ganesh::vk::backend_textures::make_vk(
+    // SAFETY: `dst_image` and `skia_alloc` are live and remain owned by `lease`.
+    let Some(skia_image) = (unsafe {
+        vk_ctx.wrap_external_image(
             (width, height),
-            &vk_info,
+            None,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            dst_image,
+            skia_alloc,
+            None,
+            ColorType::RGBA8888,
+            alpha_type,
+            Some(ColorSpace::new_srgb()),
             "ohos_ycbcr_converted_rgba8",
         )
-    };
-    let Some(skia_image) = ganesh::images::borrow_texture_from(
-        &mut vk_ctx.direct_context,
-        &backend_tex,
-        SurfaceOrigin::TopLeft,
-        ColorType::RGBA8888,
-        alpha_type,
-        Some(ColorSpace::new_srgb()),
-    ) else {
+    }) else {
         core.mark_external_semaphores_unaccepted(&[ready_sem]);
         return Ok(None);
     };

@@ -27,10 +27,11 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use skia_safe::gpu::{self, DirectContext, Mipmapped, SurfaceOrigin, ganesh, graphite, mtl};
-use skia_safe::image::RequiredProperties;
-use skia_safe::{ColorSpace, ColorType, Image, ImageInfo, RuntimeEffect, Surface};
+use skia_safe::{ColorSpace, ColorType, ImageInfo, RuntimeEffect, Surface};
 
-use crate::raster::lru::IndexedLru;
+use crate::raster::graphite_provider::{
+    CachingGraphiteImageProvider, GraphiteImageLru, new_graphite_image_cache,
+};
 use crate::raster::pipeline_cache::{PersistentCacheHandle, PipelineCacheStats};
 use crate::raster::present::{DrawableDamageHistory, RetainedBackingState};
 use crate::raster::{ActiveSkiaArchitecture, PixelSize, RasterBackend, SkiaArchitecture, Status};
@@ -42,60 +43,6 @@ use timing::{CommandBufferTracker, observed_queue::ObservedCommandQueue};
 type Texture = ProtocolObject<dyn MTLTexture>;
 type Drawable = ProtocolObject<dyn CAMetalDrawable>;
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
-
-const GRAPHITE_IMAGE_CACHE_MAX_ENTRIES: usize = 256;
-#[cfg(target_os = "ios")]
-const GRAPHITE_IMAGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-#[cfg(not(target_os = "ios"))]
-const GRAPHITE_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-
-type GraphiteImageLru = IndexedLru<(u32, bool), Image>;
-
-/// Bounded LRU `graphite::ImageProvider` that uploads raster-backed `SkImage`s
-/// (decoded assets, RGBA textures, inline images) into Graphite Metal textures.
-///
-/// Graphite drops raster image draws when no `ImageProvider` is installed on the
-/// `Recorder`. The cache borrow is released before calling `texture_from_image`
-/// because uploading a picture-backed image can re-enter `find_or_create`.
-struct CachingGraphiteImageProvider {
-    cache: Rc<RefCell<GraphiteImageLru>>,
-}
-
-impl CachingGraphiteImageProvider {
-    fn new(cache: Rc<RefCell<GraphiteImageLru>>) -> Self {
-        Self { cache }
-    }
-}
-
-impl graphite::ImageProvider for CachingGraphiteImageProvider {
-    fn find_or_create(
-        &self,
-        recorder: &graphite::BorrowedRecorder<'_>,
-        image: &Image,
-        required: RequiredProperties,
-    ) -> Option<Image> {
-        let mipmapped = required.mipmapped;
-        let key = (image.unique_id(), mipmapped);
-        if let Some(cached) = self.cache.borrow_mut().get(&key).cloned() {
-            return Some(cached);
-        }
-        let uploaded = recorder.texture_from_image(image, required)?;
-        let w = usize::try_from(uploaded.width().max(1)).unwrap_or(1);
-        let h = usize::try_from(uploaded.height().max(1)).unwrap_or(1);
-        let base_bytes = w.saturating_mul(h).saturating_mul(4);
-        let cost = if mipmapped {
-            base_bytes.saturating_add(base_bytes / 3)
-        } else {
-            base_bytes
-        }
-        .max(1);
-        let _ = self
-            .cache
-            .borrow_mut()
-            .insert(key, uploaded.clone(), cost, |_, _| {});
-        Some(uploaded)
-    }
-}
 
 /// Probes whether `device` satisfies Skia Graphite Metal's GPU family requirements.
 ///
@@ -129,14 +76,11 @@ pub(crate) fn select_metal_architecture(
     requested: SkiaArchitecture,
     device_supports_graphite: bool,
 ) -> Result<ActiveSkiaArchitecture, Status> {
-    match (requested, device_supports_graphite) {
-        (SkiaArchitecture::Auto | SkiaArchitecture::Graphite, true) => {
-            Ok(ActiveSkiaArchitecture::Graphite)
-        }
-        (SkiaArchitecture::Auto | SkiaArchitecture::Ganesh, false)
-        | (SkiaArchitecture::Ganesh, true) => Ok(ActiveSkiaArchitecture::Ganesh),
-        (SkiaArchitecture::Graphite, false) => Err(Status::NoDevice(RasterBackend::Metal)),
-    }
+    crate::raster::status::select_skia_architecture(
+        RasterBackend::Metal,
+        requested,
+        device_supports_graphite,
+    )
 }
 
 fn graphite_max_texture_size(device: &ProtocolObject<dyn MTLDevice>) -> u32 {
@@ -277,10 +221,7 @@ impl MetalContext {
         };
         let options = graphite::ContextOptions::new();
         let mut context = graphite::mtl::context_factory::make_metal(&backend, Some(&options))?;
-        let image_cache = Rc::new(RefCell::new(IndexedLru::new(
-            GRAPHITE_IMAGE_CACHE_MAX_ENTRIES,
-            GRAPHITE_IMAGE_CACHE_MAX_BYTES,
-        )));
+        let image_cache = new_graphite_image_cache();
         let mut recorder_options = graphite::RecorderOptions::new();
         recorder_options
             .set_image_provider(CachingGraphiteImageProvider::new(Rc::clone(&image_cache)));

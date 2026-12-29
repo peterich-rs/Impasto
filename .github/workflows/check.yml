@@ -337,10 +337,10 @@ jobs:
         with:
           path: ~/.impasto/cache
           key: impasto-ts-linux-${{ hashFiles('crates/cli/src/quality/typescript.rs') }}
-      - name: Install mold linker for host CLI
+      - name: Install mold linker and ninja for Android Skia Graphite+Ganesh build
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang mold
+          sudo apt-get install -y --no-install-recommends clang mold ninja-build
       - name: Prepare Android SDK and NDK
         run: |
           if [[ ! -d "$ANDROID_HOME/platforms/android-35" || ! -d "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" ]]; then

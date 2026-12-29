@@ -2,15 +2,19 @@
 
 Impasto currently targets macOS 13+ (Metal), iOS 15+ (UIKit / Metal), Android API 26+ (GLES / Vulkan), and HarmonyOS NEXT / OpenHarmony API 13+ (Vulkan / GLES via Stage Model + XComponent). Each application maintains editable platform shells in `macos/`, `ios/`, `android/`, and `ohos/` while `impasto sync` manages generated plugin bindings in `.impasto/`.
 
-## Metal renderer selection
+## Skia renderer selection (Graphite & Ganesh)
 
-On macOS and iOS, the default `RasterOptions::architecture` setting
-(`SkiaArchitecture::Auto`) tries Graphite on supported GPUs and falls back to
-Ganesh if the GPU is unsupported or Graphite initialization fails. Rust embedders
-can request `SkiaArchitecture::Ganesh` for compatibility or
-`SkiaArchitecture::Graphite` to require Graphite. After device initialization,
-`Rasterizer::active_skia_architecture()` reports the active renderer.
-Building both Metal renderers from source requires Ninja.
+On macOS, iOS (Metal), Android, and HarmonyOS / OpenHarmony (Vulkan 1.1+), the
+default `RasterOptions::architecture` setting (`SkiaArchitecture::Auto`) tries
+Skia Graphite on supported GPUs and falls back to Skia Ganesh if the GPU or
+swapchain capabilities are unsupported or Graphite initialization fails (and on
+Android/OpenHarmony, falls back from Vulkan to EGL/GLES Ganesh if Vulkan 1.1+ is
+unavailable). Rust embedders can request `SkiaArchitecture::Ganesh` for
+compatibility or `SkiaArchitecture::Graphite` to require Graphite. After device
+initialization, `Rasterizer::active_skia_architecture()` reports the active
+renderer. Building both Graphite and Ganesh renderers from source on macOS, iOS,
+and Android requires Ninja; ARM64 OpenHarmony links against the vendored
+Graphite + Ganesh prebuilt archive.
 
 ## macOS
 
@@ -71,7 +75,7 @@ Building both Metal renderers from source requires Ninja.
   impasto run -d ohos        # or -d ohos:<serial>
   ```
 - **Device signing**: HarmonyOS NEXT real devices enforce signature verification on `hdc install`. Open `ohos/` (for example `examples/gallery/ohos/`) in DevEco Studio and enable automatic signing under `File -> Project Structure -> Signing Configs` before installing on a physical device.
-- **Prebuilt Skia archive**: Git includes the [ARM64 Skia archive](../../tools/ohos-skia/0.159.0/). The [build script](../../tools/ohos-skia.py) verifies its SHA-256 and passes a local URL to Cargo (`SKIA_OFFLINE_SOURCE_DIR` / `SKIA_BINARIES_URL`), disabling unpatched source-build fallback. When upgrading `skia-bindings`, replace the archive and update the checksum and revision together.
+- **Prebuilt Skia archive**: Git includes the [ARM64 Skia archive](../../tools/ohos-skia/0.159.0/) built with OpenHarmony 6.1.1-LTS (API 15+ min target, Graphite Vulkan + Ganesh GL/Vulkan + TextLayout). The [build script](../../tools/ohos-skia.py) verifies its SHA-256 and passes a local URL to Cargo (`SKIA_BINARIES_URL`), disabling unpatched source-build fallback. When upgrading `skia-bindings`, replace the archive and update the checksum and revision together.
 - **Repository verification**:
   ```sh
   just ohos-engine
