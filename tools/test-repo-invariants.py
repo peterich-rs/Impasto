@@ -3,6 +3,8 @@
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -270,6 +272,86 @@ class RepoInvariantChecksTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_vsync_tla_spec_integrity(root)
             self.assertIn("crates/engine/src/host/scheduler.rs", str(ctx.exception))
+
+    def test_vsync_drift_manifest_without_git(self):
+        real_check_sh = TOOLS_DIR / "vsync-ownership/check.sh"
+        covered_files = [
+            "crates/engine/src/host/scheduler.rs",
+            "crates/engine/src/host/runtime/compositor_animation.rs",
+            "crates/engine/src/host/runtime.rs",
+            "crates/engine/src/host/runtime/boot.rs",
+            "crates/engine/src/host/runtime/raster_engine.rs",
+            "crates/engine/src/host/runtime/frame_cmds.rs",
+            "crates/engine/src/host/runtime/ui_frame.rs",
+            "crates/engine/src/host/runtime/session_cmds.rs",
+            "crates/engine/src/host/runtime/surface_cmds.rs",
+            "crates/engine/src/host/queue.rs",
+            "crates/embedder/src/android/vsync.rs",
+            "crates/embedder/src/macos/vsync.rs",
+            "crates/embedder/src/ios/vsync.rs",
+            "crates/embedder/src/ohos/vsync.rs",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "tools/vsync-ownership"
+            spec.mkdir(parents=True)
+            check_sh = spec / "check.sh"
+            shutil.copy2(real_check_sh, check_sh)
+            check_sh.chmod(0o755)
+            for rel in covered_files:
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"// {rel}\n")
+
+            update = subprocess.run([str(check_sh), "--update-baseline"], capture_output=True, text=True)
+            self.assertEqual(update.returncode, 0, update.stderr)
+            manifest = spec / "covered.sha256"
+            self.assertTrue(manifest.exists())
+
+            ok = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("no drift across 14 covered files", ok.stdout)
+
+            scheduler = root / "crates/engine/src/host/scheduler.rs"
+            scheduler.write_text("// modified\n")
+            drift = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
+            self.assertEqual(drift.returncode, 1)
+            self.assertIn("drift detected: crates/engine/src/host/scheduler.rs", drift.stderr)
+
+            scheduler.write_text("// crates/engine/src/host/scheduler.rs\n")
+            original_manifest = manifest.read_text()
+
+            manifest.write_text(original_manifest + f"{'0' * 64}  crates/extra.rs\n")
+            extra = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
+            self.assertEqual(extra.returncode, 1)
+            self.assertIn("unexpected entry", extra.stderr)
+            self.assertIn("crates/extra.rs", extra.stderr)
+
+            first_line = original_manifest.splitlines()[0]
+            manifest.write_text(original_manifest + first_line + "\n")
+            dup = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
+            self.assertEqual(dup.returncode, 1)
+            self.assertIn("duplicate entry", dup.stderr)
+
+            manifest.write_text("\n".join(original_manifest.splitlines()[1:]) + "\n")
+            unrecorded = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
+            self.assertEqual(unrecorded.returncode, 1)
+            self.assertIn("missing baseline hash", unrecorded.stderr)
+
+            manifest.write_text("not-a-valid-line\n")
+            malformed = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
+            self.assertEqual(malformed.returncode, 1)
+            self.assertIn("malformed line", malformed.stderr)
+
+            manifest.write_text(original_manifest)
+            scheduler.unlink()
+            missing_file = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
+            self.assertEqual(missing_file.returncode, 1)
+            self.assertIn("missing covered file: crates/engine/src/host/scheduler.rs", missing_file.stderr)
+
+            old_flag = subprocess.run([str(check_sh), "--check-sync-commit"], capture_output=True, text=True)
+            self.assertEqual(old_flag.returncode, 2)
+            self.assertIn("unknown flag: --check-sync-commit", old_flag.stderr)
 
     def test_no_library_env_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
