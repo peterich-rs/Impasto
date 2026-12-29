@@ -1,6 +1,6 @@
 ---
 name: verify-vsync-ownership
-description: "Formally verify Impasto's cross-thread display-link/vsync ownership, FrameScheduler, CompositorMode handoff, frame scheduling, and surface retirement protocol with TLA+/TLC. Use whenever changing vsync routing, FrameScheduler, CompositorMode, FramePipeline, surface open/retire, or lifecycle pause/resume in crates/embedder."
+description: "Formally verify Impasto's cross-thread display-link/vsync ownership, FrameScheduler, CompositorMode handoff, frame scheduling, and surface retirement protocol with TLA+/TLC. Use whenever changing vsync routing, FrameScheduler, CompositorMode, FramePipeline, surface open/retire, or lifecycle pause/resume in crates/engine/src/host or crates/embedder."
 ---
 
 # Verify vsync ownership
@@ -18,9 +18,9 @@ Each invariant states one promise and the user harm prevented when it breaks:
 - **`NoOrphanedPrefetch`**: A list window stays in `Preparing` only while its UI turn can publish or clear it. An early return clears the window while Raster retains vsync.
 - **`NoDeadlock`**: Except when the finite token budget is exhausted in an idle drained state (`BoundReached`), the protocol never reaches a state where no thread or vsync step can proceed; breaking this catches cross-thread stalls across surface retirement, pause/resume, and compositor handoff.
 
-## Coverage record & sync commit
+## Coverage record & content-hash baseline
 
-- **`sync_commit`**: `cb9d3775e93168e4c98fa5cf0ebf9d9923e6d967`
+Drift detection compares the SHA-256 content hash of each covered file against [covered.sha256](../../../tools/vsync-ownership/covered.sha256), rather than tracking a git commit SHA. This stays valid across squash merges, rebases, cherry-picks, and shallow clones, and flags the exact file(s) that changed.
 
 Covered files and symbols:
 
@@ -44,28 +44,7 @@ Covered files and symbols:
 Run:
 
 ```sh
-tools/vsync-ownership/check.sh --check-sync-commit
 tools/vsync-ownership/check.sh --check-drift
-```
-
-Or inspect directly with:
-
-```sh
-git diff cb9d3775e93168e4c98fa5cf0ebf9d9923e6d967..HEAD -- \
-  crates/engine/src/host/scheduler.rs \
-  crates/engine/src/host/runtime/compositor_animation.rs \
-  crates/engine/src/host/runtime.rs \
-  crates/engine/src/host/runtime/boot.rs \
-  crates/engine/src/host/runtime/raster_engine.rs \
-  crates/engine/src/host/runtime/frame_cmds.rs \
-  crates/engine/src/host/runtime/ui_frame.rs \
-  crates/engine/src/host/runtime/session_cmds.rs \
-  crates/engine/src/host/runtime/surface_cmds.rs \
-  crates/engine/src/host/queue.rs \
-  crates/embedder/src/android/vsync.rs \
-  crates/embedder/src/macos/vsync.rs \
-  crates/embedder/src/ios/vsync.rs \
-  crates/embedder/src/ohos/vsync.rs
 ```
 
 Also check for new callers or moved functions touching `FrameScheduler`, `CompositorMode`, `Vsync::request_frame_with_rate`, `Vsync::cancel_if_token`, or `UiEngine::compositor.generation`.
@@ -89,12 +68,12 @@ When TLC fails:
 1. Walk every state transition in the counterexample against the current Rust code using the line/function comments in [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla).
 2. **Real bug**: Every step in the trace can occur in the Rust implementation. Report the counterexample in the code's words (function names, threads, lock/atomic ordering) and fix the Rust code (or report the finding if read-only). **Never** weaken an invariant or add an unrealistic guard to silence a real bug.
 3. **Model drift**: An action in the trace is impossible in the current Rust code because a guard, lock scope, command path, or atomic step intentionally changed. Update [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) to describe the new code faithfully, re-run [check.sh](../../../tools/vsync-ownership/check.sh) to confirm it passes, AND temporarily break the new guard in a scratch variant to prove the check still fails on a real violation before reverting the scratch break.
-4. **Update `sync_commit`**: Advance `sync_commit` in this file to the verified commit SHA **only after** confirming that [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) accurately models every covered file at that commit and [check.sh](../../../tools/vsync-ownership/check.sh) passes cleanly.
+4. **Update baseline hashes**: Run `tools/vsync-ownership/check.sh --update-baseline` to refresh [covered.sha256](../../../tools/vsync-ownership/covered.sha256) **only after** confirming that [VsyncOwnership.tla](../../../tools/vsync-ownership/VsyncOwnership.tla) accurately models every covered file and [check.sh](../../../tools/vsync-ownership/check.sh) passes cleanly.
 
 ## Scope, bounds & exclusions
 
 - **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
-- **Baseline status at `cb9d3775e93168e4c98fa5cf0ebf9d9923e6d967`**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android/OHOS `primedByTouch` / `consumedOrder` invalidation, OHOS `OhosFrameClock` / `OhosVsyncDriver`, and `raster_engine.rs` hardware image materialization).
+- **Last verified baseline**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android/OHOS `primedByTouch` / `consumedOrder` invalidation, OHOS `OhosFrameClock` / `OhosVsyncDriver`, and `raster_engine.rs` hardware image materialization; recorded against the PR #87 squash commit `b621b0f5f82eb7c2cac541bcc93c0236ecfd0ca7` with identical covered file hashes in [covered.sha256](../../../tools/vsync-ownership/covered.sha256)).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).

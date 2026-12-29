@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-SKILL_FILE="${REPO_ROOT}/.agents/skills/verify-vsync-ownership/SKILL.md"
+MANIFEST_FILE="${SCRIPT_DIR}/covered.sha256"
 DEFAULT_SPEC="${SCRIPT_DIR}/VsyncOwnership.tla"
 DEFAULT_CFG="${SCRIPT_DIR}/VsyncOwnership.cfg"
 
@@ -24,84 +24,167 @@ COVERED_FILES=(
   "crates/embedder/src/ohos/vsync.rs"
 )
 
-read_sync_commit() {
-  if [ ! -r "$SKILL_FILE" ]; then
-    echo "error: verify-vsync-ownership SKILL.md not found: $SKILL_FILE" >&2
+sha256_file() {
+  local target="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print $1}'
+  else
+    echo "error: neither shasum nor sha256sum is available" >&2
     return 2
   fi
-  local sha=""
-  sha="$(sed -nE 's/^- \*\*`sync_commit`\*\*: `([0-9a-fA-F]{7,40})`.*$/\1/p' "$SKILL_FILE" | head -n 1)"
-  if [ -z "$sha" ]; then
-    echo "error: could not parse sync_commit from $SKILL_FILE" >&2
-    return 2
-  fi
-  printf '%s\n' "$sha"
 }
 
-check_sync_commit() {
-  local sha=""
-  sha="$(read_sync_commit)"
-  if ! git -C "$REPO_ROOT" rev-parse --verify "${sha}^{commit}" >/dev/null 2>&1; then
-    echo "error: sync_commit ${sha} in ${SKILL_FILE} is not a valid commit in this repository" >&2
-    return 1
-  fi
-  if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" HEAD; then
-    echo "error: sync_commit ${sha} in ${SKILL_FILE} is not an ancestor of HEAD (likely an un-squashed branch SHA)" >&2
-    return 1
-  fi
-  echo "ok: sync_commit ${sha} is a reachable ancestor of HEAD"
+is_covered_file() {
+  local needle="$1"
+  local f=""
+  for f in "${COVERED_FILES[@]}"; do
+    if [ "$f" = "$needle" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+manifest_hash_for() {
+  local target="$1"
+  awk -v path="$target" '
+    length($0) > 66 && substr($0, 65, 2) == "  " && substr($0, 67) == path {
+      print substr($0, 1, 64)
+    }
+  ' "$MANIFEST_FILE"
 }
 
 check_drift() {
-  local sha=""
-  sha="$(read_sync_commit)"
-  check_sync_commit >/dev/null
-  if ! git -C "$REPO_ROOT" diff --quiet "${sha}..HEAD" -- "${COVERED_FILES[@]}"; then
-    echo "drift detected across covered vsync-ownership files since ${sha}:" >&2
-    git -C "$REPO_ROOT" diff --stat "${sha}..HEAD" -- "${COVERED_FILES[@]}" >&2
-    echo "Audit VsyncOwnership.tla against these changes, run 'just vsync-check', and update sync_commit." >&2
+  if [ ! -r "$MANIFEST_FILE" ]; then
+    echo "error: baseline manifest not found: $MANIFEST_FILE" >&2
+    echo "Run 'tools/vsync-ownership/check.sh --update-baseline' after verifying 'just vsync-check'." >&2
+    return 2
+  fi
+
+  local failed=0
+  local seen_paths=""
+  local line=""
+  local line_no=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line_no=$((line_no + 1))
+    [ -z "$line" ] && continue
+    case "$line" in
+      \#*) continue ;;
+    esac
+    if ! printf '%s\n' "$line" | grep -Eq '^[0-9a-f]{64}  .+'; then
+      echo "error: malformed line ${line_no} in ${MANIFEST_FILE}: ${line}" >&2
+      failed=1
+      continue
+    fi
+    local rec_path="${line#*  }"
+    if ! is_covered_file "$rec_path"; then
+      echo "unexpected entry in ${MANIFEST_FILE}: ${rec_path}" >&2
+      failed=1
+      continue
+    fi
+    case "$seen_paths" in
+      *"|${rec_path}|"*)
+        echo "duplicate entry in ${MANIFEST_FILE}: ${rec_path}" >&2
+        failed=1
+        ;;
+      *)
+        seen_paths="${seen_paths}|${rec_path}|"
+        ;;
+    esac
+  done < "$MANIFEST_FILE"
+
+  local drifted=0
+  local rel=""
+  for rel in "${COVERED_FILES[@]}"; do
+    local abs="${REPO_ROOT}/${rel}"
+    if [ ! -r "$abs" ]; then
+      echo "missing covered file: ${rel}" >&2
+      failed=1
+      continue
+    fi
+    local expected=""
+    expected="$(manifest_hash_for "$rel" | head -n 1)"
+    if [ -z "$expected" ]; then
+      echo "missing baseline hash for: ${rel}" >&2
+      failed=1
+      continue
+    fi
+    local actual=""
+    actual="$(sha256_file "$abs")"
+    if [ "$actual" != "$expected" ]; then
+      echo "drift detected: ${rel} (expected ${expected}, got ${actual})" >&2
+      drifted=1
+      failed=1
+    fi
+  done
+
+  if [ "$failed" -ne 0 ]; then
+    if [ "$drifted" -ne 0 ]; then
+      echo "Audit VsyncOwnership.tla against these changes, run 'just vsync-check', and update the baseline with 'tools/vsync-ownership/check.sh --update-baseline'." >&2
+    fi
     return 1
   fi
-  echo "ok: no drift across ${#COVERED_FILES[@]} covered files since ${sha}"
+
+  echo "ok: no drift across ${#COVERED_FILES[@]} covered files (SHA-256 manifest matches)"
+}
+
+update_baseline() {
+  local tmp_file=""
+  tmp_file="$(mktemp "${MANIFEST_FILE}.XXXXXX")"
+  local rel=""
+  for rel in "${COVERED_FILES[@]}"; do
+    local abs="${REPO_ROOT}/${rel}"
+    if [ ! -r "$abs" ]; then
+      rm -f "$tmp_file"
+      echo "error: missing covered file: ${rel}" >&2
+      return 2
+    fi
+    printf '%s  %s\n' "$(sha256_file "$abs")" "$rel" >> "$tmp_file"
+  done
+  LC_ALL=C sort -k2 "$tmp_file" -o "$tmp_file"
+  mv "$tmp_file" "$MANIFEST_FILE"
+  echo "ok: updated ${MANIFEST_FILE} (${#COVERED_FILES[@]} covered files)"
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  check.sh [SPEC] [CFG]      Run TLC model checking on VsyncOwnership.tla
+  check.sh --check-drift     Verify the 14 covered files match tools/vsync-ownership/covered.sha256
+  check.sh --update-baseline Recompute tools/vsync-ownership/covered.sha256 from the current working tree
+EOF
 }
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-  cat <<'EOF'
-Usage:
-  check.sh [SPEC] [CFG]                    Run TLC model checking on VsyncOwnership.tla
-  check.sh --check-sync-commit             Verify SKILL.md sync_commit is an ancestor of HEAD
-  check.sh --check-drift                   Verify no unaudited diff in the 14 covered files since sync_commit
-  check.sh --check-sync-commit --check-drift
-EOF
+  usage
   exit 0
 fi
 
-RAN_CHECK_FLAG=0
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --check-sync-commit)
-      check_sync_commit
-      RAN_CHECK_FLAG=1
-      shift
-      ;;
-    --check-drift)
-      check_drift
-      RAN_CHECK_FLAG=1
-      shift
-      ;;
-    *)
-      break
-      ;;
-  esac
-done
-
-if [ "$RAN_CHECK_FLAG" -eq 1 ]; then
-  if [ $# -gt 0 ]; then
-    echo "error: unexpected trailing arguments after check flag(s): $*" >&2
+case "${1:-}" in
+  --check-drift)
+    if [ $# -gt 1 ]; then
+      echo "error: unexpected trailing arguments after --check-drift: ${*:2}" >&2
+      exit 2
+    fi
+    check_drift
+    exit 0
+    ;;
+  --update-baseline)
+    if [ $# -gt 1 ]; then
+      echo "error: unexpected trailing arguments after --update-baseline: ${*:2}" >&2
+      exit 2
+    fi
+    update_baseline
+    exit 0
+    ;;
+  --*)
+    echo "error: unknown flag: $1" >&2
+    usage >&2
     exit 2
-  fi
-  exit 0
-fi
+    ;;
+esac
 
 SPEC="${1:-$DEFAULT_SPEC}"
 CFG="${2:-$DEFAULT_CFG}"
@@ -149,18 +232,6 @@ resolve_java() {
 
   echo "error: could not find a working Java 11+ runtime. Install OpenJDK 17+ or set JAVA=/path/to/java." >&2
   return 2
-}
-
-sha256_file() {
-  local target="$1"
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$target" | awk '{print $1}'
-  elif command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$target" | awk '{print $1}'
-  else
-    echo "error: neither shasum nor sha256sum is available to verify tla2tools.jar" >&2
-    return 2
-  fi
 }
 
 EXPECTED_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
