@@ -11,11 +11,15 @@ use std::time::{Duration, Instant};
 
 use embedder::bridge::SurfaceDropWait;
 use embedder::plugin::FrameGeometry;
+use embedder::plugin::image::ImageRegistry;
 use embedder::{
     BootError, DropWait, ExternalFrame, ImageHandle, ImageReady, ImportExternalFrame,
-    MemoryPressureLevel, OpenSurface, Presented, RasterBackendHost as _, SnapshotTierKind,
-    SurfaceId, SurfaceTarget, TaskRunner, ThreadRole, ThreadTaskRunner, scale_bucket,
+    MemoryPressureLevel, OpenSurface, Presented, RasterBackendHost as _, ScriptContextId,
+    SnapshotTierKind, SurfaceId, SurfaceTarget, TaskHandle, TaskRunner, ThreadRole,
+    ThreadTaskRunner, scale_bucket,
 };
+
+use super::shared_images::{is_packaged_asset, parse_scoped_asset_source, scoped_asset_source};
 
 use crate::host::images::{ImageCache, ImageLoader};
 use crate::host::surface::{Changed, Destroyed, PendingMetrics, Ready, SurfaceLifecycle};
@@ -192,6 +196,7 @@ struct SharedRasterState {
     raster: Rasterizer,
     images: ImageCache,
     image_loader: Option<ImageLoader>,
+    image_registry: Option<ImageRegistry>,
     upload_slot: Option<Arc<Mutex<Option<TextureFactory>>>>,
     slots: HashMap<SurfaceId, SurfaceRasterSlot>,
 }
@@ -202,6 +207,7 @@ impl SharedRasterState {
             raster,
             images: ImageCache::new(),
             image_loader: None,
+            image_registry: None,
             upload_slot: None,
             slots: HashMap::new(),
         }
@@ -210,9 +216,11 @@ impl SharedRasterState {
     fn attach_image_pipeline(
         &mut self,
         loader: ImageLoader,
+        registry: ImageRegistry,
         upload_slot: Arc<Mutex<Option<TextureFactory>>>,
     ) {
         self.image_loader = Some(loader);
+        self.image_registry = Some(registry);
         if let Some(factory) = self.raster.texture_factory() {
             *lock(&upload_slot) = Some(factory);
         }
@@ -329,6 +337,7 @@ impl SharedRasterState {
     fn submit_and_present(
         &mut self,
         surface_id: SurfaceId,
+        script_id: Option<ScriptContextId>,
         tree: Arc<LayerTree>,
         scale: f32,
         views: &[PlatformViewPlacement],
@@ -349,33 +358,51 @@ impl SharedRasterState {
         self.images.begin_frame();
         let bucket = scale_bucket(scale);
         let requirements = tree.image_requirements();
+        let mut resolved_requirements: Vec<(Arc<str>, String)> =
+            Vec::with_capacity(requirements.len());
         let mut missing_sources = Vec::new();
         for (source, _) in &requirements {
-            if !slot.external_gpu.contains_key(source.as_ref())
-                && !self.images.is_ready(source.as_ref(), bucket)
-                && !self.images.is_pending(source.as_ref(), bucket)
-                && !self.images.is_negative(source.as_ref(), bucket)
-            {
-                missing_sources.push(Arc::clone(source));
+            if slot.external_gpu.contains_key(source.as_ref()) {
+                continue;
             }
+            let cache_key = match (script_id, self.image_registry.as_ref()) {
+                (Some(sid), Some(registry)) if is_packaged_asset(source.as_ref(), registry) => {
+                    scoped_asset_source(sid, source.as_ref())
+                }
+                _ => source.as_ref().to_owned(),
+            };
+            if !self.images.is_ready(&cache_key, bucket)
+                && !self.images.is_pending(&cache_key, bucket)
+                && !self.images.is_negative(&cache_key, bucket)
+            {
+                missing_sources.push(cache_key.clone());
+            }
+            resolved_requirements.push((Arc::clone(source), cache_key));
         }
         if let Some(loader) = self.image_loader.as_ref() {
-            for source in missing_sources {
-                if let Some(request) = self.images.request_at_scale(source.as_ref(), bucket, scale)
-                {
+            for cache_key in missing_sources {
+                if let Some(request) = self.images.request_at_scale(&cache_key, bucket, scale) {
                     let _ = loader(request);
                 }
             }
         }
-        self.images.install_uploaded(&mut self.raster, bucket);
-        let cached_snapshots = self.images.snapshot_requirements(&requirements, bucket);
-        for (source, w, h, pixels, geometry, original_size) in cached_snapshots {
-            if let Some(boxed) = self.raster.upload_rgba(w, h, &pixels)
+        for (raw_source, cache_key) in &resolved_requirements {
+            if self.images.install_uploaded_as(
+                cache_key,
+                raw_source.as_ref(),
+                bucket,
+                &mut self.raster,
+            ) {
+                continue;
+            }
+            if let Some((_, w, h, pixels, geometry, original_size)) =
+                self.images.snapshot_for_source(cache_key, bucket)
+                && let Some(boxed) = self.raster.upload_rgba(w, h, &pixels)
                 && let Ok(mut gpu_img) = boxed.downcast::<GpuImage>()
             {
                 gpu_img.geometry = geometry;
                 gpu_img.original_size = Some(original_size);
-                self.raster.install_uploaded(&source, &gpu_img);
+                self.raster.install_uploaded(raw_source.as_ref(), &gpu_img);
             }
         }
         for (source, entry) in &slot.external_gpu {
@@ -466,6 +493,9 @@ impl SharedRasterState {
 
     fn reload_image(&mut self, source: &str) {
         self.images.reload(source);
+        self.images.reload_matching(|key| {
+            parse_scoped_asset_source(key).is_some_and(|(_, raw)| raw == source)
+        });
         self.raster.forget_texture(source);
     }
 
@@ -712,11 +742,25 @@ impl SharedRasterEngine {
     pub(super) fn attach_image_pipeline(
         &self,
         loader: ImageLoader,
+        registry: ImageRegistry,
         upload_slot: Arc<Mutex<Option<TextureFactory>>>,
     ) {
         let _ = self.post_work(move |state| {
-            state.attach_image_pipeline(loader, upload_slot);
+            state.attach_image_pipeline(loader, registry, upload_slot);
         });
+    }
+
+    pub(super) fn schedule_after(
+        &self,
+        delay: Duration,
+        task: impl FnOnce() + Send + 'static,
+    ) -> TaskHandle {
+        if self.closed.load(Ordering::Acquire) {
+            let handle = TaskHandle::new();
+            handle.cancel();
+            return handle;
+        }
+        self.thread.post_delayed(delay, Box::new(task))
     }
 
     pub(super) fn register_surface(
@@ -792,15 +836,16 @@ impl SharedRasterEngine {
     pub(super) fn submit_and_present(
         &self,
         surface_id: SurfaceId,
+        script_id: Option<ScriptContextId>,
         tree: Arc<LayerTree>,
         scale: f32,
         views: Arc<[PlatformViewPlacement]>,
         on_done: impl FnOnce(Result<Presented, Status>) + Send + 'static,
-    ) {
-        let _ = self.post_work(move |state| {
-            let result = state.submit_and_present(surface_id, tree, scale, &views);
+    ) -> bool {
+        self.post_work(move |state| {
+            let result = state.submit_and_present(surface_id, script_id, tree, scale, &views);
             on_done(result);
-        });
+        })
     }
 
     pub(super) fn latch_snapshot_sync(

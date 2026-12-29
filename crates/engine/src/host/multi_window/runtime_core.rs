@@ -74,7 +74,7 @@ impl RuntimeCore {
             spec.decoder,
             spec.cache_dir.as_deref(),
         )?;
-        raster.attach_image_pipeline(images.loader(), images.upload_slot());
+        raster.attach_image_pipeline(images.loader(), images.registry(), images.upload_slot());
         let runtime_scope = Arc::new(RuntimePluginScope::new(id, spec.paths, images.registry()));
         let script_lanes = Arc::new(ScriptLanePool::new(spec.execution_policy));
         Ok(Arc::new_cyclic(|self_weak| Self {
@@ -111,6 +111,7 @@ impl RuntimeCore {
 
     pub(super) fn unregister_script(&self, id: ScriptContextId) {
         self.eviction.remove(id);
+        self.images.unregister_script_decoder(id);
         self.runtime_scope.cancel_script(id);
         self.registry
             .lock()
@@ -153,6 +154,8 @@ impl RuntimeCore {
                 }
             }
             if !handled_by_surface {
+                self.eviction.remove(victim_id);
+                self.images.unregister_script_decoder(victim_id);
                 let script = self
                     .registry
                     .lock()
@@ -160,7 +163,7 @@ impl RuntimeCore {
                     .scripts
                     .remove(&victim_id);
                 if let Some(script) = script {
-                    script.close_inner();
+                    script.close_inner(false);
                     self.runtime_scope.cancel_script(victim_id);
                 }
             }
@@ -220,9 +223,14 @@ impl RuntimeHandle for RuntimeCore {
         if self.closed.load(Ordering::Acquire) {
             return Err(BootError::Cancelled);
         }
+        let Some(self_arc) = self.self_weak.upgrade() else {
+            return Err(BootError::Cancelled);
+        };
         let worker_pool = self.worker_pool()?;
         let acquired = self.script_lanes.acquire_lane()?;
+        let script_decoder = Arc::clone(&spec.decoder);
         let script = ScriptCore::new(
+            Arc::downgrade(&self_arc),
             spec,
             self.script_lanes.policy(),
             Arc::clone(&self.fonts),
@@ -235,6 +243,7 @@ impl RuntimeHandle for RuntimeCore {
             acquired,
         );
         let id = script.id();
+        self.images.register_script_decoder(id, script_decoder);
         {
             let mut reg = self
                 .registry
@@ -242,7 +251,8 @@ impl RuntimeHandle for RuntimeCore {
                 .unwrap_or_else(|error| error.into_inner());
             if self.closed.load(Ordering::Acquire) {
                 drop(reg);
-                script.close_inner();
+                self.images.unregister_script_decoder(id);
+                script.close_inner(false);
                 return Err(BootError::Cancelled);
             }
             reg.scripts.insert(id, Arc::clone(&script));
@@ -348,7 +358,7 @@ impl RuntimeHandle for RuntimeCore {
             window.close_inner(false);
         }
         for script in scripts {
-            script.close_inner();
+            script.close_inner(false);
         }
         let lanes_result = self.script_lanes.shutdown_and_join();
         let raster_result = self.raster.shutdown_and_join();

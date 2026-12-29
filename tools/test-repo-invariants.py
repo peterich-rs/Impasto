@@ -286,6 +286,9 @@ class RepoInvariantChecksTest(unittest.TestCase):
             "crates/engine/src/host/runtime/session_cmds.rs",
             "crates/engine/src/host/runtime/surface_cmds.rs",
             "crates/engine/src/host/queue.rs",
+            "crates/engine/src/host/multi_window/surface_core.rs",
+            "crates/engine/src/host/multi_window/script_core.rs",
+            "crates/embedder/src/display_clock.rs",
             "crates/embedder/src/android/vsync.rs",
             "crates/embedder/src/macos/vsync.rs",
             "crates/embedder/src/ios/vsync.rs",
@@ -310,7 +313,7 @@ class RepoInvariantChecksTest(unittest.TestCase):
 
             ok = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertIn("no drift across 14 covered files", ok.stdout)
+            self.assertIn("no drift across 17 covered files", ok.stdout)
 
             scheduler = root / "crates/engine/src/host/scheduler.rs"
             scheduler.write_text("// modified\n")

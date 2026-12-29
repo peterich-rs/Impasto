@@ -18,10 +18,11 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.protobuf.CodedInputStream
 import com.google.protobuf.WireFormat
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
@@ -88,8 +89,10 @@ class SurfaceLifecycleTest(private val renderer: ImpastoGraphicsBackend) {
                 val window = runtime.createWindow(activity, activity)
                 embedded = window.createSurface()
                 val script = runtime.createScriptContext()
-                embedded.attachScript(script)
-                script.prepare()
+                script.prepare { result ->
+                    assertTrue(result.isSuccess)
+                    assertNotEquals(0L, embedded.attachScript(script))
+                }
                 assertNotEquals(hostView(activity).handle, embedded.view.handle)
                 activity.addContentView(embedded.view, FrameLayout.LayoutParams(640, 640))
             }
@@ -117,8 +120,10 @@ class SurfaceLifecycleTest(private val renderer: ImpastoGraphicsBackend) {
                 val win1 = runtime.createWindow(activity, activity)
                 original = win1.createSurface()
                 val script = runtime.createScriptContext()
-                original.attachScript(script)
-                script.prepare()
+                script.prepare { result ->
+                    assertTrue(result.isSuccess)
+                    assertNotEquals(0L, original.attachScript(script))
+                }
                 activity.addContentView(original.view, FrameLayout.LayoutParams(480, 560))
             }
             awaitPresentedBuffer(scenario) { original.view }

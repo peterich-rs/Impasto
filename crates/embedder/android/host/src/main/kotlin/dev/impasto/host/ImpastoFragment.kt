@@ -1,6 +1,7 @@
 package dev.impasto.host
 
 import android.os.Bundle
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -54,8 +55,20 @@ open class ImpastoFragment : Fragment() {
 
         val scriptContext = runtime.createScriptContext(ImpastoScriptContextConfig(script = script))
         impastoScriptContext = scriptContext
-        surface.attachScript(scriptContext, restoreFromSurfaceState = true)
-        scriptContext.prepare()
+        scriptContext.prepare { result ->
+            if (result.isFailure) {
+                Log.e("Impasto", "ImpastoFragment failed to prepare script", result.exceptionOrNull())
+                return@prepare
+            }
+            val currentSurface = impastoSurface
+            if (currentSurface !== surface || impastoScriptContext !== scriptContext) {
+                return@prepare
+            }
+            val generation = currentSurface.attachScript(scriptContext, restoreFromSurfaceState = true)
+            if (generation == 0L) {
+                Log.e("Impasto", "ImpastoFragment failed to attach prepared script")
+            }
+        }
 
         (view as FrameLayout).addView(
             surface.view,

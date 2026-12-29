@@ -284,22 +284,16 @@ pub unsafe extern "C" fn impasto_ios_surface_attach_script(
 pub unsafe extern "C" fn impasto_ios_surface_detach_script(
     surface: *mut Arc<IosSurfaceObj>,
     keep_snapshot: bool,
-) -> *mut Arc<IosScriptObj> {
-    ffi_guard_with(ptr::null_mut(), || {
+) -> bool {
+    ffi_guard(|| {
         if MainThreadMarker::new().is_none() {
-            return ptr::null_mut();
+            return false;
         }
         // SAFETY: `surface` is live for this call.
         let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
-            return ptr::null_mut();
+            return false;
         };
-        match surf.surface.detach_script(keep_snapshot) {
-            Some(script) => arc_into_raw(Arc::new(IosScriptObj {
-                script,
-                events: Arc::clone(&surf.events),
-            })),
-            None => ptr::null_mut(),
-        }
+        surf.surface.detach_script(keep_snapshot).is_some()
     })
 }
 

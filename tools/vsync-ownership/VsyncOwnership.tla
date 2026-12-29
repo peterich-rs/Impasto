@@ -107,7 +107,7 @@ TypeOK ==
                       asyncTok: AllToks,
                       asyncIsCancel: BOOLEAN,
                       asyncFresh: BOOLEAN]
-    /\ scriptAttach \in [attached: BOOLEAN, gen: 1..MaxAttachGen]
+    /\ scriptAttach \in [attached: BOOLEAN, gen: 1..MaxAttachGen, staleTick: BOOLEAN]
 
 EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
 InitialBoot == [bound |-> FALSE, queuedReady |-> FALSE, pendingAck |-> FALSE]
@@ -117,7 +117,7 @@ InitialHostClock == [surfaceReady |-> TRUE,
                      asyncTok |-> NONE,
                      asyncIsCancel |-> FALSE,
                      asyncFresh |-> FALSE]
-InitialScriptAttach == [attached |-> TRUE, gen |-> 1]
+InitialScriptAttach == [attached |-> TRUE, gen |-> 1, staleTick |-> FALSE]
 
 Init ==
     /\ vsyncPending = NONE
@@ -628,6 +628,7 @@ UiFinishRasterFrameActivate ==
            newComps == inboxCompletions - 1
        IN
        /\ uiCompGen = NONE
+       /\ ~schedInFlight
        /\ newInFlight = 0
        /\ ~uiPaused
        /\ uiSurfaceOpen
@@ -808,12 +809,67 @@ UiHandleCommitCompositorState ==
                                rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 17b. Cross-generation DetachScript / EvictScript & AttachScript
-\*      (crates/engine/src/host/multi_window/surface_core.rs)
+\* 17b. Cross-generation DetachScript / EvictScript, AttachScript & async
+\*      multi-window FrameTicket settlement (surface_core.rs, script_core.rs)
 \* ---------------------------------------------------------------------------
 
+\* SurfaceCore::on_vsync_tick accepts an armed UI token and dispatches an async
+\* FrameTicket to ScriptCore::tick_frame, leaving schedInFlight = TRUE until
+\* settled by UiCompleteScriptFrame or revoked by UiDetachScript.
+UiAcceptScriptFrame ==
+    /\ scriptAttach.attached
+    /\ uiCompGen = NONE
+    /\ compExpected = NONE
+    /\ ~schedInFlight
+    /\ \E t \in inboxFrames :
+        /\ schedArmed = t
+        /\ inboxFrames' = inboxFrames \ {t}
+        /\ schedArmed' = NONE
+        /\ schedInFlight' = TRUE
+        /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                        schedNext, schedPending,
+                        uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                        compExpected, compNext, compActiveGen,
+                        rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                        inboxCommits, inboxWakes, inboxInterrupt,
+                        inboxCompletions, inboxRetire, inboxOpen,
+                        rasterUiFrames, rasterCompQueue, scriptAttach >>
+
+\* Live FrameTicket::finish (again = TRUE/FALSE) or FrameTicket::drop (again = FALSE)
+\* settles schedInFlight for the active generation and arms any pending follow-up frame.
+UiCompleteScriptFrame ==
+    /\ scriptAttach.attached
+    /\ schedInFlight
+    /\ uiCompGen = NONE
+    /\ compExpected = NONE
+    /\ \E again \in BOOLEAN :
+        /\ (again => ~uiPaused)
+        /\ CanEndFrameFromInFlight(schedArmed, schedPending, again)
+        /\ LET ef == EndFrameFromInFlight(schedArmed, schedPending, vsyncPending, again) IN
+           /\ schedNext' = ef.next
+           /\ schedArmed' = ef.armed
+           /\ schedInFlight' = ef.inFlight
+           /\ schedPending' = ef.pending
+           /\ vsyncPending' = ef.vsync
+        /\ UNCHANGED << vsyncInFlight,
+                        uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                        compExpected, compNext, compActiveGen,
+                        rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                        inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                        inboxCompletions, inboxRetire, inboxOpen,
+                        rasterUiFrames, rasterCompQueue, scriptAttach >>
+
+\* Orphaned old-generation FrameTicket wakes up or drops after detach/reattach.
+\* Because SurfaceCore validates (generation, seq), stale settlement is a strict no-op
+\* and cannot clobber a newer generation's schedInFlight or schedArmed state.
+UiDropStaleScriptTick ==
+    /\ scriptAttach.staleTick
+    /\ scriptAttach' = [scriptAttach EXCEPT !.staleTick = FALSE]
+    /\ UNCHANGED coreVars
+
 \* SurfaceCore::detach_script / evict_script atomically bumps AttachmentGeneration,
-\* stops CompositorMode, and cancels armed UI vsync before clearing the attachment.
+\* stops CompositorMode, cancels armed UI vsync, and immediately settles any in-flight
+\* old-generation frame so a newly attached script is never blocked on the old lane.
 UiDetachScript ==
     /\ scriptAttach.attached
     /\ scriptAttach.gen < MaxAttachGen
@@ -824,10 +880,13 @@ UiDetachScript ==
        /\ compExpected' = st.expected
        /\ compActiveGen' = st.activeGen
        /\ schedArmed' = cv.armed
+       /\ schedInFlight' = FALSE
        /\ schedPending' = cv.pending
        /\ vsyncPending' = cv.vsync
-    /\ scriptAttach' = [attached |-> FALSE, gen |-> scriptAttach.gen + 1]
-    /\ UNCHANGED << vsyncInFlight, schedNext, schedInFlight,
+    /\ scriptAttach' = [attached |-> FALSE,
+                        gen |-> scriptAttach.gen + 1,
+                        staleTick |-> scriptAttach.staleTick \/ schedInFlight]
+    /\ UNCHANGED << vsyncInFlight, schedNext,
                     uiFramesInFlight, uiPaused, uiSurfaceOpen,
                     compNext,
                     rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
@@ -849,7 +908,9 @@ UiAttachScript ==
               /\ vsyncPending' = armRes.vsync
        ELSE
            UNCHANGED << schedNext, schedArmed, schedPending, vsyncPending >>
-    /\ scriptAttach' = [attached |-> TRUE, gen |-> scriptAttach.gen + 1]
+    /\ scriptAttach' = [attached |-> TRUE,
+                        gen |-> scriptAttach.gen + 1,
+                        staleTick |-> scriptAttach.staleTick]
     /\ UNCHANGED << vsyncInFlight, schedInFlight,
                     uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
                     compExpected, compNext, compActiveGen,
@@ -901,6 +962,9 @@ CoreNext ==
     \/ (RasterCompositorContinue /\ UNCHANGED scriptAttach)
     \/ (RasterCompositorHandoff /\ UNCHANGED scriptAttach)
     \/ (scriptAttach.attached /\ UiHandleCommitCompositorState /\ UNCHANGED scriptAttach)
+    \/ UiAcceptScriptFrame
+    \/ UiCompleteScriptFrame
+    \/ UiDropStaleScriptTick
     \/ UiDetachScript
     \/ UiAttachScript
     \/ BoundReached
@@ -1160,8 +1224,9 @@ HostNoPhantomToken ==
     (vsyncPending = NONE /\ ~hostClock.asyncFresh) =>
         (hostClock.hostTok = NONE)
 
-\* A detached or evicted surface holds neither an armed UI vsync token nor CompositorMode ownership.
+\* A detached or evicted surface holds neither an armed/in-flight UI frame nor CompositorMode ownership.
 DetachedOwnsNoVsync ==
-    ~scriptAttach.attached => (schedArmed = NONE /\ compExpected = NONE /\ uiCompGen = NONE)
+    ~scriptAttach.attached =>
+        (schedArmed = NONE /\ ~schedInFlight /\ compExpected = NONE /\ uiCompGen = NONE)
 
 ====

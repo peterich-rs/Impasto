@@ -90,12 +90,26 @@ export class ImpastoAbility extends UIAbility {
     };
     this.surface = this.impastoWindow.createSurface(surfaceOptions);
 
-    this.scriptContext = this.runtime.createScriptContext({
+    const surface = this.surface;
+    const scriptContext = this.runtime.createScriptContext({
       script: options.script ?? this.extractWantString(want, 'impastoScript'),
       launchUrl: this.extractLaunchUrl(want),
     });
-    this.surface.attachScript(this.scriptContext, true);
-    this.scriptContext.prepare().catch((err: Error) => {
+    this.scriptContext = scriptContext;
+    scriptContext.prepare().then(() => {
+      if (
+        this.surface !== surface ||
+        this.scriptContext !== scriptContext ||
+        surface.nativeHandle === 0n ||
+        scriptContext.nativeHandle === 0n
+      ) {
+        return;
+      }
+      const generation = surface.attachScript(scriptContext, true);
+      if (generation === 0n) {
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'Impasto failed to attach prepared script context');
+      }
+    }).catch((err: Error) => {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'Impasto script prepare failed: %{public}s', err?.message ?? String(err));
     });
 

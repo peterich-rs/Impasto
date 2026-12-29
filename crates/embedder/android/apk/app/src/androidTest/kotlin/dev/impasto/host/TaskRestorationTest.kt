@@ -44,8 +44,10 @@ class TaskRestorationTest {
                 script = runtime.createScriptContext(
                     ImpastoScriptContextConfig(script = "host-test/back-fallback.js"),
                 )
-                surface.attachScript(script)
-                script.prepare()
+                script.prepare { result ->
+                    assertTrue(result.isSuccess)
+                    assertTrue(surface.attachScript(script) != 0L)
+                }
                 activity.addContentView(surface.view, FrameLayout.LayoutParams(480, 640))
             }
             awaitBackOwner(scenario, true, { dispatcher })

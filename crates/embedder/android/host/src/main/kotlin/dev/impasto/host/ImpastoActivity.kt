@@ -101,13 +101,26 @@ open class ImpastoActivity : FragmentActivity() {
             ),
         )
         impastoScriptContext = script
-        surface.attachScript(script, restoreFromSurfaceState = retainedScript == null)
-        if (retainedScript != null && effectiveLaunchUrl != null) {
-            window.openUrl(effectiveLaunchUrl)
-        }
         script.prepare { result ->
             if (result.isFailure) {
+                if (!isFinishing && !isDestroyed) finish()
+                return@prepare
+            }
+            val currentSurface = impastoSurface
+            if (isDestroyed || isFinishing || currentSurface !== surface || impastoScriptContext !== script) {
+                return@prepare
+            }
+            val generation = currentSurface.attachScript(
+                script,
+                restoreFromSurfaceState = retainedScript == null,
+            )
+            if (generation == 0L) {
+                Log.e("Impasto", "Failed to attach prepared ImpastoScriptContext to surface")
                 finish()
+                return@prepare
+            }
+            if (retainedScript != null && effectiveLaunchUrl != null) {
+                window.openUrl(effectiveLaunchUrl)
             }
         }
 

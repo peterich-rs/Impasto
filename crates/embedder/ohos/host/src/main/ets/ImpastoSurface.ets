@@ -160,10 +160,10 @@ export class ImpastoSurface {
     if (this.handle === 0n) {
       return null;
     }
-    ImpastoNativeBridge.surfaceDetachScript(this.handle, keepSnapshot);
-    const detached = this.attachedScript;
+    const detached = ImpastoNativeBridge.surfaceDetachScript(this.handle, keepSnapshot);
+    const previous = this.attachedScript;
     this.attachedScript = null;
-    return detached;
+    return detached ? previous : null;
   }
 
   evictScript(keepSnapshot: boolean = true): void {

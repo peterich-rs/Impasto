@@ -70,8 +70,10 @@ func installImpasto(in parent: UIViewController, resources: URL) -> (ImpastoRunt
           let script = runtime.createScriptContext()
     else { return nil }
     GeneratedPluginRegistrant.register(with: runtime)
-    _ = surface.attachScript(script)
-    script.prepare()
+    Task { @MainActor in
+        try? await script.prepare()
+        _ = surface.attachScript(script)
+    }
     let content = ImpastoViewController(surface: surface, scriptContext: script)
     parent.addChild(content)
     content.view.translatesAutoresizingMaskIntoConstraints = false

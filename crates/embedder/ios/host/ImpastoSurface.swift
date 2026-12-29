@@ -60,6 +60,7 @@ public final class ImpastoSurface {
 
     private weak var controller: ImpastoViewController?
     private weak var boundView: MetalView?
+    private var attachedScript: ImpastoScriptContext?
     private var activeLayer: AttachedLayer?
     private var retiring: AttachedLayer?
     private var retirementPollScheduled = false
@@ -107,26 +108,37 @@ public final class ImpastoSurface {
         #endif
     }
 
+    public var currentScript: ImpastoScriptContext? { attachedScript }
+
     @discardableResult
     public func attachScript(
         _ script: ImpastoScriptContext,
         restoreFromSurfaceState: Bool = true
     ) -> UInt64 {
         guard let h = handle, let s = script.handle else { return 0 }
-        return impasto_ios_surface_attach_script(h, s, restoreFromSurfaceState)
+        let generation = impasto_ios_surface_attach_script(h, s, restoreFromSurfaceState)
+        if generation != 0 {
+            attachedScript = script
+        }
+        return generation
     }
 
     public func detachScript(keepSnapshot: Bool = true) -> ImpastoScriptContext? {
-        guard let h = handle, let s = impasto_ios_surface_detach_script(h, keepSnapshot) else {
-            return nil
-        }
-        return ImpastoScriptContext(handle: s)
+        guard let h = handle else { return nil }
+        let detached = impasto_ios_surface_detach_script(h, keepSnapshot)
+        let previous = attachedScript
+        attachedScript = nil
+        return detached ? previous : nil
     }
 
     @discardableResult
     public func evictScript(keepSnapshot: Bool = true) -> UInt64 {
         guard let h = handle else { return 0 }
-        return impasto_ios_surface_evict_script(h, keepSnapshot)
+        let revoked = impasto_ios_surface_evict_script(h, keepSnapshot)
+        let evicted = attachedScript
+        attachedScript = nil
+        evicted?.close()
+        return revoked
     }
 
     public func exportState() -> String? {
@@ -223,6 +235,7 @@ public final class ImpastoSurface {
         controller?.clearPlatformInput()
         platformViews.detach()
         retireLayer()
+        attachedScript = nil
         if let h = handle {
             handle = nil
             impasto_ios_surface_close(h)

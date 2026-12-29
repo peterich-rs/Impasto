@@ -14,6 +14,7 @@ public final class ImpastoSurface {
     public private(set) weak var window: ImpastoWindow?
     private(set) var handle: OpaquePointer?
     private var attachedLayerId: UInt64 = 0
+    private var attachedScript: ImpastoScriptContext?
     private weak var drawableLayer: CAMetalLayer?
     let platformViews = ImpastoPlatformViews()
     private lazy var externalTextures = ExternalTextureRegistry { [weak self] in self?.handle }
@@ -137,26 +138,37 @@ public final class ImpastoSurface {
         impasto_macos_surface_detach_layer(h, id)
     }
 
+    public var currentScript: ImpastoScriptContext? { attachedScript }
+
     @discardableResult
     public func attachScript(
         _ script: ImpastoScriptContext,
         restoreFromSurfaceState: Bool = true
     ) -> UInt64 {
         guard let h = handle, let s = script.handle else { return 0 }
-        return impasto_macos_surface_attach_script(h, s, restoreFromSurfaceState)
+        let generation = impasto_macos_surface_attach_script(h, s, restoreFromSurfaceState)
+        if generation != 0 {
+            attachedScript = script
+        }
+        return generation
     }
 
     public func detachScript(keepSnapshot: Bool = true) -> ImpastoScriptContext? {
-        guard let h = handle, let s = impasto_macos_surface_detach_script(h, keepSnapshot) else {
-            return nil
-        }
-        return ImpastoScriptContext(handle: s)
+        guard let h = handle else { return nil }
+        let detached = impasto_macos_surface_detach_script(h, keepSnapshot)
+        let previous = attachedScript
+        attachedScript = nil
+        return detached ? previous : nil
     }
 
     @discardableResult
     public func evictScript(keepSnapshot: Bool = true) -> UInt64 {
         guard let h = handle else { return 0 }
-        return impasto_macos_surface_evict_script(h, keepSnapshot)
+        let revoked = impasto_macos_surface_evict_script(h, keepSnapshot)
+        let evicted = attachedScript
+        attachedScript = nil
+        evicted?.close()
+        return revoked
     }
 
     public func exportState() -> String? {
@@ -233,6 +245,7 @@ public final class ImpastoSurface {
     public func close() {
         externalTextures.close()
         detachLayer()
+        attachedScript = nil
         if let h = handle {
             handle = nil
             impasto_macos_surface_close(h)

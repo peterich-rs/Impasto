@@ -2,7 +2,7 @@
 //! `ImpastoWindow`, `ImpastoSurface` attach/detach/evict/state, `ImpastoScriptContext`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use jni::EnvUnowned;
 use jni::objects::{JObject, JString, JValue};
@@ -17,11 +17,10 @@ use crate::{
 
 use super::{asset_manager, early_log, java_string, jni_guard, with_env};
 use crate::android::app::{
-    AndroidScriptObj, AndroidSharedStateGroupObj, RuntimeRequest, ScriptRequest, SurfaceRequest,
-    Ui, WindowRequest, create_runtime, create_script, create_surface, create_window,
-    destroy_surface, runtime_handle, script_handle, state_group_handle, surface_handle,
-    take_runtime_handle, take_script_handle, take_state_group_handle, take_surface_handle,
-    take_window_handle, window_handle,
+    AndroidSharedStateGroupObj, RuntimeRequest, ScriptRequest, SurfaceRequest, Ui, WindowRequest,
+    create_runtime, create_script, create_surface, create_window, destroy_surface, runtime_handle,
+    script_handle, state_group_handle, surface_handle, take_runtime_handle, take_script_handle,
+    take_state_group_handle, take_surface_handle, take_window_handle, window_handle,
 };
 
 fn settings_from(
@@ -648,19 +647,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceDetachScr
     _class: JObject<'_>,
     surface: jlong,
     keep_snapshot: jboolean,
-) -> jlong {
+) -> jboolean {
     jni_guard(|| {
         let Some(surf) = surface_handle(surface) else {
-            return 0;
+            return false;
         };
-        match surf.surface.detach_script(keep_snapshot) {
-            Some(script) => arc_into_i64(Arc::new(AndroidScriptObj {
-                script,
-                vm: surf.bridge.vm.clone(),
-                callback: Arc::new(Mutex::new(None)),
-            })),
-            None => 0,
-        }
+        surf.surface.detach_script(keep_snapshot).is_some()
     })
 }
 

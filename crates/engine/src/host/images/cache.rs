@@ -197,6 +197,32 @@ impl ImageCache {
         out
     }
 
+    pub(crate) fn snapshot_for_source(
+        &mut self,
+        source: &str,
+        bucket: u8,
+    ) -> Option<ImageSnapshot> {
+        let key = CacheKey {
+            source: Arc::from(source),
+            bucket,
+        };
+        if let Some(Entry::Ready {
+            handle, used_frame, ..
+        }) = self.entries.get_mut(&key)
+        {
+            *used_frame = self.frame;
+            return Some((
+                source.to_owned(),
+                handle.size[0],
+                handle.size[1],
+                Arc::clone(&handle.pixels),
+                handle.geometry,
+                handle.original_size,
+            ));
+        }
+        None
+    }
+
     pub(crate) fn is_ready(&self, source: &str, bucket: u8) -> bool {
         let key = CacheKey {
             source: Arc::from(source),
@@ -501,6 +527,44 @@ impl ImageCache {
             {
                 raster.install_uploaded(key.source.as_ref(), gpu);
             }
+        }
+    }
+
+    /// Installs an already-uploaded GPU texture cached under `cache_source` into
+    /// `raster` under `raster_source`. Returns `true` when installed.
+    pub(crate) fn install_uploaded_as(
+        &self,
+        cache_source: &str,
+        raster_source: &str,
+        bucket: u8,
+        raster: &mut crate::raster::Rasterizer,
+    ) -> bool {
+        let key = CacheKey {
+            source: Arc::from(cache_source),
+            bucket,
+        };
+        if let Some(Entry::Ready { handle, .. }) = self.entries.get(&key)
+            && let Some(gpu) = handle
+                .gpu
+                .as_ref()
+                .and_then(|gpu| gpu.downcast_ref::<crate::raster::GpuImage>())
+        {
+            raster.install_uploaded(raster_source, gpu);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn reload_matching(&mut self, predicate: impl Fn(&str) -> bool) {
+        let keys: HashSet<_> = self
+            .entries
+            .keys()
+            .chain(self.pending.keys())
+            .filter(|key| predicate(key.source.as_ref()))
+            .map(|key| Arc::clone(&key.source))
+            .collect();
+        for key in &keys {
+            self.reload(key);
         }
     }
 

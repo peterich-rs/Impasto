@@ -129,6 +129,7 @@ class ImpastoScriptContext internal constructor(
     private inner class Callback {
         fun onScriptReady(status: Int) {
             mainHandler.post {
+                if (handle == 0L) return@post
                 val result = if (status == 0) {
                     Result.success(Unit)
                 } else {

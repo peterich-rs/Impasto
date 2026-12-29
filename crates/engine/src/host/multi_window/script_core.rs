@@ -24,12 +24,14 @@ use embedder::{
 };
 
 use super::plugin_router::{BuildScriptPlugins, ScriptPlugins, build_for_script};
+use super::runtime_core::RuntimeCore;
 use super::shared_images::SharedImageService;
 use super::shared_raster::SharedRasterEngine;
 use super::shared_resources::{AcquiredLane, SharedFontRegistry};
-use super::surface_core::SurfaceCore;
+use super::surface_core::{FrameTicket, SurfaceCore};
+use crate::host::diagnostics::telemetry::mono_ns;
 use crate::host::exec::RtExec;
-use crate::host::input::Input;
+use crate::host::input::{FrameInput, Input};
 use crate::host::task_runner::{ThreadBound, WorkerTaskRunner};
 use crate::session::{
     Delivery, ImageCacheScope, ImageErrorCode, IoEvent, ModuleConfig, ProgramLoader,
@@ -67,6 +69,27 @@ struct MigratedSession(Box<dyn Session>);
 // buffers all subsequent work, and `ThreadBound::extract` ensures unique ownership across the single handoff.
 unsafe impl Send for MigratedSession {}
 
+struct PendingHandoff {
+    session: Option<MigratedSession>,
+    target_platform: Arc<dyn TaskRunner>,
+}
+
+struct SessionGuard<'a>(&'a AtomicBool);
+
+impl<'a> SessionGuard<'a> {
+    fn try_enter(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct ScriptInner {
     state: ScriptState,
     spec: Option<ScriptSpec>,
@@ -83,6 +106,7 @@ struct ScriptInner {
 pub struct ScriptCore {
     id: ScriptContextId,
     self_weak: Weak<Self>,
+    runtime: Weak<RuntimeCore>,
     execution_policy: ScriptExecutionPolicy,
     fonts: Arc<SharedFontRegistry>,
     images: Arc<SharedImageService>,
@@ -97,6 +121,9 @@ pub struct ScriptCore {
     boot_source: Arc<dyn TaskRunner>,
     migrated_to_platform: AtomicBool,
     handoff_started: AtomicBool,
+    disposed: AtomicBool,
+    in_session: AtomicBool,
+    pending_handoff: Mutex<Option<PendingHandoff>>,
     session: Arc<ThreadBound<Box<dyn Session>>>,
     inner: Mutex<ScriptInner>,
     #[cfg(target_os = "android")]
@@ -110,6 +137,7 @@ impl ScriptCore {
         reason = "explicit shared runtime handles avoid implicit globals"
     )]
     pub(super) fn new(
+        runtime: Weak<RuntimeCore>,
         spec: ScriptSpec,
         execution_policy: ScriptExecutionPolicy,
         fonts: Arc<SharedFontRegistry>,
@@ -131,6 +159,7 @@ impl ScriptCore {
         Arc::new_cyclic(|self_weak| Self {
             id,
             self_weak: Weak::clone(self_weak),
+            runtime,
             execution_policy,
             fonts,
             images,
@@ -145,6 +174,9 @@ impl ScriptCore {
             boot_source: acquired.boot_source,
             migrated_to_platform: AtomicBool::new(false),
             handoff_started: AtomicBool::new(false),
+            disposed: AtomicBool::new(false),
+            in_session: AtomicBool::new(false),
+            pending_handoff: Mutex::new(None),
             session,
             inner: Mutex::new(ScriptInner {
                 state: ScriptState::Created,
@@ -185,29 +217,42 @@ impl ScriptCore {
         Some((endpoint.surface_id, endpoint.generation, surface))
     }
 
-    pub(super) fn attach_to_surface(
-        self: &Arc<Self>,
+    /// Validates and atomically reserves this script for attachment to `surface`
+    /// at `generation` without firing side effects. Must be followed by
+    /// [`Self::finish_attach`] once `surface` has committed the binding.
+    pub(super) fn reserve_attach(
+        &self,
         surface: &Arc<SurfaceCore>,
         generation: AttachmentGeneration,
-        snapshot: SurfaceSnapshot,
+        snapshot: &SurfaceSnapshot,
     ) -> Result<(), SessionError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        match inner.state {
+            ScriptState::Ready | ScriptState::Detached => {}
+            ScriptState::Attached
+            | ScriptState::Created
+            | ScriptState::Preparing
+            | ScriptState::Failed
+            | ScriptState::Disposed => return Err(SessionError::Runtime),
+        }
+        inner.attachment = Some(WeakSurfaceEndpoint {
+            surface_id: surface.id(),
+            generation,
+            surface: Arc::downgrade(surface),
+        });
+        inner.platform_runner = snapshot.platform_runner.clone();
+        inner.state = ScriptState::Attached;
+        Ok(())
+    }
+
+    pub(super) fn finish_attach(
+        self: &Arc<Self>,
+        surface_id: SurfaceId,
+        generation: AttachmentGeneration,
+        snapshot: SurfaceSnapshot,
+    ) {
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            match inner.state {
-                ScriptState::Ready | ScriptState::Detached => {}
-                ScriptState::Attached
-                | ScriptState::Created
-                | ScriptState::Preparing
-                | ScriptState::Failed
-                | ScriptState::Disposed => return Err(SessionError::Runtime),
-            }
-            inner.attachment = Some(WeakSurfaceEndpoint {
-                surface_id: surface.id(),
-                generation,
-                surface: Arc::downgrade(surface),
-            });
-            inner.platform_runner = snapshot.platform_runner.clone();
-            inner.state = ScriptState::Attached;
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(plugins) = inner.plugins.as_ref() {
                 plugins.dispatch_lifecycle(snapshot.lifecycle);
                 plugins.dispatch_window_focus(snapshot.focused);
@@ -217,11 +262,11 @@ impl ScriptCore {
             .attach(snapshot.window_anchor, snapshot.surface_endpoint);
 
         let script = Arc::clone(self);
-        let surface_id = surface.id();
         let _ = self.lane.post(Box::new(move || {
             if !script.is_endpoint_current(surface_id, generation) {
                 return;
             }
+            let _guard = SessionGuard::try_enter(&script.in_session);
             let (wants_frame, next_wake) = script
                 .session
                 .with(|session| {
@@ -239,7 +284,6 @@ impl ScriptCore {
                 surface.request_frame_from_script(generation);
             }
         }));
-        Ok(())
     }
 
     pub(super) fn detach_from_surface(
@@ -431,6 +475,16 @@ impl ScriptCore {
         }));
     }
 
+    fn can_run_inline(&self) -> bool {
+        self.migrated_to_platform.load(Ordering::Acquire)
+            && !self.disposed.load(Ordering::Acquire)
+            && !self.in_session.load(Ordering::Acquire)
+            && self
+                .switchable
+                .as_ref()
+                .is_some_and(|sw| sw.can_run_inline())
+    }
+
     pub(super) fn deliver_command(
         self: &Arc<Self>,
         surface_id: SurfaceId,
@@ -455,6 +509,8 @@ impl ScriptCore {
         if commands.is_empty() {
             return;
         }
+        let any_interactive = commands.iter().any(PlatformCommand::is_interactive_input);
+        let entry_ns = any_interactive.then(mono_ns);
         {
             let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(plugins) = inner.plugins.as_ref() {
@@ -473,131 +529,230 @@ impl ScriptCore {
                 }
             }
         }
+        if any_interactive
+            && self.can_run_inline()
+            && let Some(guard) = SessionGuard::try_enter(&self.in_session)
+        {
+            self.process_command_batch(surface_id, generation, commands, entry_ns);
+            drop(guard);
+            return;
+        }
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
-            if !script.is_endpoint_current(surface_id, generation) {
-                return;
-            }
-            let mut back_enabled_update = None;
-            let mut unhandled_back = false;
-            let mut cursor_update = None;
-            let mut ime_update = None;
-            let mut next_wake = None;
+            let _guard = SessionGuard::try_enter(&script.in_session);
+            script.process_command_batch(surface_id, generation, commands, entry_ns);
+        }));
+    }
 
-            let wants_frame = script
-                .session
-                .with(|session| {
-                    for command in commands {
-                        match command {
-                            PlatformCommand::Pointer(event) => {
-                                let _ = script
-                                    .inner
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .input
-                                    .push_pointer(event);
-                                session.pointer(event);
+    fn process_command_batch(
+        self: &Arc<Self>,
+        surface_id: SurfaceId,
+        generation: AttachmentGeneration,
+        commands: Vec<PlatformCommand>,
+        entry_ns: Option<u64>,
+    ) {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.is_endpoint_current(surface_id, generation)
+        {
+            return;
+        }
+        let mut back_enabled_update = None;
+        let mut unhandled_back = false;
+        let mut cursor_update = None;
+        let mut ime_update = None;
+        let mut next_wake = None;
+        let mut arm_frame = false;
+
+        let wants_frame = self
+            .session
+            .with(|session| {
+                for command in commands {
+                    match command {
+                        PlatformCommand::Pointer(event) => {
+                            if self
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .input
+                                .push_pointer_at(event, entry_ns)
+                            {
+                                arm_frame = true;
                             }
-                            PlatformCommand::PointerMoves { event, history } => {
-                                let _ = script
-                                    .inner
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .input
-                                    .push_pointer(event);
-                                session.pointer_moves(event, history.as_slice());
+                        }
+                        PlatformCommand::PointerMoves { event, history } => {
+                            if self
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .input
+                                .push_pointer_moves_at(event, history, entry_ns)
+                            {
+                                arm_frame = true;
                             }
-                            PlatformCommand::Input(event) => session.input(event),
-                            PlatformCommand::BackGesture(gesture) => {
-                                if !session.back_gesture(gesture) {
-                                    unhandled_back = true;
-                                }
+                        }
+                        PlatformCommand::Input(event) => {
+                            if self
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .input
+                                .push_input_at(event, entry_ns)
+                            {
+                                arm_frame = true;
                             }
-                            PlatformCommand::ImeDismissed => session.ime_dismissed(),
-                            PlatformCommand::Metrics(metrics) => session.metrics(&metrics),
-                            PlatformCommand::WindowDisplay(display) => {
-                                session.window_display(display)
+                        }
+                        PlatformCommand::BackGesture(gesture) => {
+                            if !session.back_gesture(gesture) {
+                                unhandled_back = true;
                             }
-                            PlatformCommand::Settings(settings) => session.settings(&settings),
-                            PlatformCommand::Lifecycle(state) => {
-                                if matches!(state, Lifecycle::Hidden | Lifecycle::Paused) {
-                                    let frozen = {
-                                        let mut inner = script
-                                            .inner
-                                            .lock()
-                                            .unwrap_or_else(|error| error.into_inner());
-                                        let _ = inner.input.pause();
+                            self.inner
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .input
+                                .note_direct_input(entry_ns);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::ImeDismissed => {
+                            if self
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .input
+                                .dismiss_ime_at(entry_ns)
+                            {
+                                arm_frame = true;
+                            }
+                        }
+                        PlatformCommand::Metrics(metrics) => {
+                            session.metrics(&metrics);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::WindowDisplay(display) => {
+                            session.window_display(display);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::Settings(settings) => {
+                            session.settings(&settings);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::Lifecycle(state) => {
+                            if matches!(state, Lifecycle::Hidden | Lifecycle::Paused) {
+                                let frozen = {
+                                    let mut inner = self
+                                        .inner
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    if inner.input.pause() {
                                         inner.input.take_frozen()
-                                    };
-                                    for ev in frozen.into_iter().flatten() {
-                                        if let crate::host::input::FrameInput::Pointer(cancel) = ev
-                                        {
-                                            session.pointer(cancel);
-                                        }
+                                    } else {
+                                        None
                                     }
-                                } else if state == Lifecycle::Resumed {
-                                    let _ = script
+                                };
+                                for ev in frozen.into_iter().flatten() {
+                                    match ev {
+                                        FrameInput::Pointer(cancel) => session.pointer(cancel),
+                                        FrameInput::PointerMoves { event, history } => {
+                                            session.pointer_moves(event, history.as_slice());
+                                        }
+                                        FrameInput::Session(input) => session.input(input),
+                                        FrameInput::DismissIme => session.ime_dismissed(),
+                                    }
+                                }
+                            } else if state == Lifecycle::Resumed
+                                || (state == Lifecycle::Inactive
+                                    && self
                                         .inner
                                         .lock()
                                         .unwrap_or_else(|error| error.into_inner())
                                         .input
-                                        .resume();
-                                }
-                                session.lifecycle(state);
+                                        .is_paused())
+                            {
+                                let _ = self
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .input
+                                    .resume();
+                                arm_frame = true;
                             }
-                            PlatformCommand::WindowFocus(focused) => session.window_focus(focused),
-                            PlatformCommand::PointerExit(event) => session.pointer_exit(event),
-                            PlatformCommand::SemanticsEnabled(enabled) => {
-                                session.set_semantics_enabled(enabled);
-                            }
-                            PlatformCommand::AutofillEnabled(enabled) => {
-                                session.set_autofill_enabled(enabled);
-                            }
-                            PlatformCommand::SemanticsAction(action) => {
-                                session.semantics_action(action);
-                            }
-                            PlatformCommand::LaunchUrl(url) => session.set_launch_url(&url),
-                            PlatformCommand::WindowStateChanged(key) => {
-                                session.window_state_changed(key);
-                            }
-                            PlatformCommand::MemoryWarning => session.memory_pressure(),
-                            PlatformCommand::Invalidate => return true,
-                            #[cfg(debug_assertions)]
-                            PlatformCommand::Development { action, reply } => {
-                                let res = script.apply_development(session.as_mut(), action);
-                                let _ = reply.send(res);
-                            }
-                            _ => {}
+                            session.lifecycle(state);
                         }
+                        PlatformCommand::WindowFocus(focused) => {
+                            session.window_focus(focused);
+                            if !focused {
+                                arm_frame = true;
+                            }
+                        }
+                        PlatformCommand::PointerExit(event) => {
+                            session.pointer_exit(event);
+                            self.inner
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .input
+                                .note_direct_input(entry_ns);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::SemanticsEnabled(enabled) => {
+                            session.set_semantics_enabled(enabled);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::AutofillEnabled(enabled) => {
+                            session.set_autofill_enabled(enabled);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::SemanticsAction(action) => {
+                            session.semantics_action(action);
+                            self.inner
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .input
+                                .note_direct_input(entry_ns);
+                            arm_frame = true;
+                        }
+                        PlatformCommand::LaunchUrl(url) => session.set_launch_url(&url),
+                        PlatformCommand::WindowStateChanged(key) => {
+                            session.window_state_changed(key);
+                        }
+                        PlatformCommand::MemoryWarning => session.memory_pressure(),
+                        PlatformCommand::Invalidate => {
+                            arm_frame = true;
+                        }
+                        #[cfg(debug_assertions)]
+                        PlatformCommand::Development { action, reply } => {
+                            let res = self.apply_development(session.as_mut(), action);
+                            let _ = reply.send(res);
+                            arm_frame = true;
+                        }
+                        _ => {}
                     }
-                    back_enabled_update = session.take_back_enabled();
-                    cursor_update = session.take_cursor();
-                    ime_update = session.take_ime();
-                    next_wake = session.next_wake_ms();
-                    session.wants_frame()
-                })
-                .unwrap_or(false);
+                }
+                back_enabled_update = session.take_back_enabled();
+                cursor_update = session.take_cursor();
+                ime_update = session.take_ime();
+                next_wake = session.next_wake_ms();
+                arm_frame || session.wants_frame()
+            })
+            .unwrap_or(false);
 
-            script.refresh_wake_timer(next_wake);
-            let Some(surface) = script.upgrade_endpoint(surface_id, generation) else {
-                return;
-            };
-            if let Some(enabled) = back_enabled_update {
-                surface.note_script_back_enabled(generation, enabled);
-            }
-            if let Some(cursor) = cursor_update {
-                surface.note_script_cursor(generation, cursor);
-            }
-            if let Some(ime) = ime_update {
-                surface.note_script_ime(generation, ime);
-            }
-            if unhandled_back {
-                surface.note_unhandled_back(generation);
-            }
-            if wants_frame {
-                surface.request_frame_from_script(generation);
-            }
-        }));
+        self.refresh_wake_timer(next_wake);
+        let Some(surface) = self.upgrade_endpoint(surface_id, generation) else {
+            return;
+        };
+        if let Some(enabled) = back_enabled_update {
+            surface.note_script_back_enabled(generation, enabled);
+        }
+        if let Some(cursor) = cursor_update {
+            surface.note_script_cursor(generation, cursor);
+        }
+        if let Some(ime) = ime_update {
+            surface.note_script_ime(generation, ime);
+        }
+        if unhandled_back {
+            surface.note_unhandled_back(generation);
+        }
+        if wants_frame {
+            surface.request_frame_from_script(generation);
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -636,17 +791,44 @@ impl ScriptCore {
         surface_id: SurfaceId,
         generation: AttachmentGeneration,
         time: FrameTime,
+        ticket: FrameTicket,
     ) {
-        if !self.is_endpoint_current(surface_id, generation) {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.is_endpoint_current(surface_id, generation)
+        {
+            drop(ticket);
             return;
         }
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
-            if !script.is_endpoint_current(surface_id, generation) {
+            let ticket = ticket;
+            if script.disposed.load(Ordering::Acquire)
+                || !script.is_endpoint_current(surface_id, generation)
+            {
                 return;
             }
+            let _guard = SessionGuard::try_enter(&script.in_session);
+            let frame_in = script
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .input
+                .begin_frame();
             let result = script.session.with(|session| {
                 session.prepare_frame_input(time);
+                if let Some(metrics) = frame_in.metrics {
+                    session.metrics(&metrics);
+                }
+                for ev in frame_in.events {
+                    match ev {
+                        FrameInput::Pointer(event) => session.pointer(event),
+                        FrameInput::PointerMoves { event, history } => {
+                            session.pointer_moves(event, history.as_slice());
+                        }
+                        FrameInput::Session(event) => session.input(event),
+                        FrameInput::DismissIme => session.ime_dismissed(),
+                    }
+                }
                 let output = session.frame(time);
                 let back_enabled = session.take_back_enabled();
                 let cursor = session.take_cursor();
@@ -682,17 +864,23 @@ impl ScriptCore {
                     let dpr = surface.current_metrics().device_pixel_ratio;
                     let bucket = embedder::scale_bucket(dpr);
                     for src in prefetches {
-                        script.images.enqueue_prefetch(src, bucket, dpr);
+                        let resolved = script
+                            .images
+                            .resolve_source_for_script(Some(script.id), &src);
+                        script.images.enqueue_prefetch(resolved, bucket, dpr);
                     }
                     for src in cancels {
-                        script.images.cancel_prefetch(&src);
+                        let resolved = script
+                            .images
+                            .resolve_source_for_script(Some(script.id), &src);
+                        script.images.cancel_prefetch(&resolved);
                     }
                     for scope in cache_clears {
                         let id = script.next_cache_clear_id.fetch_add(1, Ordering::Relaxed);
                         script.images.clear_disk_cache(id, scope);
                     }
                     let has_tree = output.layers.is_some();
-                    surface.on_script_frame(generation, output, back_enabled, cursor);
+                    ticket.finish(&surface, script.id, output, back_enabled, cursor);
                     if has_tree {
                         script.try_handoff_to_platform_ui();
                     }
@@ -705,7 +893,9 @@ impl ScriptCore {
     /// the attached window's `platform_runner` after the first frame under
     /// [`ScriptExecutionPolicy::MainInteractive`].
     fn try_handoff_to_platform_ui(self: &Arc<Self>) {
-        if self.execution_policy != ScriptExecutionPolicy::MainInteractive {
+        if self.execution_policy != ScriptExecutionPolicy::MainInteractive
+            || self.disposed.load(Ordering::Acquire)
+        {
             return;
         }
         let Some(switchable) = self.switchable.as_ref() else {
@@ -740,48 +930,92 @@ impl ScriptCore {
             self.handoff_started.store(false, Ordering::Release);
             return;
         }
+
+        // Hold `pending_handoff` across `begin_migration` + `extract` + install of
+        // the `PendingHandoff` payload so `close_inner` can never observe a gap
+        // where migration has paused the lane without a retrievable payload.
+        let mut handoff_guard = self
+            .pending_handoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.disposed.load(Ordering::Acquire) {
+            drop(handoff_guard);
+            let _ = self
+                .session
+                .with(|session| session.finish_platform_handoff());
+            self.session.clear();
+            return;
+        }
         switchable.begin_migration();
-        let Some(extracted) = self.session.extract(self.boot_source.as_ref()) else {
+        let Some(mut extracted) = self.session.extract(self.boot_source.as_ref()) else {
             switchable.abort_migration(Arc::clone(&self.boot_source));
+            drop(handoff_guard);
             self.handoff_started.store(false, Ordering::Release);
             return;
         };
-        let migrated = Arc::new(Mutex::new(Some(MigratedSession(extracted))));
-        let migrated_target = Arc::clone(&migrated);
+        if self.disposed.load(Ordering::Acquire) {
+            extracted.finish_platform_handoff();
+            drop(extracted);
+            switchable.abort_migration(Arc::clone(&self.boot_source));
+            return;
+        }
+        *handoff_guard = Some(PendingHandoff {
+            session: Some(MigratedSession(extracted)),
+            target_platform: Arc::clone(&platform),
+        });
+        drop(handoff_guard);
+
         let script = Arc::clone(self);
-        let switchable_target = Arc::clone(switchable);
-        let platform_target = Arc::clone(&platform);
         let posted = platform.post(Box::new(move || {
-            let Some(MigratedSession(mut session)) = migrated_target
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-            else {
-                return;
-            };
-            session.finish_platform_handoff();
-            script
-                .session
-                .install_migrated(platform_target.as_ref(), session);
-            script.migrated_to_platform.store(true, Ordering::Release);
-            switchable_target.complete_migration(platform_target);
+            script.finish_pending_handoff();
         }));
         if !posted {
-            // Re-install back on boot_source so Session drops on its owning thread.
-            let script = Arc::clone(self);
-            let boot = Arc::clone(&self.boot_source);
-            let switchable_abort = Arc::clone(switchable);
-            let _ = self.boot_source.post(Box::new(move || {
-                if let Some(MigratedSession(session)) = migrated
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take()
-                {
-                    script.session.install_migrated(boot.as_ref(), session);
+            let mut handoff_guard = self
+                .pending_handoff
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(mut pending) = handoff_guard.take()
+                && let Some(MigratedSession(mut session)) = pending.session.take()
+            {
+                session.finish_platform_handoff();
+                if self.disposed.load(Ordering::Acquire) {
+                    drop(session);
+                    switchable.abort_migration(Arc::clone(&self.boot_source));
+                } else {
+                    self.session
+                        .install_migrated(self.boot_source.as_ref(), session);
+                    switchable.abort_migration(Arc::clone(&self.boot_source));
+                    self.handoff_started.store(false, Ordering::Release);
                 }
-                switchable_abort.abort_migration(boot);
-            }));
+            }
         }
+    }
+
+    fn finish_pending_handoff(self: &Arc<Self>) {
+        let Some(switchable) = self.switchable.as_ref() else {
+            return;
+        };
+        let pending = self
+            .pending_handoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let Some(mut pending) = pending else {
+            return;
+        };
+        let Some(MigratedSession(mut session)) = pending.session.take() else {
+            return;
+        };
+        session.finish_platform_handoff();
+        if self.disposed.load(Ordering::Acquire) {
+            drop(session);
+            switchable.abort_migration(pending.target_platform);
+            return;
+        }
+        self.session
+            .install_migrated(pending.target_platform.as_ref(), session);
+        self.migrated_to_platform.store(true, Ordering::Release);
+        switchable.complete_migration(pending.target_platform);
     }
 
     pub(super) fn prepare_inner(
@@ -995,23 +1229,30 @@ impl ScriptCore {
         }));
     }
 
-    pub(super) fn close_inner(&self) {
-        let (plugins, wake_handle) = {
+    pub(super) fn close_inner(&self, notify_runtime: bool) {
+        let (plugins, wake_handle, attached_endpoint) = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if inner.state == ScriptState::Disposed {
                 return;
             }
             inner.state = ScriptState::Disposed;
-            inner.attachment = None;
+            self.disposed.store(true, Ordering::Release);
+            let endpoint = inner.attachment.take();
             inner.platform_runner = None;
             inner.spec = None;
             (
                 inner.plugins.take(),
                 inner.wake_timer.take().map(|(_, h)| h),
+                endpoint,
             )
         };
         if let Some(handle) = wake_handle {
             handle.cancel();
+        }
+        if let Some(endpoint) = attached_endpoint
+            && let Some(surface) = endpoint.surface.upgrade()
+        {
+            surface.on_script_disposed(endpoint.generation, self.id);
         }
         // Step 5: Cancel ScriptScope & RuntimeScope child token atomically.
         self.runtime_scope.cancel_script(self.id);
@@ -1019,12 +1260,84 @@ impl ScriptCore {
         if let Some(plugins) = plugins {
             plugins.close();
         }
-        // Step 6: Destroy Session + Tree on the owning script lane.
+        if notify_runtime {
+            if let Some(runtime) = self.runtime.upgrade() {
+                runtime.unregister_script(self.id);
+            } else {
+                self.images.unregister_script_decoder(self.id);
+            }
+        }
+        // Step 6: Destroy Session + Tree on the owning thread without blocking the
+        // destination platform UI thread if a first-frame migration is in flight.
+        let pending = self
+            .pending_handoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(mut pending) = pending {
+            if let Some(MigratedSession(mut session)) = pending.session.take() {
+                if pending.target_platform.runs_on_current_thread() {
+                    if let Some(switchable) = self.switchable.as_ref() {
+                        switchable.abort_migration(Arc::clone(&pending.target_platform));
+                    }
+                    session.finish_platform_handoff();
+                    drop(session);
+                    return;
+                }
+                if self.boot_source.runs_on_current_thread() {
+                    if let Some(switchable) = self.switchable.as_ref() {
+                        switchable.abort_migration(Arc::clone(&self.boot_source));
+                    }
+                    session.finish_platform_handoff();
+                    drop(session);
+                    return;
+                }
+                if let Some(switchable) = self.switchable.as_ref() {
+                    switchable.abort_migration(Arc::clone(&self.boot_source));
+                }
+                let payload = Arc::new(Mutex::new(Some(MigratedSession(session))));
+                let payload_boot = Arc::clone(&payload);
+                let (tx, rx) = mpsc::sync_channel(1);
+                if self.boot_source.post(Box::new(move || {
+                    if let Some(MigratedSession(mut session)) = payload_boot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take()
+                    {
+                        session.finish_platform_handoff();
+                        drop(session);
+                    }
+                    let _ = tx.send(());
+                })) {
+                    let _ = rx.recv();
+                    return;
+                }
+                let _ = pending.target_platform.post(Box::new(move || {
+                    if let Some(MigratedSession(mut session)) = payload
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take()
+                    {
+                        session.finish_platform_handoff();
+                        drop(session);
+                    }
+                }));
+            }
+            return;
+        }
         if self.lane.runs_on_current_thread() {
             self.session.clear();
             return;
         }
         let session = Arc::clone(&self.session);
+        if self.migrated_to_platform.load(Ordering::Acquire) {
+            // Session now belongs to the platform UI thread; avoid blocking an
+            // arbitrary caller thread on the main loop.
+            let _ = self.lane.post(Box::new(move || {
+                session.clear();
+            }));
+            return;
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         if self.lane.post(Box::new(move || {
             session.clear();
@@ -1075,7 +1388,7 @@ impl ScriptHandle for ScriptCore {
     }
 
     fn close(&self) {
-        self.close_inner();
+        self.close_inner(true);
     }
 
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {

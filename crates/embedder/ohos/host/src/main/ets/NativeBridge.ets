@@ -181,7 +181,7 @@ export class ImpastoNativeBridge {
     return native.surfaceAttachScript(surface, script, restoreFromSurfaceState);
   }
 
-  static surfaceDetachScript(surface: bigint, keepSnapshot: boolean): bigint {
+  static surfaceDetachScript(surface: bigint, keepSnapshot: boolean): boolean {
     return native.surfaceDetachScript(surface, keepSnapshot);
   }
 

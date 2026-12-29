@@ -157,18 +157,14 @@ pub(super) unsafe extern "C" fn napi_surface_detach_script(
     info: sys::napi_callback_info,
 ) -> sys::napi_value {
     let [surf_val, keep_val] = get_args::<2>(env, info);
-    let script_handle_id = read_i64(env, surf_val)
+    let detached = read_i64(env, surf_val)
         .and_then(surface_handle)
-        .and_then(|surf| {
-            let script = surf
-                .surface
-                .detach_script(read_bool(env, keep_val).unwrap_or(true))?;
-            let dispatcher = init_main_dispatcher(env).ok()?;
-            let receiver = OhosCallbackReceiver::new(env, std::ptr::null_mut(), dispatcher).ok()?;
-            Some(arc_into_i64(Arc::new(OhosScriptObj { script, receiver })))
-        })
-        .unwrap_or(0);
-    bigint_val(env, script_handle_id)
+        .is_some_and(|surf| {
+            surf.surface
+                .detach_script(read_bool(env, keep_val).unwrap_or(true))
+                .is_some()
+        });
+    bool_val(env, detached)
 }
 
 pub(super) unsafe extern "C" fn napi_surface_evict_script(

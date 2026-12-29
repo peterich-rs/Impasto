@@ -270,6 +270,14 @@ fn default_font_bytes(factory_font: &'static [u8]) -> Arc<[u8]> {
         .unwrap_or_else(|_| Arc::from(factory_font))
 }
 
+fn default_bundle_assets() -> PathBuf {
+    objc2_foundation::NSBundle::mainBundle()
+        .resourceURL()
+        .and_then(|url| url.path())
+        .map(|path| PathBuf::from(path.to_string()).join("assets"))
+        .unwrap_or_default()
+}
+
 /// Creates a process-embeddable `ImpastoRuntime`.
 ///
 /// # Safety
@@ -330,6 +338,9 @@ pub unsafe extern "C" fn impasto_macos_runtime_create(
             cache_dir: cache.or_else(|| paths.cache_dir().ok().map(PathBuf::from)),
             paths,
             app_display_name: crate::macos::window::bundled_app_name(),
+            decoder: Some(Arc::new(PngDecoder {
+                directory: default_bundle_assets(),
+            })),
             plugins: installed_plugins(),
             config: HostConfig::from_lookup(|key| std::env::var_os(key)),
             ..RuntimeSpec::default()
@@ -873,11 +884,18 @@ pub unsafe extern "C" fn impasto_macos_script_prepare(
     on_ready: Option<extern "C" fn(*mut c_void, i32, *const c_char)>,
 ) {
     ffi_guard(|| {
+        let ctx_addr = context.expose_provenance();
         // SAFETY: `script` is live; `context` stays valid until `on_ready` executes.
         let Some(scr) = (unsafe { arc_clone_raw(script) }) else {
+            if let Some(cb) = on_ready {
+                let msg = CString::new("invalid script handle").ok();
+                dispatch_main(Box::new(move || {
+                    let ptr = msg.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+                    cb(ptr::with_exposed_provenance_mut(ctx_addr), -1, ptr);
+                }));
+            }
             return;
         };
-        let ctx_addr = context.expose_provenance();
         scr.script.prepare(Box::new(move |result| {
             let Some(cb) = on_ready else {
                 return;

@@ -102,14 +102,10 @@ class ImpastoSurface internal constructor(
         check(Looper.myLooper() == Looper.getMainLooper())
         val h = handle
         if (h == 0L) return null
-        val detachedHandle = NativeBridge.nativeSurfaceDetachScript(h, keepSnapshot)
-        if (detachedHandle != 0L) {
-            // Release the extra Rust-side Arc handle returned by JNI since Kotlin holds `attachedScript`.
-            NativeBridge.nativeCloseScriptContext(detachedHandle)
-        }
+        val detached = NativeBridge.nativeSurfaceDetachScript(h, keepSnapshot)
         val previous = attachedScript
         attachedScript = null
-        return previous
+        return if (detached) previous else null
     }
 
     fun evictScript(keepSnapshot: Boolean = true) {

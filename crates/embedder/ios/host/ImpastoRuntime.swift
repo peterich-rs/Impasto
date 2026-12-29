@@ -95,10 +95,6 @@ public final class ImpastoScriptContext {
     public var onStatusChanged: ((Status) -> Void)?
     private var waiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
 
-    init(handle: OpaquePointer) {
-        self.handle = handle
-    }
-
     init?(
         runtime: ImpastoRuntime,
         entryPath: String?,

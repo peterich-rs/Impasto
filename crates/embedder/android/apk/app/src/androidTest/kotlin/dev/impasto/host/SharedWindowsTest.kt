@@ -51,10 +51,14 @@ class SharedWindowsTest {
                         sharedStateGroup = group,
                     ),
                 )
-                first.attachScript(firstScript)
-                second.attachScript(secondScript)
-                firstScript.prepare()
-                secondScript.prepare()
+                firstScript.prepare { result ->
+                    assertTrue(result.isSuccess)
+                    assertNotEquals(0L, first.attachScript(firstScript))
+                }
+                secondScript.prepare { result ->
+                    assertTrue(result.isSuccess)
+                    assertNotEquals(0L, second.attachScript(secondScript))
+                }
                 activity.addContentView(first.view, FrameLayout.LayoutParams(480, 420))
                 dialog = Dialog(activity).apply {
                     setContentView(second.view)

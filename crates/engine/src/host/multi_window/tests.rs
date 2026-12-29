@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use embedder::plugin::os::{ChannelError, NativeChannel};
 use embedder::types::{
-    BackGesture, ImageDecoder, Insets, Metrics, PixelSize, PlatformSettings, Rect,
+    BackGesture, ImageDecoder, Insets, Lifecycle, Metrics, PixelSize, PlatformSettings, Rect,
 };
 use embedder::{
     AttachScriptOptions, BootError, EngineBackendFactory, FrameRateHint, FrameTime, FrameToken,
@@ -18,7 +18,8 @@ use embedder::{
 
 use super::HostEngineBackendFactory;
 use super::script_core::ScriptCore;
-use crate::scene::{Layer, LayerId, LayerKind, LayerTree, Picture, PictureId};
+use crate::input::{Phase, PointerEvent, PointerHistory, PointerSample};
+use crate::scene::{HiddenImageDemand, Layer, LayerId, LayerKind, LayerTree, Picture, PictureId};
 use crate::session::{FrameOutput, ModuleConfig, ProgramLoader, Session, SessionOpen};
 
 #[derive(Default)]
@@ -33,6 +34,14 @@ struct TestVsync {
 }
 
 impl TestVsync {
+    fn is_armed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .armed
+            .is_some()
+    }
+
     fn tick(&self, target_ms: f64) -> bool {
         let (sink, token) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,6 +98,7 @@ impl ImageDecoder for TestDecoder {
 struct TestServices {
     pv_clears: Arc<AtomicUsize>,
     ime_hides: Arc<AtomicUsize>,
+    exit_requests: Arc<AtomicUsize>,
 }
 
 impl Default for TestServices {
@@ -96,6 +106,7 @@ impl Default for TestServices {
         Self {
             pv_clears: Arc::new(AtomicUsize::new(0)),
             ime_hides: Arc::new(AtomicUsize::new(0)),
+            exit_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -119,6 +130,10 @@ impl Services for TestServices {
         if views.is_empty() {
             self.pv_clears.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn request_exit(&self) {
+        self.exit_requests.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -195,6 +210,9 @@ struct FakeSessionStats {
     handoff_finished: AtomicBool,
     emit_empty_frames: AtomicBool,
     last_width: Mutex<f32>,
+    pointers: Mutex<Vec<Phase>>,
+    move_history_lens: Mutex<Vec<usize>>,
+    image_demand: Mutex<Option<String>>,
     dropped: AtomicBool,
 }
 
@@ -209,6 +227,9 @@ impl FakeSessionStats {
             handoff_finished: AtomicBool::new(false),
             emit_empty_frames: AtomicBool::new(false),
             last_width: Mutex::new(0.0),
+            pointers: Mutex::new(Vec::new()),
+            move_history_lens: Mutex::new(Vec::new()),
+            image_demand: Mutex::new(None),
             dropped: AtomicBool::new(false),
         }
     }
@@ -244,7 +265,26 @@ impl Session for FakeSession {
         self.want_frame = true;
     }
 
-    fn pointer(&mut self, _event: crate::input::PointerEvent) {}
+    fn pointer(&mut self, event: PointerEvent) {
+        self.stats
+            .pointers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event.phase);
+    }
+
+    fn pointer_moves(&mut self, event: PointerEvent, history: &[PointerSample]) {
+        self.stats
+            .pointers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event.phase);
+        self.stats
+            .move_history_lens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(history.len());
+    }
 
     fn back_gesture(&mut self, _event: BackGesture) -> bool {
         self.stats.backs.fetch_add(1, Ordering::Relaxed);
@@ -261,8 +301,22 @@ impl Session for FakeSession {
 
     fn frame(&mut self, _time: FrameTime) -> FrameOutput {
         self.stats.frames.fetch_add(1, Ordering::Relaxed);
+        let demand = self
+            .stats
+            .image_demand
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let layers = if self.stats.emit_empty_frames.load(Ordering::Acquire) {
             Arc::new(LayerTree::empty())
+        } else if let Some(source) = demand {
+            let mut tree = (*non_empty_layer_tree()).clone();
+            tree.hidden_image_demands.push(HiddenImageDemand {
+                source: Arc::from(source),
+                required: true,
+                extent: None,
+            });
+            Arc::new(tree)
         } else {
             non_empty_layer_tree()
         };
@@ -883,4 +937,817 @@ fn ffi_error_panic_isolation_and_multi_runtime_isolation() {
     // Closing rt_a must not disturb rt_b.
     assert_eq!(healthy.state(), ScriptState::Ready);
     rt_b.close_and_join().expect("close rt_b");
+}
+
+#[test]
+fn pointer_tap_then_hold_and_pause_delivers_single_cancel_without_replaying_old_tap() {
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new(1).expect("non-zero"),
+            },
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let vsync = Arc::new(TestVsync::default());
+    let window = runtime
+        .create_window(test_window_spec(
+            Arc::clone(&vsync) as Arc<dyn Vsync>,
+            WindowSpaceInsets {
+                width: 400.0,
+                height: 600.0,
+                device_pixel_ratio: 1.0,
+                ..WindowSpaceInsets::default()
+            },
+            Arc::new(RecordingCallbacks::new()),
+        ))
+        .expect("window");
+    let surface = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surface");
+    let script = runtime
+        .create_script_context(test_script_spec("input.js"))
+        .expect("script");
+    prepare_sync(&script).expect("prepare");
+    let stats = loader.last_stats();
+    let _ = surface
+        .attach_script(Arc::clone(&script), AttachScriptOptions::default())
+        .expect("attach");
+    assert!(vsync.tick(16.0));
+    wait_until(|| stats.frames.load(Ordering::Acquire) >= 1);
+
+    // First tap: Down + Move (with history) + Up -> drained once in next frame.
+    let mut history = Box::new(PointerHistory::default());
+    history.push(PointerSample {
+        x: 12.0,
+        y: 12.0,
+        time_ms: 19.0,
+    });
+    surface.post_command_batch(
+        &mut [
+            PlatformCommand::Pointer(PointerEvent::new(Phase::Down, 10.0, 10.0, 18.0)),
+            PlatformCommand::PointerMoves {
+                event: PointerEvent::new(Phase::Move, 14.0, 14.0, 20.0),
+                history,
+            },
+            PlatformCommand::Pointer(PointerEvent::new(Phase::Up, 14.0, 14.0, 22.0)),
+        ]
+        .into_iter(),
+    );
+    wait_until(|| vsync.is_armed());
+    assert!(vsync.tick(32.0));
+    wait_until(|| stats.frames.load(Ordering::Acquire) >= 2);
+    assert_eq!(
+        *stats.pointers.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![Phase::Down, Phase::Move, Phase::Up]
+    );
+    assert_eq!(
+        *stats
+            .move_history_lens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![1]
+    );
+
+    // Second press held across backgrounding -> pause produces ONLY the single synthetic Cancel.
+    stats
+        .pointers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    surface.post_command(PlatformCommand::Pointer(PointerEvent::new(
+        Phase::Down,
+        30.0,
+        30.0,
+        40.0,
+    )));
+    wait_until(|| vsync.is_armed());
+    assert!(vsync.tick(48.0));
+    wait_until(|| {
+        stats
+            .pointers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_slice()
+            == [Phase::Down]
+    });
+
+    stats
+        .pointers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    surface.post_command(PlatformCommand::Lifecycle(Lifecycle::Paused));
+    wait_until(|| {
+        !stats
+            .pointers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    });
+    assert_eq!(
+        *stats.pointers.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![Phase::Cancel]
+    );
+
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn detach_and_reattach_while_frame_in_flight_allows_new_script_to_render() {
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new(2).expect("non-zero"),
+            },
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let vsync = Arc::new(TestVsync::default());
+    let window = runtime
+        .create_window(test_window_spec(
+            Arc::clone(&vsync) as Arc<dyn Vsync>,
+            WindowSpaceInsets {
+                width: 400.0,
+                height: 600.0,
+                device_pixel_ratio: 1.0,
+                ..WindowSpaceInsets::default()
+            },
+            Arc::new(RecordingCallbacks::new()),
+        ))
+        .expect("window");
+    let surface = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surface");
+
+    let script_a = runtime
+        .create_script_context(test_script_spec("a.js"))
+        .expect("a");
+    let script_b = runtime
+        .create_script_context(test_script_spec("b.js"))
+        .expect("b");
+    prepare_sync(&script_a).expect("prepare a");
+    prepare_sync(&script_b).expect("prepare b");
+    let stats_b = loader.last_stats();
+
+    let _ = surface
+        .attach_script(Arc::clone(&script_a), AttachScriptOptions::default())
+        .expect("attach a");
+    // Accept vsync so FrameScheduler enters in_flight, then immediately detach before A completes.
+    assert!(vsync.tick(16.0));
+    let detached = surface.detach_script(false).expect("detached a");
+    assert_eq!(detached.id(), script_a.id());
+    assert_eq!(script_a.state(), ScriptState::Detached);
+
+    // Rebinding B must immediately arm vsync and render without getting wedged in busy=true.
+    let _ = surface
+        .attach_script(Arc::clone(&script_b), AttachScriptOptions::default())
+        .expect("attach b");
+    assert!(vsync.is_armed(), "new script must arm vsync immediately");
+    assert!(vsync.tick(32.0));
+    wait_until(|| stats_b.frames.load(Ordering::Acquire) >= 1);
+
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn close_on_platform_thread_during_handoff_does_not_deadlock() {
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::MainInteractive,
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let platform_runner = Arc::new(ManualTaskRunner::default());
+    let vsync = Arc::new(TestVsync::default());
+    let mut win_spec = test_window_spec(
+        Arc::clone(&vsync) as Arc<dyn Vsync>,
+        WindowSpaceInsets {
+            width: 400.0,
+            height: 600.0,
+            device_pixel_ratio: 2.0,
+            ..WindowSpaceInsets::default()
+        },
+        Arc::new(RecordingCallbacks::new()),
+    );
+    win_spec.platform_runner = Some(Arc::clone(&platform_runner) as Arc<dyn TaskRunner>);
+    let window = runtime.create_window(win_spec).expect("window");
+    let surface = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surface");
+
+    let script = runtime
+        .create_script_context(test_script_spec("mid_handoff_close.js"))
+        .expect("script");
+    prepare_sync(&script).expect("prepare");
+    let stats = loader.last_stats();
+
+    let _ = surface
+        .attach_script(Arc::clone(&script), AttachScriptOptions::default())
+        .expect("attach");
+    assert!(vsync.tick(16.0));
+    // Wait until ui-boot has called begin_migration() and posted finish_pending_handoff
+    // onto platform_runner, WITHOUT draining platform_runner yet.
+    wait_until(|| stats.handoff_prepared.load(Ordering::Acquire));
+
+    // Closing on the platform/main thread while migration is pending must NOT deadlock.
+    script.close();
+    assert_eq!(script.state(), ScriptState::Disposed);
+    assert!(stats.handoff_finished.load(Ordering::Acquire));
+    assert!(stats.dropped.load(Ordering::Acquire));
+    assert_eq!(runtime.script_count(), 0);
+
+    // Draining any stale posted handoff closure afterwards is a clean no-op.
+    while platform_runner.run_next() {}
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn failed_attach_replacement_preserves_existing_script_and_restoration() {
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new(2).expect("non-zero"),
+            },
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let vsync = Arc::new(TestVsync::default());
+    let window = runtime
+        .create_window(test_window_spec(
+            Arc::clone(&vsync) as Arc<dyn Vsync>,
+            WindowSpaceInsets {
+                width: 400.0,
+                height: 600.0,
+                device_pixel_ratio: 1.0,
+                ..WindowSpaceInsets::default()
+            },
+            Arc::new(RecordingCallbacks::new()),
+        ))
+        .expect("window");
+    let surf_a = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Some("1\n{\"route\":\"/saved-a\"}".to_owned()),
+        ))
+        .expect("surf_a");
+    let surf_b = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surf_b");
+
+    let script_a = runtime
+        .create_script_context(test_script_spec("a.js"))
+        .expect("a");
+    prepare_sync(&script_a).expect("prepare a");
+    let stats_a = loader.last_stats();
+
+    let script_b = runtime
+        .create_script_context(test_script_spec("b.js"))
+        .expect("b");
+    prepare_sync(&script_b).expect("prepare b");
+
+    let gen_a = surf_a
+        .attach_script(Arc::clone(&script_a), AttachScriptOptions::default())
+        .expect("attach a");
+    let _ = surf_b
+        .attach_script(Arc::clone(&script_b), AttachScriptOptions::default())
+        .expect("attach b");
+    assert!(vsync.tick(16.0));
+    wait_until(|| stats_a.frames.load(Ordering::Acquire) >= 1);
+
+    // Attempting to replace A with already-attached B must fail atomically.
+    let err = surf_a.attach_script(
+        Arc::clone(&script_b),
+        AttachScriptOptions {
+            restore_from_surface_state: false,
+        },
+    );
+    assert!(matches!(err, Err(SessionError::Runtime)));
+    assert_eq!(surf_a.attached_script_id(), Some(script_a.id()));
+    assert_eq!(surf_a.attachment_generation(), gen_a);
+    assert_eq!(script_a.state(), ScriptState::Attached);
+    assert_eq!(
+        surf_a.export_state().as_deref(),
+        Some("1\n{\"route\":\"/saved-a\"}")
+    );
+
+    // A continues receiving input and rendering frames cleanly.
+    surf_a.post_command(PlatformCommand::Pointer(PointerEvent::new(
+        Phase::Down,
+        20.0,
+        20.0,
+        24.0,
+    )));
+    wait_until(|| vsync.is_armed());
+    assert!(vsync.tick(32.0));
+    wait_until(|| stats_a.frames.load(Ordering::Acquire) >= 2);
+
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn migrated_main_interactive_input_arms_vsync_inline_before_return() {
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::MainInteractive,
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let platform_runner = Arc::new(ManualTaskRunner::default());
+    let vsync = Arc::new(TestVsync::default());
+    let mut win_spec = test_window_spec(
+        Arc::clone(&vsync) as Arc<dyn Vsync>,
+        WindowSpaceInsets {
+            width: 400.0,
+            height: 600.0,
+            device_pixel_ratio: 2.0,
+            ..WindowSpaceInsets::default()
+        },
+        Arc::new(RecordingCallbacks::new()),
+    );
+    win_spec.platform_runner = Some(Arc::clone(&platform_runner) as Arc<dyn TaskRunner>);
+    let window = runtime.create_window(win_spec).expect("window");
+    let surface = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surface");
+
+    let script = runtime
+        .create_script_context(test_script_spec("sync_input.js"))
+        .expect("script");
+    prepare_sync(&script).expect("prepare");
+    let stats = loader.last_stats();
+
+    let _ = surface
+        .attach_script(Arc::clone(&script), AttachScriptOptions::default())
+        .expect("attach");
+    assert!(vsync.tick(16.0));
+    wait_until(|| stats.handoff_prepared.load(Ordering::Acquire));
+    while platform_runner.run_next() {}
+    assert!(script.is_running_on_platform_ui());
+
+    // Drain any armed vsync so the clock is completely idle.
+    while vsync.is_armed() {
+        assert!(vsync.tick(32.0));
+        while platform_runner.run_next() {}
+    }
+    assert!(!vsync.is_armed());
+
+    // Posting interactive pointer input on the platform UI thread must arm vsync
+    // synchronously BEFORE `post_command` returns (without draining platform_runner).
+    surface.post_command(PlatformCommand::Pointer(PointerEvent::new(
+        Phase::Down,
+        50.0,
+        60.0,
+        40.0,
+    )));
+    assert!(
+        vsync.is_armed(),
+        "interactive input on migrated platform-ui must arm vsync inline before return"
+    );
+
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn present_acquire_miss_retries_static_frame_and_device_lost_stops() {
+    struct ScriptedSurface {
+        outcomes: Mutex<std::collections::VecDeque<Result<Presented, embedder::types::Status>>>,
+        attempts: Arc<AtomicUsize>,
+    }
+    impl Surface for ScriptedSurface {
+        fn present(
+            &mut self,
+            _raster: &mut dyn embedder::RasterBackendHost,
+            _pixels: PixelSize,
+        ) -> Result<Presented, embedder::types::Status> {
+            self.attempts.fetch_add(1, Ordering::AcqRel);
+            self.outcomes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or(Ok(Presented::Continue))
+        }
+        fn close(&mut self, _raster: &mut dyn embedder::RasterBackendHost) {}
+    }
+
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new(1).expect("non-zero"),
+            },
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let vsync = Arc::new(TestVsync::default());
+    let window = runtime
+        .create_window(test_window_spec(
+            Arc::clone(&vsync) as Arc<dyn Vsync>,
+            WindowSpaceInsets {
+                width: 400.0,
+                height: 600.0,
+                device_pixel_ratio: 1.0,
+                ..WindowSpaceInsets::default()
+            },
+            Arc::new(RecordingCallbacks::new()),
+        ))
+        .expect("window");
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_surf = Arc::clone(&attempts);
+    let services = TestServices::default();
+    let exits = Arc::clone(&services.exit_requests);
+    let surface = window
+        .create_surface(SurfaceSpec {
+            initial_bounds_in_window: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            initial_pixels: embedder::pixel_size(Metrics::new(400.0, 600.0, 1.0)),
+            initial_backdrop_argb: 0xFF000000,
+            services: Box::new(services),
+            open_surface: Box::new(move |_raster, _target| {
+                Ok(Box::new(ScriptedSurface {
+                    outcomes: Mutex::new(std::collections::VecDeque::from([
+                        Err(embedder::types::Status::AcquireMiss),
+                        Ok(Presented::Continue),
+                        Err(embedder::types::Status::DeviceLost),
+                    ])),
+                    attempts: Arc::clone(&attempts_surf),
+                }))
+            }),
+            shared_state_group: None,
+            restored_state: None,
+        })
+        .expect("surface");
+    surface.native_surface_ready(SurfaceTarget::new(
+        SurfaceId(101),
+        NativePtr(std::ptr::null_mut()),
+        Metrics::new(400.0, 600.0, 1.0),
+    ));
+
+    let script = runtime
+        .create_script_context(test_script_spec("present_retry.js"))
+        .expect("script");
+    prepare_sync(&script).expect("prepare");
+    let _ = surface
+        .attach_script(Arc::clone(&script), AttachScriptOptions::default())
+        .expect("attach");
+
+    // 1st frame hits AcquireMiss -> static page must auto-rearm vsync for retry!
+    assert!(vsync.tick(16.0));
+    wait_until(|| attempts.load(Ordering::Acquire) >= 1 && vsync.is_armed());
+    // 2nd frame retries and succeeds -> no further auto-retry armed.
+    assert!(vsync.tick(32.0));
+    wait_until(|| attempts.load(Ordering::Acquire) >= 2);
+
+    // 3rd frame hits DeviceLost -> requests exit and stops future vsync arming.
+    surface.post_command(PlatformCommand::Invalidate);
+    wait_until(|| vsync.is_armed());
+    assert!(vsync.tick(48.0));
+    wait_until(|| exits.load(Ordering::Acquire) >= 1);
+    surface.post_command(PlatformCommand::Invalidate);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!vsync.is_armed(), "fatal DeviceLost must stop vsync arming");
+
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn closing_script_unregisters_from_runtime_registry_and_eviction() {
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new(1).expect("non-zero"),
+            },
+            eviction_policy: ScriptEvictionPolicy::Lru {
+                max_background_contexts: 1,
+            },
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    assert_eq!(runtime.script_count(), 0);
+    for i in 0..4 {
+        let script = runtime
+            .create_script_context(test_script_spec(&format!("ephemeral_{i}.js")))
+            .expect("script");
+        assert_eq!(runtime.script_count(), 1);
+        prepare_sync(&script).expect("prepare");
+        script.close();
+        assert_eq!(script.state(), ScriptState::Disposed);
+        assert_eq!(runtime.script_count(), 0);
+    }
+
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn distinct_script_decoders_isolate_same_named_packaged_assets() {
+    struct TaggedDecoder {
+        tag: u8,
+        calls: Arc<AtomicUsize>,
+    }
+    impl ImageDecoder for TaggedDecoder {
+        fn decode(&self, source: &str) -> Result<embedder::ImageHandle, embedder::ImageError> {
+            self.decode_sized(source, 1, None)
+        }
+        fn decode_sized(
+            &self,
+            source: &str,
+            _scale_bucket: u8,
+            _target: Option<embedder::DecodeTarget>,
+        ) -> Result<embedder::ImageHandle, embedder::ImageError> {
+            if source != "icon.png" {
+                return Err(embedder::ImageError::Missing);
+            }
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let px = [self.tag, 0, 0, 255];
+            Ok(embedder::ImageHandle {
+                geometry: Default::default(),
+                source: Arc::from(source),
+                generation: 0,
+                size: [1, 1],
+                original_size: [1, 1],
+                animated: false,
+                pixels: Arc::from(px),
+                gpu: None,
+                hardware: None,
+            })
+        }
+        fn decode_bytes(
+            &self,
+            _source: &str,
+            _bytes: &[u8],
+        ) -> Result<embedder::ImageHandle, embedder::ImageError> {
+            Err(embedder::ImageError::Missing)
+        }
+    }
+
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    // RuntimeSpec::default() intentionally has `decoder: None` to mirror hosts
+    // whose scripts bring distinct per-script asset directories.
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new(2).expect("non-zero"),
+            },
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let vsync = Arc::new(TestVsync::default());
+    let window = runtime
+        .create_window(test_window_spec(
+            Arc::clone(&vsync) as Arc<dyn Vsync>,
+            WindowSpaceInsets {
+                width: 400.0,
+                height: 600.0,
+                device_pixel_ratio: 1.0,
+                ..WindowSpaceInsets::default()
+            },
+            Arc::new(RecordingCallbacks::new()),
+        ))
+        .expect("window");
+
+    let surf_a = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 200.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surf_a");
+    let surf_b = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 200.0,
+                y: 0.0,
+                w: 200.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surf_b");
+
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let mut spec_a = test_script_spec("dir_a.js");
+    spec_a.decoder = Arc::new(TaggedDecoder {
+        tag: 10,
+        calls: Arc::clone(&calls_a),
+    });
+    let mut spec_b = test_script_spec("dir_b.js");
+    spec_b.decoder = Arc::new(TaggedDecoder {
+        tag: 20,
+        calls: Arc::clone(&calls_b),
+    });
+
+    let script_a = runtime.create_script_context(spec_a).expect("script_a");
+    prepare_sync(&script_a).expect("prepare a");
+    let stats_a = loader.last_stats();
+    *stats_a
+        .image_demand
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some("icon.png".to_owned());
+
+    let script_b = runtime.create_script_context(spec_b).expect("script_b");
+    prepare_sync(&script_b).expect("prepare b");
+    let stats_b = loader.last_stats();
+    *stats_b
+        .image_demand
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some("icon.png".to_owned());
+
+    let _ = surf_a
+        .attach_script(Arc::clone(&script_a), AttachScriptOptions::default())
+        .expect("attach a");
+    let _ = surf_b
+        .attach_script(Arc::clone(&script_b), AttachScriptOptions::default())
+        .expect("attach b");
+
+    assert!(vsync.tick(16.0));
+    wait_until(|| calls_a.load(Ordering::Acquire) >= 1 && calls_b.load(Ordering::Acquire) >= 1);
+    assert_eq!(calls_a.load(Ordering::Acquire), 1);
+    assert_eq!(calls_b.load(Ordering::Acquire), 1);
+
+    runtime.close_and_join().expect("shutdown");
+}
+
+#[test]
+fn prepare_before_attach_rejects_unprepared_and_attaches_on_ready_callback() {
+    let loader = Arc::new(FakeLoader::new());
+    let factory = HostEngineBackendFactory::new(Arc::clone(&loader) as Arc<dyn ProgramLoader>);
+    let runtime = factory
+        .create_runtime(RuntimeSpec {
+            execution_policy: ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new(1).expect("non-zero"),
+            },
+            local_raster: true,
+            ..RuntimeSpec::default()
+        })
+        .expect("create runtime");
+
+    let vsync = Arc::new(TestVsync::default());
+    let window = runtime
+        .create_window(test_window_spec(
+            Arc::clone(&vsync) as Arc<dyn Vsync>,
+            WindowSpaceInsets {
+                width: 400.0,
+                height: 600.0,
+                device_pixel_ratio: 1.0,
+                ..WindowSpaceInsets::default()
+            },
+            Arc::new(RecordingCallbacks::new()),
+        ))
+        .expect("window");
+    let surface = window
+        .create_surface(test_surface_spec(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 600.0,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        ))
+        .expect("surface");
+
+    let script = runtime
+        .create_script_context(test_script_spec("delayed_ready.js"))
+        .expect("script");
+    // Unprepared (`Created`) script must be rejected.
+    assert!(matches!(
+        surface.attach_script(Arc::clone(&script), AttachScriptOptions::default()),
+        Err(SessionError::Runtime)
+    ));
+
+    // Attach inside the async prepare callback, then verify first frame renders.
+    let (tx, rx) = mpsc::sync_channel(1);
+    let surf_cb = Arc::clone(&surface);
+    let script_cb = Arc::clone(&script);
+    script.prepare(Box::new(move |res| {
+        let attached = res.map(|()| {
+            surf_cb
+                .attach_script(script_cb, AttachScriptOptions::default())
+                .expect("attach in ready callback")
+        });
+        let _ = tx.send(attached);
+    }));
+    let generation = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ready callback")
+        .expect("prepare + attach ok");
+    assert!(generation.0 > 0);
+    let stats = loader.last_stats();
+    assert!(vsync.is_armed());
+    assert!(vsync.tick(16.0));
+    wait_until(|| stats.frames.load(Ordering::Acquire) >= 1);
+
+    runtime.close_and_join().expect("shutdown");
 }

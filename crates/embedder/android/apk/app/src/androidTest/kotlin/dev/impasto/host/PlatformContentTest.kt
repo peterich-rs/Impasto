@@ -87,8 +87,10 @@ class PlatformContentTest(private val renderer: ImpastoGraphicsBackend) {
                     ),
                 )
                 val scriptCtx = runtime.createScriptContext(ImpastoScriptContextConfig(script = script))
-                surface.attachScript(scriptCtx)
-                scriptCtx.prepare { if (it.isFailure) throw AssertionError("WebView fixture failed to start: ${it.exceptionOrNull()}") }
+                scriptCtx.prepare {
+                    if (it.isFailure) throw AssertionError("WebView fixture failed to start: ${it.exceptionOrNull()}")
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
                 activity.setContentView(surface.view)
             }
             try {
@@ -178,8 +180,10 @@ class PlatformContentTest(private val renderer: ImpastoGraphicsBackend) {
                 val scriptCtx = runtime.createScriptContext(
                     ImpastoScriptContextConfig(script = "host-test/composited-webview.js"),
                 )
-                surface.attachScript(scriptCtx)
-                scriptCtx.prepare { if (it.isFailure) throw AssertionError("GLES WebView fixture failed: ${it.exceptionOrNull()}") }
+                scriptCtx.prepare {
+                    if (it.isFailure) throw AssertionError("GLES WebView fixture failed: ${it.exceptionOrNull()}")
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
                 activity.setContentView(surface.view)
             }
             try {
@@ -279,8 +283,10 @@ class PlatformContentTest(private val renderer: ImpastoGraphicsBackend) {
                 val scriptCtx = runtime.createScriptContext(
                     ImpastoScriptContextConfig(script = "host-test/composited-webview-matrix.js"),
                 )
-                surface.attachScript(scriptCtx)
-                scriptCtx.prepare { if (it.isFailure) throw AssertionError("Matrix fixture failed: ${it.exceptionOrNull()}") }
+                scriptCtx.prepare {
+                    if (it.isFailure) throw AssertionError("Matrix fixture failed: ${it.exceptionOrNull()}")
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
                 activity.setContentView(surface.view)
             }
             try {
@@ -507,8 +513,10 @@ class PlatformContentTest(private val renderer: ImpastoGraphicsBackend) {
                 val scriptCtx = runtime.createScriptContext(
                     ImpastoScriptContextConfig(script = "host-test/platform-views.js"),
                 )
-                surface.attachScript(scriptCtx)
-                scriptCtx.prepare()
+                scriptCtx.prepare {
+                    assertTrue(it.isSuccess)
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
                 activity.setContentView(surface.view)
                 stream = surface.openExternalTexture("camera", 16, 16)
             }

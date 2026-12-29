@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::ffi_handles::arc_into_i64;
 use crate::types::{
     BackGesture, Brightness, DisplayFeature, DisplayFeatureKind, FoldPosture, InputEvent,
     PlatformSettings, Rect, WindowDisplay,
@@ -19,16 +18,14 @@ use crate::{
 };
 
 use super::assets::OhosAssets;
-use super::bridge::OhosCallbackReceiver;
 use super::host::{
-    OhosHardwareFrame, OhosScriptObj, RuntimeConfig, Viewport, attach_surface_holder,
-    bind_xcomponent_arc, close_runtime, close_script_context, close_shared_state_group,
-    close_surface, close_window, create_runtime, create_script_context, create_shared_state_group,
-    create_surface, create_window, publish_metrics, register_xcomponent, runtime_handle,
-    script_handle, set_window_keep_screen_on, set_window_system_bars, state_group_handle,
-    surface_handle, window_handle,
+    OhosHardwareFrame, RuntimeConfig, Viewport, attach_surface_holder, bind_xcomponent_arc,
+    close_runtime, close_script_context, close_shared_state_group, close_surface, close_window,
+    create_runtime, create_script_context, create_shared_state_group, create_surface,
+    create_window, publish_metrics, register_xcomponent, runtime_handle, script_handle,
+    set_window_keep_screen_on, set_window_system_bars, state_group_handle, surface_handle,
+    window_handle,
 };
-use super::main_runner::init_main_dispatcher;
 use super::nonempty_url;
 use super::surface::Renderer;
 use super::sys;

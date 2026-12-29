@@ -58,7 +58,25 @@ public final class ImpastoWindowController: NSWindowController {
 
         nsWindow.contentView = impastoView
         surface.onRequestExit = { [weak nsWindow] in nsWindow?.close() }
-        surface.attachScript(scriptContext, restoreFromSurfaceState: true)
+        scriptContext.prepare { [weak self, weak surface, weak scriptContext] result in
+            guard let self, let surface, let scriptContext,
+                  self.surface === surface,
+                  self.scriptContext === scriptContext,
+                  surface.handle != nil,
+                  scriptContext.handle != nil
+            else { return }
+            switch result {
+            case .success:
+                let generation = surface.attachScript(scriptContext, restoreFromSurfaceState: true)
+                if generation == 0 {
+                    NSLog("ImpastoWindowController failed to attach prepared script context")
+                    self.window?.close()
+                }
+            case .failure(let error):
+                NSLog("ImpastoWindowController failed to prepare script context: %@", error.localizedDescription)
+                self.window?.close()
+            }
+        }
     }
 
     @available(*, unavailable)

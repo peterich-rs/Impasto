@@ -173,7 +173,7 @@ export const surfaceAttachScript: (
   script: bigint,
   restoreFromSurfaceState: boolean
 ) => bigint;
-export const surfaceDetachScript: (surface: bigint, keepSnapshot: boolean) => bigint;
+export const surfaceDetachScript: (surface: bigint, keepSnapshot: boolean) => boolean;
 export const surfaceEvictScript: (surface: bigint, keepSnapshot: boolean) => bigint;
 export const surfaceExportState: (surface: bigint) => string | null;
 export const surfaceImportState: (surface: bigint, snapshot: string | null) => void;

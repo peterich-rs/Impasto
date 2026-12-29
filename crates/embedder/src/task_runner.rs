@@ -643,6 +643,18 @@ impl SwitchableTaskRunner {
         state.target = Some(target);
     }
 
+    /// Returns true when the runner has an active destination on the current
+    /// thread and no buffered ready tasks are waiting ahead of an inline turn.
+    #[doc(hidden)]
+    pub fn can_run_inline(&self) -> bool {
+        let state = runner_lock(&self.state);
+        state.ready.is_empty()
+            && state
+                .target
+                .as_ref()
+                .is_some_and(|target| target.runs_on_current_thread())
+    }
+
     fn post_ready(&self, target: &dyn TaskRunner, generation: u64) -> bool {
         let state = Arc::downgrade(&self.state);
         target.post(Box::new(move || {

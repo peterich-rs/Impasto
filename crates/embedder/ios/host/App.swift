@@ -108,9 +108,27 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.scriptContext = script
         self.window = window
 
-        script.prepare()
-        surface.attachScript(script, restoreFromSurfaceState: true)
-        for url in initialLinks.dropFirst() { impastoWindow.openURL(url) }
+        let extraLinks = Array(initialLinks.dropFirst())
+        Task { @MainActor [weak self, weak surface, weak script, weak impastoWindow] in
+            guard let script else { return }
+            do {
+                try await script.prepare()
+            } catch {
+                return
+            }
+            guard let self, let surface, let impastoWindow,
+                  self.surface === surface,
+                  self.scriptContext === script,
+                  surface.handle != nil,
+                  script.handle != nil
+            else { return }
+            let generation = surface.attachScript(script, restoreFromSurfaceState: true)
+            guard generation != 0 else {
+                NSLog("Impasto SceneDelegate failed to attach prepared script context")
+                return
+            }
+            for url in extraLinks { impastoWindow.openURL(url) }
+        }
 
         if interactive {
             window.makeKeyAndVisible()

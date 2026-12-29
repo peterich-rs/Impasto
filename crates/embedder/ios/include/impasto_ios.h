@@ -127,9 +127,9 @@ bool impasto_ios_surface_layer_dropped(ImpastoIOSSurface *surface, uint64_t laye
 uint64_t impasto_ios_surface_attach_script(ImpastoIOSSurface *surface,
                                            const ImpastoIOSScriptContext *script,
                                            bool restore_from_surface_state);
-/// Detaches and returns an owned script context handle (caller owns or re-attaches it).
-ImpastoIOSScriptContext *impasto_ios_surface_detach_script(ImpastoIOSSurface *surface,
-                                                           bool keep_snapshot);
+/// Detaches the attached script context from `surface`; returns true if one was attached.
+bool impasto_ios_surface_detach_script(ImpastoIOSSurface *surface,
+                                       bool keep_snapshot);
 /// Evicts the attached script context; returns revoked AttachmentGeneration.
 uint64_t impasto_ios_surface_evict_script(ImpastoIOSSurface *surface, bool keep_snapshot);
 /// Returns required UTF-8 byte count. Pass NULL to query size.

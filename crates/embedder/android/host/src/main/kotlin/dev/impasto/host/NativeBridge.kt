@@ -125,7 +125,7 @@ internal object NativeBridge {
         restoreFromSurfaceState: Boolean,
     ): Long
 
-    external fun nativeSurfaceDetachScript(surface: Long, keepSnapshot: Boolean): Long
+    external fun nativeSurfaceDetachScript(surface: Long, keepSnapshot: Boolean): Boolean
     external fun nativeSurfaceEvictScript(surface: Long, keepSnapshot: Boolean): Long
     external fun nativeSurfaceExportState(surface: Long): String?
     external fun nativeSurfaceImportState(surface: Long, snapshot: String?)

@@ -147,7 +147,7 @@ uint64_t impasto_macos_surface_attach_script(
     const ImpastoMacOSScriptContext *script,
     bool restore_from_surface_state
 );
-ImpastoMacOSScriptContext *impasto_macos_surface_detach_script(
+bool impasto_macos_surface_detach_script(
     ImpastoMacOSSurface *surface,
     bool keep_snapshot
 );
