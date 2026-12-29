@@ -211,7 +211,8 @@ pub(crate) fn attach(
     let platform_runner = main_runner(env)?;
     let initial_display = query_current_display();
     let initial_hz = initial_display.map_or(60, |d| d.current_refresh_hz);
-    let vsync_driver = OhosVsyncDriver::new(config.vsync_config, None)?;
+    let vsync_driver =
+        OhosVsyncDriver::new(config.vsync_config, None, Arc::clone(&platform_runner))?;
 
     let restoration = crate::Restoration::new(config.saved_state);
     let launch_url = config

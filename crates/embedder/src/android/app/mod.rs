@@ -9,7 +9,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use ::jni::sys::jlong;
 
-use crate::android::textinput::Edit;
 use crate::android::vsync::FrameClock;
 
 const FONT_FAMILY: &str = "Sans";
@@ -84,19 +83,5 @@ impl Host {
 
     fn clear_pending(&self) {
         self.ui(|ui| ui.ime.pending_user = None);
-    }
-
-    fn post_edits(&self, edits: Vec<Edit>) {
-        if edits.is_empty() {
-            return;
-        }
-        self.ui(|ui| {
-            ui.ime.pending_user = Some(ui.ime.client.text());
-        });
-        self.link.post_batch(
-            edits
-                .into_iter()
-                .filter_map(|edit| edit_event(edit, false).map(crate::PlatformCommand::Input)),
-        );
     }
 }

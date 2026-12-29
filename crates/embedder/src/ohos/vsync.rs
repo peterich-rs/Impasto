@@ -311,16 +311,45 @@ mod native {
     use std::collections::HashMap;
     use std::ffi::{c_longlong, c_void};
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex, Weak};
+    use std::thread::ThreadId;
 
-    use crate::FrameToken;
+    use crate::{FrameToken, TaskRunner};
 
     use super::super::ndk::{ExpectedRateRange, OH_DisplaySoloist, OhosNdkVTable};
     use super::super::sys;
     use super::{
         OhosClockMode, OhosFrameClock, OhosVsyncConfig, RateVoteCache, TOUCH_VSYNC, order_is_newer,
     };
+
+    /// Keep continuous `OH_DisplaySoloist` alive for a short idle grace period (matching iOS and
+    /// macOS `CADisplayLink` cooldown) so active scrolling, flinging, and `CompositorMode`
+    /// handoffs never hammer `OH_DisplaySoloist_Start` / `Stop` on every frame.
+    const SOLOIST_IDLE_TICKS: u8 = 4;
+
+    struct CallbackThreadGuard<'a> {
+        state: &'a Mutex<DriverState>,
+        prev: Option<ThreadId>,
+    }
+
+    impl<'a> CallbackThreadGuard<'a> {
+        fn enter(state: &'a Mutex<DriverState>) -> Self {
+            let current = std::thread::current().id();
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.callback_thread.replace(current);
+            guard.last_callback_thread = Some(current);
+            drop(guard);
+            Self { state, prev }
+        }
+    }
+
+    impl Drop for CallbackThreadGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.callback_thread = self.prev;
+        }
+    }
 
     enum TickerHandle {
         Soloist {
@@ -335,32 +364,62 @@ mod native {
         },
     }
 
+    /// Moves a uniquely owned `TickerHandle` off the VSync callback thread during deferred drop.
+    struct OwnedTicker(TickerHandle);
+
+    // SAFETY: `OwnedTicker` is only constructed when uniquely extracted from `TickerControl`
+    // during `OhosVsyncDriver::drop` (strong count 0) so no other thread can access the handle.
+    unsafe impl Send for OwnedTicker {}
+
     struct XComponentVoter {
         binding_id: u64,
         component: NonNull<sys::OH_NativeXComponent>,
         vote_cache: RateVoteCache,
     }
 
+    /// Pure-Rust scheduling state guarded by `OhosVsyncDriver::state` (leaf lock).
+    ///
+    /// Lock ordering invariant (strict DAG, deadlock-free):
+    /// `ticker_ctl` (`M_ctl`) -> OpenHarmony `RSDisplaySoloist::mtx_` -> `state` (`M_state`).
+    ///
+    /// NEVER hold `state` across any `OH_DisplaySoloist_*`, `OH_NativeVSync_*`,
+    /// `OH_NativeXComponent_*`, or `OhosFrameClock::on_vsync` call, and NEVER acquire
+    /// `ticker_ctl` from inside `on_callback` (`IN_VSYNC_CALLBACK == true`).
     struct DriverState {
         clock: Weak<OhosFrameClock>,
-        ticker: TickerHandle,
-        xcomponent: Option<XComponentVoter>,
         latest_order: u64,
         pending: Option<FrameToken>,
         primed_by_touch: bool,
+        idle_ticks: u8,
+        desired_rate: Option<ExpectedRateRange>,
+        native_request_needed: bool,
+        cached_native_period_ns: i64,
+        is_soloist: bool,
+        callback_thread: Option<ThreadId>,
+        last_callback_thread: Option<ThreadId>,
         last_callback_ts_ns: i64,
         callback_count: u64,
+    }
+
+    /// NDK ticker and XComponent HGM handles serialized by `ticker_ctl`.
+    /// Only acquired off the VSync callback thread (`!IN_VSYNC_CALLBACK`).
+    struct TickerControl {
+        ticker: Option<TickerHandle>,
+        xcomponent: Option<XComponentVoter>,
     }
 
     pub(crate) struct OhosVsyncDriver {
         id: usize,
         config: OhosVsyncConfig,
+        platform_runner: Arc<dyn TaskRunner>,
+        reconcile_queued: AtomicBool,
         state: Mutex<DriverState>,
+        ticker_ctl: Mutex<TickerControl>,
     }
 
     // SAFETY: All accesses to `OH_DisplaySoloist*`, `OH_NativeVSync*`, and `OH_NativeXComponent*`
-    // inside `DriverState` are serialized by `state: Mutex<DriverState>`, and lifetimes are bounded
-    // by `Drop` / `bind_xcomponent(None)`.
+    // inside `TickerControl` are serialized by `ticker_ctl: Mutex<TickerControl>`, and lifetimes
+    // are bounded by `Drop` / `bind_xcomponent(None)`.
     unsafe impl Send for OhosVsyncDriver {}
     // SAFETY: See `Send` impl above.
     unsafe impl Sync for OhosVsyncDriver {}
@@ -457,6 +516,24 @@ mod native {
         })
     }
 
+    fn query_native_period_raw(raw: NonNull<sys::OH_NativeVSync>) -> i64 {
+        let mut period: c_longlong = 0;
+        // SAFETY: `raw` is live under `TickerControl` lock or before installation.
+        let ok = unsafe { sys::OH_NativeVSync_GetPeriod(raw.as_ptr(), &mut period) };
+        if ok == 0 && period > 0 {
+            period as i64
+        } else {
+            0
+        }
+    }
+
+    fn query_native_period(ticker: &TickerHandle) -> i64 {
+        match ticker {
+            TickerHandle::Soloist { .. } => 0,
+            TickerHandle::NativeVsync { raw, .. } => query_native_period_raw(*raw),
+        }
+    }
+
     fn destroy_ticker(ticker: &mut TickerHandle) {
         let vtable = OhosNdkVTable::get();
         match ticker {
@@ -496,6 +573,7 @@ mod native {
             return;
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = CallbackThreadGuard::enter(&driver.state);
             driver.on_callback(timestamp as i64, target_timestamp as i64);
         }));
     }
@@ -514,6 +592,7 @@ mod native {
             return;
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = CallbackThreadGuard::enter(&driver.state);
             driver.on_callback(timestamp as i64, 0);
         }));
     }
@@ -522,21 +601,35 @@ mod native {
         pub(crate) fn new(
             config: OhosVsyncConfig,
             window_id: Option<u64>,
+            platform_runner: Arc<dyn TaskRunner>,
         ) -> Result<Arc<Self>, String> {
             let id = NEXT_DRIVER_ID.fetch_add(1, Ordering::Relaxed);
             let ticker = create_ticker(config, window_id, id as u64)?;
+            let is_soloist = matches!(ticker, TickerHandle::Soloist { .. });
+            let cached_native_period_ns = query_native_period(&ticker);
             let driver = Arc::new(Self {
                 id,
                 config,
+                platform_runner,
+                reconcile_queued: AtomicBool::new(false),
                 state: Mutex::new(DriverState {
                     clock: Weak::new(),
-                    ticker,
-                    xcomponent: None,
                     latest_order: 0,
                     pending: None,
                     primed_by_touch: false,
+                    idle_ticks: 0,
+                    desired_rate: None,
+                    native_request_needed: false,
+                    cached_native_period_ns,
+                    is_soloist,
+                    callback_thread: None,
+                    last_callback_thread: None,
                     last_callback_ts_ns: 0,
                     callback_count: 0,
+                }),
+                ticker_ctl: Mutex::new(TickerControl {
+                    ticker: Some(ticker),
+                    xcomponent: None,
                 }),
             });
             DRIVERS
@@ -554,39 +647,58 @@ mod native {
 
         /// Rebinds `OH_NativeVSync_Create_ForAssociatedWindow` if the window ID arrives after attach
         /// and `AssociatedWindowVsync` mode is active.
-        pub(crate) fn bind_window(&self, window_id: u64) {
+        pub(crate) fn bind_window(self: &Arc<Self>, window_id: u64) {
             if self.config.mode != OhosClockMode::AssociatedWindowVsync {
                 return;
             }
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let already_bound = matches!(
-                state.ticker,
-                TickerHandle::NativeVsync {
-                    window_id: Some(existing),
-                    ..
-                } if existing == window_id
-            );
-            if already_bound {
-                return;
-            }
-            let next_instance = (self.id as u64).wrapping_mul(1000).wrapping_add(window_id);
-            if let Ok(mut new_ticker) = create_ticker(self.config, Some(window_id), next_instance) {
-                std::mem::swap(&mut state.ticker, &mut new_ticker);
-                destroy_ticker(&mut new_ticker);
-                if state.pending.is_some() || state.primed_by_touch {
-                    self.arm_ticker_locked(&mut state.ticker);
+            let rebound = {
+                let mut ctl = self.ticker_ctl.lock().unwrap_or_else(|e| e.into_inner());
+                let already_bound = matches!(
+                    ctl.ticker,
+                    Some(TickerHandle::NativeVsync {
+                        window_id: Some(existing),
+                        ..
+                    }) if existing == window_id
+                );
+                if already_bound {
+                    return;
                 }
+                let next_instance = (self.id as u64).wrapping_mul(1000).wrapping_add(window_id);
+                if let Ok(new_ticker) = create_ticker(self.config, Some(window_id), next_instance) {
+                    let is_soloist = matches!(new_ticker, TickerHandle::Soloist { .. });
+                    let period_ns = query_native_period(&new_ticker);
+                    if let Some(mut old_ticker) = ctl.ticker.replace(new_ticker) {
+                        destroy_ticker(&mut old_ticker);
+                    }
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.is_soloist = is_soloist;
+                    state.cached_native_period_ns = period_ns;
+                    if state.pending.is_some() || state.primed_by_touch {
+                        state.idle_ticks = SOLOIST_IDLE_TICKS;
+                        if !is_soloist {
+                            state.native_request_needed = true;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if rebound {
+                self.reconcile_or_defer();
             }
         }
 
         /// Registers or clears the active `OH_NativeXComponent*` HGM rate voter.
+        /// Serialized under `ticker_ctl` so `bind_xcomponent(_, None)` drains any in-flight HGM
+        /// vote before ArkUI tears down the native XComponent.
         pub(crate) fn bind_xcomponent(
             &self,
             binding_id: u64,
             component: Option<NonNull<sys::OH_NativeXComponent>>,
         ) {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.xcomponent = component.map(|ptr| XComponentVoter {
+            let mut ctl = self.ticker_ctl.lock().unwrap_or_else(|e| e.into_inner());
+            ctl.xcomponent = component.map(|ptr| XComponentVoter {
                 binding_id,
                 component: ptr,
                 vote_cache: RateVoteCache::new(binding_id),
@@ -594,52 +706,200 @@ mod native {
         }
 
         /// Monotonically applies `(order, request)` from `OhosFrameClock::publish`.
-        pub(crate) fn update(&self, order: u64, request: Option<(FrameToken, ExpectedRateRange)>) {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !order_is_newer(order, state.latest_order) {
-                return;
-            }
-            state.latest_order = order;
+        pub(crate) fn update(
+            self: &Arc<Self>,
+            order: u64,
+            request: Option<(FrameToken, ExpectedRateRange)>,
+        ) {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !order_is_newer(order, state.latest_order) {
+                    return;
+                }
+                state.latest_order = order;
 
-            let Some((token, range)) = request else {
-                // Cancellation: clear pending & touch prime, stop continuous Soloist immediately.
-                state.pending = None;
+                let Some((token, range)) = request else {
+                    // Cancellation: clear pending & touch prime. Keep `OH_DisplaySoloist` warm
+                    // through its short idle cooldown (`SOLOIST_IDLE_TICKS`) so immediate
+                    // `CompositorMode::stop -> arm()` handoffs avoid Stop/Start NDK churn.
+                    state.pending = None;
+                    state.primed_by_touch = false;
+                    state.native_request_needed = false;
+                    return;
+                };
+
+                state.pending = Some(token);
                 state.primed_by_touch = false;
-                Self::stop_soloist_locked(&mut state.ticker);
-                return;
-            };
-
-            state.pending = Some(token);
-            state.primed_by_touch = false;
-            self.apply_rate_votes_locked(&mut state, range);
-            self.arm_ticker_locked(&mut state.ticker);
+                state.idle_ticks = SOLOIST_IDLE_TICKS;
+                state.desired_rate = Some(range);
+                if !state.is_soloist {
+                    state.native_request_needed = true;
+                }
+            }
+            self.reconcile_or_defer();
         }
 
         /// Touch-primed VSync: arms the next callback immediately on touch `DOWN`/`MOVE`
         /// when synchronous main-thread arming has not already populated `state.pending`
         /// (for example during `ui-boot` handoff or while an earlier frame is in flight).
-        pub(crate) fn prime_touch(&self) {
+        pub(crate) fn prime_touch(self: &Arc<Self>) {
             if !self.config.prime_touch {
                 return;
             }
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.pending.is_some() {
-                return;
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.pending.is_some() {
+                    return;
+                }
+                state.primed_by_touch = true;
+                state.idle_ticks = SOLOIST_IDLE_TICKS;
+                if !state.is_soloist {
+                    state.native_request_needed = true;
+                }
             }
-            state.primed_by_touch = true;
-            self.arm_ticker_locked(&mut state.ticker);
+            self.reconcile_or_defer();
         }
 
-        fn apply_rate_votes_locked(&self, state: &mut DriverState, mut range: ExpectedRateRange) {
+        fn reconcile_or_defer(self: &Arc<Self>) {
+            let in_callback = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.callback_thread == Some(std::thread::current().id())
+            };
+            if in_callback {
+                self.schedule_reconcile();
+            } else {
+                self.reconcile_ticker();
+            }
+        }
+
+        fn schedule_reconcile(self: &Arc<Self>) {
+            if self
+                .reconcile_queued
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let weak = Arc::downgrade(self);
+                self.platform_runner.post(Box::new(move || {
+                    if let Some(driver) = weak.upgrade() {
+                        driver.reconcile_queued.store(false, Ordering::Release);
+                        driver.reconcile_ticker();
+                    }
+                }));
+            }
+        }
+
+        /// Reconciles actual NDK ticker state (`OH_DisplaySoloist_Start`/`Stop`,
+        /// `OH_NativeVSync_RequestFrame`, and HGM rate votes) against `self.state`.
+        ///
+        /// Runs exclusively off the VSync callback thread under `ticker_ctl` (`M_ctl`) and
+        /// releases `self.state` (`M_state`) BEFORE every NDK call so `RSDisplaySoloist::mtx_`
+        /// can never form an AB-BA lock cycle with `on_callback`.
+        fn reconcile_ticker(&self) {
+            let mut ctl = self.ticker_ctl.lock().unwrap_or_else(|e| e.into_inner());
+            let opaque_id = self.id as *mut c_void;
+            let vtable = OhosNdkVTable::get();
+
+            for _ in 0..4 {
+                let (should_run, want_native_request, desired_rate) = {
+                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let active = state.pending.is_some() || state.primed_by_touch;
+                    let should_run = active || state.idle_ticks > 0;
+                    (should_run, state.native_request_needed, state.desired_rate)
+                };
+
+                // 1. Vote HGM expected frame rate range on XComponent and ticker outside `state`.
+                if let Some(range) = desired_rate {
+                    self.apply_rate_votes_ctl(&mut ctl, range);
+                }
+
+                let Some(ticker) = ctl.ticker.as_mut() else {
+                    break;
+                };
+
+                // 2. Reconcile ticker Start/Stop or one-shot RequestFrame outside `state`.
+                match ticker {
+                    TickerHandle::Soloist { raw, running, .. } => {
+                        if should_run && !*running {
+                            let Some(soloist) = vtable.soloist.as_ref() else {
+                                break;
+                            };
+                            // SAFETY: `raw` is live under `ticker_ctl` and `opaque_id` is a registry key.
+                            let status = unsafe {
+                                (soloist.start)(raw.as_ptr(), soloist_trampoline, opaque_id)
+                            };
+                            if status == 0 {
+                                *running = true;
+                            } else {
+                                tracing::warn!(
+                                    target: "impasto::shell",
+                                    status,
+                                    "OH_DisplaySoloist_Start failed"
+                                );
+                                break;
+                            }
+                        } else if !should_run && *running {
+                            let Some(soloist) = vtable.soloist.as_ref() else {
+                                break;
+                            };
+                            // SAFETY: `raw` is live under `ticker_ctl`.
+                            let _ = unsafe { (soloist.stop)(raw.as_ptr()) };
+                            *running = false;
+                        } else {
+                            break;
+                        }
+                    }
+                    TickerHandle::NativeVsync { raw, .. } => {
+                        if !want_native_request {
+                            break;
+                        }
+                        let claimed = {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.native_request_needed {
+                                state.native_request_needed = false;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !claimed {
+                            break;
+                        }
+                        let period_ns = query_native_period_raw(*raw);
+                        if period_ns > 0 {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.cached_native_period_ns = period_ns;
+                        }
+                        // SAFETY: `raw` is live under `ticker_ctl` and `opaque_id` is a registry key.
+                        let status = unsafe {
+                            sys::OH_NativeVSync_RequestFrame(
+                                raw.as_ptr(),
+                                native_vsync_trampoline,
+                                opaque_id,
+                            )
+                        };
+                        if status != 0 {
+                            tracing::warn!(
+                                target: "impasto::shell",
+                                status,
+                                "OH_NativeVSync_RequestFrame failed"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn apply_rate_votes_ctl(&self, ctl: &mut TickerControl, mut range: ExpectedRateRange) {
             let vtable = OhosNdkVTable::get();
 
             // 1. Vote on the XComponent surface/node (API 11+, primary HGM window voter).
             if self.config.vote_xcomponent_rate
                 && let Some(set_xc_rate) = vtable.xcomponent_ext.set_expected_rate_range
-                && let Some(xc) = state.xcomponent.as_mut()
+                && let Some(xc) = ctl.xcomponent.as_mut()
                 && xc.vote_cache.should_vote(xc.binding_id, range)
             {
-                // SAFETY: `xc.component` is live while bound (cleared before surface destruction).
+                // SAFETY: `xc.component` is live under `ticker_ctl` (cleared before surface destroy).
                 let status = unsafe { set_xc_rate(xc.component.as_ptr(), &mut range) };
                 xc.vote_cache
                     .record_result(xc.binding_id, range, status == 0);
@@ -654,7 +914,10 @@ mod native {
             }
 
             // 2. Vote on the active VSync / Soloist ticker instance (per-instance deduplicated).
-            match &mut state.ticker {
+            let Some(ticker) = ctl.ticker.as_mut() else {
+                return;
+            };
+            match ticker {
                 TickerHandle::Soloist {
                     raw, vote_cache, ..
                 } => {
@@ -662,7 +925,7 @@ mod native {
                     if let Some(soloist) = vtable.soloist.as_ref()
                         && vote_cache.should_vote(instance_id, range)
                     {
-                        // SAFETY: `raw` is live under `DriverState` lock.
+                        // SAFETY: `raw` is live under `ticker_ctl`.
                         let status =
                             unsafe { (soloist.set_expected_rate_range)(raw.as_ptr(), &mut range) };
                         vote_cache.record_result(instance_id, range, status == 0);
@@ -683,7 +946,7 @@ mod native {
                     if let Some(set_rate) = vtable.vsync_ext.set_expected_rate_range
                         && vote_cache.should_vote(instance_id, range)
                     {
-                        // SAFETY: `raw` is live under `DriverState` lock.
+                        // SAFETY: `raw` is live under `ticker_ctl`.
                         let status = unsafe { set_rate(raw.as_ptr(), &mut range) };
                         vote_cache.record_result(instance_id, range, status == 0);
                         tracing::info!(
@@ -699,59 +962,9 @@ mod native {
             }
         }
 
-        fn arm_ticker_locked(&self, ticker: &mut TickerHandle) {
-            let opaque_id = self.id as *mut c_void;
-            let vtable = OhosNdkVTable::get();
-            match ticker {
-                TickerHandle::Soloist { raw, running, .. } => {
-                    if !*running && let Some(soloist) = vtable.soloist.as_ref() {
-                        // SAFETY: `raw` is live and `opaque_id` is an integer registry key.
-                        let status =
-                            unsafe { (soloist.start)(raw.as_ptr(), soloist_trampoline, opaque_id) };
-                        if status == 0 {
-                            *running = true;
-                        } else {
-                            tracing::warn!(
-                                target: "impasto::shell",
-                                status,
-                                "OH_DisplaySoloist_Start failed"
-                            );
-                        }
-                    }
-                }
-                TickerHandle::NativeVsync { raw, .. } => {
-                    // SAFETY: `raw` is live and `opaque_id` is an integer registry key.
-                    let status = unsafe {
-                        sys::OH_NativeVSync_RequestFrame(
-                            raw.as_ptr(),
-                            native_vsync_trampoline,
-                            opaque_id,
-                        )
-                    };
-                    if status != 0 {
-                        tracing::warn!(
-                            target: "impasto::shell",
-                            status,
-                            "OH_NativeVSync_RequestFrame failed"
-                        );
-                    }
-                }
-            }
-        }
-
-        fn stop_soloist_locked(ticker: &mut TickerHandle) {
-            if let TickerHandle::Soloist { raw, running, .. } = ticker
-                && *running
-                && let Some(soloist) = OhosNdkVTable::get().soloist.as_ref()
-            {
-                // SAFETY: `raw` is live under `DriverState` lock.
-                let _ = unsafe { (soloist.stop)(raw.as_ptr()) };
-                *running = false;
-            }
-        }
-
-        fn on_callback(&self, timestamp_ns: i64, target_timestamp_ns: i64) {
-            let (clock, token, period_ns) = {
+        fn on_callback(self: &Arc<Self>, timestamp_ns: i64, target_timestamp_ns: i64) {
+            let mut need_stop_reconcile = false;
+            let delivered = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_ts = state.last_callback_ts_ns;
                 state.last_callback_ts_ns = timestamp_ns;
@@ -771,37 +984,43 @@ mod native {
                 state.primed_by_touch = false;
                 state.pending = None;
 
-                let period_ns = match &state.ticker {
-                    TickerHandle::Soloist { .. } => {
-                        if target_timestamp_ns > timestamp_ns
-                            && (target_timestamp_ns - timestamp_ns) < 200_000_000
-                        {
-                            target_timestamp_ns - timestamp_ns
-                        } else {
-                            measured_delta.unwrap_or(0)
-                        }
+                let period_ns = if state.is_soloist {
+                    if target_timestamp_ns > timestamp_ns
+                        && (target_timestamp_ns - timestamp_ns) < 200_000_000
+                    {
+                        target_timestamp_ns - timestamp_ns
+                    } else {
+                        measured_delta.unwrap_or(0)
                     }
-                    TickerHandle::NativeVsync { raw, .. } => {
-                        let mut p: c_longlong = 0;
-                        // SAFETY: `raw` is live under `DriverState` lock.
-                        let ok = unsafe { sys::OH_NativeVSync_GetPeriod(raw.as_ptr(), &mut p) };
-                        if ok == 0 && p > 0 {
-                            p as i64
-                        } else {
-                            measured_delta.unwrap_or(0)
-                        }
-                    }
+                } else if state.cached_native_period_ns > 0 {
+                    state.cached_native_period_ns
+                } else {
+                    measured_delta.unwrap_or(0)
                 };
 
-                let Some(token) = token else {
-                    Self::stop_soloist_locked(&mut state.ticker);
-                    return;
-                };
-                let Some(clock) = state.clock.upgrade() else {
-                    Self::stop_soloist_locked(&mut state.ticker);
-                    return;
-                };
-                (clock, token, period_ns)
+                match (token, state.clock.upgrade()) {
+                    (Some(token), Some(clock)) => {
+                        state.idle_ticks = SOLOIST_IDLE_TICKS;
+                        Some((clock, token, period_ns))
+                    }
+                    (None, Some(_)) => {
+                        state.idle_ticks = state.idle_ticks.saturating_sub(1);
+                        need_stop_reconcile = state.is_soloist && state.idle_ticks == 0;
+                        None
+                    }
+                    (_, None) => {
+                        state.idle_ticks = 0;
+                        need_stop_reconcile = state.is_soloist;
+                        None
+                    }
+                }
+            };
+
+            let Some((clock, token, period_ns)) = delivered else {
+                if need_stop_reconcile {
+                    self.schedule_reconcile();
+                }
+                return;
             };
 
             let consumed_order =
@@ -810,9 +1029,6 @@ mod native {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if consumed_order > 0 && order_is_newer(consumed_order, state.latest_order) {
                 state.latest_order = consumed_order;
-            }
-            if state.pending.is_none() && !state.primed_by_touch {
-                Self::stop_soloist_locked(&mut state.ticker);
             }
         }
     }
@@ -823,8 +1039,34 @@ mod native {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.id);
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            destroy_ticker(&mut state.ticker);
+            let ticker = self
+                .ticker_ctl
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .ticker
+                .take();
+            let Some(mut ticker) = ticker else {
+                return;
+            };
+            let on_callback_thread = self
+                .state
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_callback_thread
+                == Some(std::thread::current().id());
+            if on_callback_thread {
+                // Never call `OH_DisplaySoloist_Stop`/`Destroy` synchronously on the Soloist
+                // callback thread (which may still hold `RSDisplaySoloist::mtx_`).
+                let owned = OwnedTicker(ticker);
+                let _ = std::thread::Builder::new()
+                    .name("ohos-vsync-drop".to_owned())
+                    .spawn(move || {
+                        let mut owned = owned;
+                        destroy_ticker(&mut owned.0);
+                    });
+            } else {
+                destroy_ticker(&mut ticker);
+            }
         }
     }
 }

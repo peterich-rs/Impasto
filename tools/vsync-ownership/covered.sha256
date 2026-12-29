@@ -1,7 +1,7 @@
 f13024339083f062f74c97cdc6a3aa7342d8c2793ae46c3d2764ac514a90926a  crates/embedder/src/android/vsync.rs
 36abe2734f6836442cfc5d30896108eea51edc6e9b0452c3faa759cab1faccc1  crates/embedder/src/ios/vsync.rs
 d98e5802f7a7e05cf6c17752537fd4ca3ca23666a1aad9a1b81651ee9c8e0503  crates/embedder/src/macos/vsync.rs
-870b271136065f2c879f687d388ae7cd3f4aba16559056b20728fb0f1a02896d  crates/embedder/src/ohos/vsync.rs
+d8253c40a7425e50ab38a6322a4e92220b6e1e5e6fa271b20d4001b18cca0876  crates/embedder/src/ohos/vsync.rs
 ad62969d634d6b26702de1c197f9a00dcddec011a1cdcff00c4efbff155902c5  crates/engine/src/host/queue.rs
 d98b25e72116f53298f5bfead27308fb5a457bd92a363ed2ed5ff02dfb55d84e  crates/engine/src/host/runtime.rs
 167ef68a89ca0759e8a7d58bb8af501e1a68d4f32f845451c007dbd3515250b1  crates/engine/src/host/runtime/boot.rs
