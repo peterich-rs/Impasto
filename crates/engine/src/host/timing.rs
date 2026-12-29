@@ -1015,7 +1015,7 @@ mod tests {
             budget_ns: 16_666_667,
             ..ScheduleTiming::default()
         };
-        schedule.finish_present(21_000_000);
+        schedule.finish_present(21_000_000, true);
         assert!(schedule.missed_vsync);
         assert_eq!(schedule.target_lead_ms(), Some(16.));
         assert_eq!(schedule.deadline_overrun_ms(), Some(4.));
@@ -1033,7 +1033,7 @@ mod tests {
         assert!(!timing.raster_over_budget());
         timing.schedule.topology = Some("platform-ui");
         timing.schedule.target_present_ns = Some(40_000_000);
-        timing.schedule.finish_present(29_000_000);
+        timing.schedule.finish_present(29_000_000, true);
         assert!(!timing.schedule.missed_vsync);
         assert_eq!(timing.schedule.deadline_overrun_ms(), Some(0.));
         assert!(timing.raster_over_budget());

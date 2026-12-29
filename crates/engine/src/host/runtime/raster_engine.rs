@@ -713,6 +713,7 @@ pub(super) struct FrameSubmission {
     pub(super) time: FrameTime,
     pub(super) frame_started: Instant,
     pub(super) ui_work: Duration,
+    pub(super) input_received_ns: Option<u64>,
     pub(super) schedule: Option<ScheduleTiming>,
     pub(super) telemetry: Option<Arc<DiagnosticsStore>>,
     pub(super) runtime_sample: Option<crate::session::RuntimeSample>,

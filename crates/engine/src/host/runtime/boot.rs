@@ -465,19 +465,13 @@ impl WindowRuntime {
     }
 
     pub(super) fn post_batch(self: &Arc<Self>, commands: impl IntoIterator<Item = Command>) {
-        let mut iter = commands.into_iter().peekable();
-        if iter.peek().is_none() {
+        let queued = crate::host::queue::materialize_batch(commands);
+        if queued.is_empty() {
             return;
         }
+        let any_interactive = queued.iter().any(|entry| entry.input_entry_ns.is_some());
         if self.can_drain_inline() {
-            let mut any_interactive = false;
-            let any_accepted = self.inbox.post_batch_without_notify(iter.inspect(|cmd| {
-                if cmd.is_interactive_input() {
-                    any_interactive = true;
-                    self.inbox.note_input_entry();
-                }
-            }));
-            if any_accepted {
+            if self.inbox.post_queued_batch_without_notify(queued) {
                 if any_interactive {
                     self.drain(64);
                 } else {
@@ -485,14 +479,7 @@ impl WindowRuntime {
                 }
             }
         } else {
-            for command in iter {
-                if command.is_interactive_input() {
-                    self.inbox.note_input_entry();
-                }
-                if !self.inbox.post(command) {
-                    break;
-                }
-            }
+            let _ = self.inbox.post_queued_batch(queued);
         }
     }
 
@@ -541,9 +528,9 @@ impl WindowRuntime {
                         }
                     }
                 }
-                Some(Work::Command(command)) => {
+                Some(Work::Command(queued)) => {
                     remaining -= 1;
-                    match on_command(runtime, command, &self.acks) {
+                    match on_command(runtime, queued.command, queued.input_entry_ns, &self.acks) {
                         Ok(true) => return Ok(true),
                         Ok(false) => publish_back_ownership(runtime),
                         Err(error) => {

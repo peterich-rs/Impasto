@@ -11,7 +11,11 @@ use super::{UiEngine, arm, flush_gpu, refresh_wake, session_call};
 use crate::host::command::Command;
 use crate::host::error::BootError;
 
-pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
+pub(super) fn handle(
+    runtime: &mut UiEngine,
+    command: Command,
+    input_entry_ns: Option<u64>,
+) -> Result<bool, BootError> {
     match command {
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
         Command::Devtools { query, reply } => {
@@ -35,7 +39,7 @@ pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, B
         | Command::PointerMoves { .. }
         | Command::Input(_)
         | Command::ImeDismissed
-        | Command::Metrics(_)) => input(runtime, command),
+        | Command::Metrics(_)) => input(runtime, command, input_entry_ns),
         command @ (Command::Lifecycle(_)
         | Command::BackGesture(_)
         | Command::WindowDisplay(_)
@@ -47,7 +51,7 @@ pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, B
         | Command::SemanticsEnabled(_)
         | Command::AutofillEnabled(_)
         | Command::SemanticsAction(_)
-        | Command::LaunchUrl(_)) => session(runtime, command),
+        | Command::LaunchUrl(_)) => session(runtime, command, input_entry_ns),
         Command::JsIo(delivery) => {
             io_done(runtime, |session| session.io_delivery(delivery));
             Ok(false)
@@ -60,7 +64,11 @@ pub(super) fn handle(runtime: &mut UiEngine, command: Command) -> Result<bool, B
     }
 }
 
-fn input(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
+fn input(
+    runtime: &mut UiEngine,
+    command: Command,
+    input_entry_ns: Option<u64>,
+) -> Result<bool, BootError> {
     match command {
         Command::Pointer(event) => {
             if matches!(event.phase, crate::input::Phase::Down)
@@ -68,22 +76,26 @@ fn input(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
             {
                 hint.notify_interaction();
             }
-            if runtime.host.input.push_pointer(event) {
+            if runtime.host.input.push_pointer_at(event, input_entry_ns) {
                 arm(runtime);
             }
         }
         Command::PointerMoves { event, history } => {
-            if runtime.host.input.push_pointer_moves(event, history) {
+            if runtime
+                .host
+                .input
+                .push_pointer_moves_at(event, history, input_entry_ns)
+            {
                 arm(runtime);
             }
         }
         Command::Input(event) => {
-            if runtime.host.input.push_input(event) {
+            if runtime.host.input.push_input_at(event, input_entry_ns) {
                 arm(runtime);
             }
         }
         Command::ImeDismissed => {
-            if runtime.host.input.dismiss_ime() {
+            if runtime.host.input.dismiss_ime_at(input_entry_ns) {
                 arm(runtime);
             }
         }
@@ -93,7 +105,11 @@ fn input(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
     Ok(false)
 }
 
-fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> {
+fn session(
+    runtime: &mut UiEngine,
+    command: Command,
+    input_entry_ns: Option<u64>,
+) -> Result<bool, BootError> {
     match command {
         Command::Lifecycle(state) => lifecycle(runtime, state),
         Command::BackGesture(event) => {
@@ -103,6 +119,7 @@ fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> 
                 if !handled {
                     runtime.host.services.unhandled_back();
                 }
+                runtime.host.input.note_direct_input(input_entry_ns);
                 arm(runtime);
             }
         }
@@ -131,6 +148,7 @@ fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> 
         Command::PointerExit(event) => {
             if let Some(session) = runtime.host.session.as_mut() {
                 session_call(|| session.pointer_exit(event));
+                runtime.host.input.note_direct_input(input_entry_ns);
                 arm(runtime);
             }
         }
@@ -168,6 +186,7 @@ fn session(runtime: &mut UiEngine, command: Command) -> Result<bool, BootError> 
         Command::SemanticsAction(action) => {
             if let Some(session) = runtime.host.session.as_mut() {
                 session_call(|| session.semantics_action(action));
+                runtime.host.input.note_direct_input(input_entry_ns);
                 arm(runtime);
             }
         }
@@ -328,6 +347,7 @@ fn update_source(
             update.commit();
         }
         runtime.host.input.reset_for_source_update();
+        runtime.loop_state.surface.pending_present_input_ns = None;
         runtime.loop_state.surface.revision = runtime.loop_state.surface.revision.wrapping_add(1);
         runtime.loop_state.surface.raster_dirty = true;
         runtime.graphics.post(RasterEngine::invalidate_pictures);

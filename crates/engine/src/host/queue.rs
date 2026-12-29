@@ -7,9 +7,33 @@ use crate::host::command::Command;
 use crate::host::input::push_coalesced;
 use crate::host::runtime::UiEngine;
 
+pub(crate) struct QueuedCommand {
+    pub(crate) command: Command,
+    pub(crate) input_entry_ns: Option<u64>,
+}
+
+impl QueuedCommand {
+    pub(crate) fn stamp(command: Command) -> Self {
+        let input_entry_ns = command
+            .is_interactive_input()
+            .then(|| crate::host::diagnostics::telemetry::mono_ns().max(1));
+        Self {
+            command,
+            input_entry_ns,
+        }
+    }
+
+    pub(crate) fn with_entry_ns(command: Command, input_entry_ns: Option<u64>) -> Self {
+        Self {
+            command,
+            input_entry_ns,
+        }
+    }
+}
+
 pub(crate) enum Work {
     Completions(Vec<Completion>),
-    Command(Command),
+    Command(QueuedCommand),
 }
 
 pub(crate) type Completion = Box<dyn FnOnce(&mut UiEngine) -> Result<bool, BootError> + Send>;
@@ -19,11 +43,10 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 pub struct Inbox {
     state: Mutex<State>,
     retired_surface: Arc<AtomicU64>,
-    pending_input_ns: AtomicU64,
 }
 
 struct State {
-    commands: VecDeque<Command>,
+    commands: VecDeque<QueuedCommand>,
     completions: VecDeque<Completion>,
     closed: bool,
     notify: Option<Notify>,
@@ -33,7 +56,6 @@ impl Inbox {
     pub fn new() -> Self {
         Self {
             retired_surface: Arc::new(AtomicU64::new(0)),
-            pending_input_ns: AtomicU64::new(0),
             state: Mutex::new(State {
                 commands: VecDeque::new(),
                 completions: VecDeque::new(),
@@ -41,23 +63,6 @@ impl Inbox {
                 notify: None,
             }),
         }
-    }
-
-    pub(crate) fn note_input_entry(&self) {
-        if self.pending_input_ns.load(Ordering::Relaxed) == 0 {
-            let now_ns = crate::host::diagnostics::telemetry::mono_ns().max(1);
-            let _ = self.pending_input_ns.compare_exchange(
-                0,
-                now_ns,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    pub(crate) fn take_pending_input_ns(&self) -> Option<u64> {
-        let recorded = self.pending_input_ns.swap(0, Ordering::Relaxed);
-        (recorded != 0).then_some(recorded)
     }
 
     pub fn bind(&self, notify: Notify) {
@@ -83,22 +88,67 @@ impl Inbox {
     }
 
     pub(crate) fn post_without_notify(&self, command: Command) -> bool {
+        let queued = QueuedCommand::stamp(command);
         let (accepted, dropped) = {
             let mut state = lock(&self.state);
             if state.closed {
-                (false, Some(command))
+                (false, Some(queued))
             } else {
-                (true, push_coalesced(&mut state.commands, command))
+                (true, push_coalesced(&mut state.commands, queued))
             }
         };
         drop(dropped);
         accepted
     }
 
+    pub(crate) fn post_batch(&self, commands: impl IntoIterator<Item = Command>) -> bool {
+        let queued = materialize_batch(commands);
+        self.post_queued_batch(queued)
+    }
+
+    pub(crate) fn post_queued_batch(&self, commands: Vec<QueuedCommand>) -> bool {
+        if commands.is_empty() {
+            return false;
+        }
+        let mut evicted = Vec::new();
+        let mut accepted = false;
+        let notify = {
+            let mut state = lock(&self.state);
+            let was_empty = state.commands.is_empty() && state.completions.is_empty();
+            for command in commands {
+                if state.closed {
+                    evicted.push(command);
+                } else {
+                    accepted = true;
+                    if let Some(dropped) = push_coalesced(&mut state.commands, command) {
+                        evicted.push(dropped);
+                    }
+                }
+            }
+            (accepted && was_empty)
+                .then(|| state.notify.clone())
+                .flatten()
+        };
+        drop(evicted);
+        if let Some(notify) = notify {
+            notify();
+        }
+        accepted
+    }
+
+    #[cfg(test)]
     pub(crate) fn post_batch_without_notify(
         &self,
         commands: impl IntoIterator<Item = Command>,
     ) -> bool {
+        let queued = materialize_batch(commands);
+        self.post_queued_batch_without_notify(queued)
+    }
+
+    pub(crate) fn post_queued_batch_without_notify(&self, commands: Vec<QueuedCommand>) -> bool {
+        if commands.is_empty() {
+            return false;
+        }
         let mut evicted = Vec::new();
         let mut accepted = false;
         {
@@ -125,7 +175,7 @@ impl Inbox {
             state
                 .commands
                 .iter()
-                .filter(|command| matches!(command, Command::Devtools { .. }))
+                .filter(|queued| matches!(queued.command, Command::Devtools { .. }))
                 .take(QUERY_LIMIT)
                 .count()
                 < QUERY_LIMIT
@@ -138,7 +188,7 @@ impl Inbox {
             !state
                 .commands
                 .iter()
-                .any(|command| matches!(command, Command::Development { .. }))
+                .any(|queued| matches!(queued.command, Command::Development { .. }))
         })
     }
 
@@ -153,8 +203,11 @@ impl Inbox {
                 state
                     .commands
                     .iter()
-                    .filter(|command| {
-                        matches!(command, Command::Io(crate::session::IoEvent::Host(_)))
+                    .filter(|queued| {
+                        matches!(
+                            queued.command,
+                            Command::Io(crate::session::IoEvent::Host(_))
+                        )
                     })
                     .take(64)
                     .count()
@@ -163,15 +216,16 @@ impl Inbox {
     }
 
     fn post_if(&self, command: Command, accept: impl FnOnce(&State) -> bool) -> bool {
+        let queued = QueuedCommand::stamp(command);
         let (accepted, notify, dropped) = {
             let mut state = lock(&self.state);
             if state.closed || !accept(&state) {
-                (false, None, Some(command))
+                (false, None, Some(queued))
             } else {
                 let notify = (state.commands.is_empty() && state.completions.is_empty())
                     .then(|| state.notify.clone())
                     .flatten();
-                let evicted = push_coalesced(&mut state.commands, command);
+                let evicted = push_coalesced(&mut state.commands, queued);
                 (true, notify, evicted)
             }
         };
@@ -210,7 +264,6 @@ impl Inbox {
     }
 
     pub fn close(&self) {
-        self.pending_input_ns.store(0, Ordering::Relaxed);
         let commands = {
             let mut state = lock(&self.state);
             state.closed = true;
@@ -241,7 +294,7 @@ impl Inbox {
         let already_retired = self.retired_surface.fetch_max(id.0, Ordering::AcqRel) >= id.0;
         let mut state = lock(&self.state);
         let mut removed_ready = false;
-        state.commands.retain(|command| match command {
+        state.commands.retain(|queued| match &queued.command {
             Command::SurfaceReady(target) if target.id == id => {
                 removed_ready = true;
                 false
@@ -254,6 +307,14 @@ impl Inbox {
 
     #[cfg(test)]
     pub fn pop(&self) -> Option<Command> {
+        lock(&self.state)
+            .commands
+            .pop_front()
+            .map(|entry| entry.command)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pop_queued(&self) -> Option<QueuedCommand> {
         lock(&self.state).commands.pop_front()
     }
 
@@ -261,6 +322,20 @@ impl Inbox {
         let state = lock(&self.state);
         !state.commands.is_empty() || !state.completions.is_empty()
     }
+}
+
+pub(crate) fn materialize_batch(commands: impl IntoIterator<Item = Command>) -> Vec<QueuedCommand> {
+    let mut batch_ns = None;
+    commands
+        .into_iter()
+        .map(|command| {
+            let entry_ns = command.is_interactive_input().then(|| {
+                *batch_ns
+                    .get_or_insert_with(|| crate::host::diagnostics::telemetry::mono_ns().max(1))
+            });
+            QueuedCommand::with_entry_ns(command, entry_ns)
+        })
+        .collect()
 }
 
 fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -337,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn silent_post_and_batch_do_not_fire_notify_and_preserve_earliest_input_timestamp() {
+    fn silent_post_and_batch_do_not_fire_notify_and_stamp_interactive_commands_only() {
         use std::sync::atomic::AtomicUsize;
 
         let inbox = Arc::new(Inbox::new());
@@ -346,13 +421,6 @@ mod tests {
         inbox.bind(Arc::new(move || {
             notify_count.fetch_add(1, Ordering::Relaxed);
         }));
-
-        inbox.note_input_entry();
-        let first_ts = inbox.pending_input_ns.load(Ordering::Relaxed);
-        assert!(first_ts > 0);
-        // Subsequent coalesced input before frame consumption preserves the earliest entry timestamp.
-        inbox.note_input_entry();
-        assert_eq!(inbox.pending_input_ns.load(Ordering::Relaxed), first_ts);
 
         assert!(inbox.post_without_notify(Command::ImeDismissed));
         assert!(inbox.post_batch_without_notify([
@@ -365,7 +433,68 @@ mod tests {
             0,
             "inline silent enqueue must not trigger async wakeup notification"
         );
-        assert_eq!(inbox.take_pending_input_ns(), Some(first_ts));
-        assert_eq!(inbox.take_pending_input_ns(), None);
+
+        let first = inbox.pop_queued().expect("interactive command");
+        assert!(matches!(first.command, Command::ImeDismissed));
+        assert!(first.input_entry_ns.is_some());
+
+        let second = inbox.pop_queued().expect("invalidate command");
+        assert!(matches!(second.command, Command::Invalidate));
+        assert_eq!(second.input_entry_ns, None);
+
+        let third = inbox.pop_queued().expect("coalesced poll command");
+        assert!(matches!(third.command, Command::PollRetiredTextures));
+        assert_eq!(third.input_entry_ns, None);
+        assert!(inbox.pop_queued().is_none());
+    }
+
+    #[test]
+    fn batch_iterator_advances_and_drops_outside_inbox_mutex() {
+        struct ReentrantBatchIter {
+            inbox: Arc<Inbox>,
+            step: usize,
+            unlocked_on_drop: Arc<AtomicBool>,
+        }
+
+        impl Iterator for ReentrantBatchIter {
+            type Item = Command;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                let step = self.step;
+                self.step += 1;
+                match step {
+                    0 => Some(Command::Invalidate),
+                    1 => {
+                        // Re-entrantly post to the same inbox while the batch iterator advances.
+                        assert!(self.inbox.post(Command::MemoryWarning));
+                        Some(Command::ImeDismissed)
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        impl Drop for ReentrantBatchIter {
+            fn drop(&mut self) {
+                self.unlocked_on_drop
+                    .store(self.inbox.state.try_lock().is_ok(), Ordering::Release);
+            }
+        }
+
+        let inbox = Arc::new(Inbox::new());
+        let unlocked_on_drop = Arc::new(AtomicBool::new(false));
+        assert!(inbox.post_batch_without_notify(ReentrantBatchIter {
+            inbox: Arc::clone(&inbox),
+            step: 0,
+            unlocked_on_drop: Arc::clone(&unlocked_on_drop),
+        }));
+        assert!(
+            unlocked_on_drop.load(Ordering::Acquire),
+            "batch iterator dropped while Inbox mutex was held"
+        );
+        assert!(matches!(inbox.pop(), Some(Command::MemoryWarning)));
+        assert!(matches!(inbox.pop(), Some(Command::Invalidate)));
+        assert!(matches!(inbox.pop(), Some(Command::ImeDismissed)));
+        assert!(inbox.pop().is_none());
     }
 }

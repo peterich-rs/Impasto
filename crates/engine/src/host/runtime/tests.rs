@@ -332,7 +332,8 @@ impl TestHarness {
     }
 
     fn command(&mut self, command: Command) -> bool {
-        on_command(&mut self.runtime, command, &self.acks).unwrap_or_else(|error| panic!("{error}"))
+        on_command(&mut self.runtime, command, None, &self.acks)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     fn open_dummy(&mut self) -> SurfaceId {

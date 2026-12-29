@@ -306,6 +306,346 @@ impl RateVoteCache {
     }
 }
 
+#[cfg(any(target_env = "ohos", test))]
+mod driver_core {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+
+    use crate::{FrameToken, TaskRunner};
+
+    use super::super::ndk::ExpectedRateRange;
+    use super::{TOUCH_VSYNC, order_is_newer};
+
+    /// Keep continuous `OH_DisplaySoloist` alive for a short idle grace period (matching iOS and
+    /// macOS `CADisplayLink` cooldown) so active scrolling, flinging, and `CompositorMode`
+    /// handoffs never hammer `OH_DisplaySoloist_Start` / `Stop` on every frame.
+    pub(super) const SOLOIST_IDLE_TICKS: u8 = 4;
+
+    /// Pure-Rust scheduling state shared between `OhosVsyncDriver` and host unit tests.
+    pub(super) struct TickerScheduleState {
+        pub(super) latest_order: u64,
+        pub(super) pending: Option<FrameToken>,
+        pub(super) primed_by_touch: bool,
+        pub(super) idle_ticks: u8,
+        pub(super) desired_rate: Option<ExpectedRateRange>,
+        pub(super) native_request_needed: bool,
+        pub(super) native_armed: bool,
+        pub(super) is_soloist: bool,
+    }
+
+    impl TickerScheduleState {
+        pub(super) fn new(is_soloist: bool) -> Self {
+            Self {
+                latest_order: 0,
+                pending: None,
+                primed_by_touch: false,
+                idle_ticks: 0,
+                desired_rate: None,
+                native_request_needed: false,
+                native_armed: false,
+                is_soloist,
+            }
+        }
+
+        pub(super) fn on_ticker_rebound(&mut self, is_soloist: bool) {
+            self.is_soloist = is_soloist;
+            self.native_armed = false;
+            if self.pending.is_some() || self.primed_by_touch {
+                self.idle_ticks = SOLOIST_IDLE_TICKS;
+                if !is_soloist {
+                    self.native_request_needed = true;
+                }
+            }
+        }
+
+        pub(super) fn apply_update(
+            &mut self,
+            order: u64,
+            request: Option<(FrameToken, ExpectedRateRange)>,
+        ) -> bool {
+            if !order_is_newer(order, self.latest_order) {
+                return false;
+            }
+            self.latest_order = order;
+
+            let Some((token, range)) = request else {
+                // Cancellation: clear pending & touch prime. Keep `OH_DisplaySoloist` warm
+                // through its short idle cooldown (`SOLOIST_IDLE_TICKS`) so immediate
+                // `CompositorMode::stop -> arm()` handoffs avoid Stop/Start NDK churn.
+                self.pending = None;
+                self.primed_by_touch = false;
+                self.native_request_needed = false;
+                return false;
+            };
+
+            self.pending = Some(token);
+            self.primed_by_touch = false;
+            self.idle_ticks = SOLOIST_IDLE_TICKS;
+            self.desired_rate = Some(range);
+            if !self.is_soloist {
+                self.native_request_needed = true;
+            }
+            true
+        }
+
+        pub(super) fn prime_touch(&mut self, allow_touch_prime: bool) -> bool {
+            if self.pending.is_some() {
+                if self.native_armed {
+                    return false;
+                }
+                // Retry failed native arming for the existing pending token without replacing it
+                // or switching into `primed_by_touch`.
+                self.idle_ticks = SOLOIST_IDLE_TICKS;
+                if !self.is_soloist {
+                    self.native_request_needed = true;
+                }
+                return true;
+            }
+            if !allow_touch_prime {
+                return false;
+            }
+            if self.primed_by_touch {
+                self.idle_ticks = SOLOIST_IDLE_TICKS;
+                if self.native_armed {
+                    return false;
+                }
+                if !self.is_soloist {
+                    self.native_request_needed = true;
+                }
+                return true;
+            }
+            self.primed_by_touch = true;
+            self.idle_ticks = SOLOIST_IDLE_TICKS;
+            if !self.is_soloist {
+                self.native_request_needed = true;
+            }
+            true
+        }
+
+        pub(super) fn should_run(&self) -> bool {
+            self.pending.is_some() || self.primed_by_touch || self.idle_ticks > 0
+        }
+
+        pub(super) fn note_soloist_running(&mut self, running: bool) {
+            self.native_armed = running;
+        }
+
+        pub(super) fn claim_native_request(&mut self) -> bool {
+            if self.native_request_needed {
+                self.native_request_needed = false;
+                self.native_armed = true;
+                true
+            } else {
+                false
+            }
+        }
+
+        pub(super) fn note_native_request_failed(&mut self) {
+            self.native_armed = false;
+            if self.pending.is_some() || self.primed_by_touch {
+                self.native_request_needed = true;
+            }
+        }
+
+        pub(super) fn consume_callback_token(&mut self) -> Option<FrameToken> {
+            if !self.is_soloist {
+                self.native_armed = false;
+            }
+            let token = if self.primed_by_touch {
+                Some(TOUCH_VSYNC)
+            } else {
+                self.pending
+            };
+            self.primed_by_touch = false;
+            self.pending = None;
+            token
+        }
+
+        pub(super) fn note_callback_outcome(&mut self, delivered: bool, has_clock: bool) -> bool {
+            if delivered {
+                self.idle_ticks = SOLOIST_IDLE_TICKS;
+                false
+            } else if has_clock {
+                self.idle_ticks = self.idle_ticks.saturating_sub(1);
+                self.is_soloist && self.idle_ticks == 0
+            } else {
+                self.idle_ticks = 0;
+                self.is_soloist
+            }
+        }
+
+        pub(super) fn note_consumed_order(&mut self, consumed_order: u64) {
+            if consumed_order > 0 && order_is_newer(consumed_order, self.latest_order) {
+                self.latest_order = consumed_order;
+            }
+        }
+    }
+
+    struct PostedDestroy<T: Send + 'static> {
+        item: Option<T>,
+        callback_thread: ThreadId,
+        queue: Arc<DeferredDestroyQueue<T>>,
+        destroy: fn(&mut T),
+    }
+
+    impl<T: Send + 'static> Drop for PostedDestroy<T> {
+        fn drop(&mut self) {
+            let Some(mut item) = self.item.take() else {
+                return;
+            };
+            if std::thread::current().id() == self.callback_thread {
+                self.queue.enqueue(item);
+            } else {
+                (self.destroy)(&mut item);
+                self.queue.drain_off_callback(self.destroy);
+            }
+        }
+    }
+
+    /// Off-callback deferred destruction queue that never leaks handles if scheduling fails.
+    pub(super) struct DeferredDestroyQueue<T: Send + 'static> {
+        pending: Mutex<Vec<T>>,
+        worker_active: AtomicBool,
+    }
+
+    impl<T: Send + 'static> DeferredDestroyQueue<T> {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                pending: Mutex::new(Vec::new()),
+                worker_active: AtomicBool::new(false),
+            })
+        }
+
+        fn enqueue(&self, item: T) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(item);
+        }
+
+        #[cfg(test)]
+        pub(super) fn pending_len(&self) -> usize {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
+        pub(super) fn drain_off_callback(&self, destroy: fn(&mut T)) {
+            let batch = {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut *pending)
+            };
+            for mut item in batch {
+                destroy(&mut item);
+            }
+        }
+
+        fn worker_loop(self: &Arc<Self>, destroy: fn(&mut T)) {
+            loop {
+                let batch = {
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *pending)
+                };
+                if batch.is_empty() {
+                    self.worker_active.store(false, Ordering::Release);
+                    let has_more = !self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    if has_more
+                        && self
+                            .worker_active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                for mut item in batch {
+                    destroy(&mut item);
+                }
+            }
+        }
+
+        fn try_spawn_cleanup<F>(self: &Arc<Self>, destroy: fn(&mut T), spawn_worker: F)
+        where
+            F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        {
+            if self
+                .worker_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let queue = Arc::clone(self);
+            if let Err(err) = spawn_worker(Box::new(move || queue.worker_loop(destroy))) {
+                self.worker_active.store(false, Ordering::Release);
+                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+                tracing::warn!(
+                    target: "impasto::shell",
+                    %err,
+                    pending,
+                    "failed to spawn ohos-vsync-drop thread; retaining ticker handle for deferred cleanup"
+                );
+            }
+        }
+
+        #[cfg(target_env = "ohos")]
+        pub(super) fn retire(
+            self: &Arc<Self>,
+            item: T,
+            on_callback_thread: bool,
+            platform_runner: &Arc<dyn TaskRunner>,
+            destroy: fn(&mut T),
+        ) {
+            self.retire_with_spawner(item, on_callback_thread, platform_runner, destroy, |task| {
+                std::thread::Builder::new()
+                    .name("ohos-vsync-drop".to_owned())
+                    .spawn(task)
+                    .map(|_| ())
+            });
+        }
+
+        pub(super) fn retire_with_spawner<F>(
+            self: &Arc<Self>,
+            mut item: T,
+            on_callback_thread: bool,
+            platform_runner: &Arc<dyn TaskRunner>,
+            destroy: fn(&mut T),
+            spawn_worker: F,
+        ) where
+            F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        {
+            if !on_callback_thread {
+                destroy(&mut item);
+                self.drain_off_callback(destroy);
+                return;
+            }
+            let queue = Arc::clone(self);
+            let mut guard = PostedDestroy {
+                item: Some(item),
+                callback_thread: std::thread::current().id(),
+                queue: Arc::clone(self),
+                destroy,
+            };
+            let posted = platform_runner.post(Box::new(move || {
+                if let Some(mut item) = guard.item.take() {
+                    destroy(&mut item);
+                }
+                queue.drain_off_callback(destroy);
+            }));
+            if !posted {
+                self.try_spawn_cleanup(destroy, spawn_worker);
+            }
+        }
+    }
+}
+
 #[cfg(target_env = "ohos")]
 mod native {
     use std::collections::HashMap;
@@ -319,14 +659,8 @@ mod native {
 
     use super::super::ndk::{ExpectedRateRange, OH_DisplaySoloist, OhosNdkVTable};
     use super::super::sys;
-    use super::{
-        OhosClockMode, OhosFrameClock, OhosVsyncConfig, RateVoteCache, TOUCH_VSYNC, order_is_newer,
-    };
-
-    /// Keep continuous `OH_DisplaySoloist` alive for a short idle grace period (matching iOS and
-    /// macOS `CADisplayLink` cooldown) so active scrolling, flinging, and `CompositorMode`
-    /// handoffs never hammer `OH_DisplaySoloist_Start` / `Stop` on every frame.
-    const SOLOIST_IDLE_TICKS: u8 = 4;
+    use super::driver_core::{DeferredDestroyQueue, TickerScheduleState};
+    use super::{OhosClockMode, OhosFrameClock, OhosVsyncConfig, RateVoteCache};
 
     struct CallbackThreadGuard<'a> {
         state: &'a Mutex<DriverState>,
@@ -387,14 +721,8 @@ mod native {
     /// `ticker_ctl` from inside `on_callback` (`IN_VSYNC_CALLBACK == true`).
     struct DriverState {
         clock: Weak<OhosFrameClock>,
-        latest_order: u64,
-        pending: Option<FrameToken>,
-        primed_by_touch: bool,
-        idle_ticks: u8,
-        desired_rate: Option<ExpectedRateRange>,
-        native_request_needed: bool,
+        sched: TickerScheduleState,
         cached_native_period_ns: i64,
-        is_soloist: bool,
         callback_thread: Option<ThreadId>,
         last_callback_thread: Option<ThreadId>,
         last_callback_ts_ns: i64,
@@ -427,6 +755,12 @@ mod native {
     static NEXT_DRIVER_ID: AtomicUsize = AtomicUsize::new(1);
     static DRIVERS: LazyLock<Mutex<HashMap<usize, Weak<OhosVsyncDriver>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    static DEFERRED_DROPS: LazyLock<Arc<DeferredDestroyQueue<OwnedTicker>>> =
+        LazyLock::new(DeferredDestroyQueue::new);
+
+    fn destroy_owned_ticker(owned: &mut OwnedTicker) {
+        destroy_ticker(&mut owned.0);
+    }
 
     fn create_native_vsync_handle(
         window_id: Option<u64>,
@@ -603,6 +937,7 @@ mod native {
             window_id: Option<u64>,
             platform_runner: Arc<dyn TaskRunner>,
         ) -> Result<Arc<Self>, String> {
+            DEFERRED_DROPS.drain_off_callback(destroy_owned_ticker);
             let id = NEXT_DRIVER_ID.fetch_add(1, Ordering::Relaxed);
             let ticker = create_ticker(config, window_id, id as u64)?;
             let is_soloist = matches!(ticker, TickerHandle::Soloist { .. });
@@ -614,14 +949,8 @@ mod native {
                 reconcile_queued: AtomicBool::new(false),
                 state: Mutex::new(DriverState {
                     clock: Weak::new(),
-                    latest_order: 0,
-                    pending: None,
-                    primed_by_touch: false,
-                    idle_ticks: 0,
-                    desired_rate: None,
-                    native_request_needed: false,
+                    sched: TickerScheduleState::new(is_soloist),
                     cached_native_period_ns,
-                    is_soloist,
                     callback_thread: None,
                     last_callback_thread: None,
                     last_callback_ts_ns: 0,
@@ -671,14 +1000,8 @@ mod native {
                         destroy_ticker(&mut old_ticker);
                     }
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.is_soloist = is_soloist;
+                    state.sched.on_ticker_rebound(is_soloist);
                     state.cached_native_period_ns = period_ns;
-                    if state.pending.is_some() || state.primed_by_touch {
-                        state.idle_ticks = SOLOIST_IDLE_TICKS;
-                        if !is_soloist {
-                            state.native_request_needed = true;
-                        }
-                    }
                     true
                 } else {
                     false
@@ -711,53 +1034,27 @@ mod native {
             order: u64,
             request: Option<(FrameToken, ExpectedRateRange)>,
         ) {
-            {
+            let should_reconcile = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !order_is_newer(order, state.latest_order) {
-                    return;
-                }
-                state.latest_order = order;
-
-                let Some((token, range)) = request else {
-                    // Cancellation: clear pending & touch prime. Keep `OH_DisplaySoloist` warm
-                    // through its short idle cooldown (`SOLOIST_IDLE_TICKS`) so immediate
-                    // `CompositorMode::stop -> arm()` handoffs avoid Stop/Start NDK churn.
-                    state.pending = None;
-                    state.primed_by_touch = false;
-                    state.native_request_needed = false;
-                    return;
-                };
-
-                state.pending = Some(token);
-                state.primed_by_touch = false;
-                state.idle_ticks = SOLOIST_IDLE_TICKS;
-                state.desired_rate = Some(range);
-                if !state.is_soloist {
-                    state.native_request_needed = true;
-                }
+                state.sched.apply_update(order, request)
+            };
+            if should_reconcile {
+                self.reconcile_or_defer();
             }
-            self.reconcile_or_defer();
         }
 
         /// Touch-primed VSync: arms the next callback immediately on touch `DOWN`/`MOVE`
         /// when synchronous main-thread arming has not already populated `state.pending`
-        /// (for example during `ui-boot` handoff or while an earlier frame is in flight).
+        /// (for example during `ui-boot` handoff or while an earlier frame is in flight),
+        /// and retries a previously failed native arm without replacing `state.pending`.
         pub(crate) fn prime_touch(self: &Arc<Self>) {
-            if !self.config.prime_touch {
-                return;
-            }
-            {
+            let should_reconcile = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.pending.is_some() {
-                    return;
-                }
-                state.primed_by_touch = true;
-                state.idle_ticks = SOLOIST_IDLE_TICKS;
-                if !state.is_soloist {
-                    state.native_request_needed = true;
-                }
+                state.sched.prime_touch(self.config.prime_touch)
+            };
+            if should_reconcile {
+                self.reconcile_or_defer();
             }
-            self.reconcile_or_defer();
         }
 
         fn reconcile_or_defer(self: &Arc<Self>) {
@@ -795,6 +1092,7 @@ mod native {
         /// releases `self.state` (`M_state`) BEFORE every NDK call so `RSDisplaySoloist::mtx_`
         /// can never form an AB-BA lock cycle with `on_callback`.
         fn reconcile_ticker(&self) {
+            DEFERRED_DROPS.drain_off_callback(destroy_owned_ticker);
             let mut ctl = self.ticker_ctl.lock().unwrap_or_else(|e| e.into_inner());
             let opaque_id = self.id as *mut c_void;
             let vtable = OhosNdkVTable::get();
@@ -802,9 +1100,11 @@ mod native {
             for _ in 0..4 {
                 let (should_run, want_native_request, desired_rate) = {
                     let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let active = state.pending.is_some() || state.primed_by_touch;
-                    let should_run = active || state.idle_ticks > 0;
-                    (should_run, state.native_request_needed, state.desired_rate)
+                    (
+                        state.sched.should_run(),
+                        state.sched.native_request_needed,
+                        state.sched.desired_rate,
+                    )
                 };
 
                 // 1. Vote HGM expected frame rate range on XComponent and ticker outside `state`.
@@ -829,7 +1129,17 @@ mod native {
                             };
                             if status == 0 {
                                 *running = true;
+                                self.state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .sched
+                                    .note_soloist_running(true);
                             } else {
+                                self.state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .sched
+                                    .note_soloist_running(false);
                                 tracing::warn!(
                                     target: "impasto::shell",
                                     status,
@@ -844,6 +1154,11 @@ mod native {
                             // SAFETY: `raw` is live under `ticker_ctl`.
                             let _ = unsafe { (soloist.stop)(raw.as_ptr()) };
                             *running = false;
+                            self.state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .sched
+                                .note_soloist_running(false);
                         } else {
                             break;
                         }
@@ -852,15 +1167,12 @@ mod native {
                         if !want_native_request {
                             break;
                         }
-                        let claimed = {
-                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if state.native_request_needed {
-                                state.native_request_needed = false;
-                                true
-                            } else {
-                                false
-                            }
-                        };
+                        let claimed = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sched
+                            .claim_native_request();
                         if !claimed {
                             break;
                         }
@@ -878,6 +1190,11 @@ mod native {
                             )
                         };
                         if status != 0 {
+                            self.state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .sched
+                                .note_native_request_failed();
                             tracing::warn!(
                                 target: "impasto::shell",
                                 status,
@@ -963,8 +1280,7 @@ mod native {
         }
 
         fn on_callback(self: &Arc<Self>, timestamp_ns: i64, target_timestamp_ns: i64) {
-            let mut need_stop_reconcile = false;
-            let delivered = {
+            let (delivered, need_stop_reconcile) = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_ts = state.last_callback_ts_ns;
                 state.last_callback_ts_ns = timestamp_ns;
@@ -976,15 +1292,9 @@ mod native {
                 };
                 state.callback_count = state.callback_count.saturating_add(1);
 
-                let token = if state.primed_by_touch {
-                    Some(TOUCH_VSYNC)
-                } else {
-                    state.pending
-                };
-                state.primed_by_touch = false;
-                state.pending = None;
+                let token = state.sched.consume_callback_token();
 
-                let period_ns = if state.is_soloist {
+                let period_ns = if state.sched.is_soloist {
                     if target_timestamp_ns > timestamp_ns
                         && (target_timestamp_ns - timestamp_ns) < 200_000_000
                     {
@@ -999,20 +1309,12 @@ mod native {
                 };
 
                 match (token, state.clock.upgrade()) {
-                    (Some(token), Some(clock)) => {
-                        state.idle_ticks = SOLOIST_IDLE_TICKS;
-                        Some((clock, token, period_ns))
-                    }
-                    (None, Some(_)) => {
-                        state.idle_ticks = state.idle_ticks.saturating_sub(1);
-                        need_stop_reconcile = state.is_soloist && state.idle_ticks == 0;
-                        None
-                    }
-                    (_, None) => {
-                        state.idle_ticks = 0;
-                        need_stop_reconcile = state.is_soloist;
-                        None
-                    }
+                    (Some(token), Some(clock)) => (
+                        Some((clock, token, period_ns)),
+                        state.sched.note_callback_outcome(true, true),
+                    ),
+                    (None, Some(_)) => (None, state.sched.note_callback_outcome(false, true)),
+                    (_, None) => (None, state.sched.note_callback_outcome(false, false)),
                 }
             };
 
@@ -1026,10 +1328,11 @@ mod native {
             let consumed_order =
                 clock.on_vsync(token, timestamp_ns, target_timestamp_ns, period_ns);
 
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if consumed_order > 0 && order_is_newer(consumed_order, state.latest_order) {
-                state.latest_order = consumed_order;
-            }
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sched
+                .note_consumed_order(consumed_order);
         }
     }
 
@@ -1045,28 +1348,24 @@ mod native {
                 .unwrap_or_else(|e| e.into_inner())
                 .ticker
                 .take();
-            let Some(mut ticker) = ticker else {
-                return;
-            };
             let on_callback_thread = self
                 .state
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
                 .last_callback_thread
                 == Some(std::thread::current().id());
-            if on_callback_thread {
-                // Never call `OH_DisplaySoloist_Stop`/`Destroy` synchronously on the Soloist
-                // callback thread (which may still hold `RSDisplaySoloist::mtx_`).
-                let owned = OwnedTicker(ticker);
-                let _ = std::thread::Builder::new()
-                    .name("ohos-vsync-drop".to_owned())
-                    .spawn(move || {
-                        let mut owned = owned;
-                        destroy_ticker(&mut owned.0);
-                    });
-            } else {
-                destroy_ticker(&mut ticker);
-            }
+            let Some(ticker) = ticker else {
+                if !on_callback_thread {
+                    DEFERRED_DROPS.drain_off_callback(destroy_owned_ticker);
+                }
+                return;
+            };
+            DEFERRED_DROPS.retire(
+                OwnedTicker(ticker),
+                on_callback_thread,
+                &self.platform_runner,
+                destroy_owned_ticker,
+            );
         }
     }
 }
@@ -1195,5 +1494,222 @@ mod tests {
         assert!(!cache.should_vote(1, display_range));
         // Recreated window/XComponent (new instance_id = 2) must re-vote even for identical range.
         assert!(cache.should_vote(2, display_range));
+    }
+
+    #[test]
+    fn soloist_start_failure_retries_on_touch_without_replacing_pending_token() {
+        use super::driver_core::TickerScheduleState;
+
+        let range = ExpectedRateRange::from_hint(FrameRateHint::Interactive, 120);
+        let mut sched = TickerScheduleState::new(true);
+        assert!(sched.apply_update(1, Some((FrameToken(7), range))));
+        assert!(sched.should_run());
+        assert!(!sched.native_armed);
+
+        // Simulate OH_DisplaySoloist_Start failure: pending stays populated, native_armed stays false.
+        sched.note_soloist_running(false);
+        assert_eq!(sched.pending, Some(FrameToken(7)));
+        assert!(!sched.native_armed);
+
+        // Subsequent touch must retry reconciling even if touch-priming is disabled,
+        // without replacing `pending` or switching to `primed_by_touch`.
+        assert!(sched.prime_touch(false));
+        assert_eq!(sched.pending, Some(FrameToken(7)));
+        assert!(!sched.primed_by_touch);
+
+        // Retry succeeds: subsequent touch while armed is a no-op.
+        sched.note_soloist_running(true);
+        assert!(!sched.prime_touch(true));
+
+        // Callback delivers the original pending token.
+        assert_eq!(sched.consume_callback_token(), Some(FrameToken(7)));
+        assert!(sched.native_armed, "Soloist stays running until idle stop");
+    }
+
+    #[test]
+    fn native_vsync_request_failure_restores_request_flag_and_retries_on_touch() {
+        use super::driver_core::TickerScheduleState;
+
+        let range = ExpectedRateRange::from_hint(FrameRateHint::Interactive, 120);
+        let mut sched = TickerScheduleState::new(false);
+        assert!(sched.apply_update(1, Some((FrameToken(9), range))));
+        assert!(sched.native_request_needed);
+        assert!(sched.claim_native_request());
+        assert!(!sched.native_request_needed);
+        assert!(sched.native_armed);
+
+        // Simulate OH_NativeVSync_RequestFrame failure.
+        sched.note_native_request_failed();
+        assert!(!sched.native_armed);
+        assert!(
+            sched.native_request_needed,
+            "failed NativeVSync request must re-arm native_request_needed"
+        );
+        assert_eq!(sched.pending, Some(FrameToken(9)));
+
+        // Subsequent touch retries without replacing `pending`.
+        assert!(sched.prime_touch(true));
+        assert_eq!(sched.pending, Some(FrameToken(9)));
+        assert!(!sched.primed_by_touch);
+        assert!(sched.claim_native_request());
+
+        // Callback delivers the original token and clears one-shot `native_armed`.
+        assert_eq!(sched.consume_callback_token(), Some(FrameToken(9)));
+        assert!(!sched.native_armed);
+    }
+
+    #[test]
+    fn deferred_destroy_queue_handles_runner_closed_and_spawn_failure_without_leaking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use super::driver_core::DeferredDestroyQueue;
+        use crate::{Task, TaskHandle, TaskQueueId, TaskRunner};
+
+        struct ManualRunner {
+            accept: bool,
+            queue_id: TaskQueueId,
+            tasks: Mutex<Vec<Task>>,
+        }
+
+        impl ManualRunner {
+            fn new(accept: bool) -> Self {
+                Self {
+                    accept,
+                    queue_id: TaskQueueId::new(),
+                    tasks: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl TaskRunner for ManualRunner {
+            fn post(&self, task: Task) -> bool {
+                if !self.accept {
+                    return false;
+                }
+                self.tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(task);
+                true
+            }
+
+            fn post_delayed(&self, _delay: Duration, _task: Task) -> TaskHandle {
+                TaskHandle::new()
+            }
+
+            fn runs_on_current_thread(&self) -> bool {
+                false
+            }
+
+            fn queue_id(&self) -> TaskQueueId {
+                self.queue_id
+            }
+        }
+
+        struct FakeTicker {
+            id: usize,
+            destroyed: Arc<Mutex<Vec<usize>>>,
+        }
+
+        fn destroy_fake(ticker: &mut FakeTicker) {
+            ticker
+                .destroyed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ticker.id);
+        }
+
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+        let queue = DeferredDestroyQueue::<FakeTicker>::new();
+
+        // 1. Off-callback retirement destroys synchronously.
+        let open_runner: Arc<dyn TaskRunner> = Arc::new(ManualRunner::new(true));
+        queue.retire_with_spawner(
+            FakeTicker {
+                id: 1,
+                destroyed: Arc::clone(&destroyed),
+            },
+            false,
+            &open_runner,
+            destroy_fake,
+            |_| unreachable!("sync path must not spawn"),
+        );
+        assert_eq!(*destroyed.lock().unwrap(), [1]);
+
+        // 2. On-callback retirement uses platform_runner when open.
+        let manual = Arc::new(ManualRunner::new(true));
+        let runner_ref: Arc<dyn TaskRunner> = Arc::clone(&manual) as Arc<dyn TaskRunner>;
+        queue.retire_with_spawner(
+            FakeTicker {
+                id: 2,
+                destroyed: Arc::clone(&destroyed),
+            },
+            true,
+            &runner_ref,
+            destroy_fake,
+            |_| unreachable!("open runner must not spawn"),
+        );
+        assert_eq!(*destroyed.lock().unwrap(), [1]);
+        for task in manual.tasks.lock().unwrap().drain(..) {
+            task();
+        }
+        assert_eq!(*destroyed.lock().unwrap(), [1, 2]);
+
+        // 3. On-callback retirement with closed runner AND failing spawn retains ownership
+        //    instead of leaking, and drains on the next off-callback cleanup.
+        let closed_runner: Arc<dyn TaskRunner> = Arc::new(ManualRunner::new(false));
+        let spawn_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&spawn_attempts);
+        queue.retire_with_spawner(
+            FakeTicker {
+                id: 3,
+                destroyed: Arc::clone(&destroyed),
+            },
+            true,
+            &closed_runner,
+            destroy_fake,
+            move |_| {
+                attempts_ref.fetch_add(1, Ordering::Relaxed);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated EAGAIN",
+                ))
+            },
+        );
+        assert_eq!(spawn_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            queue.pending_len(),
+            1,
+            "failed spawn must retain ticker ownership in pending cleanup queue"
+        );
+        assert_eq!(*destroyed.lock().unwrap(), [1, 2]);
+
+        // Next off-callback drain destroys the retained ticker.
+        queue.drain_off_callback(destroy_fake);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(*destroyed.lock().unwrap(), [1, 2, 3]);
+
+        // 4. On-callback retirement with closed runner and succeeding spawn destroys off-thread.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        queue.retire_with_spawner(
+            FakeTicker {
+                id: 4,
+                destroyed: Arc::clone(&destroyed),
+            },
+            true,
+            &closed_runner,
+            destroy_fake,
+            move |task| {
+                std::thread::spawn(move || {
+                    task();
+                    let _ = done_tx.send(());
+                });
+                Ok(())
+            },
+        );
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(*destroyed.lock().unwrap(), [1, 2, 3, 4]);
     }
 }

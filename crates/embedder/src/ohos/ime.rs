@@ -332,6 +332,14 @@ mod native {
 
     static ACTIVE_IME: Mutex<Option<ActiveImeTarget>> = Mutex::new(None);
 
+    fn active_ime_poster() -> Option<Poster> {
+        ACTIVE_IME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|target| target.poster.clone())
+    }
+
     unsafe extern "C" fn cb_get_text_config(_proxy: *mut c_void, config: *mut c_void) {
         let Some(api) = ime_api() else { return };
         if config.is_null() {
@@ -367,71 +375,68 @@ mod native {
         if committed.is_empty() {
             return;
         }
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target) = guard.as_ref() {
-            target
-                .poster
-                .post(PlatformCommand::Input(InputEvent::Text(committed)));
+        if let Some(poster) = active_ime_poster() {
+            poster.post(PlatformCommand::Input(InputEvent::Text(committed)));
         }
     }
 
     unsafe extern "C" fn cb_delete_forward(_proxy: *mut c_void, length: i32) {
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(target) = guard.as_ref() else { return };
+        let Some(poster) = active_ime_poster() else {
+            return;
+        };
         for _ in 0..length.max(0) {
-            target
-                .poster
-                .post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(
-                    Key::Delete,
-                ))));
+            poster.post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(
+                Key::Delete,
+            ))));
         }
     }
 
     unsafe extern "C" fn cb_delete_backward(_proxy: *mut c_void, length: i32) {
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(target) = guard.as_ref() else { return };
+        let Some(poster) = active_ime_poster() else {
+            return;
+        };
         for _ in 0..length.max(0) {
-            target
-                .poster
-                .post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(
-                    Key::Backspace,
-                ))));
+            poster.post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(
+                Key::Backspace,
+            ))));
         }
     }
 
     unsafe extern "C" fn cb_keyboard_status(_proxy: *mut c_void, status: i32) {
-        if status == IME_KEYBOARD_STATUS_HIDE {
-            let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(target) = guard.as_ref() {
-                target.poster.post(PlatformCommand::ImeDismissed);
-            }
+        if status == IME_KEYBOARD_STATUS_HIDE
+            && let Some(poster) = active_ime_poster()
+        {
+            poster.post(PlatformCommand::ImeDismissed);
         }
     }
 
     unsafe extern "C" fn cb_enter_key(_proxy: *mut c_void, enter_key: i32) {
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(target) = guard.as_ref() else { return };
-        let client = target
-            .mirror
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .client;
+        let target = {
+            let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|target| {
+                let client = target
+                    .mirror
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .client;
+                (target.poster.clone(), client)
+            })
+        };
+        let Some((poster, client)) = target else {
+            return;
+        };
         let action = action_from_ohos_enter_key(enter_key);
         if action == crate::types::TextInputAction::Newline
             || action == crate::types::TextInputAction::None
         {
-            target
-                .poster
-                .post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(
-                    Key::Enter,
-                ))));
+            poster.post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(
+                Key::Enter,
+            ))));
         } else {
-            target
-                .poster
-                .post(PlatformCommand::Input(InputEvent::ImeAction {
-                    client,
-                    action,
-                }));
+            poster.post(PlatformCommand::Input(InputEvent::ImeAction {
+                client,
+                action,
+            }));
         }
     }
 
@@ -509,11 +514,8 @@ mod native {
             IME_DIRECTION_RIGHT => Key::Right,
             _ => return,
         };
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target) = guard.as_ref() {
-            target
-                .poster
-                .post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(key))));
+        if let Some(poster) = active_ime_poster() {
+            poster.post(PlatformCommand::Input(InputEvent::Key(KeyPress::new(key))));
         }
     }
 
@@ -528,9 +530,8 @@ mod native {
             },
             _ => return,
         };
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target) = guard.as_ref() {
-            target.poster.post(PlatformCommand::Input(event));
+        if let Some(poster) = active_ime_poster() {
+            poster.post(PlatformCommand::Input(event));
         }
     }
 
@@ -556,24 +557,20 @@ mod native {
             // SAFETY: `text` points to `length` UTF-16 code units.
             decode_utf16(unsafe { std::slice::from_raw_parts(text, length) })
         };
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target) = guard.as_ref() {
+        if let Some(poster) = active_ime_poster() {
             let event = if preview.is_empty() {
                 InputEvent::ClearComposing
             } else {
                 InputEvent::SetComposing(preview)
             };
-            target.poster.post(PlatformCommand::Input(event));
+            poster.post(PlatformCommand::Input(event));
         }
         IME_ERR_OK
     }
 
     unsafe extern "C" fn cb_finish_preview(_proxy: *mut c_void) {
-        let guard = ACTIVE_IME.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target) = guard.as_ref() {
-            target
-                .poster
-                .post(PlatformCommand::Input(InputEvent::ClearComposing));
+        if let Some(poster) = active_ime_poster() {
+            poster.post(PlatformCommand::Input(InputEvent::ClearComposing));
         }
     }
 

@@ -80,12 +80,11 @@ impl Poster {
     }
 
     pub fn post(&self, command: Command) {
-        if command.is_interactive_input() {
-            self.inbox.note_input_entry();
-            if let Some(shell) = self.shell.get().and_then(Weak::upgrade) {
-                let _ = shell.post_inline_or_schedule(command);
-                return;
-            }
+        if command.is_interactive_input()
+            && let Some(shell) = self.shell.get().and_then(Weak::upgrade)
+        {
+            let _ = shell.post_inline_or_schedule(command);
+            return;
         }
         self.inbox.post(command);
     }
@@ -98,14 +97,7 @@ impl Poster {
             shell.post_batch(commands);
             return;
         }
-        for command in commands {
-            if command.is_interactive_input() {
-                self.inbox.note_input_entry();
-            }
-            if !self.inbox.post(command) {
-                break;
-            }
-        }
+        let _ = self.inbox.post_batch(commands);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -263,12 +255,11 @@ impl Link {
     }
 
     pub fn post(&self, command: Command) {
-        if command.is_interactive_input() {
-            self.inbox.note_input_entry();
-            if let Some(shell) = self.weak_shell.get().and_then(Weak::upgrade) {
-                let _ = shell.post_inline_or_schedule(command);
-                return;
-            }
+        if command.is_interactive_input()
+            && let Some(shell) = self.weak_shell.get().and_then(Weak::upgrade)
+        {
+            let _ = shell.post_inline_or_schedule(command);
+            return;
         }
         self.inbox.post(command);
     }
@@ -281,14 +272,7 @@ impl Link {
             shell.post_batch(commands);
             return;
         }
-        for command in commands {
-            if command.is_interactive_input() {
-                self.inbox.note_input_entry();
-            }
-            if !self.inbox.post(command) {
-                break;
-            }
-        }
+        let _ = self.inbox.post_batch(commands);
     }
 
     /// Delete one image cache key and arm a single frame so the next paint requests it again.
@@ -483,6 +467,7 @@ pub(super) struct SurfaceState {
     revision: u64,
     point_scale: f32,
     present_retry_at: Option<i64>,
+    pending_present_input_ns: Option<u64>,
     raster_dirty: bool,
 }
 
@@ -494,6 +479,7 @@ impl SurfaceState {
             revision: 0,
             point_scale: 1.0,
             present_retry_at: None,
+            pending_present_input_ns: None,
             raster_dirty: true,
         }
     }
@@ -937,6 +923,7 @@ pub(super) fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
 fn on_command(
     runtime: &mut UiEngine,
     command: Command,
+    input_entry_ns: Option<u64>,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
     let busy = Arc::clone(&runtime.busy);
@@ -946,7 +933,7 @@ fn on_command(
         drop(busy_guard);
         return match outcome {
             Some(result) => result,
-            None => on_command(runtime, Command::Wake, acks),
+            None => on_command(runtime, Command::Wake, None, acks),
         };
     }
     if matches!(
@@ -1002,7 +989,7 @@ fn on_command(
         runtime.loop_state.compositor.epoch = runtime.loop_state.compositor.epoch.wrapping_add(1);
         compositor_animation::stop(runtime, None)
     };
-    let result = dispatch_command(runtime, command, acks);
+    let result = dispatch_command(runtime, command, input_entry_ns, acks);
     if interrupted
         && !wake_command
         && matches!(result, Ok(false))
@@ -1018,17 +1005,18 @@ fn on_command(
 fn dispatch_command(
     runtime: &mut UiEngine,
     command: Command,
+    input_entry_ns: Option<u64>,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
     match command {
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
-        command @ Command::Devtools { .. } => session_cmds::handle(runtime, command),
+        command @ Command::Devtools { .. } => session_cmds::handle(runtime, command, None),
         Command::Shutdown => Ok(true),
         command @ (Command::SurfaceDestroyed { .. }
         | Command::SurfaceReady(_)
         | Command::SurfaceChanged { .. }) => surface_cmds::handle(runtime, command, acks),
         #[cfg(debug_assertions)]
-        command @ Command::Development { .. } => session_cmds::handle(runtime, command),
+        command @ Command::Development { .. } => session_cmds::handle(runtime, command, None),
         command @ (Command::Pointer(_)
         | Command::PointerMoves { .. }
         | Command::Input(_)
@@ -1047,7 +1035,7 @@ fn dispatch_command(
         | Command::SemanticsAction(_)
         | Command::LaunchUrl(_)
         | Command::JsIo(_)
-        | Command::Io(_)) => session_cmds::handle(runtime, command),
+        | Command::Io(_)) => session_cmds::handle(runtime, command, input_entry_ns),
         command @ (Command::Invalidate
         | Command::MemoryWarning
         | Command::ImageReady(_)
@@ -1336,6 +1324,7 @@ fn flush_gpu(runtime: &mut UiEngine, reason: &'static str) {
     runtime.loop_state.surface.revision = runtime.loop_state.surface.revision.wrapping_add(1);
     runtime.graphics.post(RasterEngine::flush_gpu);
     runtime.loop_state.surface.present_retry_at = None;
+    runtime.loop_state.surface.pending_present_input_ns = None;
     runtime.loop_state.wake.set(None);
 }
 

@@ -573,63 +573,63 @@ mod native {
         let Some(state_arc) = state_arc else {
             return RESULT_OK;
         };
-        let mut state = state_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(poster) = state.poster.clone() else {
-            return RESULT_OK;
-        };
         let id = SemanticsId(element_id as u64);
-        match action {
-            ACTION_CLICK => {
-                poster.post(PlatformCommand::SemanticsAction(SemanticsAction::Activate(
+        let (poster, command) = {
+            let mut state = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(poster) = state.poster.clone() else {
+                return RESULT_OK;
+            };
+            let command = match action {
+                ACTION_CLICK => Some(PlatformCommand::SemanticsAction(SemanticsAction::Activate(
                     id,
-                )));
-            }
-            ACTION_GAIN_FOCUS => {
-                state.focused_id = Some(element_id);
-            }
-            ACTION_CLEAR_FOCUS => {
-                if state.focused_id == Some(element_id) {
-                    state.focused_id = None;
+                ))),
+                ACTION_GAIN_FOCUS => {
+                    state.focused_id = Some(element_id);
+                    None
                 }
-            }
-            ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD => {
-                if let Some(node) = state.nodes.iter().find(|n| n.id == id) {
-                    let (dx, dy) = if action == ACTION_SCROLL_FORWARD {
-                        node.scroll_forward
-                    } else {
-                        node.scroll_backward
-                    };
-                    if dx != 0.0 || dy != 0.0 {
-                        poster.post(PlatformCommand::SemanticsAction(SemanticsAction::Scroll {
-                            id,
-                            dx,
-                            dy,
-                        }));
+                ACTION_CLEAR_FOCUS => {
+                    if state.focused_id == Some(element_id) {
+                        state.focused_id = None;
                     }
+                    None
                 }
-            }
-            ACTION_SET_TEXT => {
-                if let Some(api) = a11y_api()
-                    && !args.is_null()
-                {
-                    let mut value: *mut c_char = std::ptr::null_mut();
-                    // SAFETY: `args` is live for this callback.
-                    if unsafe { (api.find_arg_by_key)(args, c"setText".as_ptr(), &mut value) }
-                        == RESULT_OK
-                        && !value.is_null()
-                    {
-                        // SAFETY: `value` is a NUL-terminated C string.
-                        let text = unsafe { std::ffi::CStr::from_ptr(value) }
-                            .to_string_lossy()
-                            .into_owned();
-                        poster.post(PlatformCommand::SemanticsAction(SemanticsAction::SetText {
-                            id,
-                            text,
-                        }));
-                    }
+                ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD => {
+                    state.nodes.iter().find(|n| n.id == id).and_then(|node| {
+                        let (dx, dy) = if action == ACTION_SCROLL_FORWARD {
+                            node.scroll_forward
+                        } else {
+                            node.scroll_backward
+                        };
+                        (dx != 0.0 || dy != 0.0).then_some(PlatformCommand::SemanticsAction(
+                            SemanticsAction::Scroll { id, dx, dy },
+                        ))
+                    })
                 }
+                ACTION_SET_TEXT => None,
+                _ => None,
+            };
+            (poster, command)
+        };
+        if let Some(command) = command {
+            poster.post(command);
+        } else if action == ACTION_SET_TEXT
+            && let Some(api) = a11y_api()
+            && !args.is_null()
+        {
+            let mut value: *mut c_char = std::ptr::null_mut();
+            // SAFETY: `args` is live for this callback.
+            if unsafe { (api.find_arg_by_key)(args, c"setText".as_ptr(), &mut value) } == RESULT_OK
+                && !value.is_null()
+            {
+                // SAFETY: `value` is a NUL-terminated C string.
+                let text = unsafe { std::ffi::CStr::from_ptr(value) }
+                    .to_string_lossy()
+                    .into_owned();
+                poster.post(PlatformCommand::SemanticsAction(SemanticsAction::SetText {
+                    id,
+                    text,
+                }));
             }
-            _ => {}
         }
         RESULT_OK
     }
