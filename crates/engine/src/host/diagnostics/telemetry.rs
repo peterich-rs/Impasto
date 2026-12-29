@@ -30,6 +30,9 @@ impl FrameTrigger {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScheduleTiming {
     pub trigger: FrameTrigger,
+    /// Monotonic process timestamp when the earliest unpresented interactive input
+    /// contributing to this frame entered the host link/poster on the platform thread.
+    pub input_received_ns: Option<u64>,
     pub vsync_ns: Option<u64>,
     /// Platform presentation target expressed in the process monotonic clock.
     pub target_present_ns: Option<u64>,
@@ -39,6 +42,8 @@ pub struct ScheduleTiming {
     pub submit_done_ns: Option<u64>,
     pub present_start_ns: Option<u64>,
     pub present_done_ns: u64,
+    /// True only when `surfaces.present` completed without an error.
+    pub present_succeeded: bool,
     pub budget_ns: u64,
     pub missed_vsync: bool,
     /// Raster submissions already pending when the UI queue admitted this frame.
@@ -70,6 +75,17 @@ impl ScheduleTiming {
         duration_ms(self.ui_done_ns, self.raster_start_ns)
     }
 
+    pub fn input_to_ui_start_ms(self) -> Option<f64> {
+        self.input_received_ns
+            .map(|received| duration_ms(received, self.ui_start_ns))
+    }
+
+    pub fn input_to_present_ms(self) -> Option<f64> {
+        self.input_received_ns
+            .filter(|_| self.present_succeeded && self.present_done_ns > 0)
+            .map(|received| duration_ms(received, self.present_done_ns))
+    }
+
     pub fn e2e_ns(self) -> u64 {
         self.present_done_ns.saturating_sub(self.start_ns())
     }
@@ -89,8 +105,9 @@ impl ScheduleTiming {
             .map(|target| duration_ms(target, self.present_done_ns))
     }
 
-    pub(crate) fn finish_present(&mut self, present_done_ns: u64) {
+    pub(crate) fn finish_present(&mut self, present_done_ns: u64, succeeded: bool) {
         self.present_done_ns = present_done_ns;
+        self.present_succeeded = succeeded;
         let deadline_ns = self.target_present_ns.or_else(|| {
             (self.budget_ns > 0).then(|| self.start_ns().saturating_add(self.budget_ns))
         });
@@ -117,4 +134,27 @@ pub(crate) fn mono_ns_at(at: Instant) -> u64 {
             .as_nanos(),
     )
     .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScheduleTiming;
+
+    #[test]
+    fn input_to_present_ms_excludes_failed_presentations() {
+        let mut schedule = ScheduleTiming {
+            input_received_ns: Some(1_000_000),
+            ui_start_ns: 2_000_000,
+            ..ScheduleTiming::default()
+        };
+        schedule.finish_present(5_000_000, false);
+        assert_eq!(schedule.present_done_ns, 5_000_000);
+        assert!(!schedule.present_succeeded);
+        assert_eq!(schedule.input_to_ui_start_ms(), Some(1.0));
+        assert_eq!(schedule.input_to_present_ms(), None);
+
+        schedule.finish_present(9_000_000, true);
+        assert!(schedule.present_succeeded);
+        assert_eq!(schedule.input_to_present_ms(), Some(8.0));
+    }
 }

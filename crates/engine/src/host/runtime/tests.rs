@@ -312,9 +312,7 @@ impl TestHarness {
                 })),
                 plugins: None,
                 registry: Arc::new(crate::session::ModuleRegistry::new(Vec::new())),
-                _window: Arc::new(super::Poster {
-                    inbox: Arc::new(Inbox::new()),
-                }),
+                _window: Arc::new(super::Poster::detached(Arc::new(Inbox::new()))),
                 latest: None,
                 input: crate::host::input::Input::new(),
                 idle_gc: Default::default(),
@@ -334,7 +332,8 @@ impl TestHarness {
     }
 
     fn command(&mut self, command: Command) -> bool {
-        on_command(&mut self.runtime, command, &self.acks).unwrap_or_else(|error| panic!("{error}"))
+        on_command(&mut self.runtime, command, None, &self.acks)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     fn open_dummy(&mut self) -> SurfaceId {
@@ -1082,6 +1081,7 @@ fn platform_shutdown_joins_ui_boot_and_raster_with_or_without_pending_handoff() 
             owned_threads: Some((Arc::clone(&boot), Arc::clone(&raster))),
             worker_pool: Mutex::new(None),
             cancelled: startup.cancelled,
+            ready: Default::default(),
             queued: Default::default(),
             draining: Default::default(),
             exit: Mutex::new(Some((guard, Box::new(|_| {})))),
@@ -2042,6 +2042,7 @@ fn shutdown_during_pending_platform_handoff_drops_ui_on_eligible_thread() {
         owned_threads: None,
         worker_pool: Mutex::new(None),
         cancelled: Arc::new(AtomicBool::new(false)),
+        ready: AtomicBool::new(true),
         queued: AtomicBool::new(false),
         draining: AtomicBool::new(false),
         exit: Mutex::new(Some((
@@ -2108,3 +2109,4 @@ fn test_rgba_handle(source: &str, generation: u64, animated: bool, px: [u8; 4]) 
 }
 
 mod external_images;
+mod sync_input;

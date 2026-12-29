@@ -965,10 +965,12 @@ HostDeliverAsync ==
                               !.asyncFresh = FALSE]
     /\ UNCHANGED << coreVars, prefetch, motionDeadline, bootState >>
 
-\* Main-thread touch input primes Choreographer ahead of Rust's async Handler message
-\* (Android ImpastoView.kt -> FrameScheduler.primeTouch()).
+\* Main-thread touch input primes Choreographer / Soloist when no concrete token is pending
+\* on the host clock yet (e.g. during ui-boot handoff or while Raster is in flight)
+\* (Android ImpastoView.kt -> FrameScheduler.primeTouch(), OHOS OhosVsyncDriver::prime_touch()).
 HostPrimeTouch ==
     /\ hostClock.surfaceReady
+    /\ hostClock.hostTok = NONE
     /\ ~hostClock.primedByTouch
     /\ hostClock' = [hostClock EXCEPT !.primedByTouch = TRUE]
     /\ UNCHANGED << coreVars, prefetch, motionDeadline, bootState >>

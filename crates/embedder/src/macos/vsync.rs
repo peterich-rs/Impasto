@@ -87,13 +87,63 @@ struct WindowState {
 
 pub struct WindowClock(Arc<WindowState>);
 
+struct MainLinkEntry {
+    link: Retained<CADisplayLink>,
+    target: Retained<WindowTarget>,
+}
+
 thread_local! {
-    static WINDOW_LINKS: RefCell<HashMap<u64, Retained<CADisplayLink>>> = RefCell::default();
+    static WINDOW_LINKS: RefCell<HashMap<u64, MainLinkEntry>> = RefCell::default();
+    static EVENT_DISPATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static STAGED_SHORT_CIRCUITS: RefCell<Vec<Arc<WindowState>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lexical scope marking synchronous AppKit input event dispatch on the main thread.
+///
+/// When a paused `CADisplayLink` is woken synchronously inside this scope, the first frame
+/// is pulsed immediately as the outermost scope exits (instead of waiting an entire VSync
+/// period for the newly unpaused display link to start ticking).
+pub(crate) struct EventDispatchGuard {
+    active: bool,
+}
+
+pub(crate) fn enter_event_dispatch() -> EventDispatchGuard {
+    enter_event_dispatch_checked(MainThreadMarker::new().is_some())
+}
+
+fn enter_event_dispatch_checked(is_main_thread: bool) -> EventDispatchGuard {
+    if !is_main_thread {
+        return EventDispatchGuard { active: false };
+    }
+    EVENT_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    EventDispatchGuard { active: true }
+}
+
+impl Drop for EventDispatchGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let outermost = EVENT_DISPATCH_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next == 0
+        });
+        if !outermost {
+            return;
+        }
+        let staged = STAGED_SHORT_CIRCUITS.with_borrow_mut(std::mem::take);
+        for state in staged {
+            state.flush_staged_short_circuit();
+        }
+    }
 }
 
 struct WindowTargetState {
     clock: Arc<WindowState>,
     idle_ticks: Cell<u8>,
+    unpaused_in_event: Cell<bool>,
+    short_circuit_floor: Cell<f64>,
 }
 
 define_class!(
@@ -109,6 +159,14 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, link: &CADisplayLink) {
             let target = self.ivars();
+            let floor = target.short_circuit_floor.get();
+            if floor > 0.0 {
+                let ts = link.timestamp();
+                if ts.is_finite() && ts > 0.0 && ts < floor {
+                    return;
+                }
+                target.short_circuit_floor.set(0.0);
+            }
             let state = &target.clock;
             let request = state
                 .pending
@@ -160,6 +218,8 @@ impl WindowClock {
             let target = WindowTarget::alloc(mtm).set_ivars(WindowTargetState {
                 clock: Arc::clone(&self.0),
                 idle_ticks: Cell::new(0),
+                unpaused_in_event: Cell::new(false),
+                short_circuit_floor: Cell::new(0.0),
             });
             // SAFETY: WindowTarget is a valid NSObject subclass and its tick selector accepts CADisplayLink.
             let target: Retained<WindowTarget> = unsafe { objc2::msg_send![super(target), init] };
@@ -171,7 +231,7 @@ impl WindowClock {
                 link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes)
             };
             WINDOW_LINKS.with_borrow_mut(|links| {
-                links.insert(self.0.id, link);
+                links.insert(self.0.id, MainLinkEntry { link, target });
             });
         }
         self.0.update_link();
@@ -184,13 +244,15 @@ impl WindowClock {
 }
 
 impl WindowState {
-    fn update_link(&self) {
+    fn update_link(self: &Arc<Self>) {
         let state = *self
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let dispatching_event = EVENT_DISPATCH_DEPTH.with(Cell::get) > 0;
+        let mut stage_short_circuit = false;
         WINDOW_LINKS.with_borrow(|links| {
-            let Some(link) = links.get(&self.id) else {
+            let Some(entry) = links.get(&self.id) else {
                 return;
             };
             let hint = state
@@ -203,13 +265,68 @@ impl WindowState {
                 maximum,
                 preferred,
             };
-            if link.preferredFrameRateRange() != range {
-                link.setPreferredFrameRateRange(range);
+            if entry.link.preferredFrameRateRange() != range {
+                entry.link.setPreferredFrameRateRange(range);
             }
-            if state.request.is_some() && link.isPaused() {
-                link.setPaused(false);
+            if state.request.is_some() {
+                entry.target.ivars().idle_ticks.set(IDLE_TICKS);
+                if entry.link.isPaused() {
+                    entry.link.setPaused(false);
+                    if dispatching_event {
+                        entry.target.ivars().unpaused_in_event.set(true);
+                    }
+                }
+                if dispatching_event && entry.target.ivars().unpaused_in_event.get() {
+                    stage_short_circuit = true;
+                }
             }
         });
+        if stage_short_circuit {
+            STAGED_SHORT_CIRCUITS.with_borrow_mut(|staged| {
+                if !staged.iter().any(|existing| existing.id == self.id) {
+                    staged.push(Arc::clone(self));
+                }
+            });
+        }
+    }
+
+    fn flush_staged_short_circuit(&self) {
+        let mut live = false;
+        WINDOW_LINKS.with_borrow(|links| {
+            if let Some(entry) = links.get(&self.id) {
+                entry.target.ivars().unpaused_in_event.set(false);
+                live = true;
+            }
+        });
+        if !live {
+            return;
+        }
+        let request = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .request
+            .take();
+        let Some((token, _)) = request else {
+            return;
+        };
+        let now = CACurrentMediaTime();
+        WINDOW_LINKS.with_borrow(|links| {
+            if let Some(entry) = links.get(&self.id) {
+                entry.target.ivars().idle_ticks.set(IDLE_TICKS);
+                entry.target.ivars().short_circuit_floor.set(now);
+            }
+        });
+        let callback = self
+            .post
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            let fallback_hz = f64::from(self.maximum_rate.load(Ordering::Relaxed)).max(1.0);
+            let time = sanitize_vsync_frame_time(now, now + 1.0 / fallback_hz, now, fallback_hz);
+            callback(token, time);
+        }
     }
 }
 
@@ -263,8 +380,8 @@ impl Drop for WindowClock {
     fn drop(&mut self) {
         let id = self.0.id;
         crate::macos::app::on_main(Box::new(move || {
-            if let Some(link) = WINDOW_LINKS.with_borrow_mut(|links| links.remove(&id)) {
-                link.invalidate();
+            if let Some(entry) = WINDOW_LINKS.with_borrow_mut(|links| links.remove(&id)) {
+                entry.link.invalidate();
             }
         }));
     }
@@ -453,3 +570,40 @@ fn refresh_hz(stamp: &CVTimeStamp) -> Option<f64> {
 
 // The generated binding's callback alias includes `CVOptionFlags`.
 const _: CVDisplayLinkOutputCallback = Some(on_frame);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_dispatch_guard_tracks_nested_depth_and_ignores_off_main_callers() {
+        assert_eq!(EVENT_DISPATCH_DEPTH.with(Cell::get), 0);
+        {
+            let _off_main = enter_event_dispatch_checked(false);
+            assert_eq!(EVENT_DISPATCH_DEPTH.with(Cell::get), 0);
+        }
+        {
+            let _outer = enter_event_dispatch_checked(true);
+            assert_eq!(EVENT_DISPATCH_DEPTH.with(Cell::get), 1);
+            {
+                let _inner = enter_event_dispatch_checked(true);
+                assert_eq!(EVENT_DISPATCH_DEPTH.with(Cell::get), 2);
+            }
+            assert_eq!(EVENT_DISPATCH_DEPTH.with(Cell::get), 1);
+        }
+        assert_eq!(EVENT_DISPATCH_DEPTH.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn window_clock_cancel_ignores_stale_token_and_clears_matching_token() {
+        let clock = WindowClock::new();
+        clock.request_frame_with_rate(FrameToken(1), FrameRateHint::Interactive);
+        clock.cancel_if_token(FrameToken(99));
+        assert_eq!(
+            clock.0.pending.lock().unwrap().request,
+            Some((FrameToken(1), FrameRateHint::Interactive))
+        );
+        clock.cancel_if_token(FrameToken(1));
+        assert_eq!(clock.0.pending.lock().unwrap().request, None);
+    }
+}

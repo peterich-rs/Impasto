@@ -30,8 +30,13 @@ internal class FrameScheduler(private val view: ImpastoView) {
     }
 
     fun primeTouch() {
-        primedByTouch = true
-        postCallback()
+        // Synchronous main-thread input arming normally populates `pending` before returning.
+        // Only prime with TOUCH_VSYNC (0L) when no concrete token is pending yet (for example,
+        // during ui-boot handoff or while an earlier frame is still in flight on Raster).
+        if (pending == null) {
+            primedByTouch = true
+            postCallback()
+        }
     }
 
     private fun postCallback() {

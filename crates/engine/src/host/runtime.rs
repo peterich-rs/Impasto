@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::session::FrameTime;
@@ -54,11 +54,50 @@ pub fn console_log() -> crate::host::ConsoleLog {
 #[derive(Clone)]
 pub struct Poster {
     inbox: Arc<Inbox>,
+    shell: Arc<OnceLock<Weak<WindowRuntime>>>,
 }
 
 impl Poster {
+    fn new(inbox: Arc<Inbox>, shell: Arc<OnceLock<Weak<WindowRuntime>>>) -> Self {
+        Self { inbox, shell }
+    }
+
+    fn from_shell(inbox: Arc<Inbox>, shell: &Arc<WindowRuntime>) -> Self {
+        let slot = OnceLock::new();
+        let _ = slot.set(Arc::downgrade(shell));
+        Self {
+            inbox,
+            shell: Arc::new(slot),
+        }
+    }
+
+    #[cfg(test)]
+    fn detached(inbox: Arc<Inbox>) -> Self {
+        Self {
+            inbox,
+            shell: Arc::new(OnceLock::new()),
+        }
+    }
+
     pub fn post(&self, command: Command) {
+        if command.is_interactive_input()
+            && let Some(shell) = self.shell.get().and_then(Weak::upgrade)
+        {
+            let _ = shell.post_inline_or_schedule(command);
+            return;
+        }
         self.inbox.post(command);
+    }
+
+    pub fn post_batch<I>(&self, commands: I)
+    where
+        I: IntoIterator<Item = Command>,
+    {
+        if let Some(shell) = self.shell.get().and_then(Weak::upgrade) {
+            shell.post_batch(commands);
+            return;
+        }
+        let _ = self.inbox.post_batch(commands);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
@@ -207,17 +246,33 @@ pub struct Link {
     acks: Arc<Acks>,
     cancelled: Arc<AtomicBool>,
     shell: Arc<Mutex<Option<Arc<WindowRuntime>>>>,
+    weak_shell: Arc<OnceLock<Weak<WindowRuntime>>>,
 }
 
 impl Link {
     pub fn poster(&self) -> Poster {
-        Poster {
-            inbox: Arc::clone(&self.inbox),
-        }
+        Poster::new(Arc::clone(&self.inbox), Arc::clone(&self.weak_shell))
     }
 
     pub fn post(&self, command: Command) {
+        if command.is_interactive_input()
+            && let Some(shell) = self.weak_shell.get().and_then(Weak::upgrade)
+        {
+            let _ = shell.post_inline_or_schedule(command);
+            return;
+        }
         self.inbox.post(command);
+    }
+
+    pub fn post_batch<I>(&self, commands: I)
+    where
+        I: IntoIterator<Item = Command>,
+    {
+        if let Some(shell) = self.weak_shell.get().and_then(Weak::upgrade) {
+            shell.post_batch(commands);
+            return;
+        }
+        let _ = self.inbox.post_batch(commands);
     }
 
     /// Delete one image cache key and arm a single frame so the next paint requests it again.
@@ -412,6 +467,7 @@ pub(super) struct SurfaceState {
     revision: u64,
     point_scale: f32,
     present_retry_at: Option<i64>,
+    pending_present_input_ns: Option<u64>,
     raster_dirty: bool,
 }
 
@@ -423,6 +479,7 @@ impl SurfaceState {
             revision: 0,
             point_scale: 1.0,
             present_retry_at: None,
+            pending_present_input_ns: None,
             raster_dirty: true,
         }
     }
@@ -866,6 +923,7 @@ pub(super) fn session_call_result<R>(body: impl FnOnce() -> R) -> Option<R> {
 fn on_command(
     runtime: &mut UiEngine,
     command: Command,
+    input_entry_ns: Option<u64>,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
     let busy = Arc::clone(&runtime.busy);
@@ -875,19 +933,36 @@ fn on_command(
         drop(busy_guard);
         return match outcome {
             Some(result) => result,
-            None => on_command(runtime, Command::Wake, acks),
+            None => on_command(runtime, Command::Wake, None, acks),
         };
     }
     if matches!(
         &command,
         Command::Input(_) | Command::BackGesture(_) | Command::PointerMoves { .. }
-    ) || matches!(&command, Command::Pointer(event)
-            if matches!(event.phase, crate::input::Phase::Down | crate::input::Phase::Wheel | crate::input::Phase::Zoom))
-    {
+    ) || matches!(
+        &command,
+        Command::Pointer(event)
+            if matches!(
+                event.phase,
+                crate::input::Phase::Down
+                    | crate::input::Phase::Move
+                    | crate::input::Phase::Up
+                    | crate::input::Phase::Wheel
+                    | crate::input::Phase::Zoom
+            )
+    ) {
         idle_gc::note_input_activity(runtime, Instant::now());
         if matches!(&command, Command::Input(_) | Command::BackGesture(_))
-            || matches!(&command, Command::Pointer(event)
-                if matches!(event.phase, crate::input::Phase::Down | crate::input::Phase::Wheel | crate::input::Phase::Zoom))
+            || matches!(
+                &command,
+                Command::Pointer(event)
+                    if matches!(
+                        event.phase,
+                        crate::input::Phase::Down
+                            | crate::input::Phase::Wheel
+                            | crate::input::Phase::Zoom
+                    )
+            )
         {
             static NEXT_INTERACTION: AtomicU64 = AtomicU64::new(1);
             let id = NEXT_INTERACTION.fetch_add(1, Ordering::Relaxed);
@@ -914,7 +989,7 @@ fn on_command(
         runtime.loop_state.compositor.epoch = runtime.loop_state.compositor.epoch.wrapping_add(1);
         compositor_animation::stop(runtime, None)
     };
-    let result = dispatch_command(runtime, command, acks);
+    let result = dispatch_command(runtime, command, input_entry_ns, acks);
     if interrupted
         && !wake_command
         && matches!(result, Ok(false))
@@ -930,17 +1005,18 @@ fn on_command(
 fn dispatch_command(
     runtime: &mut UiEngine,
     command: Command,
+    input_entry_ns: Option<u64>,
     acks: &Arc<Acks>,
 ) -> Result<bool, BootError> {
     match command {
         #[cfg(any(debug_assertions, feature = "devtools-server"))]
-        command @ Command::Devtools { .. } => session_cmds::handle(runtime, command),
+        command @ Command::Devtools { .. } => session_cmds::handle(runtime, command, None),
         Command::Shutdown => Ok(true),
         command @ (Command::SurfaceDestroyed { .. }
         | Command::SurfaceReady(_)
         | Command::SurfaceChanged { .. }) => surface_cmds::handle(runtime, command, acks),
         #[cfg(debug_assertions)]
-        command @ Command::Development { .. } => session_cmds::handle(runtime, command),
+        command @ Command::Development { .. } => session_cmds::handle(runtime, command, None),
         command @ (Command::Pointer(_)
         | Command::PointerMoves { .. }
         | Command::Input(_)
@@ -959,7 +1035,7 @@ fn dispatch_command(
         | Command::SemanticsAction(_)
         | Command::LaunchUrl(_)
         | Command::JsIo(_)
-        | Command::Io(_)) => session_cmds::handle(runtime, command),
+        | Command::Io(_)) => session_cmds::handle(runtime, command, input_entry_ns),
         command @ (Command::Invalidate
         | Command::MemoryWarning
         | Command::ImageReady(_)
@@ -1248,6 +1324,7 @@ fn flush_gpu(runtime: &mut UiEngine, reason: &'static str) {
     runtime.loop_state.surface.revision = runtime.loop_state.surface.revision.wrapping_add(1);
     runtime.graphics.post(RasterEngine::flush_gpu);
     runtime.loop_state.surface.present_retry_at = None;
+    runtime.loop_state.surface.pending_present_input_ns = None;
     runtime.loop_state.wake.set(None);
 }
 

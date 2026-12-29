@@ -284,6 +284,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            let _dispatch = crate::macos::vsync::enter_event_dispatch();
             let modifiers = modifiers_of(event);
             let chord = modifiers.contains(Modifiers::CONTROL)
                 || modifiers.contains(Modifiers::ALT)
@@ -502,6 +503,7 @@ impl ContentView {
     }
 
     fn post_outside(&self, event: &NSEvent) {
+        let _dispatch = crate::macos::vsync::enter_event_dispatch();
         let local = self.convertPoint_fromView(event.locationInWindow(), None);
         let (x, y) =
             crate::macos::pointer::scene_point(local.x, local.y, self.bounds().size.height);
@@ -531,6 +533,7 @@ impl ContentView {
         }
         let scale = delta.exp().clamp(0.1, 10.0);
         if scale != 1.0 {
+            let _dispatch = crate::macos::vsync::enter_event_dispatch();
             let local = self.convertPoint_fromView(event.locationInWindow(), None);
             let (x, y) =
                 crate::macos::pointer::scene_point(local.x, local.y, self.bounds().size.height);
@@ -546,6 +549,7 @@ impl ContentView {
     }
 
     fn enqueue(&self, phase: Phase, event: &NSEvent, button: Button) {
+        let _dispatch = crate::macos::vsync::enter_event_dispatch();
         let local = self.convertPoint_fromView(event.locationInWindow(), None);
         let height = self.bounds().size.height;
         let modifiers = modifiers_of(event);
@@ -578,11 +582,13 @@ impl ContentView {
     }
 
     fn post_edits(&self, events: Vec<InputEvent>) {
-        for event in events {
-            self.ivars()
-                .poster
-                .post(crate::PlatformCommand::Input(event));
+        if events.is_empty() {
+            return;
         }
+        let _dispatch = crate::macos::vsync::enter_event_dispatch();
+        self.ivars()
+            .poster
+            .post_batch(events.into_iter().map(crate::PlatformCommand::Input));
     }
 
     fn insert_marked_text(&self, object: &AnyObject) {

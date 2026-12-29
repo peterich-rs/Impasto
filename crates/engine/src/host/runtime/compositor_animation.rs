@@ -625,6 +625,7 @@ impl Plan {
             time,
             frame_started,
             ui_work: std::time::Duration::ZERO,
+            input_received_ns: None,
             schedule,
             telemetry,
             runtime_sample: None,

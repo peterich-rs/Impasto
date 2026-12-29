@@ -86,7 +86,11 @@ pub(super) fn on_frame(
             &mut schedule,
         );
     }
-    let (paused, gesture_ms) = deliver_frame_input(runtime, time);
+    let (paused, gesture_ms, input_received_ns) =
+        deliver_frame_input(runtime, time, prefetch_generation.is_none());
+    if let (Some(schedule), Some(received_ns)) = (schedule.as_mut(), input_received_ns) {
+        schedule.input_received_ns = Some(received_ns);
+    }
     let session_started = Instant::now();
     let Some(SessionFrame {
         again,
@@ -141,6 +145,7 @@ pub(super) fn on_frame(
         time,
         frame_started,
         ui_work: frame_started.elapsed(),
+        input_received_ns,
         schedule,
         telemetry: runtime
             .host
@@ -411,6 +416,10 @@ fn finish_raster_frame(
         retry_at,
         image_results,
     } = completion;
+    let present_error = output
+        .timing
+        .as_ref()
+        .and_then(|timing| timing.present_error);
     let first_frame_timing = output.timing.as_ref().map(|timing| {
         (
             timing.layout_ms,
@@ -518,6 +527,12 @@ fn finish_raster_frame(
         }
     }
     runtime.loop_state.surface.present_retry_at = retry_at;
+    if !output.shown && (retry_at.is_some() || (output.again && present_error.is_some())) {
+        crate::host::input::merge_earliest_ns(
+            &mut runtime.loop_state.surface.pending_present_input_ns,
+            submission.input_received_ns,
+        );
+    }
     if output.again || retry_at.is_some() {
         runtime.loop_state.surface.raster_dirty = true;
     }
@@ -631,8 +646,19 @@ pub(super) fn flush_frozen_input_on_pause(runtime: &mut UiEngine) {
     }
 }
 
-fn deliver_frame_input(runtime: &mut UiEngine, time: FrameTime) -> (bool, f64) {
+fn deliver_frame_input(
+    runtime: &mut UiEngine,
+    time: FrameTime,
+    include_retry_input: bool,
+) -> (bool, f64, Option<u64>) {
     let frame = runtime.host.input.begin_frame();
+    let mut input_received_ns = frame.earliest_input_ns;
+    if include_retry_input {
+        crate::host::input::merge_earliest_ns(
+            &mut input_received_ns,
+            runtime.loop_state.surface.pending_present_input_ns.take(),
+        );
+    }
     if let Some(session) = runtime.host.session.as_mut() {
         session_call(|| session.prepare_frame_input(time));
     }
@@ -677,7 +703,7 @@ fn deliver_frame_input(runtime: &mut UiEngine, time: FrameTime) -> (bool, f64) {
     }
     let gesture_ms = gesture_started.elapsed().as_secs_f64() * 1000.0;
     drop(input_trace);
-    (frame.paused, gesture_ms)
+    (frame.paused, gesture_ms, input_received_ns)
 }
 
 struct SessionFrame {

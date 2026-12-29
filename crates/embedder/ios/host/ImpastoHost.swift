@@ -639,40 +639,47 @@ public final class ImpastoHost {
         }
     }
 
+    func withEventDispatch<R>(_ body: () -> R) -> R {
+        frameClock.withEventDispatch(body)
+    }
+
     func pointer(
         _ candidate: ImpastoViewController, _ sample: PointerSample,
         history: [ImpastoIOSPointerPoint] = []
     ) -> Bool {
         guard controller === candidate, state == .ready, let handle = connection.handle, let surface else { return false }
         if sample.phase != .cancel && lifecycle != .resumed { return false }
-        if sample.phase == .down {
-            frameClock.notePointerDown()
-        }
-        if !history.isEmpty {
-            let point = ImpastoIOSPointerPoint(
-                x: Float(sample.point.x), y: Float(sample.point.y), seconds: sample.time
-            )
-            history.withUnsafeBufferPointer { positions in
-                impasto_ios_pointer_move(
-                    handle, surface.id, sample.id, sample.kind, point, sample.buttons, sample.modifiers,
-                    sample.pencil?.force ?? 0, sample.pencil?.radius ?? 0,
-                    sample.pencil?.altitude ?? 0, sample.pencil?.azimuth ?? 0,
-                    positions.baseAddress, positions.count
+        os_signpost(
+            .event, log: renderLog, name: "Pointer Input",
+            "phase=%u id=%llu", sample.phase.rawValue, sample.id
+        )
+        frameClock.withEventDispatch {
+            if !history.isEmpty {
+                let point = ImpastoIOSPointerPoint(
+                    x: Float(sample.point.x), y: Float(sample.point.y), seconds: sample.time
+                )
+                history.withUnsafeBufferPointer { positions in
+                    impasto_ios_pointer_move(
+                        handle, surface.id, sample.id, sample.kind, point, sample.buttons, sample.modifiers,
+                        sample.pencil?.force ?? 0, sample.pencil?.radius ?? 0,
+                        sample.pencil?.altitude ?? 0, sample.pencil?.azimuth ?? 0,
+                        positions.baseAddress, positions.count
+                    )
+                }
+            } else if let pencil = sample.pencil {
+                impasto_ios_pen(
+                    handle, surface.id, sample.id, sample.phase.rawValue,
+                    Float(sample.point.x), Float(sample.point.y), sample.time,
+                    pencil.force, pencil.radius, pencil.altitude, pencil.azimuth, sample.modifiers
+                )
+            } else {
+                impasto_ios_pointer(
+                    handle, sample.id, sample.kind, sample.phase.rawValue,
+                    Float(sample.point.x), Float(sample.point.y), sample.time,
+                    sample.button, sample.buttons, sample.modifiers,
+                    Float(sample.delta.x), Float(sample.delta.y), sample.zoom
                 )
             }
-        } else if let pencil = sample.pencil {
-            impasto_ios_pen(
-                handle, surface.id, sample.id, sample.phase.rawValue,
-                Float(sample.point.x), Float(sample.point.y), sample.time,
-                pencil.force, pencil.radius, pencil.altitude, pencil.azimuth, sample.modifiers
-            )
-        } else {
-            impasto_ios_pointer(
-                handle, sample.id, sample.kind, sample.phase.rawValue,
-                Float(sample.point.x), Float(sample.point.y), sample.time,
-                sample.button, sample.buttons, sample.modifiers,
-                Float(sample.delta.x), Float(sample.delta.y), sample.zoom
-            )
         }
         return true
     }
@@ -680,9 +687,11 @@ public final class ImpastoHost {
     func key(_ candidate: ImpastoViewController, name: String, modifiers: UInt32, released: Bool = false) -> Bool {
         guard controller === candidate, candidate.hasWindowFocus,
               let handle = connection.handle, let surface else { return false }
-        name.withCString {
-            if released { impasto_ios_key_up(handle, surface.id, $0, modifiers) }
-            else { impasto_ios_key(handle, surface.id, $0, modifiers) }
+        frameClock.withEventDispatch {
+            name.withCString {
+                if released { impasto_ios_key_up(handle, surface.id, $0, modifiers) }
+                else { impasto_ios_key(handle, surface.id, $0, modifiers) }
+            }
         }
         return true
     }
@@ -693,23 +702,29 @@ public final class ImpastoHost {
     ) {
         guard controller === candidate, let handle = connection.handle, let surface else { return }
         let bytes = Data(snapshot.text.utf8)
-        bytes.withUnsafeBytes { text in
-            impasto_ios_ime_replace(
-                handle, surface.id, client, sequence,
-                text.bindMemory(to: UInt8.self).baseAddress, text.count,
-                snapshot.start, snapshot.end, snapshot.composeStart, snapshot.composeEnd
-            )
+        frameClock.withEventDispatch {
+            bytes.withUnsafeBytes { text in
+                impasto_ios_ime_replace(
+                    handle, surface.id, client, sequence,
+                    text.bindMemory(to: UInt8.self).baseAddress, text.count,
+                    snapshot.start, snapshot.end, snapshot.composeStart, snapshot.composeEnd
+                )
+            }
         }
     }
 
     func dismissEditing(_ candidate: ImpastoViewController, client: UInt64) {
         guard controller === candidate, let handle = connection.handle, let surface else { return }
-        impasto_ios_ime_dismiss(handle, surface.id, client)
+        frameClock.withEventDispatch {
+            impasto_ios_ime_dismiss(handle, surface.id, client)
+        }
     }
 
     func editingAction(_ candidate: ImpastoViewController, client: UInt64, action: Int32) {
         guard controller === candidate, let handle = connection.handle, let surface else { return }
-        impasto_ios_ime_action(handle, surface.id, client, action)
+        frameClock.withEventDispatch {
+            impasto_ios_ime_action(handle, surface.id, client, action)
+        }
     }
 
     func updateKeyboard(
@@ -737,11 +752,13 @@ public final class ImpastoHost {
         guard controller === candidate, candidate.hasWindowFocus,
               let handle = connection.handle, let surface else { return false }
         let bytes = Data(text.utf8)
-        bytes.withUnsafeBytes { text in
-            impasto_ios_semantics_action(
-                handle, surface.id, node, action.rawValue, Float(dx), Float(dy), start, end,
-                text.bindMemory(to: UInt8.self).baseAddress, text.count
-            )
+        frameClock.withEventDispatch {
+            bytes.withUnsafeBytes { text in
+                impasto_ios_semantics_action(
+                    handle, surface.id, node, action.rawValue, Float(dx), Float(dy), start, end,
+                    text.bindMemory(to: UInt8.self).baseAddress, text.count
+                )
+            }
         }
         return true
     }
@@ -749,7 +766,9 @@ public final class ImpastoHost {
     func back(_ candidate: ImpastoViewController, phase: UInt32, progress: Float, fromRight: Bool) -> Bool {
         guard controller === candidate, phase == 2 || candidate.hasWindowFocus,
               let handle = connection.handle, let surface else { return false }
-        impasto_ios_back(handle, surface.id, phase, progress, fromRight)
+        frameClock.withEventDispatch {
+            impasto_ios_back(handle, surface.id, phase, progress, fromRight)
+        }
         return true
     }
 
@@ -989,8 +1008,10 @@ private final class FrameClock: NSObject {
     private var lifetime: DisplayLinkLifetime?
     private var latestOrder: UInt64 = 0
     private var token: UInt64?
-    private var shortCircuitToken: UInt64?
-    private var pendingPointerDown = false
+    private var dispatchingEventDepth = 0
+    private var unpausedInCurrentEvent = false
+    private var stagedShortCircuit: (token: UInt64, start: CFTimeInterval, target: CFTimeInterval)?
+    private var shortCircuitFloor: CFTimeInterval = 0
     private var maximumRate: Float = 60
     private var actualRate: Double = 60
     private var cadence = ""
@@ -1019,7 +1040,7 @@ private final class FrameClock: NSObject {
         link = scene.screen.displayLink(withTarget: target, selector: selector)
             ?? CADisplayLink(target: target, selector: selector)
         #endif
-        link.isPaused = (token == nil && shortCircuitToken == nil)
+        link.isPaused = (token == nil && stagedShortCircuit == nil)
         link.add(to: .main, forMode: .common)
         lifetime = DisplayLinkLifetime(link)
         configureRate()
@@ -1031,10 +1052,28 @@ private final class FrameClock: NSObject {
         configureRate()
     }
 
-    func notePointerDown() {
-        if lifetime?.link?.isPaused == true {
-            pendingPointerDown = true
+    func withEventDispatch<R>(_ body: () -> R) -> R {
+        if dispatchingEventDepth == 0 {
+            unpausedInCurrentEvent = false
         }
+        dispatchingEventDepth += 1
+        let result = body()
+        dispatchingEventDepth -= 1
+        if dispatchingEventDepth == 0 {
+            unpausedInCurrentEvent = false
+            if let staged = stagedShortCircuit {
+                stagedShortCircuit = nil
+                shortCircuitFloor = staged.start
+                let duration = staged.target - staged.start
+                os_signpost(
+                    .event, log: renderLog, name: "Display Link (Short-Circuit)",
+                    "token=%llu period_ms=%.2f hz=%.0f",
+                    staged.token, duration * 1000, max(Double(maximumRate), 1.0)
+                )
+                pulse(staged.token, staged.start, staged.target)
+            }
+        }
+        return result
     }
 
     private func parsedRange() -> CAFrameRateRange {
@@ -1061,30 +1100,28 @@ private final class FrameClock: NSObject {
     func request(_ token: UInt64, order: UInt64, cadence: String) {
         guard Int64(bitPattern: order &- latestOrder) > 0 else { return }
         latestOrder = order
-        shortCircuitToken = nil
+        stagedShortCircuit = nil
         idleTicks = Self.idleTickLimit
         if self.cadence != cadence {
             self.cadence = cadence
             configureRate()
         }
-        if let link = lifetime?.link, link.isPaused {
-            link.isPaused = false
-            if pendingPointerDown {
-                pendingPointerDown = false
+        if let link = lifetime?.link {
+            if link.isPaused {
+                link.isPaused = false
+                if dispatchingEventDepth > 0 {
+                    unpausedInCurrentEvent = true
+                }
+            }
+            if dispatchingEventDepth > 0 && unpausedInCurrentEvent {
                 self.token = nil
-                shortCircuitToken = token
                 let start = CACurrentMediaTime()
                 let hz = max(Double(maximumRate), 1.0)
                 let target = start + 1.0 / hz
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.shortCircuitToken == token else { return }
-                    self.shortCircuitToken = nil
-                    self.pulse(token, start, target)
-                }
+                stagedShortCircuit = (token, start, target)
                 return
             }
         }
-        pendingPointerDown = false
         self.token = token
     }
 
@@ -1094,8 +1131,8 @@ private final class FrameClock: NSObject {
         if token == request {
             token = nil
         }
-        if shortCircuitToken == request {
-            shortCircuitToken = nil
+        if stagedShortCircuit?.token == request {
+            stagedShortCircuit = nil
         }
     }
 
@@ -1107,13 +1144,21 @@ private final class FrameClock: NSObject {
     func disconnect() {
         latestOrder = 0
         token = nil
-        shortCircuitToken = nil
-        pendingPointerDown = false
+        unpausedInCurrentEvent = false
+        stagedShortCircuit = nil
+        shortCircuitFloor = 0
         invalidateLink()
     }
 
     fileprivate func tick(_ link: CADisplayLink) {
         guard lifetime?.link === link else { return }
+        let rawTimestamp = link.timestamp
+        if shortCircuitFloor > 0 {
+            if rawTimestamp.isFinite && rawTimestamp > 0 && rawTimestamp < shortCircuitFloor {
+                return
+            }
+            shortCircuitFloor = 0
+        }
         guard let token else {
             idleTicks = max(0, idleTicks - 1)
             if idleTicks == 0 { link.isPaused = true }
@@ -1121,7 +1166,6 @@ private final class FrameClock: NSObject {
         }
         idleTicks = Self.idleTickLimit
         self.token = nil
-        let rawTimestamp = link.timestamp
         let start = (rawTimestamp.isFinite && rawTimestamp > 0) ? rawTimestamp : CACurrentMediaTime()
         let fallbackHz = max(actualRate, 1.0)
         let rawTarget = link.targetTimestamp

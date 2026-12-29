@@ -690,12 +690,15 @@ final class MetalView: UIView {
     }
 
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
-        for touch in touches where touch.type == .pencil {
-            let key = ObjectIdentifier(touch)
-            guard let previous = pointers[key], previous.time <= touch.timestamp else { continue }
-            let update = sample(touch, event: nil, id: previous.id, phase: .move, previous: previous)
-            _ = owner?.pointer(update)
-            pointers[key] = update
+        guard let owner else { return }
+        owner.host.withEventDispatch {
+            for touch in touches where touch.type == .pencil {
+                let key = ObjectIdentifier(touch)
+                guard let previous = pointers[key], previous.time <= touch.timestamp else { continue }
+                let update = sample(touch, event: nil, id: previous.id, phase: .move, previous: previous)
+                _ = owner.pointer(update)
+                pointers[key] = update
+            }
         }
     }
 
@@ -705,13 +708,19 @@ final class MetalView: UIView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let forwarded = presses.filter { press in
-            guard let owner, !owner.textInput.hasClient, let key = press.key,
-                  let routed = ImpastoHardwareKey(key, editing: false),
-                  owner.host.key(owner, name: routed.name, modifiers: routed.modifiers)
-            else { return true }
-            routedPresses.insert(ObjectIdentifier(press))
-            return false
+        let forwarded: Set<UIPress> = if let owner {
+            owner.host.withEventDispatch {
+                presses.filter { press in
+                    guard !owner.textInput.hasClient, let key = press.key,
+                          let routed = ImpastoHardwareKey(key, editing: false),
+                          owner.host.key(owner, name: routed.name, modifiers: routed.modifiers)
+                    else { return true }
+                    routedPresses.insert(ObjectIdentifier(press))
+                    return false
+                }
+            }
+        } else {
+            presses
         }
         if !forwarded.isEmpty { super.pressesBegan(forwarded, with: event) }
     }
@@ -810,51 +819,58 @@ final class MetalView: UIView {
     func cancelPointers() {
         routedPresses.removeAll()
         lastHoverPoint = nil
-        for var sample in pointers.values {
-            sample.phase = .cancel
-            sample.button = 0
-            sample.buttons = 0
-            sample.time = CACurrentMediaTime()
-            _ = owner?.pointer(sample)
+        if let owner {
+            owner.host.withEventDispatch {
+                for var sample in pointers.values {
+                    sample.phase = .cancel
+                    sample.button = 0
+                    sample.buttons = 0
+                    sample.time = CACurrentMediaTime()
+                    _ = owner.pointer(sample)
+                }
+            }
         }
         pointers.removeAll(keepingCapacity: true)
     }
 
     private func sendTouches(_ touches: Set<UITouch>, event: UIEvent?, phase: PointerPhase) {
-        for touch in touches {
-            let key = ObjectIdentifier(touch)
-            switch phase {
-            case .down:
-                guard pointers[key] == nil else { continue }
-                nextPointerID += 1
-                let sample = sample(touch, event: event, id: nextPointerID, phase: phase)
-                if owner?.pointer(sample) == true {
-                    pointers[key] = sample
+        guard let owner else { return }
+        owner.host.withEventDispatch {
+            for touch in touches {
+                let key = ObjectIdentifier(touch)
+                switch phase {
+                case .down:
+                    guard pointers[key] == nil else { continue }
+                    nextPointerID += 1
+                    let sample = sample(touch, event: event, id: nextPointerID, phase: phase)
+                    if owner.pointer(sample) {
+                        pointers[key] = sample
+                    }
+                case .move:
+                    guard let previous = pointers[key] else { continue }
+                    let latest = sample(touch, event: event, id: previous.id, phase: phase, previous: previous)
+                    guard latest.time >= previous.time else { continue }
+                    var history: [ImpastoIOSPointerPoint] = []
+                    // One extra element allows for UIKit including the current touch.
+                    for prior in (event?.coalescedTouches(for: touch) ?? []).suffix(13)
+                        where prior.timestamp > previous.time && prior.timestamp < latest.time {
+                        let point = prior.location(in: self)
+                        history.append(ImpastoIOSPointerPoint(
+                            x: Float(point.x), y: Float(point.y), seconds: prior.timestamp
+                        ))
+                    }
+                    if history.count > 12 {
+                        history.removeFirst()
+                    }
+                    _ = owner.pointer(latest, history: history)
+                    pointers[key] = latest
+                case .up, .cancel:
+                    guard let previous = pointers.removeValue(forKey: key) else { continue }
+                    let sample = sample(touch, event: event, id: previous.id, phase: phase, previous: previous)
+                    _ = owner.pointer(sample)
+                case .wheel, .zoom:
+                    break
                 }
-            case .move:
-                guard let previous = pointers[key] else { continue }
-                let latest = sample(touch, event: event, id: previous.id, phase: phase, previous: previous)
-                guard latest.time >= previous.time else { continue }
-                var history: [ImpastoIOSPointerPoint] = []
-                // One extra element allows for UIKit including the current touch.
-                for prior in (event?.coalescedTouches(for: touch) ?? []).suffix(13)
-                    where prior.timestamp > previous.time && prior.timestamp < latest.time {
-                    let point = prior.location(in: self)
-                    history.append(ImpastoIOSPointerPoint(
-                        x: Float(point.x), y: Float(point.y), seconds: prior.timestamp
-                    ))
-                }
-                if history.count > 12 {
-                    history.removeFirst()
-                }
-                _ = owner?.pointer(latest, history: history)
-                pointers[key] = latest
-            case .up, .cancel:
-                guard let previous = pointers.removeValue(forKey: key) else { continue }
-                let sample = sample(touch, event: event, id: previous.id, phase: phase, previous: previous)
-                _ = owner?.pointer(sample)
-            case .wheel, .zoom:
-                break
             }
         }
     }

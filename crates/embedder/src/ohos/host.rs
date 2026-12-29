@@ -211,7 +211,8 @@ pub(crate) fn attach(
     let platform_runner = main_runner(env)?;
     let initial_display = query_current_display();
     let initial_hz = initial_display.map_or(60, |d| d.current_refresh_hz);
-    let vsync_driver = OhosVsyncDriver::new(config.vsync_config, None)?;
+    let vsync_driver =
+        OhosVsyncDriver::new(config.vsync_config, None, Arc::clone(&platform_runner))?;
 
     let restoration = crate::Restoration::new(config.saved_state);
     let launch_url = config
@@ -986,6 +987,7 @@ unsafe extern "C" fn on_axis_event(
             input::build_axis_event(action, x_px, y_px, dx, dy, pinch, ts_ns, density, modifiers)
         {
             host_arc.link.post(crate::PlatformCommand::Pointer(pointer));
+            host_arc.vsync_driver.prime_touch();
         }
     }));
 }
@@ -1164,6 +1166,7 @@ unsafe extern "C" fn on_mouse_event(component: *mut sys::OH_NativeXComponent, wi
             density,
         ) {
             host_arc.link.post(crate::PlatformCommand::Pointer(event));
+            host_arc.vsync_driver.prime_touch();
         }
     }));
 }

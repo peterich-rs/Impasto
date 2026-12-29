@@ -24,6 +24,10 @@ impl PlatformCommandSink for PosterSink {
         self.0.post(Command::from(command));
     }
 
+    fn post_batch(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
+        self.0.post_batch(commands.map(Command::from));
+    }
+
     #[cfg(debug_assertions)]
     fn post_development(&self, command: PlatformCommand) -> bool {
         self.0.post_development(Command::from(command))
@@ -38,31 +42,49 @@ impl SurfaceDropWait for DropWaitAdapter {
     }
 }
 
-struct LinkAdapter(Link);
+struct LinkAdapter {
+    link: Link,
+    poster: EmbedderPoster,
+}
+
+impl LinkAdapter {
+    fn new(link: Link) -> Self {
+        let poster = embedder_poster(link.poster());
+        Self { link, poster }
+    }
+}
 
 impl HostLinkHandle for LinkAdapter {
     fn poster(&self) -> EmbedderPoster {
-        EmbedderPoster::new(Arc::new(PosterSink(self.0.poster())))
+        self.poster.clone()
+    }
+
+    fn post(&self, command: PlatformCommand) {
+        self.link.post(Command::from(command));
+    }
+
+    fn post_batch(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
+        self.link.post_batch(commands.map(Command::from));
     }
 
     fn begin_destroy(&self, id: SurfaceId) {
-        self.0.begin_destroy(id);
+        self.link.begin_destroy(id);
     }
 
     fn poll_dropped(&self, id: SurfaceId) -> bool {
-        self.0.poll_dropped(id)
+        self.link.poll_dropped(id)
     }
 
     fn drop_wait(&self) -> EmbedderDropWait {
-        EmbedderDropWait::new(Box::new(DropWaitAdapter(self.0.drop_wait())))
+        EmbedderDropWait::new(Box::new(DropWaitAdapter(self.link.drop_wait())))
     }
 
     fn request_shutdown(&self) {
-        self.0.request_shutdown();
+        self.link.request_shutdown();
     }
 
     fn shutdown_and_join(&self) -> Result<(), BootError> {
-        self.0.shutdown_and_join()
+        self.link.shutdown_and_join()
     }
 }
 
@@ -104,7 +126,7 @@ impl EngineLauncher for HostEngineLauncher {
             on_ready,
             on_exit,
         )?;
-        Ok(EmbedderLink::new(Box::new(LinkAdapter(link))))
+        Ok(EmbedderLink::new(Box::new(LinkAdapter::new(link))))
     }
 }
 

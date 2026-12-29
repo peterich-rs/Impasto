@@ -244,11 +244,21 @@ class ImpastoView internal constructor(
         }
     }
 
-    override fun onHoverEvent(event: MotionEvent): Boolean =
-        (handle != 0L && pointer.hover(event)) || super.onHoverEvent(event)
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (handle != 0L && pointer.hover(event)) {
+            frames.primeTouch()
+            return true
+        }
+        return super.onHoverEvent(event)
+    }
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean =
-        (handle != 0L && pointer.scroll(event)) || super.onGenericMotionEvent(event)
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (handle != 0L && pointer.scroll(event)) {
+            frames.primeTouch()
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!isFocused || handle == 0L || event.keyCode == KeyEvent.KEYCODE_BACK) {
