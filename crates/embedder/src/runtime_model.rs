@@ -24,7 +24,7 @@ use crate::task_runner::TaskRunner;
 use crate::types::geometry::Rect;
 use crate::types::images::ImageDecoder;
 use crate::types::metrics::{Metrics, WindowDisplay};
-use crate::types::raster::{PixelSize, RasterOptions};
+use crate::types::raster::{PixelSize, RasterOptions, SnapshotTierKind};
 use crate::types::session_input::{BackGesture, PlatformSettings};
 use crate::vsync::{PowerSource, Vsync};
 use crate::window_arbiter::WindowSpaceInsets;
@@ -61,19 +61,6 @@ define_id!(
     AttachmentGeneration,
     "Monotonic generation revoking stale in-flight callbacks after script detach or eviction."
 );
-
-/// Current storage tier of a surface's retained eviction/detach snapshot.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SnapshotTierKind {
-    #[default]
-    None,
-    /// Tier 1: GPU-backed (or full-resolution offscreen) `SkImage`.
-    GpuImage,
-    /// Tier 2: Downscaled 0.5x CPU RGBA bitmap (GPU memory released).
-    Bitmap05x,
-    /// Tier 3: Theme backdrop fill color only (Critical pressure fallback).
-    BackdropOnly,
-}
 
 /// Tiered memory pressure levels forwarded to `ImpastoRuntime::trim_memory`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

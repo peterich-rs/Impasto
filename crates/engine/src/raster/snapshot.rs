@@ -3,9 +3,9 @@
 //! - **Tier 1 (`GpuImage`)**: GPU-backed (or full-res offscreen) `skia_safe::Image` latched
 //!   from the surface's last rendered frame.
 //! - **Tier 2 (`Bitmap05x`)**: Downscaled 0.5x CPU RGBA bitmap demoted under
-//!   [`MemoryPressureLevel::Background`](embedder::MemoryPressureLevel::Background) to release GPU memory.
+//!   `MemoryPressureLevel::Background` to release GPU memory.
 //! - **Tier 3 (`BackdropOnly`)**: Theme backdrop fill color retained under
-//!   [`MemoryPressureLevel::Critical`](embedder::MemoryPressureLevel::Critical) so foreground
+//!   `MemoryPressureLevel::Critical` so foreground
 //!   return never flashes unstyled white.
 
 use std::sync::Arc;

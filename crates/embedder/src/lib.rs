@@ -89,8 +89,8 @@ pub use runtime_model::{
     AttachScriptOptions, AttachmentGeneration, EngineBackendFactory, EvictReport,
     MemoryPressureLevel, RuntimeHandle, RuntimeId, RuntimeSpec, ScriptContextId,
     ScriptEvictionPolicy, ScriptExecutionPolicy, ScriptHandle, ScriptSpec, ScriptState,
-    SnapshotTierKind, SurfaceHandle, SurfaceSpec, WindowCallbacks, WindowHandle, WindowId,
-    WindowLifecycle, WindowSpec, install_backend_factory, installed_backend_factory,
+    SurfaceHandle, SurfaceSpec, WindowCallbacks, WindowHandle, WindowId, WindowLifecycle,
+    WindowSpec, install_backend_factory, installed_backend_factory,
 };
 #[cfg(feature = "host")]
 pub use task_runner::{
@@ -106,6 +106,7 @@ pub use types::images::{
     unpremultiply_rgba,
 };
 pub use types::platform_views::platform_views_value;
+pub use types::raster::SnapshotTierKind;
 pub use types::semantics_project::{ProjectedNode, content_extent, project, scroll_step};
 pub use types::{FrameTime, Lifecycle, Metrics, TelemetryProfile, TraceDetail};
 #[cfg(feature = "host")]

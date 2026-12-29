@@ -165,6 +165,19 @@ pub enum ValidationMode {
     AsyncOnly,
 }
 
+/// Current storage tier of a surface's retained eviction/detach snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotTierKind {
+    #[default]
+    None,
+    /// Tier 1: GPU-backed (or full-resolution offscreen) `SkImage`.
+    GpuImage,
+    /// Tier 2: Downscaled 0.5x CPU RGBA bitmap (GPU memory released).
+    Bitmap05x,
+    /// Tier 3: Theme backdrop fill color only (Critical pressure fallback).
+    BackdropOnly,
+}
+
 /// Options for creating a rasterizer instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RasterOptions {
