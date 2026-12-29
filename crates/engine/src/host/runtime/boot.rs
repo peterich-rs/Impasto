@@ -1175,9 +1175,24 @@ fn open_ui(
     };
     let window_session = services.window_session();
     let window = Arc::new(Poster::from_shell(Arc::clone(inbox), shell));
-    window_session.connect(&Arc::new(crate::host::launcher::embedder_poster(
+    struct BootPosterSink(Poster);
+    impl embedder::PlatformCommandSink for BootPosterSink {
+        fn post(&self, command: embedder::PlatformCommand) {
+            self.0.post(command.into());
+        }
+
+        fn post_batch(&self, commands: &mut dyn Iterator<Item = embedder::PlatformCommand>) {
+            self.0.post_batch(commands.map(Command::from));
+        }
+
+        #[cfg(debug_assertions)]
+        fn post_development(&self, command: embedder::PlatformCommand) -> bool {
+            self.0.post_development(command.into())
+        }
+    }
+    window_session.connect(&Arc::new(embedder::Poster::new(Arc::new(BootPosterSink(
         (*window).clone(),
-    )));
+    )))));
     let bindings = crate::host::plugins::WindowBindings {
         images: links.registry,
         initial_url: crate::session::shared_read(&boot.launch_url),

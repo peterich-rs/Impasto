@@ -7,8 +7,8 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.*
 import androidx.webkit.*
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import dev.impasto.host.PlatformViewFactory
 import java.net.URI
 import java.util.Collections
@@ -146,7 +146,7 @@ internal object WebViewPolicy {
 }
 
 object WebViewPlugin {
-    private val activeHosts = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<ImpastoHost, Boolean>()))
+    private val activeHosts = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<ImpastoRuntime, Boolean>()))
     private val totalActiveOrdinarySessions = AtomicInteger(0)
 
     internal fun dispatchGuarded(
@@ -173,7 +173,7 @@ object WebViewPlugin {
     }
 
     private fun clearSharedDataGuarded(
-        host: ImpastoHost,
+        runtime: ImpastoRuntime,
         sessions: Map<Long, Session>,
         scope: String,
         request: ImpastoNativeRequest,
@@ -199,7 +199,8 @@ object WebViewPlugin {
             if (activeOrdinaryViews.isNotEmpty()) {
                 activeOrdinaryViews.forEach { it.view.clearCache(true) }
             } else {
-                val temporary = WebView(host.activity)
+                val context = request.activity ?: runtime.applicationContext
+                val temporary = WebView(context)
                 try {
                     temporary.clearCache(true)
                 } finally {
@@ -216,19 +217,19 @@ object WebViewPlugin {
         }
     }
 
-    fun register(host: ImpastoHost) {
+    fun register(runtime: ImpastoRuntime) {
         val sessions = mutableMapOf<Long, Session>()
         var next = 0L
-        activeHosts.add(host)
+        activeHosts.add(runtime)
 
-        host.registerNativePlugin(
+        runtime.registerNativePlugin(
             namespace,
             detach = {
                 val closedOrdinaryCount = sessions.values.count { !it.isIncognito }
                 sessions.values.forEach(Session::close)
                 sessions.clear()
                 totalActiveOrdinarySessions.addAndGet(-closedOrdinaryCount)
-                activeHosts.remove(host)
+                activeHosts.remove(runtime)
                 null
             },
         ) { request ->
@@ -250,7 +251,7 @@ object WebViewPlugin {
                                 multiProfileSupported =
                                     WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE),
                             )
-                        val session = Session(host, ++next, input, privateProfile)
+                        val session = Session(runtime, request.activity ?: runtime.applicationContext, ++next, input, privateProfile)
                         try {
                             session.install()
                             sessions[next] = session
@@ -318,7 +319,7 @@ object WebViewPlugin {
                         if (scope !in setOf("cookies", "cache", "all")) {
                             throw WebViewFailure("invalid-argument", "Invalid clearData scope: $scope")
                         }
-                        clearSharedDataGuarded(host, sessions, scope, request)
+                        clearSharedDataGuarded(runtime, sessions, scope, request)
                     }
                     else -> {
                         val id = input.getLong("id")
@@ -346,7 +347,8 @@ object WebViewPlugin {
     }
 
     private class Session(
-        val host: ImpastoHost,
+        val runtime: ImpastoRuntime,
+        val context: android.content.Context,
         val id: Long,
         val options: JSONObject,
         val privateProfile: String?,
@@ -362,7 +364,7 @@ object WebViewPlugin {
                 )
             }
         val isIncognito = privateProfile != null
-        val view = WebView(host.activity)
+        val view = WebView(context)
         val kind = "impasto.webview.$id"
         private var registered = false
         val bridgeAvailable =
@@ -379,7 +381,7 @@ object WebViewPlugin {
         fun listen(enabled: Boolean) {
             listening = enabled
             if (enabled)
-                while (queued.isNotEmpty()) host.emitPluginEvent(
+                while (queued.isNotEmpty()) runtime.emitPluginEvent(
                     "$namespace/events-$id",
                     queued.removeFirst().toString(),
                 )
@@ -387,7 +389,7 @@ object WebViewPlugin {
 
         fun emit(kind: String, vararg props: Pair<String, Any?>) {
             val event = JSONObject().put("kind", kind).fields(*props)
-            if (listening) host.emitPluginEvent("$namespace/events-$id", event.toString())
+            if (listening) runtime.emitPluginEvent("$namespace/events-$id", event.toString())
             else if (queued.size < 64) queued.addLast(event)
         }
 
@@ -509,17 +511,16 @@ object WebViewPlugin {
                             )
                     }
                 }
-            registered =
-                host.view.registerPlatformView(
-                    kind,
-                    object : PlatformViewFactory {
-                        override fun create(context: android.content.Context) = view
+            runtime.registerPlatformViewFactory(
+                kind,
+                object : PlatformViewFactory {
+                    override fun create(context: android.content.Context) = view
 
-                        override fun prefersSceneCompositing() =
-                            options.text("androidComposition") == "scene"
-                    },
-                )
-            check(registered)
+                    override fun prefersSceneCompositing() =
+                        options.text("androidComposition") == "scene"
+                },
+            )
+            registered = true
             options.text("initialUrl")?.let {
                 val uri = validateLoadUri(it)
                 if (accept(uri)) view.loadUrl(uri.toString())
@@ -546,7 +547,7 @@ object WebViewPlugin {
         @SuppressLint("RequiresFeature")
         fun close() {
             invalidateDecision()
-            if (registered) host.view.unregisterPlatformView(kind)
+            if (registered) runtime.unregisterPlatformViewFactory(kind)
             if (bridgeAvailable) WebViewCompat.removeWebMessageListener(view, "impastoBridge")
             view.stopLoading()
             view.destroy()

@@ -6,22 +6,22 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import dev.impasto.host.ImpastoHost
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONObject
 
 object HapticsPlugin {
     private const val name = "@impasto/haptics"
 
     @Suppress("DEPRECATION")
-    fun register(host: ImpastoHost) {
-        val activity = host.activity
-        val permission = activity.checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED
+    fun register(runtime: ImpastoRuntime) {
+        val context = runtime.applicationContext
+        val permission = context.checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED
         val vibrator = when {
             !permission -> null
-            Build.VERSION.SDK_INT >= 31 -> activity.getSystemService(VibratorManager::class.java)?.defaultVibrator
-            else -> activity.getSystemService(Vibrator::class.java)
+            Build.VERSION.SDK_INT >= 31 -> context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            else -> context.getSystemService(Vibrator::class.java)
         }
-        host.registerNativePlugin(name, detach = { vibrator?.cancel(); null }) { request ->
+        runtime.registerNativePlugin(name, detach = { vibrator?.cancel(); null }) { request ->
             val action = request.operation.substringAfterLast('/')
             val supported = vibrator?.hasVibrator() == true
             if (action == "isSupported") {

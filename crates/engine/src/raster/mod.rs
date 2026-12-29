@@ -28,6 +28,7 @@ mod profiler;
 mod retire;
 mod runtime_effect;
 mod shaper;
+mod snapshot;
 mod status;
 mod submit;
 mod surface;
@@ -75,6 +76,7 @@ pub use profiler::{
 };
 pub use runtime_effect::EffectFailure;
 pub use shaper::SkiaShaper;
+pub use snapshot::SnapshotBuffer;
 pub use status::{
     ActiveSkiaArchitecture, RasterBackend, RasterOptions, SkiaArchitecture, Status, ValidationMode,
 };
@@ -283,6 +285,36 @@ pub(crate) struct Frame {
     pub(crate) compositor_scratch: CompositorScratch,
 }
 
+/// Opaque per-surface retained frame state swapped into a shared [`Rasterizer`]
+/// so multiple surfaces can share one GPU context without overwriting each
+/// other's incremental damage, bounds caches, snapshots, or compositor overrides.
+pub struct RasterFrame {
+    frame: Option<Frame>,
+    snapshot: Option<SnapshotBuffer>,
+}
+
+impl RasterFrame {
+    pub fn has_frame(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    pub fn snapshot(&self) -> Option<&SnapshotBuffer> {
+        self.snapshot.as_ref()
+    }
+
+    pub fn snapshot_mut(&mut self) -> Option<&mut SnapshotBuffer> {
+        self.snapshot.as_mut()
+    }
+
+    pub fn set_snapshot(&mut self, snapshot: Option<SnapshotBuffer>) {
+        self.snapshot = snapshot;
+    }
+
+    pub fn clear_frame(&mut self) {
+        self.frame = None;
+    }
+}
+
 pub struct Rasterizer {
     options: RasterOptions,
     pub(crate) fonts: FontLibrary,
@@ -292,6 +324,7 @@ pub struct Rasterizer {
     pub(crate) text_cache: playback::TextPlaybackCache,
     pub(crate) device: Option<DeviceState>,
     pub(crate) frame: Option<Frame>,
+    pub(crate) active_snapshot: Option<SnapshotBuffer>,
     pub(crate) stats: SubmitStats,
     pub(crate) effect_failures: Vec<EffectFailure>,
     pub(crate) revision_counter: u64,
@@ -329,6 +362,7 @@ impl Rasterizer {
             text_cache: playback::TextPlaybackCache::default(),
             device: None,
             frame: None,
+            active_snapshot: None,
             stats: SubmitStats::default(),
             effect_failures: Vec::new(),
             revision_counter: 0,
@@ -366,6 +400,23 @@ impl Rasterizer {
         let mut raster = Self::create(options, fonts)?;
         raster.ensure_device();
         Ok(raster)
+    }
+
+    /// Swaps the active retained [`RasterFrame`] slot so multiple surfaces can share one
+    /// [`Rasterizer`] while keeping per-surface incremental damage, snapshots, and compositor state isolated.
+    pub fn swap_frame(&mut self, slot: &mut Option<RasterFrame>) {
+        let (in_frame, in_snapshot) = match slot.take() {
+            Some(existing) => (existing.frame, existing.snapshot),
+            None => (None, None),
+        };
+        let out_frame = std::mem::replace(&mut self.frame, in_frame);
+        let out_snapshot = std::mem::replace(&mut self.active_snapshot, in_snapshot);
+        if out_frame.is_some() || out_snapshot.is_some() {
+            *slot = Some(RasterFrame {
+                frame: out_frame,
+                snapshot: out_snapshot,
+            });
+        }
     }
 
     /// Registers a wakeup callback invoked when background GPU frame completion

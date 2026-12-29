@@ -61,7 +61,7 @@
 | 热 crate 中的 SipHash 容器 | engine ≈30、scene / raster / js ≈25 | 键类型混杂（整数 ID、`String`、`Arc<str>` 都有） |
 | 已有基准 | 26 个 `bench_*`（calls、list_scroll / _8px、gc_animation、text_shaping / playback、partial_redraw、dynamic_shader_partial、layout_core、tailwind_class_mount、reactive_matrix、memory_10k_nodes 等） | 覆盖面足够；缺的是零分配和复杂度方面的断言 |
 | 依赖重复 | `hashbrown` ×4（原 `rustls-platform-verifier` 0.6 与 0.7 并存已通过全平台统一 `rustls` + `webpki-roots` 清零） | 增大二进制体积 |
-| `just check` 基线 | [native.rs:448](../../crates/embedder/src/macos/native.rs#L448) 的 `clippy::unnecessary_box_pin` 已处理 | 后续每个 PR 提交前以 `just check` 全绿为门禁 |
+| `just check` 基线 | `crates/embedder/src/macos/native.rs:448`（后于四对象重构中移除）的 `clippy::unnecessary_box_pin` 已处理 | 后续每个 PR 提交前以 `just check` 全绿为门禁 |
 | `just vsync-check` | ✅ 通过（377,484 个不同状态） | — |
 | TLA+ `sync_commit` | [SKILL.md](../../.agents/skills/verify-vsync-ownership/SKILL.md) 中记录的 SHA 在 git 历史中不存在 | 覆盖漂移检查无法执行，见 T3.4 |
 

@@ -1,8 +1,8 @@
-//! Surface, display, viewport metrics, and vsync JNI entrypoints.
+//! Surface, window display, viewport metrics, and vsync JNI entrypoints.
 
 use std::ptr::NonNull;
 
-use crate::FrameToken;
+use crate::{FrameToken, PlatformCommand};
 use jni::EnvUnowned;
 use jni::objects::{JIntArray, JObject};
 use jni::sys::{jboolean, jint, jlong};
@@ -10,21 +10,22 @@ use ndk::native_window::NativeWindow;
 
 use super::{jni_guard, with_env};
 use crate::android::app::{
-    Viewport, destroy_surface, host, open_surface, pixel_size, publish_metrics,
+    Viewport, destroy_surface, open_surface, pixel_size, publish_metrics, surface_handle,
+    window_handle,
 };
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeIsCurrentSurface(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
     surface: jlong,
+    layer_id: jlong,
 ) -> jboolean {
     jni_guard(|| {
-        host(handle).is_some_and(|host| {
-            host.ui(|ui| {
+        surface_handle(surface).is_some_and(|surf| {
+            surf.ui(|ui| {
                 ui.surface.window.as_ref().and_then(|window| window.id)
-                    == Some(crate::SurfaceId(surface as u64))
+                    == Some(crate::SurfaceId(layer_id as u64))
             })
         })
     })
@@ -34,14 +35,16 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeIsCurrentSurface
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeWindowDisplay<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    window: jlong,
     display_id: jint,
     refresh_rate: f32,
     density: f32,
     features: JIntArray<'local>,
 ) {
     use crate::types::{DisplayFeature, DisplayFeatureKind, FoldPosture, WindowDisplay};
-    let Some(host) = host(handle) else { return };
+    let Some(win) = window_handle(window) else {
+        return;
+    };
     let features = with_env(&mut env, |env| {
         if features.is_null() {
             return Ok(Vec::new());
@@ -84,35 +87,35 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeWindowDisplay<'l
             })
             .collect())
     });
-    host.link
-        .post(crate::PlatformCommand::WindowDisplay(WindowDisplay {
-            display_id: (display_id >= 0).then_some(display_id),
-            refresh_rate: (refresh_rate.is_finite() && refresh_rate > 0.0).then_some(refresh_rate),
-            features,
-        }));
+    win.window.update_display(WindowDisplay {
+        display_id: (display_id >= 0).then_some(display_id),
+        refresh_rate: (refresh_rate.is_finite() && refresh_rate > 0.0).then_some(refresh_rate),
+        features,
+    });
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceCreated<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
-    surface: JObject<'local>,
+    surface: jlong,
+    android_surface: JObject<'local>,
 ) -> jboolean {
     with_env(&mut env, |env| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return Ok(false);
         };
         // SAFETY: The Kotlin holder supplies a live Surface. Android returns an acquired reference.
-        let raw =
-            unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw()) };
+        let raw = unsafe {
+            ndk_sys::ANativeWindow_fromSurface(env.get_raw().cast(), android_surface.as_raw())
+        };
         let Some(ptr) = NonNull::new(raw) else {
             tracing::error!(target: "impasto::shell", "surface produced no native window");
             return Ok(false);
         };
         // SAFETY: The acquired reference is owned by this wrapper until the renderer releases it.
         let window = unsafe { NativeWindow::from_ptr(ptr) };
-        open_surface(&host, window);
+        open_surface(&surf, window);
         Ok(true)
     })
 }
@@ -121,15 +124,15 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceCreated<'
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceChanged(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
     width: jint,
     height: jint,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
-        host.ui(|ui| {
+        surf.ui(|ui| {
             let pixels = pixel_size(width, height);
             if let Some(window) = ui.surface.window.as_mut()
                 && pixels != window.pixels
@@ -137,7 +140,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceChanged(
                 window.pixels = pixels;
             }
         });
-        publish_metrics(&host);
+        publish_metrics(&surf);
     })
 }
 
@@ -145,21 +148,22 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceChanged(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceDestroyed(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
-            return;
-        };
-        destroy_surface(&host);
+        if let Some(surf) = surface_handle(surface) {
+            destroy_surface(&surf);
+        }
     })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
-pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeMetrics(
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSurfaceMetrics(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
+    x_px: f32,
+    y_px: f32,
     width: jint,
     height: jint,
     density: f32,
@@ -177,13 +181,15 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeMetrics(
     gesture_bottom: jint,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
-        let dismissed = host.ui(|ui| {
+        let dismissed = surf.ui(|ui| {
             let dismissed = ui.ime.ime_bottom > 0 && ime_bottom == 0;
             ui.ime.ime_bottom = ime_bottom;
             ui.surface.viewport = Some(Viewport {
+                x_px,
+                y_px,
                 width_px: width,
                 height_px: height,
                 density,
@@ -200,27 +206,27 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeMetrics(
             dismissed
         });
         if dismissed {
-            host.link.post(crate::PlatformCommand::ImeDismissed);
+            surf.surface.post_command(PlatformCommand::ImeDismissed);
         }
-        publish_metrics(&host);
+        publish_metrics(&surf);
     })
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
-pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeOnVsync(
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeWindowOnVsync(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    window: jlong,
     token: jlong,
     frame_time_nanos: jlong,
     target_nanos: jlong,
     interval_nanos: jlong,
 ) -> jlong {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(win) = window_handle(window) else {
             return 0;
         };
-        host.clock.on_vsync(
+        win.clock.on_vsync(
             FrameToken(token as u64),
             frame_time_nanos,
             target_nanos,

@@ -1,21 +1,23 @@
 import { FrameNode, NodeController, UIContext } from '@kit.ArkUI';
-import { ImpastoHost } from './ImpastoHost';
-import { ImpastoPluginRegistry, PlatformViewPlacement } from './ImpastoOhosPlugin';
+import { PlatformViewPlacement } from './ImpastoOhosPlugin';
+import { ImpastoSurface } from './ImpastoSurface';
+
+let nextFallbackViewOrdinal: number = 1;
 
 class PlatformViewNodeController extends NodeController {
   private placement: PlatformViewPlacement;
   private cachedNode: FrameNode | null = null;
-  private host: ImpastoHost | undefined;
+  private surface: ImpastoSurface | undefined;
 
-  constructor(placement: PlatformViewPlacement, host: ImpastoHost | undefined) {
+  constructor(placement: PlatformViewPlacement, surface: ImpastoSurface | undefined) {
     super();
     this.placement = placement;
-    this.host = host;
+    this.surface = surface;
   }
 
   update(placement: PlatformViewPlacement): void {
     this.placement = placement;
-    const factory = ImpastoPluginRegistry.findViewFactory(placement.kind);
+    const factory = this.surface?.findPlatformViewFactory(placement.kind);
     if (this.cachedNode !== null && factory?.updateNode !== undefined) {
       factory.updateNode(this.cachedNode, placement);
     }
@@ -25,20 +27,20 @@ class PlatformViewNodeController extends NodeController {
     if (this.cachedNode !== null) {
       return this.cachedNode;
     }
-    const factory = ImpastoPluginRegistry.findViewFactory(this.placement.kind);
+    const factory = this.surface?.findPlatformViewFactory(this.placement.kind);
     if (factory === undefined) {
       return null;
     }
     this.cachedNode = factory.createNode(uiContext, this.placement.id, this.placement);
     if (this.cachedNode !== null) {
-      this.host?.registerPlatformViewNode(this.placement.id, this.cachedNode);
+      this.surface?.registerPlatformViewNode(this.placement.id, this.cachedNode);
     }
     return this.cachedNode;
   }
 
   aboutToDisappear(): void {
-    this.host?.unregisterPlatformViewNode(this.placement.id);
-    const factory = ImpastoPluginRegistry.findViewFactory(this.placement.kind);
+    this.surface?.unregisterPlatformViewNode(this.placement.id);
+    const factory = this.surface?.findPlatformViewFactory(this.placement.kind);
     if (factory?.disposeNode !== undefined) {
       factory.disposeNode(this.placement.id);
     }
@@ -48,13 +50,15 @@ class PlatformViewNodeController extends NodeController {
 
 @Component
 export struct ImpastoView {
-  host: ImpastoHost | undefined = undefined;
+  surface: ImpastoSurface | undefined = undefined;
   @State private placements: PlatformViewPlacement[] = [];
   private controllers: Map<string, PlatformViewNodeController> = new Map();
+  private readonly fallbackXComponentId: string =
+    'impasto_unbound_surface_' + nextFallbackViewOrdinal++;
 
   aboutToAppear(): void {
-    if (this.host !== undefined) {
-      this.host.setPlatformViewsListener((next: PlatformViewPlacement[]) => {
+    if (this.surface !== undefined) {
+      this.surface.setPlatformViewsListener((next: PlatformViewPlacement[]) => {
         this.syncControllers(next);
         this.placements = next;
       });
@@ -62,8 +66,8 @@ export struct ImpastoView {
   }
 
   aboutToDisappear(): void {
-    if (this.host !== undefined) {
-      this.host.setPlatformViewsListener(null);
+    if (this.surface !== undefined) {
+      this.surface.setPlatformViewsListener(null);
     }
     this.controllers.clear();
   }
@@ -76,7 +80,7 @@ export struct ImpastoView {
       if (existing !== undefined) {
         existing.update(item);
       } else {
-        this.controllers.set(item.id, new PlatformViewNodeController(item, this.host));
+        this.controllers.set(item.id, new PlatformViewNodeController(item, this.surface));
       }
     }
     const stale: string[] = [];
@@ -93,15 +97,15 @@ export struct ImpastoView {
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       XComponent({
-        id: this.host?.xcomponentId ?? 'impasto_surface_0',
+        id: this.surface?.xcomponentId ?? this.fallbackXComponentId,
         type: XComponentType.SURFACE,
-        libraryname: this.host?.libraryName ?? 'impasto',
+        libraryname: this.surface?.libraryName ?? 'impasto',
       })
         .width('100%')
         .height('100%')
         .focusable(true)
         .onLoad(() => {
-          this.host?.bindXComponent();
+          this.surface?.attachXComponent();
         })
 
       ForEach(
@@ -118,5 +122,18 @@ export struct ImpastoView {
     }
     .width('100%')
     .height('100%')
+    .onAreaChange((_oldValue: Area, newValue: Area) => {
+      if (this.surface === undefined) {
+        return;
+      }
+      const density = this.surface.window.windowDensity;
+      const w = typeof newValue.width === 'number' ? newValue.width * density : 0;
+      const h = typeof newValue.height === 'number' ? newValue.height * density : 0;
+      const gx = typeof newValue.globalPosition.x === 'number' ? newValue.globalPosition.x * density : 0;
+      const gy = typeof newValue.globalPosition.y === 'number' ? newValue.globalPosition.y * density : 0;
+      if (w > 0 && h > 0) {
+        this.surface.updateLocalBounds(gx, gy, w, h);
+      }
+    })
   }
 }

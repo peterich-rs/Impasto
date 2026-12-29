@@ -31,7 +31,7 @@ internal class ImpastoSurfaceView(private val host: ImpastoView) :
     }
 
     override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
-        if (connected) NativeBridge.nativeInvalidate(host.handle)
+        if (connected) NativeBridge.nativeSurfaceInvalidate(host.handle)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {

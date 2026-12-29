@@ -45,15 +45,15 @@ private struct CaptureError: LocalizedError {
 @MainActor
 public final class CameraPlugin: ImpastoPlugin {
   public let identifier = "@impasto/camera"
-  private weak var host: ImpastoHost?
+  private weak var host: ImpastoRuntime?
   private var cameras: [UInt64: (Capture, String)] = [:]
   #if os(iOS)
     private var rotation: NSObjectProtocol?
   #endif
 
-  public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-  public func installed(in host: ImpastoHost) {
-    self.host = host
+  public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+  public func installed(in runtime: ImpastoRuntime) {
+    self.host = runtime
     #if os(iOS)
       UIDevice.current.beginGeneratingDeviceOrientationNotifications()
       rotation = NotificationCenter.default.addObserver(

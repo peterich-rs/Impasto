@@ -27,16 +27,26 @@ class TaskRestorationTest {
         val intent = Intent(context, ImpastoActivity::class.java)
         val fallback = CountDownLatch(1)
         ActivityScenario.launch<ImpastoActivity>(intent).use { scenario ->
-            lateinit var host: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var window: ImpastoWindow
+            lateinit var surface: ImpastoSurface
+            lateinit var script: ImpastoScriptContext
             lateinit var dispatcher: OnBackPressedDispatcher
             scenario.onActivity { activity ->
                 dispatcher = OnBackPressedDispatcher(fallback::countDown)
-                host = requireNotNull(ImpastoHost.attach(
-                    activity, activity,
-                    script = "host-test/back-fallback.js",
-                    backDispatcher = dispatcher,
-                ))
-                activity.addContentView(host.view, FrameLayout.LayoutParams(480, 640))
+                runtime = ImpastoRuntime.create(activity.applicationContext)
+                window = runtime.createWindow(
+                    activity,
+                    activity,
+                    ImpastoWindowConfig(backDispatcher = dispatcher),
+                )
+                surface = window.createSurface()
+                script = runtime.createScriptContext(
+                    ImpastoScriptContextConfig(script = "host-test/back-fallback.js"),
+                )
+                surface.attachScript(script)
+                script.prepare()
+                activity.addContentView(surface.view, FrameLayout.LayoutParams(480, 640))
             }
             awaitBackOwner(scenario, true, { dispatcher })
             scenario.onActivity {
@@ -45,9 +55,9 @@ class TaskRestorationTest {
             }
             assertTrue("native return fallback was not called", fallback.await(10, TimeUnit.SECONDS))
             scenario.onActivity {
-                (host.view.parent as ViewGroup).removeView(host.view)
+                (surface.view.parent as ViewGroup).removeView(surface.view)
                 assertFalse(dispatcher.hasEnabledCallbacks())
-                host.close()
+                runtime.close()
             }
         }
     }
@@ -113,7 +123,7 @@ class TaskRestorationTest {
         while (SystemClock.uptimeMillis() < deadline) {
             scenario.onActivity { activity ->
                 val view = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ImpastoView
-                NativeBridge.nativeSavedState(view.handle)?.let { last = JSONObject(it.substringAfter('\n')) }
+                NativeBridge.nativeSurfaceExportState(view.handle)?.let { last = JSONObject(it.substringAfter('\n')) }
             }
             if (condition(last)) return last
             SystemClock.sleep(25)

@@ -10,7 +10,8 @@ import UIKit
 public final class ImpastoViewController: UIViewController {
     private var keyboardDurationMs: UInt32 = 0
     private var keyboardCurve: Int32 = -1
-    let host: ImpastoHost
+    let surface: ImpastoSurface
+    let scriptContext: ImpastoScriptContext?
     let drawableView = MetalView()
     lazy var textInput = ImpastoTextInput(self)
     lazy var accessibilityBridge = ImpastoAccessibility(self)
@@ -26,7 +27,7 @@ public final class ImpastoViewController: UIViewController {
         let keepAlive: UInt64 = 10_000_000_000
         let activating = !needsAccessibility
         accessibilityExpiry = DispatchTime.now().uptimeNanoseconds + keepAlive
-        if activating { host.updateSemanticsDemand(self) }
+        if activating { surface.updateSemanticsDemand(self) }
         guard accessibilityLease == nil else { return }
         accessibilityLease = Task { [weak self] in
             while let expiry = self?.accessibilityExpiry {
@@ -47,7 +48,7 @@ public final class ImpastoViewController: UIViewController {
     }
 
     @objc private func accessibilityStatusChanged() {
-        host.updateSemanticsDemand(self)
+        surface.updateSemanticsDemand(self)
     }
 
     private var backGesture: (fromRight: Bool, progress: Float)?
@@ -117,14 +118,18 @@ public final class ImpastoViewController: UIViewController {
         appearance ?? (drawableView.window != nil)
     }
 
-    public init(host: ImpastoHost) {
-        self.host = host
+    public init(surface: ImpastoSurface, scriptContext: ImpastoScriptContext? = nil) {
+        self.surface = surface
+        self.scriptContext = scriptContext
         super.init(nibName: nil, bundle: nil)
+        scriptContext?.onStatusChanged = { [weak self] status in
+            self?.showState(status)
+        }
     }
 
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
-        fatalError("Use init(host:)")
+        fatalError("Use init(surface:scriptContext:)")
     }
 
     public override func loadView() {
@@ -192,7 +197,7 @@ public final class ImpastoViewController: UIViewController {
             appSwitcherShield.topAnchor.constraint(equalTo: view.topAnchor),
             appSwitcherShield.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
-        showState(host.state)
+        showState(scriptContext?.status ?? .ready)
     }
 
     public override func viewDidLoad() {
@@ -246,8 +251,8 @@ public final class ImpastoViewController: UIViewController {
                 UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self,
                 UITraitDisplayScale.self, UITraitPreferredContentSizeCategory.self,
             ]) { (self: ImpastoViewController, _) in
-                self.host.updateSettings(self)
-                self.host.inspect(self)
+                self.surface.window?.updateSettings(for: self.traitCollection)
+                self.surface.inspect(self)
             }
         }
     }
@@ -256,32 +261,32 @@ public final class ImpastoViewController: UIViewController {
         super.viewWillAppear(animated)
         allowsAttachment = true
         appearance = true
-        host.inspect(self)
+        surface.inspect(self)
     }
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        host.inspect(self)
+        surface.inspect(self)
         focusDefaultInput()
     }
 
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         appearance = false
-        host.inspect(self)
+        surface.inspect(self)
     }
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if #unavailable(iOS 17.0) {
-            host.updateSettings(self)
-            host.inspect(self)
+            surface.window?.updateSettings(for: traitCollection)
+            surface.inspect(self)
         }
     }
 
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        host.handleMemoryWarning()
+        surface.window?.runtime?.trimMemory(.critical)
     }
 
     var presentation: Lifecycle {
@@ -312,11 +317,11 @@ public final class ImpastoViewController: UIViewController {
             sceneLifecycle = nil
         }
         updateAppSwitcherShield()
-        host.inspect(self)
+        surface.inspect(self)
     }
 
     func surfaceGeometryChanged() {
-        host.inspect(self)
+        surface.inspect(self)
         updateKeyboardGeometry()
     }
 
@@ -362,7 +367,7 @@ public final class ImpastoViewController: UIViewController {
         let docked = showing &&
             frame.maxY >= drawableView.bounds.maxY - 1 &&
             frame.width >= drawableView.bounds.width - 1
-        host.updateKeyboard(
+        surface.updateKeyboard(
             self, bottom: docked ? frame.height : 0, occlusion: showing ? frame : .zero,
             durationMs: keyboardDurationMs, curve: keyboardCurve
         )
@@ -377,20 +382,20 @@ public final class ImpastoViewController: UIViewController {
     }
 
     func focusDefaultInput() {
-        guard host.state == .ready, hasWindowFocus, !textInput.hasClient, !drawableView.isFirstResponder else { return }
+        guard hasWindowFocus, !textInput.hasClient, !drawableView.isFirstResponder else { return }
         drawableView.becomeFirstResponder()
     }
 
     override public func accessibilityPerformEscape() -> Bool {
         if textInput.dismissFromPlatform() { return true }
-        if host.backEnabled && host.back(self, phase: 3, progress: 1, fromRight: false) { return true }
+        if surface.backEnabled && surface.back(self, phase: 3, progress: 1, fromRight: false) { return true }
         return super.accessibilityPerformEscape()
     }
 
     func cancelBackGesture() {
         guard let backGesture else { return }
         self.backGesture = nil
-        _ = host.back(self, phase: 2, progress: backGesture.progress, fromRight: backGesture.fromRight)
+        _ = surface.back(self, phase: 2, progress: backGesture.progress, fromRight: backGesture.fromRight)
     }
 
     @objc private func handleEditMenu(_ recognizer: UILongPressGestureRecognizer) {
@@ -404,27 +409,27 @@ public final class ImpastoViewController: UIViewController {
         let sign: CGFloat = fromRight ? -1 : 1
         switch recognizer.state {
         case .began:
-            if host.back(self, phase: 0, progress: 0, fromRight: fromRight) { backGesture = (fromRight, 0) }
+            if surface.back(self, phase: 0, progress: 0, fromRight: fromRight) { backGesture = (fromRight, 0) }
         case .changed:
             guard backGesture?.fromRight == fromRight else { return }
             let width = max(drawableView.bounds.width, 1)
             let progress = Float(min(max(sign * recognizer.translation(in: drawableView).x / width, 0), 1))
             backGesture?.progress = progress
-            _ = host.back(self, phase: 1, progress: progress, fromRight: fromRight)
+            _ = surface.back(self, phase: 1, progress: progress, fromRight: fromRight)
         case .ended, .cancelled, .failed:
             guard let gesture = backGesture, gesture.fromRight == fromRight else { return }
             let progress = gesture.progress
             backGesture = nil
             let commit = recognizer.state == .ended &&
                 (progress >= 0.33 || sign * recognizer.velocity(in: drawableView).x >= 550)
-            _ = host.back(self, phase: commit ? 3 : 2, progress: progress, fromRight: fromRight)
+            _ = surface.back(self, phase: commit ? 3 : 2, progress: progress, fromRight: fromRight)
         default:
             break
         }
     }
 
     func pointer(_ sample: PointerSample, history: [ImpastoIOSPointerPoint] = []) -> Bool {
-        host.pointer(self, sample, history: history)
+        surface.pointer(self, sample, history: history)
     }
 
     func cancelPointers() {
@@ -448,7 +453,7 @@ public final class ImpastoViewController: UIViewController {
         allowsAttachment = true
     }
 
-    func showState(_ state: ImpastoHost.State) {
+    func showState(_ state: ImpastoScriptContext.Status) {
         guard isViewLoaded else { return }
         if case .failed(let message) = state {
             statusLabel.text = message
@@ -463,7 +468,7 @@ public final class ImpastoViewController: UIViewController {
     }
 
     @objc private func retry() {
-        host.retry()
+        scriptContext?.prepare()
     }
 
     func showWaitingForFrame() {
@@ -497,7 +502,7 @@ public final class ImpastoViewController: UIViewController {
             return
         }
         updateAppSwitcherShield()
-        host.inspect(self)
+        surface.inspect(self)
     }
 
     private func updateAppSwitcherShield() {
@@ -510,28 +515,28 @@ public final class ImpastoViewController: UIViewController {
 
     @objc private func windowFocusChanged(_ notification: Notification) {
         guard let window = drawableView.window, notification.object as? UIWindow === window else { return }
-        host.inspect(self)
+        surface.inspect(self)
     }
 
     @objc private func screenModeChanged(_ notification: Notification) {
         guard let screen = drawableView.window?.windowScene?.screen,
               notification.object as? UIScreen === screen
         else { return }
-        host.inspect(self)
+        surface.inspect(self)
     }
 
     @objc nonisolated private func powerStateChanged() {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.host.updatePowerSource()
-                self.host.inspect(self)
+                self.surface.window?.updatePowerSource()
+                self.surface.inspect(self)
             }
         }
     }
 
     @objc private func settingsChanged() {
-        host.updateSettings(self)
+        surface.window?.updateSettings(for: traitCollection)
     }
 }
 
@@ -543,7 +548,7 @@ extension ImpastoViewController: UIGestureRecognizerDelegate {
         guard gestureRecognizer is UIScreenEdgePanGestureRecognizer else { return true }
         let usesUIKitBack = (navigationController?.viewControllers.count ?? 0) > 1 &&
             navigationController?.interactivePopGestureRecognizer?.isEnabled != false
-        return host.backEnabled && hasWindowFocus && !usesUIKitBack && !textInput.hasClient
+        return surface.backEnabled && hasWindowFocus && !usesUIKitBack && !textInput.hasClient
     }
 }
 
@@ -595,6 +600,7 @@ private final class AccessibilityContainerView: UIView {
 @MainActor
 final class MetalView: UIView {
     weak var owner: ImpastoViewController?
+    weak var embeddedSurface: ImpastoSurface?
     private var pointers: [ObjectIdentifier: PointerSample] = [:]
     private var nextPointerID: UInt64 = 0
     private var routedPresses: Set<ObjectIdentifier> = []
@@ -660,16 +666,19 @@ final class MetalView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         owner?.surfaceWindowChanged()
+        if owner == nil { embeddedSurface?.inspectEmbeddedView(self) }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         owner?.surfaceGeometryChanged()
+        if owner == nil { embeddedSurface?.inspectEmbeddedView(self) }
     }
 
     override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
         owner?.surfaceGeometryChanged()
+        if owner == nil { embeddedSurface?.inspectEmbeddedView(self) }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -691,7 +700,7 @@ final class MetalView: UIView {
 
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
         guard let owner else { return }
-        owner.host.withEventDispatch {
+        owner.surface.withEventDispatch {
             for touch in touches where touch.type == .pencil {
                 let key = ObjectIdentifier(touch)
                 guard let previous = pointers[key], previous.time <= touch.timestamp else { continue }
@@ -709,11 +718,11 @@ final class MetalView: UIView {
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let forwarded: Set<UIPress> = if let owner {
-            owner.host.withEventDispatch {
+            owner.surface.withEventDispatch {
                 presses.filter { press in
                     guard !owner.textInput.hasClient, let key = press.key,
                           let routed = ImpastoHardwareKey(key, editing: false),
-                          owner.host.key(owner, name: routed.name, modifiers: routed.modifiers)
+                          owner.surface.key(owner, name: routed.name, modifiers: routed.modifiers)
                     else { return true }
                     routedPresses.insert(ObjectIdentifier(press))
                     return false
@@ -734,7 +743,7 @@ final class MetalView: UIView {
         let forwarded = presses.filter { press in
             guard routedPresses.remove(ObjectIdentifier(press)) != nil else { return true }
             if let owner, let key = press.key, let routed = ImpastoHardwareKey(key, editing: false) {
-                _ = owner.host.key(owner, name: routed.name, modifiers: routed.modifiers, released: true)
+                _ = owner.surface.key(owner, name: routed.name, modifiers: routed.modifiers, released: true)
             }
             return false
         }
@@ -820,7 +829,7 @@ final class MetalView: UIView {
         routedPresses.removeAll()
         lastHoverPoint = nil
         if let owner {
-            owner.host.withEventDispatch {
+            owner.surface.withEventDispatch {
                 for var sample in pointers.values {
                     sample.phase = .cancel
                     sample.button = 0
@@ -835,7 +844,7 @@ final class MetalView: UIView {
 
     private func sendTouches(_ touches: Set<UITouch>, event: UIEvent?, phase: PointerPhase) {
         guard let owner else { return }
-        owner.host.withEventDispatch {
+        owner.surface.withEventDispatch {
             for touch in touches {
                 let key = ObjectIdentifier(touch)
                 switch phase {

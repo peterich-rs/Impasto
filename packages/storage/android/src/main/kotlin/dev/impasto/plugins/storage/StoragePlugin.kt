@@ -7,8 +7,8 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONException
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -59,12 +59,12 @@ object StoragePlugin {
         return synchronized(monitor) { block() }
     }
 
-    fun register(host: ImpastoHost) {
-        val context = host.activity.applicationContext
+    fun register(runtime: ImpastoRuntime) {
+        val context = runtime.applicationContext
         val defaultService = context.packageName.ifBlank { "dev.impasto.storage" }
         val executor = Executors.newSingleThreadExecutor()
 
-        host.registerNativePlugin(
+        runtime.registerNativePlugin(
             name,
             detach = {
                 executor.shutdown()

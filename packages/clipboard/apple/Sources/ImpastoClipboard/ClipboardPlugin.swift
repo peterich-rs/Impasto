@@ -23,7 +23,7 @@ public final class ImpastoClipboardPlugin: ImpastoPlugin {
     private struct Control: Decodable { let topic: String }
     public let identifier = "@impasto/clipboard"
     private var topic: String { "\(identifier)/change" }
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var lastCount: Int?
     #if os(iOS)
     private var observer: (any NSObjectProtocol)?
@@ -32,8 +32,8 @@ public final class ImpastoClipboardPlugin: ImpastoPlugin {
     #endif
     private static let imageLimit = 32 * 1024 * 1024
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         do {

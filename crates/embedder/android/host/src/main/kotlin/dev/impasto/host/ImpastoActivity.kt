@@ -1,6 +1,5 @@
 package dev.impasto.host
 
-import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
@@ -8,17 +7,25 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.FileObserver
 import android.util.Log
-import java.io.File
-import java.io.IOException
-import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
+import java.io.File
+import java.io.IOException
 
-/** Entry point for an Impasto window and its engine session. */
+/** Thin Activity shell over [ImpastoRuntime] + [ImpastoWindow] + [ImpastoSurface] + [ImpastoScriptContext]. */
 open class ImpastoActivity : FragmentActivity() {
-    private var host: ImpastoHost? = null
+    protected var impastoRuntime: ImpastoRuntime? = null
+        private set
+    protected var impastoWindow: ImpastoWindow? = null
+        private set
+    protected var impastoSurface: ImpastoSurface? = null
+        private set
+    protected var impastoScriptContext: ImpastoScriptContext? = null
+        private set
+
     protected open val platformViewFactories: Map<String, PlatformViewFactory> = emptyMap()
-    protected open fun registerPlugins(host: ImpastoHost) {}
+    protected open fun registerPlugins(runtime: ImpastoRuntime) {}
 
     private var deliveredUrl: String? = null
     private var updateObserver: FileObserver? = null
@@ -30,7 +37,6 @@ open class ImpastoActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // The drawable leaves the system-bar areas clear over the dark window backdrop.
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -40,11 +46,14 @@ open class ImpastoActivity : FragmentActivity() {
         } else {
             null
         }
-        val renderer = ImpastoHost.Renderer.entries.firstOrNull { it.wireName == requestedRenderer }
+        val backend = ImpastoGraphicsBackend.entries.firstOrNull { it.wireName == requestedRenderer }
+            ?: ImpastoGraphicsBackend.AUTO
         val launchUrl = intent?.dataString
         deliveredUrl = launchUrl
+
         @Suppress("DEPRECATION")
-        val retained = lastCustomNonConfigurationInstance as? ImpastoSession
+        val retainedScript = lastCustomNonConfigurationInstance as? ImpastoScriptContext
+
         developmentEnabled = if (isDebuggable()) {
             val session = runCatching { File(filesDir, "impasto-debug/session").readLines() }.getOrNull()
             val token = session?.getOrNull(0)
@@ -53,62 +62,92 @@ open class ImpastoActivity : FragmentActivity() {
         } else {
             false
         }
-        val attached = ImpastoHost.attach(
-            this, this,
-            script = intent?.getStringExtra("script"),
-            initialUrl = launchUrl.takeUnless {
-                retained != null && it == savedInstanceState?.getString(DELIVERED_URL)
-            },
-            replayedIntent = savedInstanceState != null && launchUrl == savedInstanceState.getString(DELIVERED_URL),
-            renderer = renderer ?: ImpastoHost.Renderer.AUTO,
-            onStartupFailure = { finish() },
-            onFirstFrameSubmitted = {
-                reportFullyDrawn()
-                startDevelopment()
-            },
-            onExit = ::finish,
-            restorationId = "main",
-            backDispatcher = onBackPressedDispatcher,
-            session = retained,
-            platformViewFactories = platformViewFactories,
+
+        val runtime = ImpastoRuntime.default(
+            applicationContext,
+            ImpastoRuntimeConfig(graphicsBackend = backend),
         )
-        if (attached == null) {
-            retained?.close()
-            finish()
-            return
+        impastoRuntime = runtime
+        registerPlugins(runtime)
+
+        val window = ImpastoWindow.forActivity(
+            this,
+            this,
+            runtime,
+            ImpastoWindowConfig(backDispatcher = onBackPressedDispatcher),
+        )
+        impastoWindow = window
+
+        val surface = window.createSurface(
+            ImpastoSurfaceConfig(
+                restorationId = "main",
+                platformViewFactories = platformViewFactories,
+                onFirstFrameSubmitted = {
+                    reportFullyDrawn()
+                    startDevelopment()
+                },
+                onExit = ::finish,
+            ),
+        )
+        impastoSurface = surface
+
+        val effectiveLaunchUrl = launchUrl.takeUnless {
+            retainedScript != null && it == savedInstanceState?.getString(DELIVERED_URL)
         }
-        host = attached
-        registerPlugins(attached)
-        setContentView(attached.view)
+        val script = retainedScript ?: runtime.createScriptContext(
+            ImpastoScriptContextConfig(
+                script = intent?.getStringExtra("script"),
+                launchUrl = effectiveLaunchUrl,
+            ),
+        )
+        impastoScriptContext = script
+        surface.attachScript(script, restoreFromSurfaceState = retainedScript == null)
+        if (retainedScript != null && effectiveLaunchUrl != null) {
+            window.openUrl(effectiveLaunchUrl)
+        }
+        script.prepare { result ->
+            if (result.isFailure) {
+                finish()
+            }
+        }
+
+        setContentView(surface.view)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         deliveredUrl = intent.dataString
-        host?.let { if (!it.dispatchNewIntent(intent)) it.launchUrl(intent.dataString) }
+        impastoWindow?.let { win ->
+            if (!win.dispatchNewIntent(intent)) win.openUrl(intent.dataString)
+        }
     }
 
     @Deprecated("Use the Activity Result API for new plugins")
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (host?.dispatchActivityResult(requestCode, resultCode, data) != true) {
+        if (impastoWindow?.dispatchActivityResult(requestCode, resultCode, data) != true) {
             super.onActivityResult(requestCode, resultCode, data)
         }
     }
 
     @Deprecated("Use the Activity Result API for new plugins")
     @Suppress("DEPRECATION")
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        if (host?.dispatchRequestPermissionsResult(requestCode, permissions, grantResults) != true) {
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray,
+    ) {
+        if (impastoWindow?.dispatchRequestPermissionsResult(requestCode, permissions, grantResults) != true) {
             super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         }
     }
 
-    @Suppress("DEPRECATION") // The path constructor also supports devices below API 29.
+    @Suppress("DEPRECATION")
     private fun startDevelopment() {
         if (!developmentEnabled || updateHandle != null) return
-        val handle = host?.view?.handle ?: return
+        val handle = impastoSurface?.handle ?: return
+        if (handle == 0L) return
         updateHandle = handle
         val port = NativeBridge.nativeStartDevelopment(handle, packageName)
         if (port != 0) {
@@ -140,30 +179,29 @@ open class ImpastoActivity : FragmentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        host?.configurationChanged()
+        impastoWindow?.configurationChanged()
     }
 
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW &&
-            level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
-        ) {
-            host?.trimMemory()
-        }
+        impastoRuntime?.trimMemory(ImpastoMemoryPressureLevel.fromAndroidTrimLevel(level))
     }
 
     @Deprecated("Android dispatches memory pressure through onTrimMemory")
     @Suppress("DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
-        host?.trimMemory()
+        impastoRuntime?.trimMemory(ImpastoMemoryPressureLevel.CRITICAL)
     }
 
-    @Deprecated("Activity retains the session while a plugin owns a pending result")
-    override fun onRetainCustomNonConfigurationInstance(): Any? =
-        host?.takeIf { it.view.sessionReady && it.hasRetainablePluginState }
-            ?.retainSessionForRecreation()
+    @Deprecated("Activity retains the script context across configuration changes")
+    override fun onRetainCustomNonConfigurationInstance(): Any? {
+        val surface = impastoSurface ?: return null
+        val detached = surface.detachScript(keepSnapshot = true) ?: return null
+        impastoScriptContext = null
+        return detached
+    }
 
     override fun onDestroy() {
         val handle = updateHandle
@@ -173,8 +211,13 @@ open class ImpastoActivity : FragmentActivity() {
         developmentUpdates = null
         updateObserver?.stopWatching()
         updateObserver = null
-        host?.close()
-        host = null
+        impastoSurface?.close()
+        impastoSurface = null
+        impastoWindow?.close()
+        impastoWindow = null
+        impastoScriptContext?.close()
+        impastoScriptContext = null
+        impastoRuntime = null
         super.onDestroy()
     }
 

@@ -20,23 +20,32 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
-    private var host: ImpastoHost?
+    private var runtime: ImpastoRuntime?
+    private var impastoWindow: ImpastoWindow?
+    private var surface: ImpastoSurface?
+    private var scriptContext: ImpastoScriptContext?
 
     func scene(
         _ scene: UIScene,
         willConnectTo session: UISceneSession,
         options: UIScene.ConnectionOptions
     ) {
-        guard let scene = scene as? UIWindowScene, let resources = Bundle.main.resourceURL else { return }
-        let host = ImpastoHost(resources: resources)
-        let content = host.makeViewController()
-        host.registerPlatformView("green") { _ in
+        guard let scene = scene as? UIWindowScene,
+              let resources = Bundle.main.resourceURL,
+              let runtime = ImpastoRuntime(resources: resources),
+              let impastoWindow = runtime.createWindow(),
+              let surface = impastoWindow.createSurface(),
+              let scriptContext = runtime.createScriptContext()
+        else { return }
+        _ = surface.attachScript(scriptContext, restoreFromSurfaceState: true)
+        let content = ImpastoViewController(surface: surface, scriptContext: scriptContext)
+        surface.registerPlatformView("green") { _ in
             Self.nativeView(label: "原生绿", red: 0, green: 204, blue: 0)
         }
-        host.registerPlatformView("orange") { _ in
+        surface.registerPlatformView("orange") { _ in
             Self.nativeView(label: "原生橙", red: 238, green: 136, blue: 0)
         }
-        host.onFirstFrame = { [weak self, weak content] _ in
+        surface.onFirstFrame = { [weak self, weak content] _ in
             guard let self, let content else { return }
             Task { await self.verify(content) }
         }
@@ -57,10 +66,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let window = UIWindow(windowScene: scene)
         window.rootViewController = parent
         self.window = window
-        self.host = host
+        self.runtime = runtime
+        self.impastoWindow = impastoWindow
+        self.surface = surface
+        self.scriptContext = scriptContext
         Task {
             do {
-                try await host.prepare()
+                try await scriptContext.prepare()
             } catch {
                 Self.report("无法预热宿主：\(error)")
             }
@@ -69,30 +81,37 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
-        host?.close()
+        surface?.close()
+        surface = nil
+        impastoWindow?.close()
+        impastoWindow = nil
+        scriptContext?.close()
+        scriptContext = nil
+        runtime?.close()
+        runtime = nil
     }
 
     private func verify(_ content: ImpastoViewController) async {
         do {
-            guard let host,
-                  let bgra = host.makeExternalTexture(named: "bgra"),
-                  let nv12 = host.makeExternalTexture(named: "nv12")
+            guard let surface,
+                  let bgra = surface.makeExternalTexture(named: "bgra"),
+                  let nv12 = surface.makeExternalTexture(named: "nv12")
             else { throw FixtureFailure("无法创建媒体纹理") }
             bgra.update(try Self.buffer(kCVPixelFormatType_32BGRA))
             let video = try Self.buffer(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
             nv12.update(video)
 
-            _ = try await verifiedImage(from: host, content: content, flipped: false)
+            _ = try await verifiedImage(from: surface, content: content, flipped: false)
             nv12.update(video, orientation: .down)
-            let image = try await verifiedImage(from: host, content: content, flipped: true)
+            let image = try await verifiedImage(from: surface, content: content, flipped: true)
             guard let png = image.pngData() else { throw FixtureFailure("无法编码截图 PNG") }
             try png.write(to: Self.documents.appendingPathComponent("mixed.png"), options: .atomic)
 
-            host.detach()
+            surface.detach()
             do {
-                _ = try host.captureSnapshot()
+                _ = try surface.captureSnapshot()
                 throw FixtureFailure("解绑后仍然返回截图")
-            } catch ImpastoHost.SnapshotError.unavailable {
+            } catch ImpastoSurface.SnapshotError.unavailable {
                 Self.report("ok")
             }
         } catch {
@@ -101,13 +120,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     private func verifiedImage(
-        from host: ImpastoHost, content: ImpastoViewController, flipped: Bool
+        from surface: ImpastoSurface, content: ImpastoViewController, flipped: Bool
     ) async throws -> UIImage {
         let deadline = CACurrentMediaTime() + 6
         var failure: Error = FixtureFailure("当前还没有可用的截图")
         while CACurrentMediaTime() < deadline {
             do {
-                let image = try host.captureSnapshot()
+                let image = try surface.captureSnapshot()
                 try checkPixels(image, in: content.view, flipped: flipped)
                 try checkAccessibility(content.view)
                 try checkClipHits(content)

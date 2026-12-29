@@ -1,7 +1,7 @@
 package dev.impasto.runner
 
 import dev.impasto.host.ImpastoActivity
-import dev.impasto.host.ImpastoHost
+import dev.impasto.host.ImpastoRuntime
 import dev.impasto.plugins.biometrics.BiometricsPlugin
 import dev.impasto.plugins.imagepicker.ImagePickerPlugin
 import dev.impasto.plugins.geolocator.GeolocatorPlugin
@@ -17,19 +17,19 @@ import dev.impasto.plugins.storage.StoragePlugin
 import dev.impasto.plugins.systeminfo.SystemInfoPlugin
 
 class MainActivity : ImpastoActivity() {
-    override fun registerPlugins(host: ImpastoHost) {
-        BiometricsPlugin.register(host)
-        ImagePickerPlugin.register(host)
-        GeolocatorPlugin.register(host)
-        NotificationsPlugin.register(host)
-        ClipboardPlugin.register(host)
-        ConnectivityPlugin.register(host)
-        FileSystemPlugin.register(host)
-        HapticsPlugin.register(host)
-        LinkingPlugin.register(host)
-        PermissionsPlugin.register(host)
-        SharePlugin.register(host)
-        StoragePlugin.register(host)
-        SystemInfoPlugin.register(host)
+    override fun registerPlugins(runtime: ImpastoRuntime) {
+        BiometricsPlugin.register(runtime)
+        ImagePickerPlugin.register(runtime)
+        GeolocatorPlugin.register(runtime)
+        NotificationsPlugin.register(runtime)
+        ClipboardPlugin.register(runtime)
+        ConnectivityPlugin.register(runtime)
+        FileSystemPlugin.register(runtime)
+        HapticsPlugin.register(runtime)
+        LinkingPlugin.register(runtime)
+        PermissionsPlugin.register(runtime)
+        SharePlugin.register(runtime)
+        StoragePlugin.register(runtime)
+        SystemInfoPlugin.register(runtime)
     }
 }

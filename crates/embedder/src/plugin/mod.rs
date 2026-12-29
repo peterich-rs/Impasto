@@ -10,6 +10,8 @@ mod os_events;
 mod os_plugin;
 pub mod path_registry;
 pub mod runtime;
+#[cfg(feature = "host")]
+pub mod scopes;
 pub mod texture;
 pub mod thread;
 pub mod value;
@@ -27,6 +29,11 @@ pub use path_registry::{
     normalize_lexical_path,
 };
 pub use runtime::{BlockingTask, FutureTask, Runtime, RuntimeBackend, Task, TaskError};
+#[cfg(feature = "host")]
+pub use scopes::{
+    DynamicRestorationState, DynamicSharedState, PluginScopeTier, RuntimePluginScope,
+    ScriptPluginScope, SurfacePluginEndpoint, WindowPluginAnchor,
+};
 #[cfg(target_os = "android")]
 pub use texture::AndroidHardwareBuffer;
 #[cfg(target_env = "ohos")]

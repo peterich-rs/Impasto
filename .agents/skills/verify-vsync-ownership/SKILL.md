@@ -72,8 +72,8 @@ When TLC fails:
 
 ## Scope, bounds & exclusions
 
-- **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
-- **Last verified baseline**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android/OHOS `primedByTouch` / `consumedOrder` invalidation, OHOS `OhosFrameClock` / `OhosVsyncDriver`, and `raster_engine.rs` hardware image materialization; recorded against the PR #87 squash commit `b621b0f5f82eb7c2cac541bcc93c0236ecfd0ca7` with identical covered file hashes in [covered.sha256](../../../tools/vsync-ownership/covered.sha256)).
+- **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), `MaxAttachGen = 3` (script attach/detach generations), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
+- **Last verified baseline**: Passing (`33,636,635` states generated, `3,500,640` distinct states, search depth `42`, including `UiDetachScript` / `UiAttachScript` / `DetachedOwnsNoVsync`, Android/OHOS `primedByTouch` / `consumedOrder` invalidation, OHOS `OhosFrameClock` / `OhosVsyncDriver`, and `raster_engine.rs` hardware image materialization; covered file hashes recorded in [covered.sha256](../../../tools/vsync-ownership/covered.sha256)).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).

@@ -1,12 +1,17 @@
 //! AppKit window. The render thread owns the engine and the session.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
-use crate::{BootError, Link, NativePtr, Services, SurfaceTarget};
+use crate::{
+    AttachScriptOptions, BootError, EngineBackendFactory, MemoryPressureLevel, NativePtr,
+    PlatformCommand, PlatformCommandSink, Poster, RuntimeHandle, RuntimeSpec, ScriptHandle,
+    ScriptSpec, Services, SurfaceHandle, SurfaceSpec, SurfaceTarget, WindowCallbacks, WindowHandle,
+    WindowLifecycle, WindowSpaceInsets, WindowSpec, pixel_size,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send};
@@ -40,10 +45,114 @@ mod window_surface;
 use accessibility::{AccessibilityObserver, AccessibilitySubscription};
 use clipboard::write_pasteboard;
 use content_view::ContentView;
-use main_thread::{AppExit, LoopState, dispatch_main_after_cancellable, stop_main, wake_main};
-pub(crate) use main_thread::{dispatch_main, on_main};
+use main_thread::{AppExit, LoopState, stop_main, wake_main};
+pub(crate) use main_thread::{dispatch_main, dispatch_main_after_cancellable, on_main};
 use settings::current_settings;
 use window_surface::{metal_layer, point_scale};
+
+pub(crate) fn read_current_settings() -> crate::types::PlatformSettings {
+    current_settings()
+}
+
+pub(crate) fn write_system_clipboard(text: &str) -> bool {
+    write_pasteboard(text)
+}
+
+pub(crate) fn apply_system_cursor(cursor: crate::types::Cursor) {
+    use crate::types::Cursor;
+
+    on_main(Box::new(move || {
+        let cursor = match cursor {
+            Cursor::None => {
+                NSCursor::setHiddenUntilMouseMoves(true);
+                return;
+            }
+            Cursor::Auto
+            | Cursor::Default
+            | Cursor::Wait
+            | Cursor::Progress
+            | Cursor::Help
+            | Cursor::ZoomIn
+            | Cursor::ZoomOut
+            | Cursor::NwseResize
+            | Cursor::NeswResize => NSCursor::arrowCursor(),
+            Cursor::Pointer => NSCursor::pointingHandCursor(),
+            Cursor::Text => NSCursor::IBeamCursor(),
+            Cursor::Grab | Cursor::Move => NSCursor::openHandCursor(),
+            Cursor::Grabbing => NSCursor::closedHandCursor(),
+            Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
+            Cursor::Crosshair => NSCursor::crosshairCursor(),
+            Cursor::ColResize => {
+                if available!(macos = 15.0) {
+                    NSCursor::columnResizeCursor()
+                } else {
+                    #[allow(deprecated, reason = "system column cursor on macOS 13 and 14")]
+                    NSCursor::resizeLeftRightCursor()
+                }
+            }
+            Cursor::RowResize => {
+                if available!(macos = 15.0) {
+                    NSCursor::rowResizeCursor()
+                } else {
+                    #[allow(deprecated, reason = "system row cursor on macOS 13 and 14")]
+                    NSCursor::resizeUpDownCursor()
+                }
+            }
+        };
+        cursor.set();
+    }));
+}
+
+pub(crate) fn sandbox_dirs() -> crate::AppPaths {
+    crate::AppPaths::new(
+        sandbox_directory(objc2_foundation::NSSearchPathDirectory::DocumentDirectory),
+        sandbox_directory(objc2_foundation::NSSearchPathDirectory::CachesDirectory),
+        Some(std::env::temp_dir()),
+    )
+    .with_data_dir(sandbox_directory(
+        objc2_foundation::NSSearchPathDirectory::ApplicationSupportDirectory,
+    ))
+    .with_downloads_dir(sandbox_directory(
+        objc2_foundation::NSSearchPathDirectory::DownloadsDirectory,
+    ))
+}
+
+struct SurfacePosterSink(Weak<dyn SurfaceHandle>);
+
+impl PlatformCommandSink for SurfacePosterSink {
+    fn post(&self, command: PlatformCommand) {
+        if let Some(surface) = self.0.upgrade() {
+            surface.post_command(command);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn post_development(&self, command: PlatformCommand) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|surface| surface.post_development(command))
+    }
+}
+
+struct CliWindowCallbacks {
+    ime_view: Arc<AtomicPtr<c_void>>,
+}
+
+impl WindowCallbacks for CliWindowCallbacks {
+    fn window_drag_regions(&self, regions: &[crate::types::WindowDragRegion]) {
+        let view = Arc::clone(&self.ime_view);
+        let regions = regions.to_vec();
+        on_main(Box::new(move || {
+            // SAFETY: the main thread clears the address before dropping the view.
+            let Some(view) =
+                (unsafe { view.load(Ordering::Acquire).cast::<ContentView>().as_ref() })
+            else {
+                return;
+            };
+            view.apply_drag_regions(regions);
+        }));
+    }
+}
 
 pub(crate) fn nonempty_url(text: &str) -> Option<String> {
     let text = text.trim();
@@ -67,11 +176,12 @@ struct AppDelegateState {
     layer: Retained<CAMetalLayer>,
     surface: Cell<Option<crate::SurfaceId>>,
     vsync: Arc<DisplayLink>,
-    link: Arc<Link>,
+    runtime_handle: Arc<dyn RuntimeHandle>,
+    window_handle: Arc<dyn WindowHandle>,
+    surface_handle: Arc<dyn SurfaceHandle>,
+    script_handle: Arc<dyn ScriptHandle>,
     /// `--url` at process start. `set_launch_url` does not overwrite this copy.
     initial_url: Option<String>,
-    native: RefCell<Option<crate::macos::native::NativeConnection>>,
-    compositor: Option<Arc<crate::macos::compositor::Compositor>>,
     accessibility: AccessibilitySubscription,
     power_source: Cell<Option<crate::PowerSource>>,
     detached: Cell<bool>,
@@ -115,11 +225,7 @@ define_class!(
                 ) {
                     continue;
                 }
-                let handler = self.ivars().native.borrow().as_ref().map(crate::macos::native::NativeConnection::url_handler);
-                if handler.is_some_and(|open| open(&url)) {
-                    continue;
-                }
-                self.ivars().link.post(crate::PlatformCommand::LaunchUrl(url));
+                let _ = self.ivars().runtime_handle.open_url(&url);
             }
         }
 
@@ -135,9 +241,7 @@ define_class!(
 
         #[unsafe(method(applicationDidBecomeActive:))]
         fn did_become_active(&self, _notification: &NSNotification) {
-            self.ivars()
-                .link
-                .post(crate::PlatformCommand::Lifecycle(crate::types::Lifecycle::Resumed));
+            self.ivars().window_handle.set_lifecycle(WindowLifecycle::Resumed);
             self.refresh_display();
             self.refresh_power_source();
             self.post_settings();
@@ -145,16 +249,12 @@ define_class!(
 
         #[unsafe(method(applicationWillResignActive:))]
         fn will_resign_active(&self, _notification: &NSNotification) {
-            self.ivars()
-                .link
-                .post(crate::PlatformCommand::Lifecycle(crate::types::Lifecycle::Inactive));
+            self.ivars().window_handle.set_lifecycle(WindowLifecycle::Inactive);
         }
 
         #[unsafe(method(applicationDidHide:))]
         fn did_hide(&self, _notification: &NSNotification) {
-            self.ivars()
-                .link
-                .post(crate::PlatformCommand::Lifecycle(crate::types::Lifecycle::Hidden));
+            self.ivars().window_handle.set_lifecycle(WindowLifecycle::Hidden);
         }
 
 
@@ -169,7 +269,9 @@ define_class!(
 
         #[unsafe(method(applicationDidReceiveMemoryWarning:))]
         fn did_receive_memory_warning(&self, _notification: &NSNotification) {
-            self.ivars().link.post(crate::PlatformCommand::MemoryWarning);
+            self.ivars()
+                .runtime_handle
+                .trim_memory(MemoryPressureLevel::Critical);
         }
     }
 
@@ -178,9 +280,7 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             self.begin_detach();
-            if self.ivars().exit.host_exited.load(Ordering::Acquire) {
-                stop_main(self.mtm());
-            }
+            stop_main(self.mtm());
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -225,26 +325,22 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             self.ivars().accessibility.refresh();
-            self.ivars().link.post(crate::PlatformCommand::WindowFocus(true));
+            self.ivars().window_handle.set_focus(true);
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
-            self.ivars().link.post(crate::PlatformCommand::WindowFocus(false));
+            self.ivars().window_handle.set_focus(false);
         }
 
         #[unsafe(method(windowDidMiniaturize:))]
         fn window_did_miniaturize(&self, _notification: &NSNotification) {
-            self.ivars()
-                .link
-                .post(crate::PlatformCommand::Lifecycle(crate::types::Lifecycle::Hidden));
+            self.ivars().window_handle.set_lifecycle(WindowLifecycle::Hidden);
         }
 
         #[unsafe(method(windowDidDeminiaturize:))]
         fn window_did_deminiaturize(&self, _notification: &NSNotification) {
-            self.ivars()
-                .link
-                .post(crate::PlatformCommand::Lifecycle(crate::types::Lifecycle::Resumed));
+            self.ivars().window_handle.set_lifecycle(WindowLifecycle::Resumed);
         }
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
@@ -255,7 +351,9 @@ define_class!(
                 .occlusionState()
                 .contains(NSWindowOcclusionState::Visible);
             if visible {
-                self.ivars().link.post(crate::PlatformCommand::Invalidate);
+                self.ivars()
+                    .surface_handle
+                    .post_command(PlatformCommand::Invalidate);
             }
         }
     }
@@ -263,32 +361,27 @@ define_class!(
 
 impl AppDelegate {
     fn begin_detach(&self) {
-        if let Some(compositor) = &self.ivars().compositor {
-            compositor.close();
-        }
         let state = self.ivars();
         if !state.detached.replace(true) {
             state
                 .ime_view
                 .store(std::ptr::null_mut(), Ordering::Release);
-            if let Some(native) = state.native.borrow_mut().as_mut() {
-                native.close_channels();
+            if let Some(id) = state.surface.take() {
+                let wait = state.surface_handle.begin_destroy_native_surface(id);
+                wait.wait(id);
             }
-            state.link.post(crate::PlatformCommand::Lifecycle(
-                crate::types::Lifecycle::Detached,
-            ));
-            state.link.request_shutdown();
+            state.surface_handle.close();
+            state.window_handle.close();
+            state.script_handle.close();
         }
     }
 
     fn finish_detach(&self) {
         self.begin_detach();
         let state = self.ivars();
-        if let Err(error) = state.link.shutdown_and_join() {
+        if let Err(error) = state.runtime_handle.close_and_join() {
             state.exit.record_error(error);
         }
-        let native = state.native.borrow_mut().take();
-        drop(native);
     }
 
     fn new(mtm: MainThreadMarker, state: AppDelegateState) -> Retained<Self> {
@@ -316,12 +409,20 @@ impl AppDelegate {
         let surface_id = crate::SurfaceId::fresh();
         self.ivars().surface.set(Some(surface_id));
         self.ivars()
-            .link
-            .post(crate::PlatformCommand::SurfaceReady(SurfaceTarget::new(
-                surface_id,
-                NativePtr(layer),
-                metrics,
-            )));
+            .window_handle
+            .update_window_insets(WindowSpaceInsets::from_metrics(metrics));
+        self.ivars().surface_handle.update_bounds_in_window(
+            crate::types::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: metrics.width,
+                h: metrics.height,
+            },
+            pixel_size(metrics),
+        );
+        self.ivars()
+            .surface_handle
+            .native_surface_ready(SurfaceTarget::new(surface_id, NativePtr(layer), metrics));
         self.post_settings();
         tracing::info!(target: "impasto::shell", "host ready");
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -360,36 +461,32 @@ impl AppDelegate {
         state
             .vsync
             .attach_or_update(&state.window, self.mtm(), effective_rate.unwrap_or(60));
-        state.link.post(crate::PlatformCommand::WindowDisplay(
-            crate::types::WindowDisplay {
+        state
+            .window_handle
+            .update_display(crate::types::WindowDisplay {
                 display_id,
                 refresh_rate: effective_rate.map(|rate| rate as f32),
                 features: Vec::new(),
-            },
-        ));
+            });
     }
 
     fn refresh_power_source(&self) {
         let current = power::current_power_source();
         let state = self.ivars();
         if state.power_source.replace(Some(current)) != Some(current) {
-            state
-                .link
-                .post(crate::PlatformCommand::PowerSource(current));
+            state.window_handle.update_power_source(current);
         }
     }
 
     fn post_settings(&self) {
         self.ivars()
-            .link
-            .post(crate::PlatformCommand::Settings(current_settings()));
+            .window_handle
+            .update_settings(current_settings());
     }
 }
 
 struct MacServices {
     exit: Arc<AppExit>,
-    shutdown: Arc<OnceLock<Weak<Link>>>,
-    platform_views: bool,
     app_display_name: Option<String>,
     font: Arc<[u8]>,
     ime_view: Arc<AtomicPtr<c_void>>,
@@ -397,11 +494,7 @@ struct MacServices {
 
 impl MacServices {
     fn request_shutdown(&self) {
-        if let Some(link) = self.shutdown.get().and_then(Weak::upgrade) {
-            link.request_shutdown();
-        } else {
-            wake_main(&self.exit);
-        }
+        wake_main(&self.exit);
     }
 }
 
@@ -423,7 +516,7 @@ impl Services for MacServices {
     }
 
     fn semantics_include_platform_views(&self) -> bool {
-        self.platform_views
+        false
     }
 
     fn app_display_name(&self) -> Option<&str> {
@@ -475,48 +568,7 @@ impl Services for MacServices {
     }
 
     fn set_cursor(&self, cursor: crate::types::Cursor) {
-        use crate::types::Cursor;
-
-        on_main(Box::new(move || {
-            let cursor = match cursor {
-                Cursor::None => {
-                    NSCursor::setHiddenUntilMouseMoves(true);
-                    return;
-                }
-                Cursor::Auto
-                | Cursor::Default
-                | Cursor::Wait
-                | Cursor::Progress
-                | Cursor::Help
-                | Cursor::ZoomIn
-                | Cursor::ZoomOut
-                | Cursor::NwseResize
-                | Cursor::NeswResize => NSCursor::arrowCursor(),
-                Cursor::Pointer => NSCursor::pointingHandCursor(),
-                Cursor::Text => NSCursor::IBeamCursor(),
-                Cursor::Grab | Cursor::Move => NSCursor::openHandCursor(),
-                Cursor::Grabbing => NSCursor::closedHandCursor(),
-                Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
-                Cursor::Crosshair => NSCursor::crosshairCursor(),
-                Cursor::ColResize => {
-                    if available!(macos = 15.0) {
-                        NSCursor::columnResizeCursor()
-                    } else {
-                        #[allow(deprecated, reason = "system column cursor on macOS 13 and 14")]
-                        NSCursor::resizeLeftRightCursor()
-                    }
-                }
-                Cursor::RowResize => {
-                    if available!(macos = 15.0) {
-                        NSCursor::rowResizeCursor()
-                    } else {
-                        #[allow(deprecated, reason = "system row cursor on macOS 13 and 14")]
-                        NSCursor::resizeUpDownCursor()
-                    }
-                }
-            };
-            cursor.set();
-        }));
+        apply_system_cursor(cursor);
     }
 
     fn system_font_aliases(&self) -> &'static [(&'static str, &'static [&'static str])] {
@@ -584,26 +636,22 @@ pub fn exit_code(error: &RunError) -> u8 {
 }
 
 pub struct RunConfig<'a> {
-    pub launcher: Arc<dyn crate::EngineLauncher>,
+    pub factory: Arc<dyn EngineBackendFactory>,
     pub launch: Launch,
     pub assets: PathBuf,
     pub font: &'a [u8],
-    pub dump_list: bool,
     pub initial_url: Option<String>,
-    pub native: crate::macos::native::NativeConnection,
     pub options: WindowOptions,
     pub plugins: Option<crate::PluginBundle>,
 }
 
 pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
     let RunConfig {
-        launcher,
+        factory,
         launch,
         assets,
         font,
-        dump_list,
         initial_url,
-        native,
         options,
         plugins,
     } = config;
@@ -632,20 +680,24 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
         development_config().map_err(|error| RunError::Window(error.into()))?
     };
     let devtools_source_map = load_source_map(&name);
-    let inspect_dir = inspect.clone();
     let enable_devtools = modules
         .as_ref()
         .is_none_or(|enabled| enabled.iter().any(|name| name == "devtools"));
     let trace = std::env::var("IMPASTO_TRACE").as_deref() == Ok("1");
     let dedicated_ui =
         cfg!(debug_assertions) && std::env::var("IMPASTO_DEDICATED_UI").as_deref() == Ok("1");
+    let execution_policy = if dedicated_ui {
+        crate::ScriptExecutionPolicy::BackgroundPool {
+            max_lanes: std::num::NonZeroUsize::MIN,
+        }
+    } else {
+        crate::ScriptExecutionPolicy::MainInteractive
+    };
     let dump_for_surface = dump;
     let exit_for_surface = Arc::clone(&exit_code);
     let ime_view = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
     let decoder = Arc::new(PngDecoder { directory: assets });
-    let compositor = native.compositor();
-    let render_compositor = compositor.clone();
-    let shutdown_slot = Arc::new(OnceLock::new());
+    let paths = sandbox_dirs();
     let pipeline_cache_dir = std::env::var_os("IMPASTO_PIPELINE_CACHE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -661,105 +713,135 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
                 .replace(['/', '\\'], "_");
             Some(caches.join("Impasto").join(scope).join("pipeline-cache"))
         });
-    let boot = crate::PlatformBoot {
-        font_family: FONT_FAMILY.to_string(),
-        program: crate::ProgramRequest {
-            name,
-            bytes: source,
-            bytecode,
-            modules,
-            trace,
-        },
-        dedicated_ui,
-        services: Box::new(MacServices {
-            exit: Arc::clone(&exit),
-            shutdown: Arc::clone(&shutdown_slot),
-            platform_views: compositor.is_some(),
+
+    let runtime_handle = factory
+        .create_runtime(RuntimeSpec {
+            font_family: FONT_FAMILY.to_string(),
+            primary_font: Some(Arc::from(font)),
+            system_font_aliases: &[
+                ("SansCJK", &["Hiragino Sans GB", "PingFang SC"]),
+                ("Monospace", &[".SF NS Mono", "SF Mono", "Menlo", "Courier"]),
+                ("monospace", &[".SF NS Mono", "SF Mono", "Menlo", "Courier"]),
+            ],
+            execution_policy,
+            raster_options: crate::types::RasterOptions::default(),
+            pipeline_cache_dir,
+            cache_dir: paths.cache_dir().ok().map(PathBuf::from),
+            paths,
             app_display_name: crate::macos::window::bundled_app_name(),
-            font: Arc::from(font),
-            ime_view: Arc::clone(&ime_view),
-        }),
-        vsync: Arc::clone(&vsync) as Arc<dyn crate::Vsync>,
-        decoder,
-        plugins,
-        plugin_services: crate::PluginServices {
-            initial_lifecycle: Default::default(),
-            native_channel: native.channel(),
-            native_events: native.events(),
-            paths: crate::AppPaths::new(
-                sandbox_directory(objc2_foundation::NSSearchPathDirectory::DocumentDirectory),
-                sandbox_directory(objc2_foundation::NSSearchPathDirectory::CachesDirectory),
-                Some(std::env::temp_dir()),
-            )
-            .with_data_dir(sandbox_directory(
-                objc2_foundation::NSSearchPathDirectory::ApplicationSupportDirectory,
-            ))
-            .with_downloads_dir(sandbox_directory(
-                objc2_foundation::NSSearchPathDirectory::DownloadsDirectory,
+            decoder: Some(Arc::clone(&decoder) as Arc<dyn crate::ImageDecoder>),
+            plugins,
+            config: crate::HostConfig::from_lookup(|key| std::env::var_os(key)),
+            ..RuntimeSpec::default()
+        })
+        .map_err(startup_failure)?;
+
+    let window_handle = runtime_handle
+        .create_window(WindowSpec {
+            vsync: Arc::clone(&vsync) as Arc<dyn crate::Vsync>,
+            platform_runner: Some(crate::PlatformTaskRunner::new_cancellable(
+                Arc::new(dispatch_main),
+                dispatch_main_after_cancellable,
+                || MainThreadMarker::new().is_some(),
             )),
-        },
-        platform_runner: Some(crate::PlatformTaskRunner::new_cancellable(
-            Arc::new(dispatch_main),
-            dispatch_main_after_cancellable,
-            || MainThreadMarker::new().is_some(),
-        )),
-        initial_url: initial_url.clone(),
-        raster_options: crate::types::RasterOptions::default(),
-        pipeline_cache_dir,
-        on_raster_thread_start: None,
-        open_surface: Box::new(move |raster, target| {
-            Ok(Box::new(MetalSurface::open(
-                raster,
-                target,
-                dump_for_surface.clone(),
-                render_compositor.clone(),
-                Arc::clone(&exit_for_surface),
-            )?))
-        }),
-        dump_list,
-        inspect,
-        enable_devtools,
-        devtools_source_map,
-        inspect_dir,
-        config: crate::HostConfig::from_lookup(|key| std::env::var_os(key)),
-    };
-    let worker_pool = crate::WorkerPool::new().map_err(startup_failure)?;
-    let link = Arc::new(
-        launcher
-            .start_async_with_exit(
-                worker_pool,
-                Box::new(move || Ok(boot)),
-                Box::new(|_| {}),
-                Box::new({
-                    let exit = Arc::clone(&exit);
-                    move |result| {
-                        if let Err(error) = result {
-                            exit.record_error(error);
-                        }
-                        exit.host_exited.store(true, Ordering::Release);
-                        wake_main(&exit);
-                    }
-                }),
-            )
-            .map_err(startup_failure)?,
-    );
-    let _ = shutdown_slot.set(Arc::downgrade(&link));
+            initial_lifecycle: WindowLifecycle::Inactive,
+            initial_focus: false,
+            initial_settings: current_settings(),
+            initial_insets: WindowSpaceInsets::default(),
+            native_channel: None,
+            native_events: None,
+            callbacks: Arc::new(CliWindowCallbacks {
+                ime_view: Arc::clone(&ime_view),
+            }),
+        })
+        .map_err(startup_failure)?;
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "window logical point dimensions fit in f32"
+    )]
+    let (init_w, init_h) = (options.width as f32, options.height as f32);
+    let surface_handle = window_handle
+        .create_surface(SurfaceSpec {
+            initial_bounds_in_window: crate::types::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: init_w,
+                h: init_h,
+            },
+            initial_pixels: pixel_size(crate::Metrics::new(init_w, init_h, 2.0)),
+            initial_backdrop_argb: 0xFF000000,
+            services: Box::new(MacServices {
+                exit: Arc::clone(&exit),
+                app_display_name: crate::macos::window::bundled_app_name(),
+                font: Arc::from(font),
+                ime_view: Arc::clone(&ime_view),
+            }),
+            open_surface: Box::new(move |raster, target| {
+                Ok(Box::new(MetalSurface::open(
+                    raster,
+                    target,
+                    dump_for_surface.clone(),
+                    None,
+                    Arc::clone(&exit_for_surface),
+                )?))
+            }),
+            shared_state_group: None,
+            restored_state: None,
+        })
+        .map_err(startup_failure)?;
+
+    let script_handle = runtime_handle
+        .create_script_context(ScriptSpec {
+            program: crate::ProgramRequest {
+                name,
+                bytes: source,
+                bytecode,
+                modules,
+                trace,
+            },
+            decoder,
+            plugin_services: crate::PluginServices::default(),
+            initial_url: initial_url.clone(),
+            shared_state_group: None,
+            enable_devtools,
+            devtools_source_map,
+        })
+        .map_err(startup_failure)?;
+
+    let surface_for_ready = Arc::clone(&surface_handle);
+    let script_for_ready = Arc::clone(&script_handle);
+    let exit_for_ready = Arc::clone(&exit);
+    script_handle.prepare(Box::new(move |res| match res {
+        Ok(()) => {
+            if let Err(err) =
+                surface_for_ready.attach_script(script_for_ready, AttachScriptOptions::default())
+            {
+                exit_for_ready.record_error(BootError::Session(err));
+                wake_main(&exit_for_ready);
+            }
+        }
+        Err(err) => {
+            exit_for_ready.record_error(err);
+            wake_main(&exit_for_ready);
+        }
+    }));
+
+    let poster = Poster::new(Arc::new(SurfacePosterSink(Arc::downgrade(&surface_handle))));
     if std::env::var("IMPASTO_INPUT_STDIN").as_deref() == Ok("1") {
-        crate::macos::input_replay::spawn(link.poster());
+        crate::macos::input_replay::spawn(poster.clone());
     }
 
     #[cfg(debug_assertions)]
     let _development = match development
         .map(|(dev, id, socket)| {
-            crate::dev_channel::Server::connect_unix(dev, link.poster(), id, socket)
+            crate::dev_channel::Server::connect_unix(dev, poster.clone(), id, socket)
         })
         .transpose()
     {
         Ok(development) => development,
         Err(error) => {
-            let mut native = native;
-            native.close_channels();
-            let _ = link.shutdown_and_join();
+            let _ = runtime_handle.close_and_join();
             return Err(RunError::Window(error.into()));
         }
     };
@@ -809,17 +891,12 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
     let scale = point_scale(&window, mtm);
     let layer = metal_layer(frame, scale);
 
-    let view = ContentView::new(mtm, frame, link.poster());
+    let view = ContentView::new(mtm, frame, poster);
     ime_view.store(Retained::as_ptr(&view).cast_mut().cast(), Ordering::Release);
     view.setWantsLayer(true);
     let backing: &CALayer = layer.as_ref();
     view.setLayer(Some(backing));
     window.setContentView(Some(&*view));
-    if let Some(compositor) = &compositor {
-        compositor.attach(link.poster());
-    }
-    native.attach_window(link.poster());
-    native.window_ready(Retained::as_ptr(&view).cast_mut().cast());
 
     let accessibility = view.accessibility();
     let delegate = AppDelegate::new(
@@ -832,10 +909,11 @@ pub fn run(config: RunConfig<'_>) -> Result<(), RunError> {
             layer,
             surface: Cell::new(None),
             vsync,
-            link,
+            runtime_handle,
+            window_handle,
+            surface_handle,
+            script_handle,
             initial_url,
-            native: RefCell::new(Some(native)),
-            compositor,
             accessibility,
             power_source: Cell::new(None),
             detached: Cell::new(false),
@@ -948,8 +1026,8 @@ fn unwatch_appearance(delegate: &AppDelegate) {
     }
 }
 
-struct PngDecoder {
-    directory: PathBuf,
+pub(crate) struct PngDecoder {
+    pub(crate) directory: PathBuf,
 }
 
 impl crate::ImageDecoder for PngDecoder {

@@ -1,5 +1,6 @@
-//! macOS host. `--js <script>` loads source or trusted `.bin` output from `impasto build`.
-//! `--url` is the Linking launch URL, written before the script evaluates.
+//! macOS embedder: control-inverted 4-object C ABI (`runtime_ffi`) plus thin
+//! CLI default runner (`main_with_factory`) built strictly on top of
+//! `ImpastoRuntime` / `ImpastoWindow` / `ImpastoSurface` / `ImpastoScriptContext`.
 
 #[expect(
     unsafe_code,
@@ -20,11 +21,14 @@ mod compositor;
 mod input_replay;
 #[expect(unsafe_code, reason = "AppKit menu selectors")]
 mod menu;
-#[expect(unsafe_code, reason = "native plugin callbacks and borrowed C strings")]
-mod native;
 #[expect(unsafe_code, reason = "Core Graphics and ImageIO buffers")]
 mod pixels;
 mod pointer;
+#[expect(
+    unsafe_code,
+    reason = "macOS 4-object C ABI opaque handles and AppKit pointer boundaries"
+)]
+pub mod runtime_ffi;
 #[expect(unsafe_code, reason = "Core Animation layer and drawable leases")]
 mod surface;
 mod text_client;
@@ -32,7 +36,6 @@ mod text_client;
 mod vsync;
 mod window;
 
-use std::ffi::c_char;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -40,56 +43,38 @@ use std::sync::Arc;
 use anyhow::Context;
 use window::WindowOptions;
 
-use crate::EngineLauncher;
+use crate::EngineBackendFactory;
 
-pub fn main_with_launcher(
-    launcher: Arc<dyn EngineLauncher>,
+pub use crate::PluginBundle;
+pub use runtime_ffi::install_plugins;
+
+/// Thin CLI runner launching one default macOS window over the 4-object backend factory.
+pub fn main_with_factory(
+    factory: Arc<dyn EngineBackendFactory>,
     plugins: Option<PluginBundle>,
 ) -> ExitCode {
-    ExitCode::from(exit_status_with_plugins(launcher, None, None, plugins))
-}
-
-#[doc(hidden)]
-pub type OpenUrl = extern "C" fn(*const c_char) -> bool;
-
-#[doc(hidden)]
-pub use native::Callbacks;
-
-/// Launches the host with an injected engine launcher, native plugin callbacks, and an explicit plugin bundle.
-#[doc(hidden)]
-pub fn exit_status_with_plugins(
-    launcher: Arc<dyn EngineLauncher>,
-    open_url: Option<OpenUrl>,
-    callbacks: Option<Callbacks>,
-    plugins: Option<PluginBundle>,
-) -> u8 {
-    match launch(launcher, open_url, callbacks, plugins) {
-        Ok(()) => 0,
+    let _ = crate::mono_ns();
+    match launch(factory, plugins) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
-            app::exit_code(&error)
+            ExitCode::from(app::exit_code(&error))
         }
     }
 }
 
 fn launch(
-    launcher: Arc<dyn EngineLauncher>,
-    open_url: Option<OpenUrl>,
-    callbacks: Option<Callbacks>,
+    factory: Arc<dyn EngineBackendFactory>,
     plugins: Option<PluginBundle>,
 ) -> Result<(), app::RunError> {
-    let _ = crate::mono_ns();
-    let native = native::NativeConnection::new(open_url, callbacks);
     let loaded = load().map_err(app::RunError::Window)?;
     objc2::rc::autoreleasepool(|_| {
         app::run(app::RunConfig {
-            launcher,
+            factory,
             launch: loaded.launch,
             assets: loaded.assets,
             font: &loaded.font,
-            dump_list: loaded.dump_list,
             initial_url: loaded.url,
-            native,
             options: loaded.window,
             plugins,
         })
@@ -100,7 +85,6 @@ struct Loaded {
     launch: app::Launch,
     assets: PathBuf,
     font: Vec<u8>,
-    dump_list: bool,
     url: Option<String>,
     window: WindowOptions,
 }
@@ -133,7 +117,6 @@ fn load() -> anyhow::Result<Loaded> {
         launch,
         assets: paths.assets,
         font,
-        dump_list: paths.dump_list,
         url: paths.url,
         window: paths.window,
     })
@@ -143,7 +126,6 @@ struct Paths {
     assets: PathBuf,
     font: PathBuf,
     script: Option<PathBuf>,
-    dump_list: bool,
     url: Option<String>,
     window: WindowOptions,
 }
@@ -169,7 +151,6 @@ impl Paths {
                 dir.join("app.js")
             }
         });
-        let mut dump_list = false;
         let mut url = None;
         let mut window = WindowOptions::bundled();
         let mut positional = 0u8;
@@ -198,7 +179,6 @@ impl Paths {
                 continue;
             }
             if arg == "--dump-list" {
-                dump_list = true;
                 continue;
             }
             if arg == "--url" {
@@ -219,11 +199,8 @@ impl Paths {
             assets,
             font,
             script,
-            dump_list,
             url,
             window,
         })
     }
 }
-
-pub use crate::PluginBundle;

@@ -1,15 +1,15 @@
-//! JNI callback bridge from Rust engine threads to `ImpastoView`.
+//! JNI callback bridge from Rust engine threads to `ImpastoView` (surface-scoped).
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::SurfaceId;
 use crate::types::PathVerb;
-use crate::{BootError, FrameRateHint, SurfaceId};
 use jni::Env;
 use jni::objects::{Global, JObject, JString};
 use jni::sys::jlong;
 
-use super::{AndroidAssets, FONT_PATH, ImeCall, jni as app_jni};
+use super::{AndroidAssets, FONT_PATH, ImeCall};
 use crate::android::adpf::AdpfHint;
 use crate::android::decode;
 
@@ -18,15 +18,9 @@ pub(super) struct Bridge {
     pub(super) view: Mutex<Option<Arc<Global<JObject<'static>>>>>,
     pub(super) assets: Arc<AndroidAssets>,
     pub(super) document_dir: Option<String>,
-    pub(super) downloads_dir: Option<std::path::PathBuf>,
-    pub(super) font: OnceLock<Arc<[u8]>>,
+    pub(super) font: Arc<OnceLock<Arc<[u8]>>>,
     pub(super) semantics: Mutex<Vec<crate::ProjectedNode>>,
     pub(super) semantics_revision: AtomicI64,
-    pub(super) native_channel: crate::plugin::os::NativeChannel,
-    pub(super) native_events: crate::plugin::os::NativeEventChannel,
-    pub(super) restoration: crate::Restoration,
-    pub(super) window_session: crate::WindowSession,
-    pub(super) back_enabled: AtomicBool,
     pub(super) hardware_buffers: Arc<AtomicBool>,
     pub(super) adpf: Arc<AdpfHint>,
 }
@@ -72,57 +66,8 @@ impl Bridge {
             .vm
             .attach_current_thread(|env| body(env, view.as_obj()));
         if let Err(error) = result {
-            tracing::error!(target: "impasto::shell", %error, "Android JNI callback failed");
+            tracing::error!(target: "impasto::shell", %error, "Android JNI surface callback failed");
         }
-    }
-
-    pub(super) fn schedule_frame(
-        &self,
-        order: u64,
-        request: Option<(crate::FrameToken, FrameRateHint)>,
-    ) {
-        let (token, hint) = request.unwrap_or((crate::FrameToken(0), FrameRateHint::Display));
-        let preferred_rate = match hint {
-            FrameRateHint::Interactive | FrameRateHint::Display => 0,
-            FrameRateHint::Hz60 => 60,
-            FrameRateHint::Hz30 => 30,
-            FrameRateHint::Low => 24,
-        };
-        self.call(|env, view| {
-            env.call_method(
-                view,
-                jni::jni_str!("scheduleFrame"),
-                jni::jni_sig!("(JJI)V"),
-                &[
-                    jni::objects::JValue::Long(order as jlong),
-                    jni::objects::JValue::Long(token.0 as jlong),
-                    jni::objects::JValue::Int(preferred_rate),
-                ],
-            )?;
-            Ok(())
-        });
-    }
-
-    pub(super) fn session_started(&self, result: Result<(), BootError>) {
-        if let Err(BootError::Cancelled) = result {
-            return;
-        }
-        let status = match result {
-            Ok(()) => 0,
-            Err(error) => {
-                app_jni::early_log(&error.to_string());
-                i32::from(error.code())
-            }
-        };
-        self.call(|env, view| {
-            env.call_method(
-                view,
-                jni::jni_str!("onSessionStarted"),
-                jni::jni_sig!("(I)V"),
-                &[jni::objects::JValue::Int(status)],
-            )?;
-            Ok(())
-        });
     }
 
     pub(super) fn first_frame(&self, id: SurfaceId) {

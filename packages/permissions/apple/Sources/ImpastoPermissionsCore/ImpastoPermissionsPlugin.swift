@@ -12,7 +12,7 @@ public final class ImpastoPermissionsPlugin: ImpastoPlugin {
     private let owner = UUID()
     private let enabled: Set<String>
     private var strategies: [String: PermissionStrategy] = [:]
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var work: [UInt64: Work] = [:]
 
     private struct Work {
@@ -33,11 +33,11 @@ public final class ImpastoPermissionsPlugin: ImpastoPlugin {
         }
     }
 
-    public static func register(with host: ImpastoHost, enabled: Set<String>, registrars: [any PermissionRegistrar.Type]) {
-        host.registerPlugin(Self(enabled: enabled, registrars: registrars))
+    public static func register(with runtime: ImpastoRuntime, enabled: Set<String>, registrars: [any PermissionRegistrar.Type]) {
+        runtime.registerPlugin(Self(enabled: enabled, registrars: registrars))
     }
 
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         guard let action = request.operation.split(separator: "/").last,

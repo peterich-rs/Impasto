@@ -5,10 +5,10 @@ use std::path::PathBuf;
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(debug_assertions)]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(debug_assertions)]
-use crate::Link;
+use crate::{PlatformCommand, PlatformCommandSink, Poster, SurfaceHandle};
 
 #[cfg(debug_assertions)]
 static DEVELOPMENT_WINDOW: AtomicBool = AtomicBool::new(false);
@@ -21,6 +21,33 @@ impl Drop for DevelopmentWindow {
     fn drop(&mut self) {
         DEVELOPMENT_WINDOW.store(false, Ordering::Release);
     }
+}
+
+#[cfg(debug_assertions)]
+struct SurfacePosterSink {
+    surface: Weak<dyn SurfaceHandle>,
+}
+
+#[cfg(debug_assertions)]
+impl PlatformCommandSink for SurfacePosterSink {
+    fn post(&self, command: PlatformCommand) {
+        if let Some(surface) = self.surface.upgrade() {
+            surface.post_command(command);
+        }
+    }
+
+    fn post_development(&self, command: PlatformCommand) -> bool {
+        self.surface
+            .upgrade()
+            .is_some_and(|surface| surface.post_development(command))
+    }
+}
+
+#[cfg(debug_assertions)]
+fn poster_for(surface: &Arc<dyn SurfaceHandle>) -> Poster {
+    Poster::new(Arc::new(SurfacePosterSink {
+        surface: Arc::downgrade(surface),
+    }))
 }
 
 #[cfg(debug_assertions)]
@@ -45,10 +72,10 @@ pub(crate) struct IosDevelopment {
 
 #[cfg(debug_assertions)]
 impl IosDevelopment {
-    pub(crate) fn serve_file(&self, link: &Link, revision: u64) {
+    pub(crate) fn serve_file(&self, surface: &Arc<dyn SurfaceHandle>, revision: u64) {
         if self.files {
             self.state
-                .serve_file(link.poster(), self.directory.clone(), revision);
+                .serve_file(poster_for(surface), self.directory.clone(), revision);
         }
     }
 }
@@ -107,13 +134,14 @@ impl DevelopmentConfig {
         }))
     }
 
-    pub(crate) fn start(self, link: &Link) -> std::io::Result<IosDevelopment> {
+    pub(crate) fn start(self, surface: &Arc<dyn SurfaceHandle>) -> std::io::Result<IosDevelopment> {
         use crate::dev_channel::Server;
 
+        let poster = poster_for(surface);
         let server = if let Some(address) = self.address {
             Some(Server::connect_tcp(
                 Arc::clone(&self.state),
-                link.poster(),
+                poster,
                 self.id,
                 address,
             )?)
@@ -121,7 +149,7 @@ impl DevelopmentConfig {
             let listen = |port| {
                 Server::listen_tcp(
                     Arc::clone(&self.state),
-                    link.poster(),
+                    poster.clone(),
                     self.id.clone(),
                     port,
                 )

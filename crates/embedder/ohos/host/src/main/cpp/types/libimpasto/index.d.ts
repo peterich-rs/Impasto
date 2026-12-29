@@ -1,22 +1,14 @@
 import type { resourceManager } from '@kit.LocalizationKit';
 
-export interface ImpastoAttachConfig {
-  script?: string;
-  launchUrl?: string;
-  savedState?: string;
-  replayedWant?: boolean;
+export interface ImpastoRuntimeConfig {
   renderer?: 'auto' | 'vulkan' | 'gles';
-  locale?: string;
-  textScale?: number;
-  dark?: boolean;
-  reduceMotion?: boolean;
-  boldText?: boolean;
-  highContrast?: boolean;
-  windowSessionId?: bigint;
+  executionPolicy?: number;
+  maxLanes?: number;
+  evictionPolicy?: number;
+  maxBackgroundContexts?: number;
   documentDir?: string;
   cacheDir?: string;
   downloadsDir?: string;
-  xcomponentId?: string;
   vsyncMode?: string;
   xcRateVote?: boolean;
   dvsync?: boolean;
@@ -29,17 +21,47 @@ export interface ImpastoAttachConfig {
   experimentalLittleCoreAffinity?: boolean;
 }
 
-export interface ImpastoHostCallbacks {
-  onSessionStarted: (status: number) => void;
-  onFirstFrameSubmitted: (surfaceId: bigint) => void;
+export interface ImpastoRuntimeCallbacks {
+  dispatchNativeRequest: (id: bigint, operation: string, payload: string) => void;
+}
+
+export interface ImpastoWindowCallbacks {
   setBackEnabled: (enabled: boolean) => void;
   dispatchBackFallback: () => void;
-  finishHost: () => void;
   dispatchNativeRequest: (id: bigint, operation: string, payload: string) => void;
+}
+
+export interface ImpastoSurfaceConfig {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  density?: number;
+  backdropArgb?: number;
+  sharedStateGroup?: bigint;
+  restoredState?: string;
+  xcomponentId?: string;
+}
+
+export interface ImpastoSurfaceCallbacks {
+  onFirstFrameSubmitted: (surfaceId: bigint) => void;
+  finishHost: () => void;
   placePlatformViews: (surfaceId: bigint, placementsJson: string) => void;
 }
 
+export interface ImpastoScriptConfig {
+  script?: string;
+  launchUrl?: string;
+  sharedStateGroup?: bigint;
+}
+
+export interface ImpastoScriptCallbacks {
+  onScriptReady: (status: number) => void;
+}
+
 export interface ImpastoMetricsPayload {
+  x?: number;
+  y?: number;
   width: number;
   height: number;
   density: number;
@@ -85,43 +107,90 @@ export interface ImpastoWindowDisplayPayload {
   supportedRefreshRates?: number[];
 }
 
-export const createWindowSession: () => bigint;
-export const closeWindowSession: (id: bigint) => void;
-export const attach: (
-  config: ImpastoAttachConfig,
-  callbacks: ImpastoHostCallbacks,
+// Runtime
+export const createRuntime: (
+  config: ImpastoRuntimeConfig,
+  callbacks: ImpastoRuntimeCallbacks,
   resMgr: resourceManager.ResourceManager
 ) => bigint;
-export const detach: (handle: bigint) => void;
-export const attachXComponent: (handle: bigint, xcomponentId: string) => boolean;
-export const attachSurfaceHolder: (handle: bigint, frameNode: Object) => boolean;
-export const registerPlatformViewNode: (handle: bigint, id: string, frameNode: Object) => boolean;
-export const unregisterPlatformViewNode: (handle: bigint, id: string) => void;
-export const setWindowSystemBars: (handle: bigint, statusBar: boolean, navBar: boolean) => boolean;
-export const setWindowKeepScreenOn: (handle: bigint, keepOn: boolean) => boolean;
-export const sessionReady: (handle: bigint) => void;
-export const updateMetrics: (handle: bigint, metrics: ImpastoMetricsPayload) => void;
-export const updateSettings: (handle: bigint, settings: ImpastoSettingsPayload) => void;
-export const updateWindowDisplay: (handle: bigint, display: ImpastoWindowDisplayPayload) => void;
-export const lifecycle: (handle: bigint, state: string) => void;
-export const focus: (handle: bigint, focused: boolean) => void;
-export const trimMemory: (handle: bigint) => void;
-export const back: (handle: bigint) => void;
-export const backGesture: (handle: bigint, phase: number, value: number) => void;
-export const launchUrl: (handle: bigint, url: string) => void;
-export const invalidate: (handle: bigint) => void;
-export const savedState: (handle: bigint) => string | null;
-export const platformResult: (
-  handle: bigint,
+export const runtimeTrimMemory: (runtime: bigint, level: number) => void;
+export const runtimeOpenUrl: (runtime: bigint, url: string) => boolean;
+export const runtimePlatformPending: (runtime: bigint, requestId: bigint) => boolean;
+export const runtimePlatformResult: (
+  runtime: bigint,
   requestId: bigint,
   payload: string | null,
   error: string | null
 ) => boolean;
-export const platformPending: (handle: bigint, requestId: bigint) => boolean;
-export const platformEvent: (handle: bigint, topic: string, payload: string) => boolean;
-export const supportsHardwareTextures: (handle: bigint) => boolean;
-export const publishExternalTexture: (
-  handle: bigint,
+export const runtimePlatformEvent: (
+  runtime: bigint,
+  topic: string,
+  payload: string
+) => boolean;
+export const closeRuntime: (runtime: bigint) => void;
+
+// SharedStateGroup
+export const createSharedStateGroup: (runtime: bigint) => bigint;
+export const closeSharedStateGroup: (group: bigint) => void;
+
+// Window
+export const createWindow: (
+  runtime: bigint,
+  settings: ImpastoSettingsPayload,
+  callbacks: ImpastoWindowCallbacks
+) => bigint;
+export const windowLifecycle: (window: bigint, state: string) => void;
+export const windowFocus: (window: bigint, focused: boolean) => void;
+export const windowSettings: (window: bigint, settings: ImpastoSettingsPayload) => void;
+export const windowDisplay: (window: bigint, display: ImpastoWindowDisplayPayload) => void;
+export const windowPowerSource: (window: bigint, externalPower: boolean) => void;
+export const windowOpenUrl: (window: bigint, url: string) => void;
+export const windowBack: (window: bigint) => boolean;
+export const windowBackGesture: (window: bigint, phase: number, value: number) => boolean;
+export const windowSystemBars: (window: bigint, statusBar: boolean, navBar: boolean) => boolean;
+export const windowKeepScreenOn: (window: bigint, keepOn: boolean) => boolean;
+export const windowPlatformPending: (window: bigint, requestId: bigint) => boolean;
+export const windowPlatformResult: (
+  window: bigint,
+  requestId: bigint,
+  payload: string | null,
+  error: string | null
+) => boolean;
+export const windowPlatformEvent: (window: bigint, topic: string, payload: string) => boolean;
+export const closeWindow: (window: bigint) => void;
+
+// Surface
+export const createSurface: (
+  window: bigint,
+  config: ImpastoSurfaceConfig,
+  callbacks: ImpastoSurfaceCallbacks
+) => bigint;
+export const surfaceAttachXComponent: (surface: bigint, xcomponentId: string) => boolean;
+export const surfaceAttachSurfaceHolder: (surface: bigint, frameNode: Object) => boolean;
+export const surfaceUpdateMetrics: (surface: bigint, metrics: ImpastoMetricsPayload) => void;
+export const surfaceAttachScript: (
+  surface: bigint,
+  script: bigint,
+  restoreFromSurfaceState: boolean
+) => bigint;
+export const surfaceDetachScript: (surface: bigint, keepSnapshot: boolean) => bigint;
+export const surfaceEvictScript: (surface: bigint, keepSnapshot: boolean) => bigint;
+export const surfaceExportState: (surface: bigint) => string | null;
+export const surfaceImportState: (surface: bigint, snapshot: string | null) => void;
+export const surfaceSnapshotTier: (surface: bigint) => number;
+export const surfaceRequestFocus: (surface: bigint) => void;
+export const surfaceInvalidate: (surface: bigint) => void;
+export const surfaceRegisterPlatformViewNode: (
+  surface: bigint,
+  id: string,
+  frameNode: Object
+) => boolean;
+export const surfaceUnregisterPlatformViewNode: (surface: bigint, id: string) => void;
+export const surfaceBack: (surface: bigint) => void;
+export const surfaceBackGesture: (surface: bigint, phase: number, value: number) => void;
+export const surfaceSupportsHardwareTextures: (surface: bigint) => boolean;
+export const surfacePublishExternalTexture: (
+  surface: bigint,
   name: string,
   width: number,
   height: number,
@@ -129,8 +198,8 @@ export const publishExternalTexture: (
   transformBits: number,
   aspect: number
 ) => void;
-export const publishHardwareTexture: (
-  handle: bigint,
+export const surfacePublishHardwareTexture: (
+  surface: bigint,
   name: string,
   nativeBufferPtr: bigint,
   fenceFd: number,
@@ -139,16 +208,34 @@ export const publishHardwareTexture: (
   transformBits: number,
   aspect: number
 ) => boolean;
-export const textureGeometry: (
-  handle: bigint,
+export const surfaceTextureGeometry: (
+  surface: bigint,
   name: string,
   transformBits: number,
   aspect: number
 ) => void;
-export const textureRejected: (handle: bigint) => void;
-export const semanticsEnabled: (handle: bigint, enabled: boolean, autofill: boolean) => void;
-export const contextAction: (handle: bigint, kind: number, text?: string) => void;
+export const surfaceTextureRejected: (surface: bigint) => void;
+export const surfaceSemanticsEnabled: (
+  surface: bigint,
+  enabled: boolean,
+  autofill: boolean
+) => void;
+export const surfaceContextAction: (surface: bigint, kind: number, text?: string) => void;
+export const closeSurface: (surface: bigint) => void;
+
+// ScriptContext
+export const createScriptContext: (
+  runtime: bigint,
+  config: ImpastoScriptConfig,
+  callbacks: ImpastoScriptCallbacks
+) => bigint;
+export const prepareScriptContext: (script: bigint) => void;
+export const runScriptGc: (script: bigint) => void;
+export const scriptState: (script: bigint) => number;
+export const closeScriptContext: (script: bigint) => void;
+
+// Development
 export const prepareDevelopment: (token: string, caches: string, verbose: boolean) => boolean;
-export const startDevelopment: (handle: bigint, packageName: string) => number;
-export const stopDevelopment: (handle: bigint) => void;
-export const developmentFile: (handle: bigint, revision: bigint) => void;
+export const startDevelopment: (surface: bigint, packageName: string) => number;
+export const stopDevelopment: (surface: bigint) => void;
+export const developmentFile: (surface: bigint, revision: bigint) => void;

@@ -169,13 +169,13 @@ pub(crate) fn generate_plugins_package(
             let registrars = registrars.join(", ");
             writeln!(
                 calls,
-                "        {}.{class}.register(with: host, enabled: [{names}], registrars: [{registrars}])",
+                "        {}.{class}.register(with: runtime, enabled: [{names}], registrars: [{registrars}])",
                 plugin.module
             )?;
         } else {
             writeln!(
                 calls,
-                "        {}.{class}.register(with: host)",
+                "        {}.{class}.register(with: runtime)",
                 plugin.module
             )?;
         }
@@ -243,19 +243,18 @@ let package = Package(
                 "    public static func prepare() -> Bool {{\n{startup}        return ImpastoRustPlugins.install()\n    }}\n\n"
             ),
         ),
-        (DarwinPlatform::Macos, _) if !startup.is_empty() => (
-            "",
+        (DarwinPlatform::Macos, _) => (
+            "\n@_silgen_name(\"impasto_macos_install_app_plugins\")\nprivate func installRustPlugins() -> Bool\n",
             format!(
-                "    public static func prepare() -> Bool {{\n{startup}        return true\n    }}\n\n"
+                "    public static func prepare() -> Bool {{\n{startup}        return installRustPlugins()\n    }}\n\n"
             ),
         ),
-        (DarwinPlatform::Macos, _) => ("", String::new()),
     };
 
     write(
         &sources_dir.join("GeneratedPluginRegistrant.swift"),
         &format!(
-            "{imports}{install_decl}\n@MainActor\npublic enum GeneratedPluginRegistrant {{\n{prepare_method}    public static func register(with host: ImpastoHost) {{\n{calls}    }}\n}}\n"
+            "{imports}{install_decl}\n@MainActor\npublic enum GeneratedPluginRegistrant {{\n{prepare_method}    public static func register(with runtime: ImpastoRuntime) {{\n{calls}    }}\n}}\n"
         ),
     )?;
 
@@ -870,7 +869,7 @@ let package = Package(
         assert!(registrant.contains("ImpastoRustPlugins.install()"));
         assert!(registrant.contains("import ImpastoGeoBackground"));
         assert!(registrant.contains(
-            "ImpastoGeo.GeoPlugin.register(with: host, enabled: [\"background\"], registrars: [ImpastoGeoBackground.BackgroundRegistrar.self])"
+            "ImpastoGeo.GeoPlugin.register(with: runtime, enabled: [\"background\"], registrars: [ImpastoGeoBackground.BackgroundRegistrar.self])"
         ));
         Ok(())
     }

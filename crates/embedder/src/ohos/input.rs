@@ -359,7 +359,7 @@ pub(crate) fn dispatch_xcomponent_touch(
     component: *mut super::sys::OH_NativeXComponent,
     window: *mut std::ffi::c_void,
     density: f32,
-    link: &crate::Link,
+    surface: &dyn crate::SurfaceHandle,
 ) -> bool {
     use crate::types::{PointerHistory, PointerSample};
 
@@ -422,7 +422,7 @@ pub(crate) fn dispatch_xcomponent_touch(
             && let Some(event) =
                 build_touch_event(touch.id, phase, touch.x, touch.y, touch.timeStamp, density)
         {
-            link.post(crate::PlatformCommand::Pointer(event));
+            surface.post_command(crate::PlatformCommand::Pointer(event));
         }
         return should_prime;
     }
@@ -456,7 +456,8 @@ pub(crate) fn dispatch_xcomponent_touch(
         commands.push(crate::PlatformCommand::Pointer(event));
     }
     if !commands.is_empty() {
-        link.post_batch(commands);
+        let mut iter = commands.into_iter();
+        surface.post_command_batch(&mut iter);
     }
     should_prime
 }

@@ -89,7 +89,7 @@ private struct InvalidNotification: LocalizedError {
 @MainActor
 public final class ImpastoNotificationsPlugin: ImpastoPlugin {
     public let identifier = "@impasto/notifications"
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var initial: RoutedResponse?
     private var responses: [RoutedResponse] = []
     private var listening = Set<String>()
@@ -98,14 +98,14 @@ public final class ImpastoNotificationsPlugin: ImpastoPlugin {
 
     public static func prepareLaunch() { NotificationRouter.center?.delegate = NotificationRouter.shared }
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-    public static func register(with host: ImpastoHost, enabled: Set<String>, registrars: [any ImpastoNotificationsFeature.Type]) {
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+    public static func register(with runtime: ImpastoRuntime, enabled: Set<String>, registrars: [any ImpastoNotificationsFeature.Type]) {
         let plugin = Self()
         plugin.critical = enabled.contains("criticalAlerts")
-        host.registerPlugin(plugin)
+        runtime.registerPlugin(plugin)
     }
-    public func installed(in host: ImpastoHost) {
-        self.host = host
+    public func installed(in runtime: ImpastoRuntime) {
+        self.host = runtime
         Self.prepareLaunch()
         let router = NotificationRouter.shared
         router.active = self

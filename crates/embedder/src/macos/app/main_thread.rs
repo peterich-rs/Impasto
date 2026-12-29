@@ -18,7 +18,6 @@ pub(super) enum LoopState {
 
 pub(super) struct AppExit {
     pub(super) requested: AtomicBool,
-    pub(super) host_exited: AtomicBool,
     pub(super) loop_state: AtomicU8,
     pub(super) error: Mutex<Option<BootError>>,
 }
@@ -27,7 +26,6 @@ impl AppExit {
     pub(super) fn new() -> Self {
         Self {
             requested: AtomicBool::new(false),
-            host_exited: AtomicBool::new(false),
             loop_state: AtomicU8::new(LoopState::BeforeRun as u8),
             error: Mutex::new(None),
         }
@@ -189,7 +187,7 @@ pub(crate) fn dispatch_main(work: crate::Task) {
     DispatchQueue::main().exec_async(work);
 }
 
-pub(super) fn dispatch_main_after_cancellable(
+pub(crate) fn dispatch_main_after_cancellable(
     delay: Duration,
     work: crate::Task,
 ) -> Option<CancelHook> {

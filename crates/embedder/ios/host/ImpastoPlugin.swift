@@ -8,12 +8,12 @@ public enum ImpastoSceneActivity: Sendable {
     case background
 }
 
-/// Native plugins are installed per host. UIKit lifecycle callbacks run on
-/// the main actor and receive only the controller owned by that host.
+/// Native plugins are registered once per `ImpastoRuntime`. UIKit lifecycle
+/// callbacks run on the main actor.
 @MainActor
 public protocol ImpastoPlugin: AnyObject {
     var identifier: String { get }
-    func installed(in host: ImpastoHost)
+    func installed(in runtime: ImpastoRuntime)
     func attached(to controller: ImpastoViewController)
     func sceneConnected(_ options: UIScene.ConnectionOptions)
     func detached()
@@ -21,12 +21,12 @@ public protocol ImpastoPlugin: AnyObject {
     func handle(_ request: ImpastoNativeRequest) -> Bool
     func open(_ url: URL) -> Bool
     func handleMemoryWarning()
-
     func uninstalled()
 }
 
 public extension ImpastoPlugin {
-    func installed(in host: ImpastoHost) {}
+    var identifier: String { String(reflecting: type(of: self)) }
+    func installed(in runtime: ImpastoRuntime) {}
     func attached(to controller: ImpastoViewController) {}
     func sceneConnected(_ options: UIScene.ConnectionOptions) {}
     func detached() {}
@@ -37,21 +37,28 @@ public extension ImpastoPlugin {
     func uninstalled() {}
 }
 
-
 /// A one-shot call from a Rust module to an installed platform plugin.
 @MainActor
 public struct ImpastoNativeRequest {
     public let id: UInt64
     public let operation: String
     public let payload: String
+    public weak var window: ImpastoWindow?
     private let pending: () -> Bool
     private let finish: (UInt32, String?) -> Bool
 
-    init(id: UInt64, operation: String, payload: String,
-         pending: @escaping () -> Bool, finish: @escaping (UInt32, String?) -> Bool) {
+    init(
+        id: UInt64,
+        operation: String,
+        payload: String,
+        window: ImpastoWindow?,
+        pending: @escaping () -> Bool,
+        finish: @escaping (UInt32, String?) -> Bool
+    ) {
         self.id = id
         self.operation = operation
         self.payload = payload
+        self.window = window
         self.pending = pending
         self.finish = finish
     }
@@ -82,5 +89,4 @@ public struct ImpastoNativeRequest {
         let payload = try? JSONEncoder().encode(["code": code, "message": message])
         return fail(payload.map { String(decoding: $0, as: UTF8.self) } ?? message)
     }
-
 }

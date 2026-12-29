@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use crate::PlatformCommand;
 use jni::EnvUnowned;
 use jni::objects::{JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
 
 use super::{java_string, jni_guard, with_env};
-use crate::android::app::{hardware_frame, host};
+use crate::android::app::{hardware_frame, surface_handle};
 
 fn valid_texture_name(name: &str) -> bool {
     !name.is_empty()
@@ -21,11 +22,11 @@ fn valid_texture_name(name: &str) -> bool {
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSupportsHardwareTextures<'local>(
     _env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
 ) -> jboolean {
     jni_guard(|| {
-        host(handle).is_some_and(|host| {
-            host.bridge
+        surface_handle(surface).is_some_and(|surf| {
+            surf.bridge
                 .hardware_buffers
                 .load(std::sync::atomic::Ordering::Acquire)
         })
@@ -44,19 +45,19 @@ fn texture_geometry(bits: jint, aspect: f32) -> Option<crate::plugin::FrameGeome
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTextureGeometry<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     name: JString<'local>,
     bits: jint,
     aspect: f32,
 ) {
     with_env(&mut env, |env| {
-        if let (Some(host), Some(name), Some(geometry)) = (
-            host(handle),
+        if let (Some(surf), Some(name), Some(geometry)) = (
+            surface_handle(surface),
             java_string(env, &name)?.filter(|s| valid_texture_name(s)),
             texture_geometry(bits, aspect),
         ) {
-            host.link
-                .post(crate::PlatformCommand::ExternalTextureGeometry {
+            surf.surface
+                .post_command(PlatformCommand::ExternalTextureGeometry {
                     source: format!("external:{name}"),
                     geometry,
                 });
@@ -69,12 +70,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTextureGeometry<
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTextureRejected<'local>(
     _env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
 ) {
     jni_guard(|| {
-        if let Some(host) = host(handle) {
-            host.link
-                .post(crate::PlatformCommand::ExternalTextureRejected);
+        if let Some(surf) = surface_handle(surface) {
+            surf.surface
+                .post_command(PlatformCommand::ExternalTextureRejected);
         }
     })
 }
@@ -83,7 +84,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeTextureRejected<
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     name: JString<'local>,
     width: jint,
     height: jint,
@@ -92,7 +93,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<
     aspect: f32,
 ) -> jboolean {
     with_env(&mut env, |env| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return Ok(false);
         };
         let Some(name) = java_string(env, &name)?.filter(|name| valid_texture_name(name)) else {
@@ -112,12 +113,13 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<
             env.new_global_ref(&image)?,
             crate::types::PixelSize::new(width, height),
         ));
-        host.link.post(crate::PlatformCommand::ExternalGpuTexture {
-            source: format!("external:{name}"),
-            frame: Some(Box::new(move |raster| {
-                Some(frame.image(raster)?.with_geometry(geometry))
-            })),
-        });
+        surf.surface
+            .post_command(PlatformCommand::ExternalGpuTexture {
+                source: format!("external:{name}"),
+                frame: Some(Box::new(move |raster| {
+                    Some(frame.image(raster)?.with_geometry(geometry))
+                })),
+            });
         Ok(true)
     })
 }
@@ -126,7 +128,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeHardwareTexture<
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeExternalTexture<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     name: JString<'local>,
     width: jint,
     height: jint,
@@ -135,7 +137,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeExternalTexture<
     aspect: f32,
 ) {
     with_env(&mut env, |env| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return Ok(());
         };
         let Some(name) = java_string(env, &name)? else {
@@ -164,7 +166,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeExternalTexture<
                 pixels: env.convert_byte_array(&bytes)?,
             })
         };
-        host.link.post(crate::PlatformCommand::ExternalTexture {
+        surf.surface.post_command(PlatformCommand::ExternalTexture {
             source: format!("external:{name}"),
             frame,
         });

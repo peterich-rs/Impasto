@@ -19,10 +19,6 @@ mod events;
     reason = "iOS C ABI entry points and borrowed foreign buffers"
 )]
 mod ffi;
-#[expect(
-    unsafe_code,
-    reason = "host handle table and sandbox pipeline cache directory"
-)]
 mod host;
 mod input;
 mod services;

@@ -16,8 +16,8 @@ import android.os.Looper
 import android.util.Size
 import android.view.Surface
 import dev.impasto.host.ExternalTexture
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import java.io.FileOutputStream
 import org.json.JSONObject
 
@@ -34,9 +34,9 @@ object CameraBridge {
         current: Float,
     )
 
-    fun install(host: ImpastoHost) {
+    fun install(runtime: ImpastoRuntime) {
         val cameras = mutableMapOf<Long, Camera>()
-        host.registerNativePlugin(
+        runtime.registerNativePlugin(
             "@impasto/camera",
             detach = {
                 cameras.values.forEach { it.close() }
@@ -57,7 +57,7 @@ object CameraBridge {
                             require(id !in cameras)
                             val camera =
                                 Camera(
-                                    host,
+                                    runtime,
                                     id,
                                     payload.getString("texture"),
                                     payload.getJSONObject("options"),
@@ -80,7 +80,7 @@ object CameraBridge {
     }
 
     private class Camera(
-        val host: ImpastoHost,
+        val runtime: ImpastoRuntime,
         val id: Long,
         val name: String,
         options: JSONObject,
@@ -88,8 +88,8 @@ object CameraBridge {
         val main = Handler(Looper.getMainLooper())
         val work = HandlerThread("Impasto camera analysis").apply { start() }
         val analysisHandler = Handler(work.looper)
-        val manager = host.activity.getSystemService(CameraManager::class.java)
-        val displays = host.activity.getSystemService(DisplayManager::class.java)
+        val manager = runtime.applicationContext.getSystemService(CameraManager::class.java)
+        val displays = runtime.applicationContext.getSystemService(DisplayManager::class.java)
         val preset = options.optString("resolution", "high")
         var front = options.getString("facing") == "front"
         var device: CameraDevice? = null
@@ -136,11 +136,12 @@ object CameraBridge {
             val gen = generation
             try {
                 check(
-                    host.activity.checkSelfPermission(Manifest.permission.CAMERA) ==
+                    runtime.applicationContext.checkSelfPermission(Manifest.permission.CAMERA) ==
                         PackageManager.PERMISSION_GRANTED
                 ) {
                     "Camera permission required"
                 }
+                val view = request?.view ?: runtime.activeView ?: error("No active camera surface")
                 val facing =
                     if (front) CameraCharacteristics.LENS_FACING_FRONT
                     else CameraCharacteristics.LENS_FACING_BACK
@@ -160,14 +161,14 @@ object CameraBridge {
                         "max" -> 4096L * 4096
                         else -> 1920L * 1080
                     }
-                val budget = if (host.view.supportsHardwareTextures) cap else minOf(cap, 2_073_600)
+                val budget = if (view.supportsHardwareTextures) cap else minOf(cap, 2_073_600)
                 val sizes = formats.getOutputSizes(ImageFormat.YUV_420_888)
                 previewSize =
                     sizes
                         .filter { it.width <= 4096 && it.height <= 4096 && it.area <= budget }
                         .maxByOrNull { it.area } ?: error("No compatible preview")
                 preview =
-                    host.view.openExternalTexture(
+                    view.openExternalTexture(
                         name,
                         previewSize.width,
                         previewSize.height,
@@ -328,7 +329,7 @@ object CameraBridge {
                                                     ->
                                                     main.post {
                                                         if (gen == configGeneration && watching)
-                                                            host.emitPluginEvent(
+                                                            runtime.emitPluginEvent(
                                                                 "@impasto/camera/qr-$id",
                                                                 JSONObject()
                                                                     .put("text", code)
@@ -582,7 +583,7 @@ object CameraBridge {
         private fun updateRotation() {
             val sensor = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: return
             val display =
-                when (host.view.display?.rotation) {
+                when (runtime.activeView?.display?.rotation) {
                     Surface.ROTATION_90 -> 90
                     Surface.ROTATION_180 -> 180
                     Surface.ROTATION_270 -> 270
@@ -602,7 +603,7 @@ object CameraBridge {
         }
 
         override fun onDisplayChanged(displayId: Int) {
-            if (host.view.display?.displayId == displayId) updateRotation()
+            if (runtime.activeView?.display?.displayId == displayId) updateRotation()
         }
 
         override fun onDisplayAdded(displayId: Int) = Unit

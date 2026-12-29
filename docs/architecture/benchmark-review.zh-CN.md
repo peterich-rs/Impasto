@@ -723,6 +723,6 @@ just bench-jank --json report.json
 | `cargo test --locked -p impasto-runtime-js --lib motion_` | 13 项通过 |
 | `just check` | 复跑通过，输出 `check ok`。包含格式、声明、边界、Clippy、Rust 与 TypeScript 测试、标准契约和类型检查 |
 
-首次检查遇到 [native.rs 第 448 行](../../crates/embedder/src/macos/native.rs#L448) 的 `clippy::unnecessary_box_pin`。随后工作区出现独立的 `std::pin::pin!` 修改，完整检查在该工作区状态下通过。该修改不属于本次审查。
+首次检查遇到 `crates/embedder/src/macos/native.rs` 第 448 行的 `clippy::unnecessary_box_pin`。随后工作区出现独立的 `std::pin::pin!` 修改，完整检查在该工作区状态下通过。该修改不属于本次审查。
 
 本次交付范围为规划审查。未修改应用、引擎、宿主和生成文件，未执行尚未实现的新全量旅程，也未生成新的 Metal 性能基线。

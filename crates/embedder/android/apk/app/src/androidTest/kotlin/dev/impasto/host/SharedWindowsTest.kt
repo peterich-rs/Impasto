@@ -22,18 +22,39 @@ class SharedWindowsTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val intent = Intent(context, ImpastoActivity::class.java).putExtra("script", "host-test/editor.js")
         ActivityScenario.launch<ImpastoActivity>(intent).use { scenario ->
-            lateinit var session: ImpastoWindowSession
-            lateinit var first: ImpastoHost
-            lateinit var second: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var group: SharedStateGroup
+            lateinit var firstWindow: ImpastoWindow
+            lateinit var secondWindow: ImpastoWindow
+            lateinit var first: ImpastoSurface
+            lateinit var second: ImpastoSurface
             lateinit var dialog: Dialog
             scenario.onActivity { activity ->
-                session = ImpastoWindowSession()
-                fun attach() = requireNotNull(ImpastoHost.attach(
-                    activity, activity, script = "host-test/window-state.js",
-                    renderer = ImpastoHost.Renderer.GLES, windowSession = session,
-                ))
-                first = attach()
-                second = attach()
+                runtime = ImpastoRuntime.create(
+                    activity.applicationContext,
+                    ImpastoRuntimeConfig(graphicsBackend = ImpastoGraphicsBackend.GLES),
+                )
+                group = runtime.createSharedStateGroup()
+                firstWindow = runtime.createWindow(activity, activity)
+                secondWindow = runtime.createWindow(activity, activity)
+                first = firstWindow.createSurface(ImpastoSurfaceConfig(sharedStateGroup = group))
+                second = secondWindow.createSurface(ImpastoSurfaceConfig(sharedStateGroup = group))
+                val firstScript = runtime.createScriptContext(
+                    ImpastoScriptContextConfig(
+                        script = "host-test/window-state.js",
+                        sharedStateGroup = group,
+                    ),
+                )
+                val secondScript = runtime.createScriptContext(
+                    ImpastoScriptContextConfig(
+                        script = "host-test/window-state.js",
+                        sharedStateGroup = group,
+                    ),
+                )
+                first.attachScript(firstScript)
+                second.attachScript(secondScript)
+                firstScript.prepare()
+                secondScript.prepare()
                 activity.addContentView(first.view, FrameLayout.LayoutParams(480, 420))
                 dialog = Dialog(activity).apply {
                     setContentView(second.view)
@@ -61,17 +82,17 @@ class SharedWindowsTest {
             } finally {
                 scenario.onActivity {
                     dialog.dismiss()
-                    session.close()
+                    runtime.close()
                 }
             }
         }
     }
 
-    private fun await(host: ImpastoHost, condition: (JSONObject) -> Boolean): JSONObject {
+    private fun await(surface: ImpastoSurface, condition: (JSONObject) -> Boolean): JSONObject {
         val deadline = SystemClock.uptimeMillis() + 10_000
         var last = JSONObject()
         while (SystemClock.uptimeMillis() < deadline) {
-            NativeBridge.nativeSavedState(host.view.handle)?.let {
+            surface.exportState()?.let {
                 last = JSONObject(it.substringAfter('\n'))
             }
             if (condition(last)) return last

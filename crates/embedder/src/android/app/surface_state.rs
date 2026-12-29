@@ -1,13 +1,15 @@
 //! Android native window, viewport metrics, and surface lifecycle coordination.
 
-use crate::types::Metrics;
-use crate::{FramePerformanceHint, NativePtr, SurfaceId, SurfaceTarget};
+use crate::types::{Metrics, Rect};
+use crate::{FramePerformanceHint, NativePtr, PlatformCommand, SurfaceId, SurfaceTarget};
 use ndk::native_window::NativeWindow;
 
-use super::Host;
+use super::AndroidSurfaceObj;
 use crate::android::insets::{insets_in_points, scene_point};
 
 pub(super) struct Viewport {
+    pub(super) x_px: f32,
+    pub(super) y_px: f32,
     pub(super) width_px: i32,
     pub(super) height_px: i32,
     pub(super) density: f32,
@@ -42,58 +44,75 @@ impl SurfaceState {
     }
 }
 
-pub(super) fn destroy_surface(host: &Host) {
-    host.bridge.adpf.set_active(false);
-    let Some(window) = host.ui(|ui| ui.surface.window.take()) else {
+pub(super) fn destroy_surface(surface: &AndroidSurfaceObj) {
+    surface.bridge.adpf.set_active(false);
+    let Some(window) = surface.ui(|ui| ui.surface.window.take()) else {
         return;
     };
     if let Some(id) = window.id {
         let _trace =
             tracing::debug_span!(target: "impasto::shell", "android_surface_destroy").entered();
-        host.link.begin_destroy(id);
+        let wait = surface.surface.begin_destroy_native_surface(id);
         // SurfaceHolder permits the producer to be torn down once its callback returns.
-        host.link.drop_wait().wait(id);
+        wait.wait(id);
     }
 }
 
-pub(super) fn open_surface(host: &Host, window: NativeWindow) {
-    destroy_surface(host);
-    host.bridge.adpf.set_active(true);
+pub(super) fn open_surface(surface: &AndroidSurfaceObj, window: NativeWindow) {
+    destroy_surface(surface);
+    surface.bridge.adpf.set_active(true);
     let width = window.width();
     let height = window.height();
-    host.ui(|ui| {
+    surface.ui(|ui| {
         ui.surface.window = Some(Window {
             native: window,
             id: None,
             pixels: pixel_size(width, height),
         });
     });
-    publish_metrics(host);
+    publish_metrics(surface);
 }
 
 /// Opens a drawable as soon as both its native window and logical viewport are ready.
-fn post_ready(host: &Host) -> bool {
-    let ready = host.ui(|ui| {
+fn post_ready(surface: &AndroidSurfaceObj) -> bool {
+    let ready = surface.ui(|ui| {
         let window = ui.surface.window.as_mut()?;
         if window.id.is_some() || !window.pixels.is_usable() {
             return None;
         }
         let viewport = ui.surface.viewport.as_ref()?;
         let metrics = metrics_of(viewport)?;
+        let bounds = bounds_of(viewport, metrics);
         let id = SurfaceId::fresh();
         window.id = Some(id);
-        Some(SurfaceTarget {
-            id,
-            layer: NativePtr(window.native.ptr().as_ptr().cast()),
-            metrics,
-            pixels: window.pixels,
-        })
+        Some((
+            bounds,
+            SurfaceTarget {
+                id,
+                layer: NativePtr(window.native.ptr().as_ptr().cast()),
+                metrics,
+                pixels: window.pixels,
+            },
+        ))
     });
-    if let Some(target) = ready {
-        host.link.post(crate::PlatformCommand::SurfaceReady(target));
+    if let Some((bounds, target)) = ready {
+        surface
+            .surface
+            .update_bounds_in_window(bounds, target.pixels);
+        surface.surface.native_surface_ready(target);
         true
     } else {
         false
+    }
+}
+
+fn bounds_of(viewport: &Viewport, metrics: Metrics) -> Rect {
+    let (x, y) = scene_point(viewport.x_px, viewport.y_px, viewport.density).unwrap_or((0.0, 0.0));
+    Rect {
+        x,
+        y,
+        w: metrics.width,
+        h: metrics.height,
     }
 }
 
@@ -145,25 +164,35 @@ fn metrics_of(viewport: &Viewport) -> Option<Metrics> {
     Some(metrics)
 }
 
-pub(super) fn publish_metrics(host: &Host) {
-    if post_ready(host) {
+pub(super) fn publish_metrics(surface: &AndroidSurfaceObj) {
+    if post_ready(surface) {
         return;
     }
-    let (id, metrics, pixels) = host.ui(|ui| {
-        let Some(window) = ui.surface.window.as_ref() else {
-            return (None, None, None);
-        };
+    let (id, bounds, metrics, pixels) = surface.ui(|ui| {
         let Some(viewport) = ui.surface.viewport.as_ref() else {
-            return (None, None, None);
+            return (None, None, None, None);
         };
-        (window.id, metrics_of(viewport), Some(window.pixels))
+        let Some(metrics) = metrics_of(viewport) else {
+            return (None, None, None, None);
+        };
+        let bounds = bounds_of(viewport, metrics);
+        let Some(window) = ui.surface.window.as_ref() else {
+            return (None, Some(bounds), Some(metrics), None);
+        };
+        (window.id, Some(bounds), Some(metrics), Some(window.pixels))
     });
-    if let (Some(id), Some(metrics), Some(pixels)) = (id, metrics, pixels) {
-        host.link.post(crate::PlatformCommand::SurfaceChanged {
-            id,
-            metrics,
-            pixels,
-        });
+    if let (Some(bounds), Some(metrics)) = (bounds, metrics) {
+        let px = pixels.unwrap_or_else(|| crate::pixel_size(metrics));
+        surface.surface.update_bounds_in_window(bounds, px);
+        if let Some(id) = id {
+            surface
+                .surface
+                .post_command(PlatformCommand::SurfaceChanged {
+                    id,
+                    metrics,
+                    pixels: px,
+                });
+        }
     }
 }
 

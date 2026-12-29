@@ -33,10 +33,6 @@ impl DisplayLink {
         }
     }
 
-    pub(crate) fn events(&self) -> &Events {
-        &self.events
-    }
-
     pub(crate) fn set_maximum_rate(&self, hz: f32) {
         if hz.is_finite() && hz >= 1.0 {
             #[expect(

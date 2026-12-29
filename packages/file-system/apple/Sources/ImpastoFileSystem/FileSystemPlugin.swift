@@ -29,7 +29,7 @@ private struct ImportedFile: Encodable, Sendable {
 @MainActor
 public final class ImpastoFileSystemPlugin: NSObject, ImpastoPlugin {
     public let identifier = "@impasto/file-system"
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var pending: ImpastoNativeRequest?
     private var importing: Task<[ImportedFile], Error>?
     #if os(iOS)
@@ -39,9 +39,9 @@ public final class ImpastoFileSystemPlugin: NSObject, ImpastoPlugin {
     private var panel: NSSavePanel?
     #endif
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
 
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     public func detached() {
         importing?.cancel()

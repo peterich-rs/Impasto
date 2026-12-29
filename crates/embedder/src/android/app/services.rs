@@ -1,7 +1,6 @@
-//! `crate::Services` implementation backed by Android's `Bridge`.
+//! `crate::Services` implementation backed by Android's per-surface `Bridge`.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::{FramePerformanceHint, Services, SurfaceId};
 
@@ -10,40 +9,6 @@ use super::{Bridge, FONT_FAMILY, IME_SHOW, IME_UPDATE, ImeCall};
 pub(super) struct Shared(pub(super) Arc<Bridge>);
 
 impl Services for Shared {
-    fn window_session(&self) -> crate::WindowSession {
-        self.0.window_session.clone()
-    }
-
-    fn restoration(&self) -> Option<crate::Restoration> {
-        Some(self.0.restoration.clone())
-    }
-
-    fn back_enabled(&self, enabled: bool) {
-        let bridge = &self.0;
-        bridge.back_enabled.store(enabled, Ordering::Release);
-        bridge.call(|env, view| {
-            env.call_method(
-                view,
-                jni::jni_str!("setBackEnabled"),
-                jni::jni_sig!("(Z)V"),
-                &[jni::objects::JValue::Bool(enabled)],
-            )?;
-            Ok(())
-        });
-    }
-
-    fn unhandled_back(&self) {
-        self.0.call(|env, view| {
-            env.call_method(
-                view,
-                jni::jni_str!("dispatchBackFallback"),
-                jni::jni_sig!("()V"),
-                &[],
-            )?;
-            Ok(())
-        });
-    }
-
     fn font(&self, family: &str) -> Option<&[u8]> {
         if family != FONT_FAMILY {
             return None;

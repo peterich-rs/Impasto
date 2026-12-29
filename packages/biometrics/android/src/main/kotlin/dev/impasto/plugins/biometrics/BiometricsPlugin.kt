@@ -10,24 +10,34 @@ import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONArray
 import org.json.JSONObject
 
 object BiometricsPlugin {
     private const val name = "@impasto/biometrics"
 
-    fun register(host: ImpastoHost) {
-        val activity = host.activity as? FragmentActivity
-        val runner = activity?.let { Runner(it) }
-        host.registerNativePlugin(name, detach = { runner?.cancel("system-cancelled"); null }) { request ->
+    fun register(runtime: ImpastoRuntime) {
+        var activeActivity: FragmentActivity? = null
+        var runner: Runner? = null
+        fun runnerFor(request: ImpastoNativeRequest): Runner? {
+            val activity = request.activity as? FragmentActivity ?: return null
+            if (activeActivity !== activity) {
+                runner?.cancel("system-cancelled")
+                activeActivity = activity
+                runner = Runner(activity)
+            }
+            return runner
+        }
+        runtime.registerNativePlugin(name, detach = { runner?.cancel("system-cancelled"); runner = null; activeActivity = null; null }) { request ->
+            val current = runnerFor(request)
             when {
-                runner == null -> request.fail("host-unavailable", "BiometricPrompt requires a FragmentActivity")
-                request.operation == "$name/capabilities" -> request.resolveJson(runner.capabilities())
-                request.operation == "$name/authenticate" -> runner.authenticate(request)
+                current == null -> request.fail("host-unavailable", "BiometricPrompt requires a FragmentActivity")
+                request.operation == "$name/capabilities" -> request.resolveJson(current.capabilities())
+                request.operation == "$name/authenticate" -> current.authenticate(request)
                 request.operation == "$name/cancel" -> {
-                    if (runner.id == request.payload.toLongOrNull()) runner.cancel("cancelled")
+                    if (current.id == request.payload.toLongOrNull()) current.cancel("cancelled")
                     request.resolve()
                 }
                 else -> request.fail("platform", "Unknown biometric operation")

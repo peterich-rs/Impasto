@@ -371,6 +371,17 @@ impl ExternalTextureRegistry {
         }
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn forward(&self, name: &str, op: ExternalTextureOp) -> bool {
+        if let Some(post) = &self.post
+            && !self.closed.load(Ordering::Acquire)
+        {
+            post(name, op)
+        } else {
+            false
+        }
+    }
+
     pub fn hardware_buffer_capabilities(&self) -> HardwareBufferCapabilities {
         *self
             .capabilities

@@ -1,15 +1,15 @@
-//! UIKit `crate::Services` implementation.
+//! UIKit `crate::Services` implementation for one `ImpastoSurface`.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use crate::{Restoration, Services, SurfaceId, WindowSession};
+use crate::{Restoration, Services, SurfaceId};
 
 use crate::ios::compositor::Compositor;
 use crate::ios::events::{Event, Events};
 use crate::ios::input::{ime_message, semantics_message};
 
-pub(crate) struct HostServices {
+pub(crate) struct SurfaceServices {
     font_family: String,
     font: Arc<[u8]>,
     events: Arc<Events>,
@@ -18,17 +18,15 @@ pub(crate) struct HostServices {
     semantics: RefCell<Option<String>>,
     back_enabled: Cell<bool>,
     restoration: Restoration,
-    window_group: WindowSession,
     compositor: Arc<Compositor>,
 }
 
-impl HostServices {
+impl SurfaceServices {
     pub(crate) fn new(
         font_family: String,
         font: Arc<[u8]>,
         events: Arc<Events>,
         restoration: Restoration,
-        window_group: WindowSession,
         compositor: Arc<Compositor>,
     ) -> Self {
         Self {
@@ -40,13 +38,12 @@ impl HostServices {
             semantics: RefCell::new(None),
             back_enabled: Cell::new(false),
             restoration,
-            window_group,
             compositor,
         }
     }
 }
 
-impl Services for HostServices {
+impl Services for SurfaceServices {
     fn font(&self, family: &str) -> Option<&[u8]> {
         (family == self.font_family).then_some(&self.font)
     }
@@ -57,10 +54,6 @@ impl Services for HostServices {
 
     fn restoration(&self) -> Option<Restoration> {
         Some(self.restoration.clone())
-    }
-
-    fn window_session(&self) -> WindowSession {
-        self.window_group.clone()
     }
 
     fn surface_attached(&self, surface: SurfaceId) {

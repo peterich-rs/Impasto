@@ -5,7 +5,7 @@ use std::ptr::with_exposed_provenance_mut;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::types::{PixelSize, Status};
-use crate::{AppleCompositor, MAX_OVERLAYS, Poster, RetainedLayer, acquire_drawable, ffi_guard};
+use crate::{AppleCompositor, MAX_OVERLAYS, Poster, RetainedLayer, acquire_drawable};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLTexture;
@@ -70,11 +70,6 @@ impl Compositor {
         self.poster
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub(super) fn attach(&self, poster: Poster) {
-        let previous = self.poster().replace(poster);
-        drop(previous);
     }
 
     pub(super) fn close(&self) {
@@ -192,29 +187,6 @@ impl Compositor {
         self.inner
             .publish(MACOS_SURFACE_ID, Vec::new(), resets, &[], |_, _| true)
     }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn impasto_macos_compositor_layers(
-    host_id: u64,
-    layers: *const *mut c_void,
-    count: usize,
-) -> bool {
-    ffi_guard(|| {
-        let Some(host) = crate::macos::native::compositor_for_host(host_id) else {
-            return false;
-        };
-        host.install_layers(layers, count)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn impasto_macos_compositor_ack(host_id: u64, serial: u64, ok: bool) {
-    ffi_guard(|| {
-        if let Some(host) = crate::macos::native::compositor_for_host(host_id) {
-            host.ack(serial, ok);
-        }
-    });
 }
 
 /// Caller retains the layer until this function returns.

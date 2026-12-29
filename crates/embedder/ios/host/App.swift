@@ -2,20 +2,33 @@ import CryptoKit
 import Foundation
 import UIKit
 
+/// Thin UIKit application delegate shell owning one process-wide `ImpastoRuntime`
+/// and optional `SharedStateGroup`. Each `UIWindowScene` gets its own `ImpastoWindow`,
+/// `ImpastoSurface`, and `ImpastoScriptContext`.
 @MainActor
 open class ImpastoAppDelegate: UIResponder, UIApplicationDelegate {
-    private let sharedWindows: ImpastoWindowGroup? =
-        (Bundle.main.object(forInfoDictionaryKey: "ImpastoSharedWindowState") as? Bool) == true
-        ? ImpastoWindowGroup() : nil
+    private var runtimeStorage: ImpastoRuntime?
+    private var sharedStateGroupStorage: SharedStateGroup?
 
-    open func registerPlugins(with host: ImpastoHost) {}
+    open func registerPlugins(with runtime: ImpastoRuntime) {}
 
     open func application(
         _ application: UIApplication,
         willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool { true }
 
-    var windowGroup: ImpastoWindowGroup? { sharedWindows }
+    func ensureRuntime(resources: URL) -> ImpastoRuntime? {
+        if let existing = runtimeStorage { return existing }
+        guard let created = ImpastoRuntime(resources: resources) else { return nil }
+        runtimeStorage = created
+        registerPlugins(with: created)
+        if (Bundle.main.object(forInfoDictionaryKey: "ImpastoSharedWindowState") as? Bool) == true {
+            sharedStateGroupStorage = created.createSharedStateGroup()
+        }
+        return created
+    }
+
+    var sharedStateGroup: SharedStateGroup? { sharedStateGroupStorage }
 
     public func application(
         _ application: UIApplication,
@@ -38,7 +51,9 @@ open class ImpastoAppDelegate: UIResponder, UIApplicationDelegate {
 @objc(ImpastoSceneDelegate)
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
-    private var host: ImpastoHost?
+    private var impastoWindow: ImpastoWindow?
+    private var surface: ImpastoSurface?
+    private var scriptContext: ImpastoScriptContext?
     private var lastSavedState: String?
     private var currentSceneID: String?
     private var externalDisplayRegistration: AnyObject?
@@ -52,6 +67,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let interactive = session.role == .windowApplication
         let offersExternalDisplay = Bundle.main.object(forInfoDictionaryKey: "ImpastoPresentOnExternalDisplay") as? Bool == true
         guard interactive || (offersExternalDisplay && Self.isExternalDisplay(session.role)) else { return }
+        guard let appDelegate = UIApplication.shared.delegate as? ImpastoAppDelegate,
+              let runtime = appDelegate.ensureRuntime(resources: resources)
+        else { return }
+
+        runtime.notifySceneConnected(options)
+
         let urls = options.urlContexts.map(\.url).sorted { $0.absoluteString < $1.absoluteString }
         let universalLinks = options.userActivities.compactMap(Self.universalLink)
             .sorted { $0.absoluteString < $1.absoluteString }
@@ -60,24 +81,37 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         let identifier = session.persistentIdentifier
         currentSceneID = identifier
-        // The local copy is updated during active use. UIKit's copy can predate it.
         let restored = SceneRestorationStorage.read(identifier)
             ?? SceneRestorationStorage.restore(session.stateRestorationActivity, identifier: identifier)
         lastSavedState = restored
-        let windowGroup = (UIApplication.shared.delegate as? ImpastoAppDelegate)?.windowGroup
-        let host = ImpastoHost(
-            resources: resources, initialURL: initialLinks.first,
-            restoredState: restored, windowGroup: windowGroup
-        )
-        (UIApplication.shared.delegate as? ImpastoAppDelegate)?.registerPlugins(with: host)
-        host.onRestorationChanged = { [weak self] in self?.saveSnapshot() }
+
+        let stateGroup = appDelegate.sharedStateGroup
+        guard let impastoWindow = runtime.createWindow(),
+              let surface = impastoWindow.createSurface(
+                  bounds: scene.screen.bounds,
+                  scale: scene.screen.scale,
+                  stateGroup: stateGroup,
+                  restoredState: restored
+              ),
+              let script = runtime.createScriptContext(
+                  initialURL: initialLinks.first,
+                  stateGroup: stateGroup
+              )
+        else { return }
+
+        surface.onRestorationChanged = { [weak self] in self?.saveSnapshot() }
         let window = UIWindow(windowScene: scene)
-        let content = host.makeViewController()
+        let content = ImpastoViewController(surface: surface, scriptContext: script)
         window.rootViewController = content
-        self.host = host
+        self.impastoWindow = impastoWindow
+        self.surface = surface
+        self.scriptContext = script
         self.window = window
-        host.prepare(connectionOptions: options)
-        for url in initialLinks.dropFirst() { host.open(url) }
+
+        script.prepare()
+        surface.attachScript(script, restoreFromSurfaceState: true)
+        for url in initialLinks.dropFirst() { impastoWindow.openURL(url) }
+
         if interactive {
             window.makeKeyAndVisible()
             #if compiler(>=6.4)
@@ -109,8 +143,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         #endif
         externalDisplayRegistration = nil
-        host?.close()
-        host = nil
+        surface?.close()
+        scriptContext?.close()
+        impastoWindow?.close()
+        surface = nil
+        scriptContext = nil
+        impastoWindow = nil
         window = nil
         currentSceneID = nil
     }
@@ -123,11 +161,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
-        for context in contexts { host?.open(context.url) }
+        for context in contexts { impastoWindow?.openURL(context.url) }
     }
 
     func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
-        if let url = Self.universalLink(userActivity) { host?.open(url) }
+        if let url = Self.universalLink(userActivity) { impastoWindow?.openURL(url) }
     }
 
     private static func universalLink(_ activity: NSUserActivity) -> URL? {
@@ -141,7 +179,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     private func saveSnapshot() {
         guard let identifier = currentSceneID,
-              let snapshot = host?.restorationSnapshot(), snapshot != lastSavedState
+              let snapshot = surface?.exportState(), snapshot != lastSavedState
         else { return }
         lastSavedState = snapshot
         SceneRestorationStorage.write(snapshot, identifier: identifier)

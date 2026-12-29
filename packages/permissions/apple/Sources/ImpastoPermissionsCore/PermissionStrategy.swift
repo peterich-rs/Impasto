@@ -22,13 +22,13 @@ public struct PermissionStrategy {
     public let status: () async throws -> PermissionStatus
     public let request: (NotificationOptions?) async throws -> PermissionStatus
     public let service: () async throws -> PermissionServiceStatus
-    public let picker: ((ImpastoHost) async throws -> Bool)?
+    public let picker: ((ImpastoRuntime) async throws -> Bool)?
 
     public init(
         status: @escaping () async throws -> PermissionStatus,
         request: ((NotificationOptions?) async throws -> PermissionStatus)? = nil,
         service: @escaping () async throws -> PermissionServiceStatus = { .notApplicable },
-        picker: ((ImpastoHost) async throws -> Bool)? = nil
+        picker: ((ImpastoRuntime) async throws -> Bool)? = nil
     ) {
         self.status = status
         self.request = request ?? { _ in try await status() }

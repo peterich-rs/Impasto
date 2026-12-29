@@ -71,7 +71,7 @@ public final class ImpastoGeolocatorPlugin: ImpastoPlugin {
     private struct Control: Decodable { let topic: String; let params: String? }
     private struct One { let request: ImpastoNativeRequest; let tracker: Tracker; let timer: Task<Void, Never> }
     public let identifier = "@impasto/geolocator"
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var pending: [UInt64: One] = [:]
     private var cancelled: [UInt64] = []
     private var position: Tracker?
@@ -81,13 +81,13 @@ public final class ImpastoGeolocatorPlugin: ImpastoPlugin {
     private var latest: CLLocation?
     private var background = false
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-    public static func register(with host: ImpastoHost, enabled: Set<String>, registrars: [any ImpastoGeolocatorFeature.Type]) {
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+    public static func register(with runtime: ImpastoRuntime, enabled: Set<String>, registrars: [any ImpastoGeolocatorFeature.Type]) {
         let plugin = Self()
         plugin.background = enabled.contains("background")
-        host.registerPlugin(plugin)
+        runtime.registerPlugin(plugin)
     }
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         do {
