@@ -4,7 +4,8 @@ use reactive_common as common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use common::{
     TestBackend, assert_idle, computed, get, graph, paint, render_effect, reset_graph, set, signal,
@@ -19,7 +20,61 @@ struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
-static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
+static ACTIVE_THREAD: AtomicUsize = AtomicUsize::new(0);
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
+#[expect(
+    unsafe_code,
+    reason = "reads OS thread token without allocating inside GlobalAlloc"
+)]
+#[inline]
+fn current_thread_token() -> usize {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn pthread_self() -> usize;
+        }
+        // SAFETY: `pthread_self` is async-signal-safe, allocation-free, and always non-zero.
+        unsafe { pthread_self() }
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        // SAFETY: `GetCurrentThreadId` is allocation-free and always non-zero.
+        unsafe { GetCurrentThreadId() as usize }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        1
+    }
+}
+
+#[inline]
+fn is_measured_thread() -> bool {
+    let target = ACTIVE_THREAD.load(Ordering::Relaxed);
+    target != 0 && target == current_thread_token()
+}
+
+struct MeasureGuard<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> MeasureGuard<'a> {
+    fn enter() -> Self {
+        let lock = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ACTIVE_THREAD.store(current_thread_token(), Ordering::Release);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for MeasureGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_THREAD.store(0, Ordering::Release);
+    }
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -31,26 +86,44 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 // SAFETY: delegates every allocation call directly to `std::alloc::System` with identical layout invariants.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        LIVE_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        if is_measured_thread() {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            LIVE_BYTES.fetch_add(
+                i64::try_from(layout.size()).unwrap_or(i64::MAX),
+                Ordering::Relaxed,
+            );
+        }
         // SAFETY: delegates directly to the system allocator.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        LIVE_BYTES.fetch_sub(layout.size() as u64, Ordering::Relaxed);
+        if is_measured_thread() {
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            LIVE_BYTES.fetch_sub(
+                i64::try_from(layout.size()).unwrap_or(i64::MAX),
+                Ordering::Relaxed,
+            );
+        }
         // SAFETY: delegates directly to the system allocator.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        if new_size >= layout.size() {
-            LIVE_BYTES.fetch_add((new_size - layout.size()) as u64, Ordering::Relaxed);
-        } else {
-            LIVE_BYTES.fetch_sub((layout.size() - new_size) as u64, Ordering::Relaxed);
+        if is_measured_thread() {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            if new_size >= layout.size() {
+                LIVE_BYTES.fetch_add(
+                    i64::try_from(new_size - layout.size()).unwrap_or(i64::MAX),
+                    Ordering::Relaxed,
+                );
+            } else {
+                LIVE_BYTES.fetch_sub(
+                    i64::try_from(layout.size() - new_size).unwrap_or(i64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
         }
         // SAFETY: delegates directly to the system allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -61,7 +134,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 struct AllocSnap {
     allocs: u64,
     deallocs: u64,
-    live_bytes: u64,
+    live_bytes: i64,
 }
 
 impl AllocSnap {
@@ -82,9 +155,7 @@ impl AllocSnap {
     }
 
     fn live_delta(self, base: Self) -> i64 {
-        let now = i64::try_from(self.live_bytes).unwrap_or(i64::MAX);
-        let then = i64::try_from(base.live_bytes).unwrap_or(i64::MAX);
-        now.saturating_sub(then)
+        self.live_bytes.saturating_sub(base.live_bytes)
     }
 }
 
@@ -93,11 +164,15 @@ fn measure_steady_state(label: &str, rounds: u64, mut step: impl FnMut(i64)) {
     for i in 1..=3_i64 {
         step(i);
     }
-    let before = AllocSnap::now();
-    for i in 0..rounds {
-        step(100 + i64::try_from(i).unwrap_or(0));
-    }
-    let after = AllocSnap::now();
+    let (before, after) = {
+        let _guard = MeasureGuard::enter();
+        let before = AllocSnap::now();
+        for i in 0..rounds {
+            step(100 + i64::try_from(i).unwrap_or(0));
+        }
+        let after = AllocSnap::now();
+        (before, after)
+    };
     let alloc_delta = after.alloc_delta(before);
     let dealloc_delta = after.dealloc_delta(before);
     let live_delta = after.live_delta(before);
@@ -629,12 +704,16 @@ fn auto_batch_4000_writes_100_memos_zero_alloc() {
     flush(TestBackend);
     assert_idle();
 
-    let before = AllocSnap::now();
-    for v in 4_001..=8_000_i64 {
-        set(sig, v);
-    }
-    flush(TestBackend);
-    let after = AllocSnap::now();
+    let (before, after) = {
+        let _guard = MeasureGuard::enter();
+        let before = AllocSnap::now();
+        for v in 4_001..=8_000_i64 {
+            set(sig, v);
+        }
+        flush(TestBackend);
+        let after = AllocSnap::now();
+        (before, after)
+    };
     let alloc_delta = after.alloc_delta(before);
     let dealloc_delta = after.dealloc_delta(before);
     let live_delta = after.live_delta(before);
