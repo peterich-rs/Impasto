@@ -19,6 +19,17 @@ exclude = [
 default = []
 app-entry = []
 network-observation = ["dep:openwire", "dep:http"]
+network-tls = ["dep:rustls", "dep:webpki-roots"]
+network-openwire-tls = [
+    "network-observation",
+    "network-tls",
+    "dep:hyper",
+    "dep:openwire-core",
+    "dep:openwire-tokio",
+    "dep:pin-project-lite",
+    "dep:rustls-webpki",
+    "dep:tokio-rustls",
+]
 host = [
     "dep:anyhow",
     "dep:base64",
@@ -48,14 +59,22 @@ futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = "0.3"
 getrandom = { version = "0.4", optional = true }
 http = { version = "1", optional = true }
-openwire = { version = "0.1.2", default-features = false, optional = true }
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"], optional = true }
+openwire = { workspace = true, optional = true }
+openwire-core = { workspace = true, optional = true }
+openwire-tokio = { workspace = true, optional = true }
+pin-project-lite = { version = "0.2", optional = true }
 raw-window-handle = "0.6"
 rustc-hash = "2"
+rustls = { workspace = true, optional = true }
+rustls-webpki = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = { version = "2", optional = true }
 thiserror = { workspace = true }
+tokio-rustls = { workspace = true, optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+webpki-roots = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = { version = "3", optional = true }
@@ -184,7 +203,6 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, optional = 
 objc2-foundation = { version = "0.3.2", default-features = false, optional = true, features = [
     "std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError",
     "NSFileManager", "NSObject", "NSOperation", "NSPathUtilities", "NSString", "NSURL",
-    "NSURLRequest", "NSURLResponse", "NSURLSession", "NSURLError",
 ] }
 objc2-image-io = { version = "0.3.2", default-features = false, optional = true, features = [
     "std", "CGImageSource", "CGImageProperties", "objc2-core-graphics",

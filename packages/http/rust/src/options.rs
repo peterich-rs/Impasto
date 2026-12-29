@@ -460,13 +460,16 @@ impl Pins {
     pub(crate) fn new(pins: Vec<(String, Vec<String>)>) -> Result<Self, HttpError> {
         pins.into_iter()
             .map(|(host, values)| {
-                let name = host.strip_prefix("*.").unwrap_or(&host);
+                let normalized = impasto::network::strip_ipv6_brackets(&host);
+                let is_ip = normalized.parse::<std::net::IpAddr>().is_ok();
+                let name = normalized.strip_prefix("*.").unwrap_or(normalized);
                 if values.is_empty()
-                    || name.is_empty()
-                    || name.contains('*')
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                    || (!is_ip
+                        && (name.is_empty()
+                            || name.contains('*')
+                            || !name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))))
                 {
                     return Err(invalid("Invalid certificate pin host"));
                 }
@@ -481,7 +484,7 @@ impl Pins {
                             .ok_or_else(|| invalid("Invalid certificate pin"))
                     })
                     .collect::<Result<_, _>>()?;
-                Ok((host.to_ascii_lowercase(), hashes))
+                Ok((normalized.to_ascii_lowercase(), hashes))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Self)
@@ -489,21 +492,16 @@ impl Pins {
     pub(crate) fn required(&self, host: &str) -> bool {
         self.0.iter().any(|(rule, _)| host_match(rule, host))
     }
-    pub(crate) fn verify<'a>(
+    pub(crate) fn verify_spki_ders<'a>(
         &self,
         host: &str,
-        certificates: impl Iterator<Item = &'a [u8]>,
+        spki_ders: impl Iterator<Item = &'a [u8]>,
     ) -> bool {
         if !self.required(host) {
             return true;
         }
-        certificates
-            .filter_map(|certificate| {
-                let (_, parsed) = x509_parser::parse_x509_certificate(certificate).ok()?;
-                Some(<[u8; 32]>::from(Sha256::digest(
-                    parsed.tbs_certificate.subject_pki.raw,
-                )))
-            })
+        spki_ders
+            .map(|spki| <[u8; 32]>::from(Sha256::digest(spki)))
             .any(|digest| {
                 self.0
                     .iter()
@@ -512,7 +510,7 @@ impl Pins {
     }
 }
 fn host_match(rule: &str, host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
+    let host = impasto::network::strip_ipv6_brackets(host).to_ascii_lowercase();
     if let Some(suffix) = rule.strip_prefix('*') {
         return host
             .strip_suffix(suffix)

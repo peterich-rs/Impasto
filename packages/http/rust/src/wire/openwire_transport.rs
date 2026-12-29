@@ -12,7 +12,9 @@ use http_body_util::BodyExt as _;
 use openwire::{Client, RequestBody, ResponseBody, WireError, WireErrorKind};
 
 use impasto::CancelToken;
-use impasto::network::{OpenWireHop, OpenWireObserver};
+use impasto::network::{
+    OpenWireDnsResolver, OpenWireHop, OpenWireObserver, OpenWireTlsConnector, strip_ipv6_brackets,
+};
 
 use super::{
     HTTP_BODY_LIMIT, HttpError, HttpFailure, HttpPiece, HttpRequest, HttpResponse, PublicError,
@@ -84,7 +86,24 @@ impl OpenWireClient {
         proxy: Option<&ProxyOptions>,
         pins: Option<Arc<Pins>>,
     ) -> Result<Self, crate::HttpError> {
-        let mut builder = Client::builder().follow_redirects(false);
+        let tls = match &pins {
+            Some(pins) => super::pinning::connector(Arc::clone(pins))?,
+            None => OpenWireTlsConnector::default_http()
+                .map_err(|_| error("network", "TLS configuration is unavailable"))?,
+        };
+        Self::with_tls_and_dns(proxy, pins, tls, OpenWireDnsResolver::system())
+    }
+
+    pub(crate) fn with_tls_and_dns<D: openwire::DnsResolver>(
+        proxy: Option<&ProxyOptions>,
+        pins: Option<Arc<Pins>>,
+        tls: OpenWireTlsConnector,
+        dns: D,
+    ) -> Result<Self, crate::HttpError> {
+        let mut builder = Client::builder()
+            .follow_redirects(false)
+            .dns_resolver(dns)
+            .tls_connector(tls);
         if let Some(proxy) = proxy {
             use openwire::Proxy;
             let target = Proxy::all(&proxy.url)
@@ -106,9 +125,6 @@ impl OpenWireClient {
                 })
                 .collect::<Result<_, crate::HttpError>>()?;
             builder = builder.proxy_selector(ExplicitProxy { target, exclusions });
-        }
-        if let Some(pins) = &pins {
-            builder = builder.tls_connector(super::pinning::connector(Arc::clone(pins))?);
         }
         let client = builder
             .event_listener_factory(OpenWireObserver)
@@ -141,10 +157,11 @@ impl OpenWireClient {
         loop {
             let target = current_uri.to_string();
             if current_uri.scheme_str() == Some("http")
-                && self
-                    .pins
-                    .as_ref()
-                    .is_some_and(|pins| current_uri.host().is_some_and(|host| pins.required(host)))
+                && self.pins.as_ref().is_some_and(|pins| {
+                    current_uri
+                        .host()
+                        .is_some_and(|host| pins.required(strip_ipv6_brackets(host)))
+                })
             {
                 return Err(HttpError::new(
                     HttpFailure::TlsPinMismatch,
@@ -353,7 +370,7 @@ impl OpenWireClient {
         );
         let mut body = Vec::new();
         while let Some(chunk) = stream.next_chunk().await? {
-            crate::trace::piece(trace, &HttpPiece::Chunk(&chunk, false));
+            crate::trace::piece(trace, &HttpPiece::Chunk(&chunk));
             body.extend_from_slice(&chunk);
         }
         Ok(HttpResponse {
@@ -700,13 +717,8 @@ impl openwire::ProxySelector for ExplicitProxy {
 }
 
 fn map_wire_error(error: WireError) -> HttpError {
-    use std::error::Error as _;
-    let mut cause = error.source();
-    while let Some(source) = cause {
-        if source.to_string().contains(super::pinning::MISMATCH) {
-            return HttpError::new(HttpFailure::TlsPinMismatch, super::pinning::MISMATCH);
-        }
-        cause = source.source();
+    if super::pinning::is_pin_mismatch(&error) {
+        return HttpError::new(HttpFailure::TlsPinMismatch, super::pinning::MISMATCH);
     }
     let (kind, message) = match error.kind() {
         WireErrorKind::Canceled => (HttpFailure::Canceled, "AbortError"),
@@ -985,5 +997,316 @@ mod tests {
         assert_eq!(head, 200);
         assert_eq!(body, b"hello world");
         assert!(closed, "the final chunk must close the stream");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use crate::wire::test_pki;
+    use http_body_util::Full;
+    use hyper::server::conn::{http1, http2};
+    use hyper::service::service_fn;
+    use impasto::network::crypto_provider;
+    use openwire::{BoxFuture, CallContext, DnsResolver};
+    use openwire_tokio::TokioIo;
+    use rustls::RootCertStore;
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    #[derive(Clone)]
+    struct StaticDns(SocketAddr);
+
+    impl DnsResolver for StaticDns {
+        fn resolve(
+            &self,
+            _ctx: CallContext,
+            _host: String,
+            _port: u16,
+        ) -> BoxFuture<Result<Vec<SocketAddr>, WireError>> {
+            let addr = self.0;
+            Box::pin(async move { Ok(vec![addr]) })
+        }
+    }
+
+    fn tls_request(url: &str) -> HttpRequest {
+        HttpRequest {
+            hops: None,
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            cancel: CancelToken::new(),
+            timeout_ms: Some(5_000),
+            redirect: RedirectMode::Follow,
+            max_body_bytes: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn server_acceptor(
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+        alpn: &[&[u8]],
+    ) -> TlsAcceptor {
+        let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap_or_else(|e| panic!("server tls versions: {e}"))
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap_or_else(|e| panic!("server single cert: {e}"));
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[derive(Clone, Copy)]
+    struct TokioTestExec;
+
+    impl<F> hyper::rt::Executor<F> for TokioTestExec
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        fn execute(&self, fut: F) {
+            tokio::spawn(fut);
+        }
+    }
+
+    fn spawn_tls_server(
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+        accept_count: Arc<AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_count.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let proto = if req.version() == http::Version::HTTP_2 {
+                            "h2"
+                        } else {
+                            "h1"
+                        };
+                        let body = format!("{proto}:{}", req.uri().path());
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                            body,
+                        ))))
+                    });
+                    if is_h2 {
+                        let _ = http2::Builder::new(TokioTestExec)
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    } else {
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    }
+                });
+            }
+        })
+    }
+
+    fn custom_root_connector(root: &test_pki::TestCert, alpn: &[&[u8]]) -> OpenWireTlsConnector {
+        let mut store = RootCertStore::empty();
+        store
+            .add(root.cert_der.clone())
+            .unwrap_or_else(|e| panic!("add root: {e}"));
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(store),
+            crypto_provider(),
+        )
+        .build()
+        .unwrap_or_else(|e| panic!("verifier: {e}"));
+        let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap_or_else(|e| panic!("versions: {e}"))
+            .with_webpki_verifier(verifier)
+            .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        OpenWireTlsConnector::from_config(config, true)
+    }
+
+    #[test]
+    fn https_h2_alpn_and_default_untrusted_ca_rejection() {
+        let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let root = test_pki::generate_ca("Local H2 Root", 101);
+            let leaf = test_pki::generate_leaf("h2.test", &root, 102, &["h2.test"], &[]);
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let server = spawn_tls_server(
+                listener,
+                server_acceptor(
+                    vec![leaf.cert_der.clone()],
+                    leaf.private_key(),
+                    &[b"h2", b"http/1.1"],
+                ),
+                Arc::clone(&accepts),
+            );
+
+            // 1. Trusted CA negotiates H2 via ALPN.
+            let tls = custom_root_connector(&root, &[b"h2", b"http/1.1"]);
+            let client = OpenWireClient::with_tls_and_dns(None, None, tls, StaticDns(addr))
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            let res = client
+                .perform_async(
+                    &tls_request(&format!("https://h2.test:{}/ok", addr.port())),
+                    &mut None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(res.status, 200);
+            assert_eq!(res.body, b"h2:/ok");
+
+            // 2. Default webpki-roots client rejects untrusted self-signed test CA.
+            let default_tls =
+                OpenWireTlsConnector::default_http().unwrap_or_else(|e| panic!("default tls: {e}"));
+            let untrusted_client =
+                OpenWireClient::with_tls_and_dns(None, None, default_tls, StaticDns(addr))
+                    .unwrap_or_else(|e| panic!("{}", e.message));
+            let err = untrusted_client
+                .perform_async(
+                    &tls_request(&format!("https://h2.test:{}/ok", addr.port())),
+                    &mut None,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("default webpki-roots must reject test CA"));
+            assert_eq!(err.kind, HttpFailure::Network);
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn h2_cross_host_coalescing_cannot_bypass_pinning_while_same_host_reuses() {
+        let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let root = test_pki::generate_ca("Coalesce Root", 201);
+            let other = test_pki::generate_ca("Other Pin Root", 202);
+            let leaf = test_pki::generate_leaf("a.test", &root, 203, &["a.test", "b.test"], &[]);
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let server = spawn_tls_server(
+                listener,
+                server_acceptor(
+                    vec![leaf.cert_der.clone()],
+                    leaf.private_key(),
+                    &[b"h2", b"http/1.1"],
+                ),
+                Arc::clone(&accepts),
+            );
+
+            let mut store = RootCertStore::empty();
+            store
+                .add(root.cert_der.clone())
+                .unwrap_or_else(|e| panic!("add root: {e}"));
+            // Pin only `b.test` to an unrelated SPKI so `a.test` succeeds while `b.test` MUST fail.
+            let pins = Arc::new(
+                Pins::new(vec![("b.test".to_owned(), vec![other.spki_pin()])])
+                    .unwrap_or_else(|e| panic!("{}", e.message)),
+            );
+            let tls =
+                crate::wire::pinning::connector_with_roots(Arc::new(store), Arc::clone(&pins))
+                    .unwrap_or_else(|e| panic!("{}", e.message));
+            let client = OpenWireClient::with_tls_and_dns(None, Some(pins), tls, StaticDns(addr))
+                .unwrap_or_else(|e| panic!("{}", e.message));
+
+            // Request 1 & 2 to a.test: both succeed and reuse the single H2 connection.
+            let r1 = client
+                .perform_async(
+                    &tls_request(&format!("https://a.test:{}/one", addr.port())),
+                    &mut None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(r1.body, b"h2:/one");
+            let r2 = client
+                .perform_async(
+                    &tls_request(&format!("https://a.test:{}/two", addr.port())),
+                    &mut None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(r2.body, b"h2:/two");
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                1,
+                "same-host requests must still reuse the HTTP/2 connection"
+            );
+
+            // Request 3 to b.test (same IP + SAN covered by cert): MUST NOT coalesce onto a.test!
+            let err = client
+                .perform_async(
+                    &tls_request(&format!("https://b.test:{}/three", addr.port())),
+                    &mut None,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("b.test must not bypass pinning via H2 coalescing"));
+            assert_eq!(err.kind, HttpFailure::TlsPinMismatch);
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                2,
+                "b.test must open a fresh TLS connection instead of coalescing onto a.test"
+            );
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn https_ipv6_literal_connects_with_system_dns_and_tls_server_name() {
+        let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+                // Skip only on environments where the OS kernel lacks IPv6 loopback.
+                return;
+            };
+            let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+            let root = test_pki::generate_ca("IPv6 Root", 301);
+            let leaf =
+                test_pki::generate_leaf("::1", &root, 302, &[], &[IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let server = spawn_tls_server(
+                listener,
+                server_acceptor(
+                    vec![leaf.cert_der.clone()],
+                    leaf.private_key(),
+                    &[b"h2", b"http/1.1"],
+                ),
+                Arc::clone(&accepts),
+            );
+
+            let tls = custom_root_connector(&root, &[b"h2", b"http/1.1"]);
+            let client =
+                OpenWireClient::with_tls_and_dns(None, None, tls, OpenWireDnsResolver::system())
+                    .unwrap_or_else(|e| panic!("{}", e.message));
+            let url = format!("https://[::1]:{}/ipv6", addr.port());
+            let res = client
+                .perform_async(&tls_request(&url), &mut None)
+                .await
+                .unwrap_or_else(|e| panic!("IPv6 literal HTTPS failed: {}", e.message));
+            assert_eq!(res.status, 200);
+            assert_eq!(res.body, b"h2:/ipv6");
+
+            server.abort();
+        });
     }
 }

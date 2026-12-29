@@ -4,7 +4,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::host::diagnostics::DiagnosticsStore;
-use embedder::plugin::network::{OpenWireHop, OpenWireObserver, RequestInfo, RequestTrace};
+use embedder::plugin::network::{
+    OpenWireDnsResolver, OpenWireHop, OpenWireObserver, OpenWireTlsConnector, RequestInfo,
+    RequestTrace,
+};
 use http::Request;
 use http_body_util::BodyExt as _;
 use openwire::{Client, RequestBody};
@@ -36,8 +39,11 @@ async fn fetch_with_policy(
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {
+            let tls = OpenWireTlsConnector::default_http().map_err(|error| error.to_string())?;
             Client::builder()
                 .follow_redirects(false)
+                .dns_resolver(OpenWireDnsResolver::system())
+                .tls_connector(tls)
                 .event_listener_factory(OpenWireObserver)
                 .build()
                 .map_err(|error| error.to_string())

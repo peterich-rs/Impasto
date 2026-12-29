@@ -9,15 +9,10 @@ use impasto::{
     IntoPluginValue, PluginContext, PluginInitError, PluginRegistrar, TsTypes, TypedSink,
 };
 
-#[cfg(target_os = "ios")]
-#[expect(unsafe_code, reason = "Foundation WebSocket delegate callbacks")]
-mod ios;
-#[cfg(any(target_os = "ios", test))]
-mod ios_channels;
 mod socket;
 mod trace;
 
-use socket::{ConnectionLimiter, SocketSession, WebSocketSettings, WebSocketTransport};
+use socket::{ConnectionLimiter, SocketSession, WebSocketSettings};
 
 #[derive(Clone, Debug, ImpastoError)]
 #[impasto(scope = "websocket")]
@@ -160,22 +155,16 @@ struct WebSocketPlugin {
     context: PluginContext,
     registry: Sessions,
     limiter: ConnectionLimiter,
-    transport: Option<Arc<dyn WebSocketTransport>>,
     diagnostics: Option<Arc<dyn DiagnosticsSink>>,
     hosted: bool,
 }
 
 impl WebSocketPlugin {
     fn init(ctx: &PluginContext) -> Result<Self, PluginInitError> {
-        #[cfg(not(target_os = "ios"))]
-        let transport = None;
-        #[cfg(target_os = "ios")]
-        let transport = Some(Arc::new(ios::WebSocket) as Arc<dyn WebSocketTransport>);
         Ok(Self {
             context: ctx.clone(),
             registry: Arc::default(),
             limiter: ConnectionLimiter::default(),
-            transport,
             diagnostics: ctx.diagnostics_sink(),
             hosted: ctx.is_hosted(),
         })
@@ -240,7 +229,6 @@ impl WebSocketPlugin {
             protocols.unwrap_or_default(),
             settings.unwrap_or_default(),
             &self.limiter,
-            self.transport.clone(),
             self.diagnostics.clone(),
         )?;
         self.registry

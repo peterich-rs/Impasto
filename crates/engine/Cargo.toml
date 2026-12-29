@@ -14,6 +14,8 @@ doctest = false
 default = []
 android-app-entry = ["embedder/app-entry"]
 network-observation = ["embedder/network-observation"]
+network-tls = ["embedder/network-tls"]
+network-openwire-tls = ["embedder/network-openwire-tls"]
 devtools-symbols = ["dep:anyhow", "dep:flate2", "dep:oxc_sourcemap"]
 raster = [
     "dep:ash",
@@ -32,7 +34,7 @@ raster = [
 host = [
     "embedder/host",
     "raster",
-    "network-observation",
+    "network-openwire-tls",
     "dep:android_log-sys",
     "dep:bytes",
     "dep:futures-util",
@@ -85,7 +87,7 @@ getrandom = { version = "0.4", optional = true }
 gif = { version = "0.14", optional = true }
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
-openwire = { version = "0.1.2", optional = true }
+openwire = { workspace = true, features = ["compression"], optional = true }
 prost = { version = "0.14", default-features = false, features = ["std", "derive"], optional = true }
 subtle = { version = "2", optional = true }
 tempfile = { version = "3", optional = true }

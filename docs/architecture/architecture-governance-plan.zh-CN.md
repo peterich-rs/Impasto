@@ -60,7 +60,7 @@
 | 超过 150 行的函数 | ≥ 60 个，最长为 `style::apply_value`（464 行） | 只有文件预算，没有函数预算 |
 | 热 crate 中的 SipHash 容器 | engine ≈30、scene / raster / js ≈25 | 键类型混杂（整数 ID、`String`、`Arc<str>` 都有） |
 | 已有基准 | 26 个 `bench_*`（calls、list_scroll / _8px、gc_animation、text_shaping / playback、partial_redraw、dynamic_shader_partial、layout_core、tailwind_class_mount、reactive_matrix、memory_10k_nodes 等） | 覆盖面足够；缺的是零分配和复杂度方面的断言 |
-| 依赖重复 | `rustls-platform-verifier` 0.6 与 0.7 并存，`hashbrown` ×4 | 增大二进制体积 |
+| 依赖重复 | `hashbrown` ×4（原 `rustls-platform-verifier` 0.6 与 0.7 并存已通过全平台统一 `rustls` + `webpki-roots` 清零） | 增大二进制体积 |
 | `just check` 基线 | [native.rs:448](../../crates/embedder/src/macos/native.rs#L448) 的 `clippy::unnecessary_box_pin` 已处理 | 后续每个 PR 提交前以 `just check` 全绿为门禁 |
 | `just vsync-check` | ✅ 通过（377,484 个不同状态） | — |
 | TLA+ `sync_commit` | [SKILL.md](../../.agents/skills/verify-vsync-ownership/SKILL.md) 中记录的 SHA 在 git 历史中不存在 | 覆盖漂移检查无法执行，见 T3.4 |
@@ -87,7 +87,7 @@
 涉及 Android 密钥存储、HTTP 断点续传旁文件、CookieJar、mmkv、DevTools 发现文件、CLI 文件锁，以及 `canonical_directory_key` 的两份实现。
 
 **S5. 契约重复导致漂移。**
-shader 契约有两份；不透明度单位不统一；三套动画属性枚举；`PropId` 手写了 5 遍；Apple compositor 有两份；HTTP 有两份实现。
+shader 契约有两份；不透明度单位不统一；三套动画属性枚举；`PropId` 手写了 5 遍；Apple compositor 有两份（原 HTTP / WebSocket 的 iOS `NSURLSession` 双实现已统一收敛为全平台 `openwire 0.1.3 + rustls` 与 `tokio-tungstenite + rustls`，详见 [network-tls-stack.md](network-tls-stack.md)）。
 
 **S6. 守卫自身在漂移。**
 TLA+ 基线 SHA 失效；`check-javascript-boundaries.py` 中有一个变量名错误；行数预算排除了测试文件。

@@ -5,6 +5,16 @@ mod openwire;
 #[cfg(feature = "network-observation")]
 pub use openwire::{OpenWireHop, OpenWireObserver};
 
+#[cfg(feature = "network-tls")]
+mod tls;
+#[cfg(feature = "network-openwire-tls")]
+pub use tls::{OpenWireDnsResolver, OpenWireTlsConnector};
+#[cfg(feature = "network-tls")]
+pub use tls::{
+    TlsInitError, client_config_with_alpn, crypto_provider, default_webpki_verifier,
+    root_cert_store, strip_ipv6_brackets, websocket_client_config,
+};
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

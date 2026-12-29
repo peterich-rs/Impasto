@@ -14,6 +14,8 @@ android-app-entry = ["engine/android-app-entry"]
 raster = ["engine/raster"]
 devtools-symbols = ["engine/devtools-symbols"]
 network-observation = ["engine/network-observation"]
+network-tls = ["engine/network-tls"]
+network-openwire-tls = ["engine/network-openwire-tls"]
 test-support = ["engine/test-support"]
 
 [dependencies]

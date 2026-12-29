@@ -1270,6 +1270,89 @@ def verify_plugin_workspace_membership(
             )
 
 
+NETWORK_TLS_TARGETS = (
+    "aarch64-linux-android",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-ohos",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+)
+IOS_NETWORK_FORBIDDEN_FEATURES = {
+    "NSURLSession",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLError",
+}
+
+
+def check_unified_network_tls_dependencies(root: Path) -> None:
+    """Enforce unified openwire/tokio-tungstenite + rustls (aws-lc-rs + webpki-roots) stack.
+
+    Verifies zero `rustls-platform-verifier*` in Cargo.lock and normal dependency trees across
+    mobile/desktop targets, single crypto provider (`aws-lc-rs`, no runtime `ring`), and zero
+    iOS `NSURLSession` / `security-framework` networking dependencies.
+    """
+    lock_text = (root / "Cargo.lock").read_text()
+    for forbidden in ('name = "rustls-platform-verifier"', 'name = "rustls-platform-verifier-android"'):
+        if forbidden in lock_text:
+            raise SystemExit(f"Cargo.lock still contains forbidden platform verifier crate: {forbidden}")
+
+    checks = (
+        ("impasto-http", ()),
+        ("impasto-websocket", ()),
+        ("impasto-engine", ("--features", "host")),
+        ("impasto-dev-host", ()),
+    )
+    for target in NETWORK_TLS_TARGETS:
+        is_ios = target in {"aarch64-apple-ios", "aarch64-apple-ios-sim"}
+        for package, extra_args in checks:
+            cmd = [
+                "cargo",
+                "tree",
+                "--locked",
+                "-p",
+                package,
+                *extra_args,
+                "--target",
+                target,
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p} {f}",
+            ]
+            output = subprocess.check_output(cmd, cwd=root, text=True)
+            for line in output.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parts = stripped.split()
+                crate_name = parts[0]
+                if crate_name in {"rustls-platform-verifier", "rustls-platform-verifier-android"}:
+                    raise SystemExit(
+                        f"{package} ({target}) pulls forbidden platform verifier crate: {stripped}"
+                    )
+                if crate_name == "ring":
+                    raise SystemExit(
+                        f"{package} ({target}) pulls runtime `ring` alongside `aws-lc-rs`: {stripped}"
+                    )
+                if is_ios and package != "impasto-dev-host":
+                    if crate_name == "security-framework":
+                        raise SystemExit(
+                            f"{package} ({target}) must not depend on Apple security-framework: {stripped}"
+                        )
+                    if crate_name == "objc2-foundation":
+                        features_str = " ".join(parts[2:]) if len(parts) > 2 else ""
+                        features = {f.strip(",") for f in features_str.replace(",", " ").split()}
+                        if hit := (features & IOS_NETWORK_FORBIDDEN_FEATURES):
+                            raise SystemExit(
+                                f"{package} ({target}) enables forbidden iOS Foundation URL features: {sorted(hit)}"
+                            )
+
+
 def main():
     # Layer 1: impasto-embedder must have zero workspace deps and stay free of engine/VM/Skia/bundler.
     embedder_deps = dependencies("impasto-embedder")
@@ -1420,6 +1503,7 @@ def main():
     check_no_ad_hoc_package_path_registries(ROOT, working_files)
     check_vsync_token_api(ROOT)
     check_vsync_tla_spec_integrity(ROOT)
+    check_unified_network_tls_dependencies(ROOT)
     check_markdown_links(ROOT, working_files)
 
     if fn_warnings:
