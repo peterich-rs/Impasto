@@ -62,11 +62,19 @@ import UIKit
 import ImpastoGeneratedPlugins
 
 @MainActor
-func installImpasto(in parent: UIViewController, resources: URL) {
+func installImpasto(in parent: UIViewController, resources: URL) -> (ImpastoRuntime, ImpastoWindow, ImpastoSurface, ImpastoScriptContext)? {
     precondition(GeneratedPluginRegistrant.prepare())
-    let host = ImpastoHost(resources: resources)
-    GeneratedPluginRegistrant.register(with: host)
-    let content = host.makeViewController()
+    guard let runtime = ImpastoRuntime(resources: resources),
+          let window = runtime.createWindow(),
+          let surface = window.createSurface(),
+          let script = runtime.createScriptContext()
+    else { return nil }
+    GeneratedPluginRegistrant.register(with: runtime)
+    Task { @MainActor in
+        try? await script.prepare()
+        _ = surface.attachScript(script)
+    }
+    let content = ImpastoViewController(surface: surface, scriptContext: script)
     parent.addChild(content)
     content.view.translatesAutoresizingMaskIntoConstraints = false
     parent.view.addSubview(content.view)
@@ -77,13 +85,14 @@ func installImpasto(in parent: UIViewController, resources: URL) {
         content.view.bottomAnchor.constraint(equalTo: parent.view.bottomAnchor)
     ])
     content.didMove(toParent: parent)
+    return (runtime, window, surface, script)
 }
 ```
 
 The `AppResources` layout matches the standalone host (`app.js` or `app.bin`, `assets/`, and optional `app.modules`). The SDK exposes public C headers (`Headers/impasto_ios.h`) and a Swift module interface.
 
-- `try await host.prepare()` waits for the script session to become ready before attaching views (cancelling the Swift task cancels only the wait; `host.close()` tears down the session).
-- `try host.captureSnapshot()` (on `@MainActor`) captures an sRGB image of the controller's committed native views and media at drawable pixel dimensions.
+- `try await script.prepare()` waits for the script context to become ready before attaching views (cancelling the Swift task cancels only the wait; `runtime.close()` tears down all windows, surfaces, and scripts in strict reverse order).
+- `try surface.captureSnapshot()` (on `@MainActor`) captures an sRGB image of the surface's committed native views and media at drawable pixel dimensions.
 - `content.hidesContentInAppSwitcher` masks content when the scene enters the background.
 - From the Impasto repository root, run `just ios-sim-test --debug --udid <UDID>` (or `--release`, or `--app <path>`) to verify first-frame rendering in the simulator.
 

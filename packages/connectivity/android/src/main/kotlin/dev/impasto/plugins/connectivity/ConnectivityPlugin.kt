@@ -5,7 +5,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
-import dev.impasto.host.ImpastoHost
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -13,11 +13,11 @@ object ConnectivityPlugin {
     private const val name = "@impasto/connectivity"
     private const val topic = "$name/status"
 
-    fun register(host: ImpastoHost) {
-        val manager = host.activity.getSystemService(ConnectivityManager::class.java)
-        val monitor = Monitor(host, manager)
-        val retained = host.takeRetainedPluginState(name) == true
-        host.registerNativePlugin(name, hasPendingState = { monitor.listening }, detach = { retain ->
+    fun register(runtime: ImpastoRuntime) {
+        val manager = runtime.applicationContext.getSystemService(ConnectivityManager::class.java)
+        val monitor = Monitor(runtime, manager)
+        val retained = runtime.takeRetainedPluginState(name) == true
+        runtime.registerNativePlugin(name, hasPendingState = { monitor.listening }, detach = { retain ->
             val listening = monitor.listening
             monitor.stop()
             (retain && listening).takeIf { it }
@@ -39,7 +39,7 @@ object ConnectivityPlugin {
         if (retained) monitor.start()
     }
 
-    private class Monitor(private val host: ImpastoHost, private val manager: ConnectivityManager?) {
+    private class Monitor(private val runtime: ImpastoRuntime, private val manager: ConnectivityManager?) {
         private val main = Handler(Looper.getMainLooper())
         private var callback: ConnectivityManager.NetworkCallback? = null
         private var prior: String? = null
@@ -87,7 +87,7 @@ object ConnectivityPlugin {
 
         private fun emit() {
             val next = status().toString()
-            if (next != prior && host.emitPluginEvent(topic, next)) prior = next
+            if (next != prior && runtime.emitPluginEvent(topic, next)) prior = next
         }
     }
 }

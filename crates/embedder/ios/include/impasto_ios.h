@@ -9,10 +9,13 @@
 extern "C" {
 #endif
 
-#define IMPASTO_IOS_ABI_VERSION 2
+#define IMPASTO_IOS_ABI_VERSION 3
 
-typedef struct ImpastoIOSHost ImpastoIOSHost;
-typedef struct ImpastoIOSWindowGroup ImpastoIOSWindowGroup;
+typedef struct ImpastoIOSRuntime ImpastoIOSRuntime;
+typedef struct ImpastoIOSWindow ImpastoIOSWindow;
+typedef struct ImpastoIOSSurface ImpastoIOSSurface;
+typedef struct ImpastoIOSScriptContext ImpastoIOSScriptContext;
+typedef struct ImpastoIOSSharedStateGroup ImpastoIOSSharedStateGroup;
 
 enum {
     IMPASTO_IOS_EVENT_READY = 1,
@@ -37,23 +40,6 @@ typedef void (*ImpastoIOSEvent)(void *context, uint32_t kind, uint64_t value,
                                const uint8_t *bytes, size_t length);
 typedef void (*ImpastoIOSRelease)(void *context);
 
-/// bundle_root is a UTF-8 path to trusted, immutable app resources. initial_url
-/// may be null. Call these functions on the UIKit main thread. Callbacks can
-/// run on any thread and must return promptly without calling into the host.
-/// Event bytes are borrowed until the callback returns. The context's release
-/// runs once after the final reference, including after synchronous failure.
-ImpastoIOSHost *impasto_ios_start(const char *bundle_root, const char *initial_url,
-                                 void *context, ImpastoIOSEvent event,
-                                 ImpastoIOSRelease release);
-ImpastoIOSHost *impasto_ios_start_restored(const char *bundle_root, const char *initial_url,
-                                          const char *restored,
-                                          const ImpastoIOSWindowGroup *group,
-                                          void *context, ImpastoIOSEvent event,
-                                          ImpastoIOSRelease release);
-ImpastoIOSWindowGroup *impasto_ios_window_group_new(void);
-void impasto_ios_window_group_free(ImpastoIOSWindowGroup *group);
-/// Returns required UTF-8 byte count. Pass NULL to query the size.
-size_t impasto_ios_restoration_copy(ImpastoIOSHost *host, uint8_t *buffer, size_t capacity);
 typedef struct ImpastoNativeMetalFrame {
     void *luma;
     void *chroma;
@@ -64,96 +50,169 @@ typedef struct ImpastoNativeMetalFrame {
     void *context;
     void (*release)(void *);
 } ImpastoNativeMetalFrame;
-bool impasto_ios_texture_publish(ImpastoIOSHost *host, const char *name, ImpastoNativeMetalFrame frame);
-void impasto_ios_texture_geometry(ImpastoIOSHost *host, const char *name, uint32_t transform, float aspect);
-void impasto_ios_texture_rejected(ImpastoIOSHost *host);
-
-bool impasto_ios_service_pending(ImpastoIOSHost *host, uint64_t request);
-bool impasto_ios_service_result(ImpastoIOSHost *host, uint64_t request, uint32_t status,
-                                const char *payload);
-bool impasto_ios_service_event(ImpastoIOSHost *host, const char *topic, const char *payload);
-void impasto_ios_development_file(ImpastoIOSHost *host, uint64_t revision);
-bool impasto_ios_compositor_layers(ImpastoIOSHost *host, uint64_t surface,
-                                   const void *const *layers, size_t count);
-void impasto_ios_compositor_finish(ImpastoIOSHost *host, uint64_t surface,
-                                    uint64_t serial, bool submitted);
-/// The caller transfers context ownership regardless of the result.
-bool impasto_ios_texture_frame(ImpastoIOSHost *host, const char *name, void *metal_texture,
-                                uint32_t width, uint32_t height, void *context,
-                                ImpastoIOSRelease release);
-void impasto_ios_texture_unregister(ImpastoIOSHost *host, const char *name);
-/// Consumes the handle. CLOSED reports render-thread teardown asynchronously.
-void impasto_ios_close(ImpastoIOSHost *host);
-
-/// Returns a nonzero surface ID. The host retains the CAMetalLayer through
-/// asynchronous retirement. Set its device and drawable size before attaching.
-uint64_t impasto_ios_attach(ImpastoIOSHost *host, void *metal_layer,
-                            float width, float height, float scale, float left,
-                            float top, float right, float bottom);
-void impasto_ios_resize(ImpastoIOSHost *host, uint64_t surface, float width,
-                        float height, float scale, float left, float top,
-                        float right, float bottom);
-void impasto_ios_detach(ImpastoIOSHost *host, uint64_t surface);
-bool impasto_ios_surface_dropped(ImpastoIOSHost *host, uint64_t surface);
-
-void impasto_ios_frame(ImpastoIOSHost *host, uint64_t token,
-                       double timestamp_seconds, double target_seconds);
-/// 0 detached, 1 resumed, 2 inactive, 3 hidden, 4 paused.
-void impasto_ios_lifecycle(ImpastoIOSHost *host, uint32_t state);
-void impasto_ios_focus(ImpastoIOSHost *host, bool focused);
-void impasto_ios_invalidate(ImpastoIOSHost *host);
-void impasto_ios_memory_warning(ImpastoIOSHost *host);
-void impasto_ios_open_url(ImpastoIOSHost *host, const char *url);
-void impasto_ios_settings(ImpastoIOSHost *host, const char *locale,
-                          float text_scale, bool dark, bool reduce_motion,
-                          bool bold_text, bool high_contrast);
-void impasto_ios_display(ImpastoIOSHost *host, int32_t display_id, float hz);
-void impasto_ios_power_source(ImpastoIOSHost *host, bool on_external_power);
-void impasto_ios_keyboard_geometry(ImpastoIOSHost *host, uint64_t surface, float bottom,
-                                   float x, float y, float w, float h,
-                                   uint32_t duration_ms, int32_t curve);
-void impasto_ios_ime_replace(ImpastoIOSHost *host, uint64_t surface, uint64_t client,
-                             uint64_t sequence, const uint8_t *text, size_t length,
-                             uint32_t start, uint32_t end, int32_t compose_start,
-                             int32_t compose_end);
-void impasto_ios_ime_dismiss(ImpastoIOSHost *host, uint64_t surface, uint64_t client);
-void impasto_ios_ime_action(ImpastoIOSHost *host, uint64_t surface, uint64_t client,
-                            int32_t action);
-void impasto_ios_key(ImpastoIOSHost *host, uint64_t surface, const char *key,
-                     uint32_t modifiers);
-/* Bits 0..3 are keyboard modifiers. Bit 31 marks a hardware release on the key ABI. */
-static inline void impasto_ios_key_up(ImpastoIOSHost *host, uint64_t surface, const char *key,
-                                      uint32_t modifiers) {
-    impasto_ios_key(host, surface, key, modifiers | (UINT32_C(1) << 31));
-}
-void impasto_ios_semantics_enabled(ImpastoIOSHost *host, bool enabled, bool autofill);
-void impasto_ios_semantics_action(ImpastoIOSHost *host, uint64_t surface, uint64_t id,
-                                  uint32_t action, float dx, float dy, uint32_t start,
-                                  uint32_t end, const uint8_t *text, size_t length);
-void impasto_ios_back(ImpastoIOSHost *host, uint64_t surface, uint32_t phase,
-                      float progress, bool from_right);
-
-/// Kinds: touch, mouse, pen, trackpad. Phases: down, move, up, cancel, wheel, zoom.
-/// Button: 0 none, 1 primary, 2 secondary, 3 auxiliary. Buttons use bits 1/2/4.
-/// Modifier bits are shift/control/alt/meta in that order.
-void impasto_ios_pointer(ImpastoIOSHost *host, uint64_t pointer, uint32_t kind,
-                         uint32_t phase, float x, float y, double seconds,
-                         uint32_t button, uint32_t buttons, uint32_t modifiers,
-                         float dx, float dy, float zoom);
-void impasto_ios_pen(ImpastoIOSHost *host, uint64_t surface, uint64_t pointer,
-                     uint32_t phase, float x, float y, double seconds, float force,
-                     float radius, float altitude, float azimuth, uint32_t modifiers);
 
 typedef struct ImpastoIOSPointerPoint {
     float x, y;
     double seconds;
 } ImpastoIOSPointerPoint;
 
-/// The latest point is dispatched. The borrowed history is copied during the call.
-void impasto_ios_pointer_move(ImpastoIOSHost *host, uint64_t surface, uint64_t pointer,
-                              uint32_t kind, ImpastoIOSPointerPoint latest, uint32_t buttons,
-                              uint32_t modifiers, float force, float radius, float altitude,
-                              float azimuth, const ImpastoIOSPointerPoint *history, size_t length);
+/* ---- ImpastoRuntime ---- */
+/// `execution_policy`: 0 = MainInteractive, 1 = BackgroundPool.
+/// `eviction_policy`: 0 = Never (default), 1 = Lru.
+ImpastoIOSRuntime *impasto_ios_runtime_create(const char *bundle_root,
+                                              uint32_t execution_policy,
+                                              uint32_t max_lanes,
+                                              uint32_t eviction_policy,
+                                              uint32_t max_background_contexts,
+                                              void *context,
+                                              ImpastoIOSEvent event,
+                                              ImpastoIOSRelease release);
+/// `level`: 0 = Moderate, 1 = Background, 2 = Critical.
+void impasto_ios_runtime_trim_memory(ImpastoIOSRuntime *runtime, uint32_t level);
+bool impasto_ios_runtime_open_url(ImpastoIOSRuntime *runtime, const char *url);
+bool impasto_ios_runtime_service_pending(ImpastoIOSRuntime *runtime, uint64_t request);
+bool impasto_ios_runtime_service_result(ImpastoIOSRuntime *runtime, uint64_t request,
+                                        uint32_t status, const char *payload);
+bool impasto_ios_runtime_service_event(ImpastoIOSRuntime *runtime, const char *topic,
+                                       const char *payload);
+void impasto_ios_runtime_close(ImpastoIOSRuntime *runtime);
+
+/* ---- SharedStateGroup ---- */
+ImpastoIOSSharedStateGroup *impasto_ios_state_group_create(ImpastoIOSRuntime *runtime);
+void impasto_ios_state_group_close(ImpastoIOSSharedStateGroup *group);
+
+/* ---- ImpastoWindow ---- */
+ImpastoIOSWindow *impasto_ios_window_create(ImpastoIOSRuntime *runtime,
+                                            void *context,
+                                            ImpastoIOSEvent event,
+                                            ImpastoIOSRelease release);
+void impasto_ios_window_frame(ImpastoIOSWindow *window, uint64_t token,
+                              double timestamp_seconds, double target_seconds);
+/// 0 detached, 1 resumed, 2 inactive, 3 hidden, 4 paused.
+void impasto_ios_window_lifecycle(ImpastoIOSWindow *window, uint32_t state);
+void impasto_ios_window_focus(ImpastoIOSWindow *window, bool focused);
+void impasto_ios_window_display(ImpastoIOSWindow *window, int32_t display_id, float hz);
+void impasto_ios_window_settings(ImpastoIOSWindow *window, const char *locale,
+                                 float text_scale, bool dark, bool reduce_motion,
+                                 bool bold_text, bool high_contrast);
+void impasto_ios_window_power_source(ImpastoIOSWindow *window, bool on_external_power);
+void impasto_ios_window_open_url(ImpastoIOSWindow *window, const char *url);
+bool impasto_ios_window_service_pending(ImpastoIOSWindow *window, uint64_t request);
+bool impasto_ios_window_service_result(ImpastoIOSWindow *window, uint64_t request,
+                                       uint32_t status, const char *payload);
+bool impasto_ios_window_service_event(ImpastoIOSWindow *window, const char *topic,
+                                      const char *payload);
+void impasto_ios_window_close(ImpastoIOSWindow *window);
+
+/* ---- ImpastoSurface ---- */
+ImpastoIOSSurface *impasto_ios_surface_create(ImpastoIOSWindow *window,
+                                              float x, float y, float width, float height,
+                                              float scale, uint32_t backdrop_argb,
+                                              const ImpastoIOSSharedStateGroup *group,
+                                              const char *restored,
+                                              void *context,
+                                              ImpastoIOSEvent event,
+                                              ImpastoIOSRelease release);
+/// Returns a nonzero surface layer ID. Retains the CAMetalLayer through retirement.
+uint64_t impasto_ios_surface_attach_layer(ImpastoIOSSurface *surface, void *metal_layer,
+                                          float width, float height, float scale,
+                                          float left, float top, float right, float bottom);
+void impasto_ios_surface_resize(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                float x, float y, float width, float height, float scale,
+                                float left, float top, float right, float bottom);
+void impasto_ios_surface_detach_layer(ImpastoIOSSurface *surface, uint64_t layer_id);
+bool impasto_ios_surface_layer_dropped(ImpastoIOSSurface *surface, uint64_t layer_id);
+
+/// Returns nonzero AttachmentGeneration on success, 0 on failure.
+uint64_t impasto_ios_surface_attach_script(ImpastoIOSSurface *surface,
+                                           const ImpastoIOSScriptContext *script,
+                                           bool restore_from_surface_state);
+/// Detaches the attached script context from `surface`; returns true if one was attached.
+bool impasto_ios_surface_detach_script(ImpastoIOSSurface *surface,
+                                       bool keep_snapshot);
+/// Evicts the attached script context; returns revoked AttachmentGeneration.
+uint64_t impasto_ios_surface_evict_script(ImpastoIOSSurface *surface, bool keep_snapshot);
+/// Returns required UTF-8 byte count. Pass NULL to query size.
+size_t impasto_ios_surface_export_state(ImpastoIOSSurface *surface,
+                                        uint8_t *buffer, size_t capacity);
+void impasto_ios_surface_import_state(ImpastoIOSSurface *surface, const char *snapshot);
+/// 0 None, 1 GpuImage, 2 Bitmap05x, 3 BackdropOnly.
+uint32_t impasto_ios_surface_snapshot_tier(ImpastoIOSSurface *surface);
+void impasto_ios_surface_request_focus(ImpastoIOSSurface *surface);
+void impasto_ios_surface_invalidate(ImpastoIOSSurface *surface);
+void impasto_ios_surface_development_file(ImpastoIOSSurface *surface, uint64_t revision);
+
+bool impasto_ios_surface_compositor_layers(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                           const void *const *layers, size_t count);
+void impasto_ios_surface_compositor_finish(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                           uint64_t serial, bool submitted);
+
+bool impasto_ios_surface_texture_publish(ImpastoIOSSurface *surface, const char *name,
+                                         ImpastoNativeMetalFrame frame);
+bool impasto_ios_surface_texture_frame(ImpastoIOSSurface *surface, const char *name,
+                                       void *metal_texture, uint32_t width, uint32_t height,
+                                       void *context, ImpastoIOSRelease release);
+void impasto_ios_surface_texture_geometry(ImpastoIOSSurface *surface, const char *name,
+                                          uint32_t transform, float aspect);
+void impasto_ios_surface_texture_rejected(ImpastoIOSSurface *surface);
+void impasto_ios_surface_texture_unregister(ImpastoIOSSurface *surface, const char *name);
+
+void impasto_ios_surface_keyboard_geometry(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                           float bottom, float x, float y, float w, float h,
+                                           uint32_t duration_ms, int32_t curve);
+void impasto_ios_surface_ime_replace(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                     uint64_t client, uint64_t sequence,
+                                     const uint8_t *text, size_t length,
+                                     uint32_t start, uint32_t end,
+                                     int32_t compose_start, int32_t compose_end);
+void impasto_ios_surface_ime_dismiss(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                     uint64_t client);
+void impasto_ios_surface_ime_action(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                    uint64_t client, int32_t action);
+void impasto_ios_surface_key(ImpastoIOSSurface *surface, uint64_t layer_id,
+                             const char *key, uint32_t modifiers);
+/* Bits 0..3 are keyboard modifiers. Bit 31 marks a hardware release on the key ABI. */
+static inline void impasto_ios_surface_key_up(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                              const char *key, uint32_t modifiers) {
+    impasto_ios_surface_key(surface, layer_id, key, modifiers | (UINT32_C(1) << 31));
+}
+void impasto_ios_surface_semantics_enabled(ImpastoIOSSurface *surface, bool enabled,
+                                           bool autofill);
+void impasto_ios_surface_semantics_action(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                          uint64_t id, uint32_t action, float dx, float dy,
+                                          uint32_t start, uint32_t end,
+                                          const uint8_t *text, size_t length);
+void impasto_ios_surface_back(ImpastoIOSSurface *surface, uint64_t layer_id,
+                              uint32_t phase, float progress, bool from_right);
+void impasto_ios_surface_pointer(ImpastoIOSSurface *surface, uint64_t pointer, uint32_t kind,
+                                 uint32_t phase, float x, float y, double seconds,
+                                 uint32_t button, uint32_t buttons, uint32_t modifiers,
+                                 float dx, float dy, float zoom);
+void impasto_ios_surface_pen(ImpastoIOSSurface *surface, uint64_t layer_id, uint64_t pointer,
+                             uint32_t phase, float x, float y, double seconds, float force,
+                             float radius, float altitude, float azimuth, uint32_t modifiers);
+void impasto_ios_surface_pointer_move(ImpastoIOSSurface *surface, uint64_t layer_id,
+                                      uint64_t pointer, uint32_t kind,
+                                      ImpastoIOSPointerPoint latest, uint32_t buttons,
+                                      uint32_t modifiers, float force, float radius,
+                                      float altitude, float azimuth,
+                                      const ImpastoIOSPointerPoint *history, size_t length);
+void impasto_ios_surface_close(ImpastoIOSSurface *surface);
+
+/* ---- ImpastoScriptContext ---- */
+/// `entry_path` may be NULL or empty to use `bundle_root/app.bin` or `app.js`.
+ImpastoIOSScriptContext *impasto_ios_script_create(ImpastoIOSRuntime *runtime,
+                                                   const char *entry_path,
+                                                   const char *initial_url,
+                                                   const ImpastoIOSSharedStateGroup *group,
+                                                   void *context,
+                                                   ImpastoIOSEvent event,
+                                                   ImpastoIOSRelease release);
+void impasto_ios_script_prepare(ImpastoIOSScriptContext *script);
+void impasto_ios_script_run_gc(ImpastoIOSScriptContext *script);
+/// 0 Created, 1 Preparing, 2 Ready, 3 Attached, 4 Detached, 5 Failed, 6 Disposed.
+uint32_t impasto_ios_script_state(ImpastoIOSScriptContext *script);
+void impasto_ios_script_close(ImpastoIOSScriptContext *script);
 
 #ifdef __cplusplus
 }

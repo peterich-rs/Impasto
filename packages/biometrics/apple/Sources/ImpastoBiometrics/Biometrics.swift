@@ -25,7 +25,7 @@ public final class ImpastoBiometricsPlugin: ImpastoPlugin {
     public let identifier = "@impasto/biometrics"
     private var active: (id: UInt64, request: ImpastoNativeRequest, context: LAContext)?
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         do {

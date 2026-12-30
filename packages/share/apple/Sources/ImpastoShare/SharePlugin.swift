@@ -38,7 +38,7 @@ private struct ShareOptions: Decodable {
 @MainActor
 public final class ImpastoSharePlugin: NSObject, ImpastoPlugin {
     public let identifier = "@impasto/share"
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var pending: ImpastoNativeRequest?
     #if os(iOS)
     private weak var sheet: UIActivityViewController?
@@ -47,8 +47,8 @@ public final class ImpastoSharePlugin: NSObject, ImpastoPlugin {
     private var service: NSSharingService?
     #endif
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         guard request.operation == "\(identifier)/share" else { return false }

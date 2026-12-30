@@ -19,7 +19,7 @@ public final class ImpastoHapticsPlugin: ImpastoPlugin {
     private var player: CHHapticPatternPlayer?
     #endif
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         guard request.operation.hasPrefix("\(identifier)/") else { return false }

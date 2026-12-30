@@ -18,7 +18,7 @@ public enum PhotosPermissionRegistrar: PermissionRegistrar {
     }
 
     private static func strategy(_ level: PHAccessLevel, key: String) -> PermissionStrategy {
-        let picker: ((ImpastoHost) async throws -> Bool)?
+        let picker: ((ImpastoRuntime) async throws -> Bool)?
         if level == .readWrite { picker = { host in try await reselect(host) } }
         else { picker = nil }
         return PermissionStrategy(status: { map(PHPhotoLibrary.authorizationStatus(for: level)) }, request: { _ in
@@ -40,7 +40,7 @@ public enum PhotosPermissionRegistrar: PermissionRegistrar {
         }
     }
 
-    private static func reselect(_ host: ImpastoHost) async throws -> Bool {
+    private static func reselect(_ host: ImpastoRuntime) async throws -> Bool {
         #if os(iOS)
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited else { return false }
         guard let controller = host.viewController, controller.viewIfLoaded?.window != nil else {

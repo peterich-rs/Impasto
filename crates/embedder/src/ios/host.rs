@@ -1,291 +1,322 @@
-//! `ImpastoIOSHost` lifecycle, handle table, and main-thread dispatch guard.
+//! iOS 4-object runtime handles (`IosRuntimeObj` / `IosWindowObj` /
+//! `IosSurfaceObj` / `IosScriptObj` / `IosSharedStateGroupObj`) and main-thread
+//! timer queue. Zero global `HOSTS` tables — all handles are caller-owned opaque
+//! `Arc` pointers managed via [`crate::ffi_handles`].
 
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 
-use crate::types::{Insets, Metrics};
-use crate::{BootError, CancelHook, Link, PlatformBoot, Restoration, SurfaceId, WindowSession};
+use crate::plugin::os::{NativeChannel, NativeEventChannel};
+use crate::types::{Insets, Metrics, PlatformSettings, Rect};
+use crate::{
+    AppPaths, BootError, CancelHook, HostConfig, ImageDecoder, PlatformCommand, PlatformTaskRunner,
+    Restoration, RuntimeHandle, RuntimeSpec, ScriptEvictionPolicy, ScriptExecutionPolicy,
+    ScriptHandle, SharedStateGroup, SurfaceHandle, SurfaceId, SurfaceSpec, Vsync, WindowCallbacks,
+    WindowHandle, WindowLifecycle, WindowSpaceInsets, WindowSpec, installed_backend_factory,
+    pixel_size,
+};
 
 use crate::ios::bundle;
 use crate::ios::compositor::Compositor;
 #[cfg(debug_assertions)]
 use crate::ios::dev::{DevelopmentConfig, IosDevelopment};
 use crate::ios::events::{Event, Events};
-use crate::ios::services::HostServices;
+use crate::ios::services::SurfaceServices;
 use crate::ios::surface::{MetalSurface, RetainedLayer, SurfaceStatus};
 use crate::ios::vsync::DisplayLink;
 
-pub struct ImpastoIOSHost {
-    pub(crate) link: Link,
+pub struct IosRuntimeObj {
+    pub(crate) runtime: Arc<dyn RuntimeHandle>,
+    pub(crate) bundle_root: PathBuf,
+    pub(crate) font_family: String,
+    pub(crate) font: Arc<[u8]>,
+    pub(crate) decoder: Arc<dyn ImageDecoder>,
+    pub(crate) devtools: bool,
+    pub(crate) paths: AppPaths,
+    pub(crate) events: Arc<Events>,
+    pub(crate) channel: NativeChannel,
+    pub(crate) native_events: NativeEventChannel,
+}
+
+pub struct IosSharedStateGroupObj {
+    pub(crate) group: SharedStateGroup,
+}
+
+pub struct IosWindowObj {
+    pub(crate) window: Arc<dyn WindowHandle>,
     pub(crate) clock: Arc<DisplayLink>,
+    pub(crate) events: Arc<Events>,
+    pub(crate) channel: NativeChannel,
+    pub(crate) native_events: NativeEventChannel,
+    pub(crate) font_family: String,
+    pub(crate) font: Arc<[u8]>,
+}
+
+pub struct IosSurfaceObj {
+    pub(crate) surface: Arc<dyn SurfaceHandle>,
     pub(crate) status: Arc<SurfaceStatus>,
-    // Only UIKit adds/removes entries. The exit callback keeps the registry
-    // alive across an asynchronous close, including startup cancellation.
     pub(crate) layers: Arc<Mutex<HashMap<SurfaceId, RetainedLayer>>>,
     pub(crate) viewport: Mutex<Option<Metrics>>,
-    pub(crate) restoration: Restoration,
-    pub(crate) platform: crate::plugin::os::NativeChannel,
-    pub(crate) native_events: crate::plugin::os::NativeEventChannel,
+    pub(crate) events: Arc<Events>,
     pub(crate) compositor: Arc<Compositor>,
     #[cfg(debug_assertions)]
     pub(crate) development: Option<IosDevelopment>,
 }
 
-pub struct ImpastoIOSWindowGroup {
-    session: WindowSession,
-    worker_pool: Mutex<crate::WeakWorkerPool>,
+pub struct IosScriptObj {
+    pub(crate) script: Arc<dyn ScriptHandle>,
+    pub(crate) events: Arc<Events>,
 }
 
-impl ImpastoIOSWindowGroup {
-    pub(crate) fn new() -> Self {
-        Self {
-            session: WindowSession::default(),
-            worker_pool: Mutex::new(crate::WeakWorkerPool::new()),
-        }
+struct IosWindowCallbacks {
+    events: Arc<Events>,
+}
+
+impl WindowCallbacks for IosWindowCallbacks {
+    fn back_enabled_changed(&self, enabled: bool) {
+        self.events
+            .send(Event::BackEnabled, u64::from(enabled), None);
     }
 
-    pub(crate) fn session(&self) -> WindowSession {
-        self.session.clone()
-    }
-
-    pub(crate) fn worker_pool(&self) -> Result<crate::WorkerPool, BootError> {
-        let mut slot = self
-            .worker_pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = slot.upgrade() {
-            return Ok(existing);
-        }
-        let created = crate::WorkerPool::new()?;
-        *slot = created.downgrade();
-        Ok(created)
+    fn unhandled_back(&self) {
+        self.events.send(Event::BackUnhandled, 0, None);
     }
 }
 
-impl ImpastoIOSHost {
-    pub(crate) fn start(
+impl IosRuntimeObj {
+    pub(crate) fn create(
         root: PathBuf,
-        initial_url: Option<String>,
-        saved: Option<String>,
-        window_group: WindowSession,
-        worker_pool: crate::WorkerPool,
+        execution_policy: u32,
+        max_lanes: u32,
+        eviction_policy: u32,
+        max_background_contexts: u32,
         events: Arc<Events>,
     ) -> Result<Self, BootError> {
         let _ = crate::mono_ns();
-        #[cfg(debug_assertions)]
-        let development =
-            DevelopmentConfig::read().map_err(|error| BootError::Platform(error.to_string()))?;
-        let status = Arc::new(SurfaceStatus::default());
-        let layers = Arc::new(Mutex::new(HashMap::new()));
-        let clock = Arc::new(DisplayLink::new(Arc::clone(&events)));
-        let boot_status = Arc::clone(&status);
-        let boot_events = Arc::clone(&events);
-        let boot_clock = Arc::clone(&clock);
-        let compositor = Arc::new(Compositor::default());
-        let boot_compositor = Arc::clone(&compositor);
-        let ready_events = Arc::clone(&events);
-        let exit_layers = Arc::clone(&layers);
-        let started = Arc::new(AtomicBool::new(false));
-        let exit_started = Arc::clone(&started);
-        let restore_events = Arc::clone(&events);
-        let restoration = Restoration::new_notifying(saved, move || {
-            restore_events.send(Event::RestorationChanged, 0, None);
-        });
-        let boot_restoration = restoration.clone();
-        let platform_events = Arc::clone(&events);
-        let platform = crate::plugin::os::NativeChannel::new(move |id, operation, payload| {
+        let factory = installed_backend_factory().ok_or_else(|| {
+            BootError::Platform("Impasto engine backend factory is not installed".into())
+        })?;
+        let bundle = bundle::prepare_runtime(root, factory.default_sans_font())?;
+        let pipeline_cache_dir = bundle
+            .paths
+            .cache_dir()
+            .ok()
+            .map(|dir| dir.join("impasto-pipeline-cache"));
+        let execution = if execution_policy == 1 {
+            ScriptExecutionPolicy::BackgroundPool {
+                max_lanes: NonZeroUsize::new((max_lanes as usize).max(1))
+                    .unwrap_or(NonZeroUsize::MIN),
+            }
+        } else {
+            ScriptExecutionPolicy::MainInteractive
+        };
+        let eviction = if eviction_policy == 1 {
+            ScriptEvictionPolicy::Lru {
+                max_background_contexts: max_background_contexts as usize,
+            }
+        } else {
+            ScriptEvictionPolicy::Never
+        };
+        let channel_events = Arc::clone(&events);
+        let channel = NativeChannel::new(move |id, operation, payload| {
             let request =
                 serde_json::json!({ "operation": operation, "payload": payload }).to_string();
-            platform_events.send(Event::ServiceRequest, id, Some(&request));
+            channel_events.send(Event::ServiceRequest, id, Some(&request));
             true
         });
-        let boot_platform = platform.clone();
-        let exit_platform = platform.clone();
-        let native_events = crate::plugin::os::NativeEventChannel::new(platform.clone());
-        let boot_native_events = native_events.clone();
-        let exit_native_events = native_events.clone();
-        let launcher = crate::installed_engine_launcher()
-            .ok_or_else(|| BootError::Platform("Impasto engine launcher is not installed".into()))?
-            .clone();
-        let default_font = launcher.default_sans_font();
-        let link = launcher.start_async_with_exit(
-            worker_pool,
-            Box::new(move || {
-                let app = bundle::prepare(root, default_font, boot_platform, boot_native_events)?;
-                let pipeline_cache_dir = app
-                    .plugin_services
-                    .paths
-                    .cache_dir()
-                    .ok()
-                    .map(|dir| dir.join("impasto-pipeline-cache"));
-                Ok(PlatformBoot {
-                    font_family: app.font_family.clone(),
-                    program: app.program,
-                    dedicated_ui: false,
-                    services: Box::new(HostServices::new(
-                        app.font_family,
-                        app.font,
-                        Arc::clone(&boot_events),
-                        boot_restoration,
-                        window_group,
-                        Arc::clone(&boot_compositor),
-                    )),
-                    vsync: boot_clock,
-                    decoder: app.decoder,
-                    plugins: app.plugins,
-                    plugin_services: app.plugin_services,
-                    platform_runner: Some(crate::PlatformTaskRunner::new_cancellable(
-                        Arc::new(|work| DispatchQueue::main().exec_async(work)),
-                        schedule_ios_main_after,
-                        || MainThreadMarker::new().is_some(),
-                    )),
-                    initial_url,
-                    raster_options: crate::types::RasterOptions::default(),
-                    pipeline_cache_dir,
-                    on_raster_thread_start: None,
-                    open_surface: Box::new(move |raster, target| {
-                        Ok(Box::new(MetalSurface::open(
-                            raster,
-                            target,
-                            Arc::clone(&boot_status),
-                            Arc::clone(&boot_events),
-                            Arc::clone(&boot_compositor),
-                        )?))
-                    }),
-                    dump_list: false,
-                    inspect: None,
-                    enable_devtools: app.devtools,
-                    devtools_source_map: None,
-                    inspect_dir: None,
-                    config: crate::HostConfig::from_lookup(|key| std::env::var_os(key)),
-                })
+        let native_events = NativeEventChannel::new(channel.clone());
+        let spec = RuntimeSpec {
+            font_family: bundle.font_family.clone(),
+            primary_font: Some(Arc::clone(&bundle.font)),
+            execution_policy: execution,
+            eviction_policy: eviction,
+            pipeline_cache_dir,
+            cache_dir: bundle.paths.cache_dir().ok().map(PathBuf::from),
+            paths: bundle.paths.clone(),
+            decoder: Some(Arc::clone(&bundle.decoder)),
+            plugins: bundle.plugins,
+            config: HostConfig::from_lookup(|key| std::env::var_os(key)),
+            ..RuntimeSpec::default()
+        };
+        let runtime = factory.create_runtime(spec)?;
+        events.send(Event::Ready, 0, None);
+        Ok(Self {
+            runtime,
+            bundle_root: bundle.root,
+            font_family: bundle.font_family,
+            font: bundle.font,
+            decoder: bundle.decoder,
+            devtools: bundle.devtools,
+            paths: bundle.paths,
+            events,
+            channel,
+            native_events,
+        })
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.native_events.close();
+        self.channel.close();
+        let _ = self.runtime.close_and_join();
+        self.events.send(Event::Closed, 0, None);
+    }
+}
+
+impl IosWindowObj {
+    pub(crate) fn create(runtime: &IosRuntimeObj, events: Arc<Events>) -> Result<Self, BootError> {
+        let clock = Arc::new(DisplayLink::new(Arc::clone(&events)));
+        let service_events = Arc::clone(&events);
+        let channel = NativeChannel::new(move |id, operation, payload| {
+            let request =
+                serde_json::json!({ "operation": operation, "payload": payload }).to_string();
+            service_events.send(Event::ServiceRequest, id, Some(&request));
+            true
+        });
+        let native_events = NativeEventChannel::new(channel.clone());
+        let spec = WindowSpec {
+            vsync: Arc::clone(&clock) as Arc<dyn Vsync>,
+            platform_runner: Some(PlatformTaskRunner::new_cancellable(
+                Arc::new(|work| DispatchQueue::main().exec_async(work)),
+                schedule_ios_main_after,
+                || MainThreadMarker::new().is_some(),
+            )),
+            initial_lifecycle: WindowLifecycle::Inactive,
+            initial_focus: false,
+            initial_settings: PlatformSettings::default(),
+            initial_insets: WindowSpaceInsets::default(),
+            native_channel: Some(channel.clone()),
+            native_events: Some(native_events.clone()),
+            callbacks: Arc::new(IosWindowCallbacks {
+                events: Arc::clone(&events),
             }),
-            Box::new(move |result| match result {
-                Ok(()) => {
-                    started.store(true, Ordering::Release);
-                    ready_events.send(Event::Ready, 0, None);
-                }
-                Err(error) => ready_events.failed(&error),
-            }),
-            Box::new(move |result| {
-                exit_native_events.close();
-                exit_platform.close();
-                // The common host has stopped using all surface pointers.
-                exit_layers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-                if exit_started.load(Ordering::Acquire)
-                    && let Err(error) = result
-                {
-                    events.failed(&error);
-                }
-                events.send(Event::Closed, 0, None);
-            }),
-        )?;
+        };
+        let window = runtime.runtime.create_window(spec)?;
+        Ok(Self {
+            window,
+            clock,
+            events,
+            channel,
+            native_events,
+            font_family: runtime.font_family.clone(),
+            font: Arc::clone(&runtime.font),
+        })
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.native_events.close();
+        self.channel.close();
+        self.window.close();
+        self.events.send(Event::Closed, 0, None);
+    }
+}
+
+impl IosSurfaceObj {
+    pub(crate) fn create(
+        window: &IosWindowObj,
+        bounds: Rect,
+        scale: f32,
+        backdrop_argb: u32,
+        group: Option<SharedStateGroup>,
+        restored: Option<String>,
+        events: Arc<Events>,
+    ) -> Result<Self, BootError> {
         #[cfg(debug_assertions)]
-        let development = development
-            .map(|config| config.start(&link))
+        let dev_config =
+            DevelopmentConfig::read().map_err(|error| BootError::Platform(error.to_string()))?;
+        let status = Arc::new(SurfaceStatus::default());
+        status.visible.store(true, Ordering::Release);
+        let compositor = Arc::new(Compositor::default());
+        let restore_events = Arc::clone(&events);
+        let restoration = Restoration::new_notifying(restored.clone(), move || {
+            restore_events.send(Event::RestorationChanged, 0, None);
+        });
+        let services = Box::new(SurfaceServices::new(
+            window.font_family.clone(),
+            Arc::clone(&window.font),
+            Arc::clone(&events),
+            restoration,
+            Arc::clone(&compositor),
+        ));
+        let open_status = Arc::clone(&status);
+        let open_events = Arc::clone(&events);
+        let open_compositor = Arc::clone(&compositor);
+        let metrics = Metrics::new(bounds.w.max(0.0), bounds.h.max(0.0), scale.max(1.0));
+        let spec = SurfaceSpec {
+            initial_bounds_in_window: bounds,
+            initial_pixels: pixel_size(metrics),
+            initial_backdrop_argb: backdrop_argb,
+            services,
+            open_surface: Box::new(move |raster, target| {
+                Ok(Box::new(MetalSurface::open(
+                    raster,
+                    target,
+                    Arc::clone(&open_status),
+                    Arc::clone(&open_events),
+                    Arc::clone(&open_compositor),
+                )?))
+            }),
+            shared_state_group: group,
+            restored_state: restored,
+        };
+        let surface = window.window.create_surface(spec)?;
+        #[cfg(debug_assertions)]
+        let development = dev_config
+            .map(|config| config.start(&surface))
             .transpose()
             .map_err(|error| BootError::Platform(error.to_string()))?;
         Ok(Self {
-            link,
-            clock,
+            surface,
             status,
-            layers,
+            layers: Arc::new(Mutex::new(HashMap::new())),
             viewport: Mutex::new(None),
-            restoration,
-            platform,
-            native_events,
+            events,
             compositor,
             #[cfg(debug_assertions)]
             development,
         })
     }
 
-    pub(crate) fn current_surface(&self, id: u64) -> bool {
+    pub(crate) fn current_layer(&self, id: u64) -> bool {
         id != 0 && self.status.active.load(Ordering::Acquire) == id
     }
 
-    pub(crate) fn update_viewport(&self, id: u64, metrics: Metrics) {
+    pub(crate) fn update_viewport(&self, id: u64, bounds: Rect, metrics: Metrics) {
         *self
             .viewport
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metrics);
-        self.link.post(crate::PlatformCommand::SurfaceChanged {
+        let pixels = pixel_size(metrics);
+        self.surface.update_bounds_in_window(bounds, pixels);
+        self.surface.post_command(PlatformCommand::SurfaceChanged {
             id: SurfaceId(id),
-            pixels: crate::pixel_size(metrics),
+            pixels,
             metrics,
         });
     }
 
     pub(crate) fn shutdown(&self) {
-        self.native_events.close();
-        self.platform.close();
         self.compositor.reset(0);
         self.status.visible.store(false, Ordering::Release);
-        self.status.active.store(0, Ordering::Release);
-        self.link.request_shutdown();
-    }
-}
-
-static NEXT_HOST_HANDLE: AtomicUsize = AtomicUsize::new(1);
-static HOSTS: LazyLock<RwLock<HashMap<usize, Arc<ImpastoIOSHost>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
-
-pub(crate) fn register_host(host: ImpastoIOSHost) -> *mut ImpastoIOSHost {
-    let mut id = NEXT_HOST_HANDLE.fetch_add(1, Ordering::Relaxed);
-    if id == 0 {
-        id = NEXT_HOST_HANDLE.fetch_add(1, Ordering::Relaxed);
-    }
-    HOSTS
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(id, Arc::new(host));
-    ptr::with_exposed_provenance_mut(id)
-}
-
-pub(crate) fn remove_host(host: *mut ImpastoIOSHost) -> Option<Arc<ImpastoIOSHost>> {
-    if MainThreadMarker::new().is_none() || host.is_null() {
-        return None;
-    }
-    HOSTS
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&host.addr())
-}
-
-/// Used only by synchronous C entry points. Looks up an `Arc<ImpastoIOSHost>`
-/// from the handle table and releases the read lock before calling `work`, so
-/// a re-entrant `impasto_ios_close` (e.g. inside `Event::PlatformViews`) removes
-/// the handle without freeing `ImpastoIOSHost` while this frame is on the stack.
-///
-/// # Safety
-/// The opaque pointer must come from `impasto_ios_start*` or be null.
-pub(crate) unsafe fn with_host<T: Default>(
-    host: *mut ImpastoIOSHost,
-    work: impl FnOnce(&ImpastoIOSHost) -> T,
-) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if MainThreadMarker::new().is_none() || host.is_null() {
-            return T::default();
+        let active = self.status.active.swap(0, Ordering::AcqRel);
+        if active != 0 {
+            let id = SurfaceId(active);
+            let wait = self.surface.begin_destroy_native_surface(id);
+            wait.wait(id);
         }
-        let id = host.addr();
-        let entry = HOSTS
-            .read()
+        self.layers
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .cloned();
-        entry.as_deref().map_or_else(T::default, work)
-    }))
-    .unwrap_or_default()
+            .clear();
+        self.surface.close();
+        self.events.send(Event::Closed, 0, None);
+    }
 }
 
 #[derive(Default)]

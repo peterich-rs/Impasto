@@ -562,7 +562,14 @@ impl Rasterizer {
             });
         } else {
             let started = Instant::now();
-            target.surface.canvas().clear(Color::TRANSPARENT);
+            if let Some(snapshot) = self.active_snapshot.as_ref() {
+                snapshot.draw_onto(
+                    target.surface.canvas(),
+                    skia_safe::Rect::from_wh(pixels.width as f32, pixels.height as f32),
+                );
+            } else {
+                target.surface.canvas().clear(Color::TRANSPARENT);
+            }
             self.stats.render = crate::raster::RenderStats::default();
             self.stats.encode = started.elapsed();
         }

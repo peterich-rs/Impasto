@@ -10,7 +10,7 @@ final class AppDelegate: ImpastoAppDelegate {
         GeneratedPluginRegistrant.prepare()
     }
 
-    override func registerPlugins(with host: ImpastoHost) {
-        GeneratedPluginRegistrant.register(with: host)
+    override func registerPlugins(with runtime: ImpastoRuntime) {
+        GeneratedPluginRegistrant.register(with: runtime)
     }
 }

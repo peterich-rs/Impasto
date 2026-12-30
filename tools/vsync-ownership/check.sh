@@ -18,6 +18,9 @@ COVERED_FILES=(
   "crates/engine/src/host/runtime/session_cmds.rs"
   "crates/engine/src/host/runtime/surface_cmds.rs"
   "crates/engine/src/host/queue.rs"
+  "crates/engine/src/host/multi_window/surface_core.rs"
+  "crates/engine/src/host/multi_window/script_core.rs"
+  "crates/embedder/src/display_clock.rs"
   "crates/embedder/src/android/vsync.rs"
   "crates/embedder/src/macos/vsync.rs"
   "crates/embedder/src/ios/vsync.rs"
@@ -152,7 +155,7 @@ usage() {
   cat <<'EOF'
 Usage:
   check.sh [SPEC] [CFG]      Run TLC model checking on VsyncOwnership.tla
-  check.sh --check-drift     Verify the 14 covered files match tools/vsync-ownership/covered.sha256
+  check.sh --check-drift     Verify the 17 covered files match tools/vsync-ownership/covered.sha256
   check.sh --update-baseline Recompute tools/vsync-ownership/covered.sha256 from the current working tree
 EOF
 }

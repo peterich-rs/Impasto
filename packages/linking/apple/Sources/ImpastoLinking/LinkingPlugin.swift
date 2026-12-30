@@ -10,14 +10,14 @@ import AppKit
 @MainActor
 public final class ImpastoLinkingPlugin: NSObject, ImpastoPlugin {
     public let identifier = "@impasto/linking"
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     #if os(iOS)
     private var pending: ImpastoNativeRequest?
     private weak var browser: SFSafariViewController?
     #endif
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     private struct Open: Decodable {
         struct Options: Decodable {

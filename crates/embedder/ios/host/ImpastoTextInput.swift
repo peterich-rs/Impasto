@@ -156,7 +156,7 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
     func dismissFromPlatform() -> Bool {
         guard let controller, let view, view.isFirstResponder, let client = state?.client else { return false }
         sendEdit(from: view)
-        controller.host.dismissEditing(controller, client: client)
+        controller.surface.dismissEditing(controller, client: client)
         clear()
         return true
     }
@@ -304,7 +304,7 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
             field.completed = { [weak self, weak field] text in
                 guard let self, let controller = self.controller, let field,
                       self.autofillFields[id] === field else { return }
-                _ = controller.host.semanticsAction(controller, node: id, action: .autofill, text: text)
+                _ = controller.surface.semanticsAction(controller, node: id, action: .autofill, text: text)
             }
             controller.drawableView.addSubview(field)
             autofillFields[id] = field
@@ -386,7 +386,7 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
         guard snapshot != sent else { return }
         sent = snapshot
         sequence &+= 1
-        controller.host.replaceEditing(controller, client: client, sequence: sequence, snapshot: snapshot)
+        controller.surface.replaceEditing(controller, client: client, sequence: sequence, snapshot: snapshot)
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -404,7 +404,7 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
               focusAllowed, let controller, let client = state?.client else { return }
         // A native control taking first responder is a genuine departure from this editor.
         sendEdit(from: view)
-        controller.host.dismissEditing(controller, client: client)
+        controller.surface.dismissEditing(controller, client: client)
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -423,7 +423,7 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
             default: 0
             }
             sendEdit(from: view)
-            controller.host.editingAction(controller, client: client, action: action)
+            controller.surface.editingAction(controller, client: client, action: action)
         }
         return false
     }
@@ -431,13 +431,13 @@ final class ImpastoTextInput: NSObject, UITextViewDelegate {
     private func handlePress(_ press: UIPress, released: Bool) -> Bool {
         guard let controller, let key = press.key,
               let routed = ImpastoHardwareKey(key, editing: true) else { return false }
-        if released { return controller.host.key(controller, name: routed.name, modifiers: routed.modifiers, released: true) }
+        if released { return controller.surface.key(controller, name: routed.name, modifiers: routed.modifiers, released: true) }
         if routed.name == "Escape" && dismissFromPlatform() {
             controller.focusDefaultInput()
             return true
         }
         if let view { sendEdit(from: view) }
-        return controller.host.key(controller, name: routed.name, modifiers: routed.modifiers)
+        return controller.surface.key(controller, name: routed.name, modifiers: routed.modifiers)
     }
 
     private func resolveScribble() {
@@ -507,7 +507,7 @@ extension ImpastoTextInput: @preconcurrency UIIndirectScribbleInteractionDelegat
         }
         finishScribble(nil)
         guard let controller,
-              controller.host.semanticsAction(controller, node: node, action: .focus)
+              controller.surface.semanticsAction(controller, node: node, action: .focus)
         else {
             completion(nil)
             return

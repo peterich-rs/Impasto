@@ -17,7 +17,7 @@ import android.util.AtomicFile
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
-import dev.impasto.host.ImpastoHost
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -40,12 +40,23 @@ private val background = Executors.newSingleThreadExecutor()
 private val main = Handler(Looper.getMainLooper())
 
 object NotificationsPlugin {
-    fun register(host: ImpastoHost, enabled: Set<String> = emptySet()) {
-        val app = host.activity.applicationContext
-        val state = WindowNotifications(host)
-        state.initial = response(app, host.activity.intent)
-        if (state.initial != null) clearClick(host.activity.intent)
-        val listener = host.addNewIntentListener { intent ->
+    fun register(runtime: ImpastoRuntime, enabled: Set<String> = emptySet()) {
+        val app = runtime.applicationContext
+        val state = WindowNotifications(runtime)
+        runtime.activeActivity?.intent?.let { launchIntent ->
+            state.initial = response(app, launchIntent)
+            if (state.initial != null) clearClick(launchIntent)
+        }
+        val windowListener = runtime.addWindowLifecycleListener { window, attached ->
+            if (attached && state.initial == null) {
+                val found = response(app, window.activity.intent)
+                if (found != null) {
+                    clearClick(window.activity.intent)
+                    state.initial = found
+                }
+            }
+        }
+        val listener = runtime.addNewIntentListener { intent ->
             val response = response(app, intent) ?: return@addNewIntentListener false
             clearClick(intent)
             state.receive(response)
@@ -53,7 +64,8 @@ object NotificationsPlugin {
         }
         Notices.windows.add(state)
         Notices.channels(app)
-        host.registerNativePlugin(name, detach = {
+        runtime.registerNativePlugin(name, detach = {
+            windowListener.close()
             listener.close()
             Notices.windows.remove(state)
             null
@@ -73,7 +85,7 @@ object NotificationsPlugin {
                 state.initial = null
                 return@registerNativePlugin
             }
-            val foregroundNow = host.activity.hasWindowFocus()
+            val foregroundNow = request.activity?.hasWindowFocus() == true
             background.execute {
                 try {
                     val value = JSONTokener(request.payload).nextValue()
@@ -97,17 +109,17 @@ object NotificationsPlugin {
     }
 }
 
-private class WindowNotifications(private val host: ImpastoHost) {
+private class WindowNotifications(private val runtime: ImpastoRuntime) {
     var initial: JSONObject? = null
     val topics = mutableSetOf<String>()
     val pending = ArrayDeque<JSONObject>()
-    val active: Boolean get() = host.activity.hasWindowFocus()
+    val active: Boolean get() = runtime.activeActivity?.hasWindowFocus() == true
     fun receive(value: JSONObject) {
         if ("response" in topics) emit("response", value)
         else { if (pending.size == 16) pending.removeFirst(); pending.addLast(value) }
     }
     fun emit(event: String, value: JSONObject) {
-        if (event in topics) host.emitPluginEvent("$name/$event", value.toString())
+        if (event in topics) runtime.emitPluginEvent("$name/$event", value.toString())
     }
 }
 

@@ -13,14 +13,14 @@ import QuartzCore
 
 @MainActor
 public enum VideoPlugin {
-  public static func register(with host: ImpastoHost) {
-    host.registerPlugin(
-      MediaPlugin(identifier: "@impasto/video") { host, name, _ in
-        guard let texture = host.makeExternalTexture(named: name) else {
+  public static func register(with runtime: ImpastoRuntime) {
+    runtime.registerPlugin(
+      MediaPlugin(identifier: "@impasto/video") { runtime, name, _ in
+        guard let texture = runtime.makeExternalTexture(named: name) else {
           throw MediaFailure("Video texture unavailable")
         }
-        return VideoFrames(texture: texture) { [weak host] in
-          host?.unregisterExternalTexture(named: name)
+        return VideoFrames(texture: texture) { [weak runtime] in
+          runtime?.unregisterExternalTexture(named: name)
         }
       })
   }

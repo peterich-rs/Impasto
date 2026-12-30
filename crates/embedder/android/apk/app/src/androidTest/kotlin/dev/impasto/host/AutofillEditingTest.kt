@@ -56,7 +56,7 @@ class AutofillEditingTest {
                         return@onActivity
                     }
                     val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ImpastoView
-                    val snapshot = NativeBridge.nativeSavedState(root.handle)
+                    val snapshot = NativeBridge.nativeSurfaceExportState(root.handle)
                     filled = snapshot != null && JSONObject(snapshot.substringAfter('\n')).optString("filled") == "yes"
                     if (!filled) root.autofill(dataset)
                 }

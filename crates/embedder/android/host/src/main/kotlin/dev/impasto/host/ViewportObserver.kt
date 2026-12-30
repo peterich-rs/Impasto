@@ -153,7 +153,10 @@ internal class ViewportObserver(private val activity: Activity, private val view
                 if (feature.separating) 1 else 0,
             )
         }.toIntArray()
-        NativeBridge.nativeWindowDisplay(view.handle, display.id, display.refreshRate, display.density, data)
+        val winHandle = view.window.handle
+        if (winHandle != 0L) {
+            NativeBridge.nativeWindowDisplay(winHandle, display.id, display.refreshRate, display.density, data)
+        }
     }
 
     private data class Feature(
@@ -188,7 +191,10 @@ internal class ViewportObserver(private val activity: Activity, private val view
         if (view.handle == 0L || view.width <= 0 || view.height <= 0) return
         val rawIme = insets.getInsets(WindowInsetsCompat.Type.ime())
         val ime = Insets.of(rawIme.left, rawIme.top, rawIme.right, effectiveImeBottom(insets))
+        val location = IntArray(2)
+        view.getLocationInWindow(location)
         val viewport = Viewport(
+            location[0], location[1],
             view.width, view.height, view.resources.displayMetrics.density,
             insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()),
             ime,
@@ -196,9 +202,10 @@ internal class ViewportObserver(private val activity: Activity, private val view
         )
         if (viewport == lastSent) return
         lastSent = viewport
-        val (width, height, density, safe, adjustedIme, gestures) = viewport
-        NativeBridge.nativeMetrics(
-            view.handle, width, height, density, safe.left, safe.top, safe.right, safe.bottom,
+        val (xPx, yPx, width, height, density, safe, adjustedIme, gestures) = viewport
+        NativeBridge.nativeSurfaceMetrics(
+            view.handle, xPx.toFloat(), yPx.toFloat(), width, height, density,
+            safe.left, safe.top, safe.right, safe.bottom,
             adjustedIme.left, adjustedIme.top, adjustedIme.right, adjustedIme.bottom,
             gestures.left, gestures.top, gestures.right, gestures.bottom,
         )
@@ -212,6 +219,8 @@ internal class ViewportObserver(private val activity: Activity, private val view
     }
 
     private data class Viewport(
+        val xPx: Int,
+        val yPx: Int,
         val width: Int,
         val height: Int,
         val density: Float,

@@ -1,9 +1,9 @@
 package dev.impasto.plugins.camera
 
-import dev.impasto.host.ImpastoHost
+import dev.impasto.host.ImpastoRuntime
 
 object CameraPlugin {
-    fun register(host: ImpastoHost) {
-        CameraBridge.install(host)
+    fun register(runtime: ImpastoRuntime) {
+        CameraBridge.install(runtime)
     }
 }

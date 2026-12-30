@@ -5,7 +5,7 @@ import ImpastoHost
 @MainActor
 public final class MediaSessionPlugin: ImpastoPlugin {
   public let identifier = "@impasto/media-session"
-  public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
+  public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
 }
 
 @MainActor
@@ -102,9 +102,9 @@ private struct Configuration: Decodable {
 @MainActor
 public class MediaPlugin: ImpastoPlugin {
   public let identifier: String
-  private weak var host: ImpastoHost?
+  private weak var host: ImpastoRuntime?
   private var players: [UInt64: Playback] = [:]
-  public typealias OutputFactory = @MainActor (ImpastoHost, String, AVPlayer) throws -> MediaOutput
+  public typealias OutputFactory = @MainActor (ImpastoRuntime, String, AVPlayer) throws -> MediaOutput
   private let output: OutputFactory?
 
   public init(identifier: String, output: OutputFactory? = nil) {
@@ -112,7 +112,7 @@ public class MediaPlugin: ImpastoPlugin {
     self.output = output
   }
 
-  public func installed(in host: ImpastoHost) { self.host = host }
+  public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
   public func detached() {
     for player in players.values { player.close() }
     players.removeAll()

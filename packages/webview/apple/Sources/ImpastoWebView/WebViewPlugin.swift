@@ -47,11 +47,11 @@ private func safeEvaluateJSON(_ value: Any?) -> String {
 @MainActor
 public final class ImpastoWebViewPlugin: ImpastoPlugin {
   public let identifier = namespace
-  private weak var host: ImpastoHost?
+  private weak var host: ImpastoRuntime?
   private var sessions: [UInt64: WebViewSession] = [:]
   private var next: UInt64 = 0
-  public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-  public func installed(in host: ImpastoHost) { self.host = host }
+  public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+  public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
   public func handle(_ request: ImpastoNativeRequest) -> Bool {
     guard let host else { return false }

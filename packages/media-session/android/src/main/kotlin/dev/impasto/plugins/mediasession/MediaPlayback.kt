@@ -17,26 +17,26 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONObject
 
 object MediaSessionPlugin {
-    fun register(host: ImpastoHost) = Unit
+    fun register(runtime: ImpastoRuntime) = Unit
 }
 
 interface VideoOutput : AutoCloseable {
     fun resize(width: Int, height: Int, pixelAspectRatio: Float)
 }
 
-/** All player and focus callbacks run on the host main looper. */
+/** All player and focus callbacks run on the runtime main looper. */
 class MediaPlayback(
-    private val host: ImpastoHost,
+    private val runtime: ImpastoRuntime,
     private val namespace: String,
     private val output: ((ExoPlayer, String) -> VideoOutput)? = null,
 ) {
     private val players = mutableMapOf<Long, Playback>()
-    private val context = host.activity.applicationContext
+    private val context = runtime.applicationContext
     private val audio = context.getSystemService(AudioManager::class.java)
     private var defaultPolicy = "exclusive"
     private val noisy =
@@ -53,7 +53,7 @@ class MediaPlayback(
         if (Build.VERSION.SDK_INT >= 33)
             context.registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED)
         else context.registerReceiver(noisy, filter)
-        host.registerNativePlugin(
+        runtime.registerNativePlugin(
             namespace,
             detach = {
                 context.unregisterReceiver(noisy)
@@ -352,7 +352,7 @@ class MediaPlayback(
                     .put("state", state)
                     .put("positionMs", player.currentPosition.coerceAtLeast(0))
             error?.let { event.put("error", it) }
-            host.emitPluginEvent("$namespace/events-$id", event.toString())
+            runtime.emitPluginEvent("$namespace/events-$id", event.toString())
         }
 
         fun close() {

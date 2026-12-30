@@ -31,7 +31,7 @@ public final class ImpastoConnectivityPlugin: ImpastoPlugin {
     private struct Control: Decodable { let topic: String }
     public let identifier = "@impasto/connectivity"
     private var topic: String { "\(identifier)/status" }
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var monitor: NWPathMonitor?
     private var token = UUID()
     private var listening = false
@@ -39,8 +39,8 @@ public final class ImpastoConnectivityPlugin: ImpastoPlugin {
     private var requests: [ImpastoNativeRequest] = []
     private let queue = DispatchQueue(label: "dev.impasto.connectivity", qos: .utility)
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         switch request.operation {

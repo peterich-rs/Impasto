@@ -5,8 +5,10 @@ import ImpastoGeneratedPlugins
 struct App {
     @MainActor
     static func main() {
-        let host = ImpastoHost()
-        GeneratedPluginRegistrant.register(with: host)
-        exit(host.run())
+        _ = GeneratedPluginRegistrant.prepare()
+        let code = ImpastoWindowController.runApplication { runtime in
+            GeneratedPluginRegistrant.register(with: runtime)
+        }
+        exit(code)
     }
 }

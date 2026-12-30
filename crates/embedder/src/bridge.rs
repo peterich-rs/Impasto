@@ -1,8 +1,9 @@
 //! Bottom-layer inversion bridge between `impasto-embedder` and `impasto-engine`.
 //!
-//! `impasto-embedder` owns the OS shells (macOS, iOS, Android) and platform primitives
+//! `impasto-embedder` owns the OS shells (macOS, iOS, Android, OHOS) and platform primitives
 //! without depending on `impasto-engine`, Skia, or any language runtime. At startup,
-//! `impasto` installs the engine launcher implemented by `impasto-engine::host`.
+//! `impasto` installs the 4-object [`EngineBackendFactory`](crate::EngineBackendFactory)
+//! implemented by `impasto-engine::host`.
 
 use std::any::Any;
 use std::fmt;
@@ -191,32 +192,28 @@ pub trait RasterBackendHost {
 
 #[cfg(feature = "host")]
 mod host_bridge {
-    use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock};
 
-    use super::{GpuImageBox, ProgramRequest, RasterBackendHost};
-    use crate::error::BootError;
-    use crate::plugin::{FrameGeometry, PluginBundle, PluginServices};
+    use super::{GpuImageBox, RasterBackendHost};
+    use crate::plugin::FrameGeometry;
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     use crate::plugin::{MetalNv12Chroma, MetalTexture};
     use crate::ptr::NativePtr;
     use crate::restoration::Restoration;
-    use crate::rt::WorkerPool;
-    use crate::task_runner::TaskRunner;
     use crate::types::cursor::Cursor;
-    use crate::types::images::{ExternalFrame, ImageDecoder};
+    use crate::types::images::ExternalFrame;
     use crate::types::metrics::{Metrics, WindowDisplay};
     use crate::types::platform_views::{PlatformViewPlacement, WindowDragRegion};
     use crate::types::pointer::{PointerEvent, PointerHistory};
-    use crate::types::raster::{PixelSize, RasterOptions, Status};
+    use crate::types::raster::{PixelSize, Status};
     use crate::types::semantics_core::SemanticsAction;
     use crate::types::semantics_project::ProjectedNode;
     use crate::types::session_extra::PlatformViewCapabilitiesFn;
     use crate::types::session_input::{
         BackGesture, ImeUpdate, InputEvent, Lifecycle, PlatformSettings,
     };
-    use crate::vsync::{FramePerformanceHint, PowerSource, Vsync, pixel_size};
+    use crate::vsync::{FramePerformanceHint, PowerSource, pixel_size};
     use crate::window_session::WindowSession;
 
     /// Identifies one native window for the lifetime of its `Surface`.
@@ -448,77 +445,6 @@ mod host_bridge {
         }
     }
 
-    /// Running host link control interface implemented by `impasto-engine::host`.
-    pub trait HostLinkHandle: Send + Sync {
-        fn poster(&self) -> Poster;
-        fn post(&self, command: PlatformCommand) {
-            self.poster().post(command);
-        }
-        fn post_batch(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
-            self.poster().post_batch(commands);
-        }
-        fn begin_destroy(&self, id: SurfaceId);
-        fn poll_dropped(&self, id: SurfaceId) -> bool;
-        fn drop_wait(&self) -> DropWait;
-        fn request_shutdown(&self);
-        fn shutdown_and_join(&self) -> Result<(), BootError>;
-    }
-
-    /// Handle to one running engine window instance.
-    pub struct Link(Box<dyn HostLinkHandle>);
-
-    impl Link {
-        pub fn new(inner: Box<dyn HostLinkHandle>) -> Self {
-            Self(inner)
-        }
-
-        pub fn poster(&self) -> Poster {
-            self.0.poster()
-        }
-
-        pub fn post(&self, command: PlatformCommand) {
-            self.0.post(command);
-        }
-
-        pub fn post_batch<I>(&self, commands: I)
-        where
-            I: IntoIterator<Item = PlatformCommand>,
-        {
-            let mut iter = commands.into_iter();
-            self.0.post_batch(&mut iter);
-        }
-
-        pub fn reload_image(&self, source: &str) {
-            self.0.post(PlatformCommand::ReloadImage(source.to_owned()));
-        }
-
-        pub fn begin_destroy(&self, id: SurfaceId) {
-            self.0.begin_destroy(id);
-        }
-
-        pub fn poll_dropped(&self, id: SurfaceId) -> bool {
-            self.0.poll_dropped(id)
-        }
-
-        pub fn drop_wait(&self) -> DropWait {
-            self.0.drop_wait()
-        }
-
-        pub fn request_shutdown(&self) {
-            self.0.request_shutdown();
-        }
-
-        pub fn shutdown_and_join(&self) -> Result<(), BootError> {
-            self.0.shutdown_and_join()
-        }
-    }
-
-    impl Drop for Link {
-        fn drop(&mut self) {
-            self.0.request_shutdown();
-        }
-    }
-
     /// Services provided by the OS shell to the running engine.
     pub trait Services: Send {
         fn font(&self, family: &str) -> Option<&[u8]>;
@@ -567,56 +493,6 @@ mod host_bridge {
         fn performance_hint(&self) -> Option<Arc<dyn FramePerformanceHint>> {
             None
         }
-    }
-
-    /// Platform boot specification passed from OS shells to [`EngineLauncher`].
-    pub struct PlatformBoot {
-        pub font_family: String,
-        pub program: ProgramRequest,
-        pub dedicated_ui: bool,
-        pub services: Box<dyn Services>,
-        pub vsync: Arc<dyn Vsync>,
-        pub decoder: Arc<dyn ImageDecoder>,
-        pub plugins: Option<PluginBundle>,
-        pub plugin_services: PluginServices,
-        pub platform_runner: Option<Arc<dyn TaskRunner>>,
-        pub initial_url: Option<String>,
-        pub raster_options: RasterOptions,
-        pub pipeline_cache_dir: Option<PathBuf>,
-        pub on_raster_thread_start: Option<Box<dyn FnOnce() + Send>>,
-        pub open_surface: OpenSurface,
-        pub dump_list: bool,
-        pub inspect: Option<PathBuf>,
-        pub inspect_dir: Option<PathBuf>,
-        pub enable_devtools: bool,
-        pub devtools_source_map: Option<Arc<String>>,
-        pub config: crate::config::HostConfig,
-    }
-
-    /// Engine host launcher registered by `impasto` so OS shells remain engine- and language-agnostic.
-    pub trait EngineLauncher: Send + Sync {
-        fn default_sans_font(&self) -> &'static [u8];
-
-        fn start_async_with_exit(
-            &self,
-            worker_pool: WorkerPool,
-            boot: Box<dyn FnOnce() -> Result<PlatformBoot, BootError> + Send>,
-            on_ready: Box<dyn FnOnce(Result<(), BootError>) + Send>,
-            on_exit: Box<dyn FnOnce(Result<(), BootError>) + Send>,
-        ) -> Result<Link, BootError>;
-    }
-
-    static ENGINE_LAUNCHER: OnceLock<Arc<dyn EngineLauncher>> = OnceLock::new();
-
-    /// Installs the global [`EngineLauncher`] used by OS-initiated platform hosts (iOS / Android).
-    pub fn install_engine_launcher(launcher: Arc<dyn EngineLauncher>) -> bool {
-        let installed = ENGINE_LAUNCHER.get_or_init(|| Arc::clone(&launcher));
-        Arc::ptr_eq(installed, &launcher)
-    }
-
-    /// Returns the installed global [`EngineLauncher`], if registered.
-    pub fn installed_engine_launcher() -> Option<&'static Arc<dyn EngineLauncher>> {
-        ENGINE_LAUNCHER.get()
     }
 }
 

@@ -1,8 +1,8 @@
-//! N-API callback bridge from Rust engine threads to ArkTS `ImpastoHost`, plus `Services`.
+//! N-API callback bridge from Rust engine threads to ArkTS objects, plus per-surface `Services`.
 
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::types::{ImeUpdate, PathVerb, PlatformViewPlacement};
@@ -13,7 +13,6 @@ use super::assets::OhosAssets;
 use super::ime::OhosImeController;
 use super::main_runner::MainDispatcher;
 use super::media_camera::OhosMediaManager;
-use super::native_plugins::try_handle_peripheral;
 use super::platform_view_sync::PlatformViewSync;
 use super::sys;
 
@@ -52,105 +51,38 @@ impl JsCallbacks {
     }
 }
 
-pub(crate) struct OhosBridge {
+/// Reusable thread-safe wrapper around one ArkTS callback receiver (`napi_ref`).
+pub(crate) struct OhosCallbackReceiver {
     dispatcher: Arc<MainDispatcher>,
     callbacks: Mutex<Option<JsCallbacks>>,
-    pub(crate) assets: Arc<OhosAssets>,
-    pub(crate) document_dir: Option<PathBuf>,
-    pub(crate) downloads_dir: Option<PathBuf>,
-    font: OnceLock<Arc<[u8]>>,
-    pub(crate) native_channel: crate::plugin::os::NativeChannel,
-    pub(crate) native_events: crate::plugin::os::NativeEventChannel,
-    pub(crate) restoration: crate::Restoration,
-    pub(crate) window_session: crate::WindowSession,
-    pub(crate) back_enabled: AtomicBool,
-    pub(crate) hardware_buffers: Arc<AtomicBool>,
-    pub(crate) ime: Arc<OhosImeController>,
-    pub(crate) a11y: Arc<OhosAccessibility>,
-    pub(crate) platform_views: Arc<PlatformViewSync>,
-    pub(crate) media: OhosMediaManager,
-    poster: OnceLock<crate::Poster>,
 }
 
-impl OhosBridge {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "constructs the single per-host bridge state from explicit validated parameters"
-    )]
+impl OhosCallbackReceiver {
     pub(crate) fn new(
         env: sys::napi_env,
         callbacks_obj: sys::napi_value,
         dispatcher: Arc<MainDispatcher>,
-        assets: Arc<OhosAssets>,
-        document_dir: Option<PathBuf>,
-        downloads_dir: Option<PathBuf>,
-        restoration: crate::Restoration,
-        window_session: crate::WindowSession,
     ) -> Result<Arc<Self>, String> {
-        let callbacks = JsCallbacks::new(env, callbacks_obj)?;
-        let ime = Arc::new(OhosImeController::new());
-        let a11y = Arc::new(OhosAccessibility::new());
-        let platform_views = PlatformViewSync::new();
-        Ok(Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
-            let native_channel = crate::plugin::os::NativeChannel::new({
-                let weak = std::sync::Weak::clone(weak);
-                move |id, operation, payload| {
-                    let Some(bridge) = weak.upgrade() else {
-                        return false;
-                    };
-                    if let Some(res) = bridge.try_handle_native_capi(operation, payload) {
-                        let wire = res.map_err(crate::plugin::os::ChannelError::Platform);
-                        let _ = bridge.native_channel.complete(id, wire);
-                        return true;
-                    }
-                    let Ok(id_i64) = i64::try_from(id) else {
-                        return false;
-                    };
-                    bridge.dispatch_native_request(id_i64, operation.to_owned(), payload.to_owned())
-                }
-            });
-            let native_events = crate::plugin::os::NativeEventChannel::new(native_channel.clone());
-            Self {
-                dispatcher,
-                callbacks: Mutex::new(Some(callbacks)),
-                assets,
-                document_dir,
-                downloads_dir,
-                font: OnceLock::new(),
-                native_channel,
-                native_events,
-                restoration,
-                window_session,
-                back_enabled: AtomicBool::new(false),
-                hardware_buffers: Arc::default(),
-                ime,
-                a11y,
-                platform_views,
-                media: OhosMediaManager::default(),
-                poster: OnceLock::new(),
+        let callbacks = if callbacks_obj.is_null() {
+            None
+        } else {
+            let mut ty: sys::napi_valuetype = sys::NAPI_UNDEFINED;
+            // SAFETY: `env` and `callbacks_obj` are live on the main thread.
+            if unsafe { sys::napi_typeof(env, callbacks_obj, &mut ty) } == sys::NAPI_OK
+                && !matches!(ty, sys::NAPI_NULL | sys::NAPI_UNDEFINED)
+            {
+                Some(JsCallbacks::new(env, callbacks_obj)?)
+            } else {
+                None
             }
+        };
+        Ok(Arc::new(Self {
+            dispatcher,
+            callbacks: Mutex::new(callbacks),
         }))
     }
 
-    pub(crate) fn bind_poster(&self, poster: crate::Poster) {
-        let _ = self.poster.set(poster);
-    }
-
-    fn try_handle_native_capi(
-        &self,
-        operation: &str,
-        payload: &str,
-    ) -> Option<Result<Option<String>, String>> {
-        if let Some(res) =
-            self.media
-                .try_handle(operation, payload, self.poster.get(), &self.native_events)
-        {
-            return Some(res);
-        }
-        try_handle_peripheral(operation, payload, self.document_dir.as_deref())
-    }
-
-    pub(crate) fn release_callbacks(&self) {
+    pub(crate) fn release(&self) {
         let taken = self
             .callbacks
             .lock()
@@ -159,7 +91,7 @@ impl OhosBridge {
         if let Some(cb) = taken {
             let raw = cb.ref_;
             self.dispatcher.post_env(Box::new(move |env| {
-                // SAFETY: `raw` is a live `napi_ref` owned exclusively here and deleted on the main thread.
+                // SAFETY: `raw` is a live `napi_ref` deleted on the ArkTS main thread.
                 unsafe {
                     let _ = sys::napi_delete_reference(env, raw as sys::napi_ref);
                 }
@@ -175,7 +107,7 @@ impl OhosBridge {
             .map(|cb| cb.raw() as usize)
     }
 
-    fn invoke_js_on_main(
+    pub(crate) fn invoke_on_main(
         &self,
         env: sys::napi_env,
         method: &'static CStr,
@@ -216,7 +148,7 @@ impl OhosBridge {
         clear_pending_exception(env);
     }
 
-    fn invoke_js(
+    pub(crate) fn invoke(
         self: &Arc<Self>,
         method: &'static CStr,
         build_args: impl FnOnce(sys::napi_env) -> Vec<sys::napi_value> + Send + 'static,
@@ -224,20 +156,20 @@ impl OhosBridge {
         if self.current_ref().is_none() {
             return false;
         }
-        let bridge = Arc::clone(self);
+        let receiver = Arc::clone(self);
         self.dispatcher.post_env(Box::new(move |env| {
-            bridge.invoke_js_on_main(env, method, build_args);
+            receiver.invoke_on_main(env, method, build_args);
         }));
         true
     }
 
-    fn dispatch_native_request(
+    pub(crate) fn dispatch_native_request(
         self: &Arc<Self>,
         id: i64,
         operation: String,
         payload: String,
     ) -> bool {
-        self.invoke_js(c"dispatchNativeRequest", move |env| {
+        self.invoke(c"dispatchNativeRequest", move |env| {
             vec![
                 napi_bigint_i64(env, id),
                 napi_string(env, &operation),
@@ -246,38 +178,105 @@ impl OhosBridge {
         })
     }
 
-    pub(crate) fn session_started(self: &Arc<Self>, result: Result<(), BootError>) {
+    pub(crate) fn script_ready(self: &Arc<Self>, result: Result<(), BootError>) {
         if let Err(BootError::Cancelled) = result {
             return;
         }
         let status = match result {
             Ok(()) => 0,
             Err(error) => {
-                sys::early_log(&format!("session boot failed: {error}"));
+                sys::early_log(&format!("script boot failed: {error}"));
                 i32::from(error.code())
             }
         };
-        let _ = self.invoke_js(c"onSessionStarted", move |env| vec![napi_i32(env, status)]);
+        let _ = self.invoke(c"onScriptReady", move |env| vec![napi_i32(env, status)]);
+    }
+
+    pub(crate) fn set_back_enabled(self: &Arc<Self>, enabled: bool) {
+        let _ = self.invoke(c"setBackEnabled", move |env| vec![napi_bool(env, enabled)]);
+    }
+
+    pub(crate) fn dispatch_back_fallback(self: &Arc<Self>) {
+        let _ = self.invoke(c"dispatchBackFallback", |_| Vec::new());
+    }
+}
+
+pub(crate) fn load_default_font(assets: &OhosAssets) -> Arc<[u8]> {
+    if let Some(bytes) = assets.read_bytes(FONT_PATH)
+        && !bytes.is_empty()
+    {
+        return Arc::from(bytes);
+    }
+    for path in SYSTEM_FONT_FALLBACKS {
+        if let Ok(bytes) = std::fs::read(path)
+            && !bytes.is_empty()
+        {
+            return Arc::from(bytes);
+        }
+    }
+    Arc::from([])
+}
+
+/// Per-surface bridge for platform views, IME, accessibility, and first-frame callbacks.
+pub(crate) struct OhosBridge {
+    dispatcher: Arc<MainDispatcher>,
+    receiver: Arc<OhosCallbackReceiver>,
+    pub(crate) assets: Arc<OhosAssets>,
+    pub(crate) document_dir: Option<PathBuf>,
+    font: Arc<OnceLock<Arc<[u8]>>>,
+    pub(crate) hardware_buffers: Arc<AtomicBool>,
+    pub(crate) ime: Arc<OhosImeController>,
+    pub(crate) a11y: Arc<OhosAccessibility>,
+    pub(crate) platform_views: Arc<PlatformViewSync>,
+    pub(crate) media: OhosMediaManager,
+    poster: OnceLock<crate::Poster>,
+}
+
+impl OhosBridge {
+    pub(crate) fn new(
+        env: sys::napi_env,
+        callbacks_obj: sys::napi_value,
+        dispatcher: Arc<MainDispatcher>,
+        assets: Arc<OhosAssets>,
+        document_dir: Option<PathBuf>,
+        font: Arc<OnceLock<Arc<[u8]>>>,
+    ) -> Result<Arc<Self>, String> {
+        let receiver = OhosCallbackReceiver::new(env, callbacks_obj, Arc::clone(&dispatcher))?;
+        let ime = Arc::new(OhosImeController::new());
+        let a11y = Arc::new(OhosAccessibility::new());
+        let platform_views = PlatformViewSync::new();
+        Ok(Arc::new(Self {
+            dispatcher,
+            receiver,
+            assets,
+            document_dir,
+            font,
+            hardware_buffers: Arc::default(),
+            ime,
+            a11y,
+            platform_views,
+            media: OhosMediaManager::default(),
+            poster: OnceLock::new(),
+        }))
+    }
+
+    pub(crate) fn bind_poster(&self, poster: crate::Poster) {
+        let _ = self.poster.set(poster);
+    }
+
+    pub(crate) fn release_callbacks(&self) {
+        self.receiver.release();
     }
 
     pub(crate) fn first_frame(self: &Arc<Self>, id: SurfaceId) {
         let raw_id = id.0 as i64;
-        let _ = self.invoke_js(c"onFirstFrameSubmitted", move |env| {
+        let _ = self.receiver.invoke(c"onFirstFrameSubmitted", move |env| {
             vec![napi_bigint_i64(env, raw_id)]
         });
     }
 
     pub(crate) fn finish(self: &Arc<Self>) {
-        let _ = self.invoke_js(c"finishHost", |_| Vec::new());
-    }
-
-    pub(crate) fn set_back_enabled(self: &Arc<Self>, enabled: bool) {
-        self.back_enabled.store(enabled, Ordering::Release);
-        let _ = self.invoke_js(c"setBackEnabled", move |env| vec![napi_bool(env, enabled)]);
-    }
-
-    pub(crate) fn dispatch_back_fallback(self: &Arc<Self>) {
-        let _ = self.invoke_js(c"dispatchBackFallback", |_| Vec::new());
+        let _ = self.receiver.invoke(c"finishHost", |_| Vec::new());
     }
 
     pub(crate) fn place_platform_views(
@@ -285,13 +284,13 @@ impl OhosBridge {
         surface: SurfaceId,
         placements: &[PlatformViewPlacement],
     ) {
-        let bridge = Arc::clone(self);
+        let receiver = Arc::clone(&self.receiver);
         self.platform_views.submit(
             surface,
             placements,
             &self.dispatcher,
             move |env, surf, latest| {
-                bridge.invoke_js_on_main(env, c"placePlatformViews", |env| {
+                receiver.invoke_on_main(env, c"placePlatformViews", |env| {
                     let json = encode_platform_views_json(latest);
                     vec![napi_bigint_i64(env, surf.0 as i64), napi_string(env, &json)]
                 });
@@ -299,24 +298,8 @@ impl OhosBridge {
         );
     }
 
-    fn load_default_font(&self) -> Arc<[u8]> {
-        if let Some(bytes) = self.assets.read_bytes(FONT_PATH)
-            && !bytes.is_empty()
-        {
-            return Arc::from(bytes);
-        }
-        for path in SYSTEM_FONT_FALLBACKS {
-            if let Ok(bytes) = std::fs::read(path)
-                && !bytes.is_empty()
-            {
-                return Arc::from(bytes);
-            }
-        }
-        Arc::from([])
-    }
-
     pub(crate) fn font_shared(&self) -> Option<Arc<[u8]>> {
-        let bytes = self.font.get_or_init(|| self.load_default_font());
+        let bytes = self.font.get_or_init(|| load_default_font(&self.assets));
         if bytes.is_empty() {
             None
         } else {
@@ -325,7 +308,7 @@ impl OhosBridge {
     }
 
     pub(crate) fn font_bytes(&self) -> Option<&[u8]> {
-        let bytes = self.font.get_or_init(|| self.load_default_font());
+        let bytes = self.font.get_or_init(|| load_default_font(&self.assets));
         if bytes.is_empty() {
             None
         } else {
@@ -337,22 +320,6 @@ impl OhosBridge {
 pub(crate) struct OhosServices(pub(crate) Arc<OhosBridge>);
 
 impl Services for OhosServices {
-    fn window_session(&self) -> crate::WindowSession {
-        self.0.window_session.clone()
-    }
-
-    fn restoration(&self) -> Option<crate::Restoration> {
-        Some(self.0.restoration.clone())
-    }
-
-    fn back_enabled(&self, enabled: bool) {
-        self.0.set_back_enabled(enabled);
-    }
-
-    fn unhandled_back(&self) {
-        self.0.dispatch_back_fallback();
-    }
-
     fn font(&self, family: &str) -> Option<&[u8]> {
         if family != FONT_FAMILY {
             return None;

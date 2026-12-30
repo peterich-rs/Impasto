@@ -1,6 +1,6 @@
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
-    impasto::app::macos::main_with_launcher(
+    impasto::app::macos::main_with_factory(
         javascript::program_loader(),
         Some(impasto::PluginBundle::bundled(impasto_dev_host::register)),
     )

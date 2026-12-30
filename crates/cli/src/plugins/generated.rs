@@ -673,26 +673,7 @@ fn main() {{
         "macos" => (
             "lib.rs",
             format!(
-                r#"use impasto::app::macos as host;
-
-fn run(open_url: Option<host::OpenUrl>, callbacks: Option<host::Callbacks>) -> u8 {{
-    host::exit_status_with_plugins(javascript::program_loader(), open_url, callbacks, Some({bundle}))
-}}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn impasto_macos_run(open_url: Option<host::OpenUrl>) -> u8 {{
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(open_url, None))).unwrap_or(1)
-}}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn impasto_macos_run_host(callbacks: *const host::Callbacks) -> u8 {{
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
-        // SAFETY: the AppKit host retains the callbacks and their context until run returns.
-        run(None, unsafe {{ callbacks.as_ref() }}.copied())
-    }}))
-    .unwrap_or(1)
-}}
-"#
+                "#[unsafe(no_mangle)]\npub extern \"C\" fn impasto_macos_install_app_plugins() -> bool {{\n    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| impasto::app::macos::install_app(javascript::program_loader(), {bundle}))).unwrap_or(false)\n}}\n"
             ),
         ),
         "ios" => (
@@ -911,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn android_entry_emits_52_total_and_48_release_jni_wrappers() -> Result<()> {
+    fn android_entry_emits_73_total_and_69_release_jni_wrappers() -> Result<()> {
         let framework = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let generated = android_entry(&framework, "true")?;
         let parsed = syn::parse_file(&generated)?;
@@ -938,8 +919,8 @@ mod tests {
                 release += 1;
             }
         }
-        assert_eq!(total, 52);
-        assert_eq!(release, 48);
+        assert_eq!(total, 73);
+        assert_eq!(release, 69);
         assert_eq!(debug_only, 4);
         Ok(())
     }

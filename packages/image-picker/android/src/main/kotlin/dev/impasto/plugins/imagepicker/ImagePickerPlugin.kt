@@ -20,8 +20,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -64,64 +64,90 @@ object ImagePickerPlugin {
         override fun close() { pending = null; reply = null; delivery = null }
     }
 
-    fun register(host: ImpastoHost, enabled: Set<String> = emptySet()) {
-        val registry = (host.activity as? ActivityResultRegistryOwner)?.activityResultRegistry
-        val state = host.takeRetainedPluginState(name) as? State ?: State()
-        val context = host.activity.applicationContext
-        val single = registry?.register(state.key + ".single", ActivityResultContracts.PickVisualMedia()) {
-            receive(context, state, listOfNotNull(it))
+    fun register(runtime: ImpastoRuntime, enabled: Set<String> = emptySet()) {
+        val state = runtime.takeRetainedPluginState(name) as? State ?: State()
+        val context = runtime.applicationContext
+        var boundActivity: Activity? = null
+        var single: androidx.activity.result.ActivityResultLauncher<PickVisualMediaRequest>? = null
+        var multiple: androidx.activity.result.ActivityResultLauncher<PickVisualMediaRequest>? = null
+        var capture: androidx.activity.result.ActivityResultLauncher<Capture>? = null
+
+        fun unbindLaunchers() {
+            single?.unregister()
+            multiple?.unregister()
+            capture?.unregister()
+            single = null
+            multiple = null
+            capture = null
+            boundActivity = null
         }
-        val multiple = registry?.register(state.key + ".multiple", ActivityResultContracts.PickMultipleVisualMedia()) {
-            receive(context, state, it)
-        }
-        val capture = registry?.register(state.key + ".capture", object : ActivityResultContract<Capture, Boolean>() {
-            override fun createIntent(context: Context, input: Capture): Intent {
-                val intent = if (input.video) ActivityResultContracts.CaptureVideo().createIntent(context, input.uri)
-                else ActivityResultContracts.TakePicture().createIntent(context, input.uri)
-                intent.clipData = ClipData.newRawUri("Capture", input.uri)
-                intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                if (input.front) intent.putExtra("android.intent.extras.CAMERA_FACING", 1)
-                if (input.video) {
-                    if (input.duration > 0) intent.putExtra(MediaStore.EXTRA_DURATION_LIMIT, input.duration)
-                    intent.putExtra(MediaStore.EXTRA_VIDEO_QUALITY, if (input.quality == "low") 0 else 1)
-                }
-                return intent
+
+        fun bind(activity: Activity?): Boolean {
+            if (activity === boundActivity && single != null) return true
+            unbindLaunchers()
+            val registry = (activity as? ActivityResultRegistryOwner)?.activityResultRegistry ?: return false
+            boundActivity = activity
+            single = registry.register(state.key + ".single", ActivityResultContracts.PickVisualMedia()) {
+                receive(context, state, listOfNotNull(it))
             }
-            override fun parseResult(resultCode: Int, intent: Intent?) = resultCode == Activity.RESULT_OK
-        }) { success ->
-            val operation = state.pending
-            if (operation != null) {
-                val file = operation.capture
-                if (success && file != null) {
-                    worker.execute {
-                        val type = if (operation.operation == "video") "video/mp4" else "image/jpeg"
-                        val result = runCatching { JSONArray().put(describe(file, file.name, type)) }
-                        main.post { state.finish(operation, result.getOrNull(), if (result.isFailure) "io" else null) }
+            multiple = registry.register(state.key + ".multiple", ActivityResultContracts.PickMultipleVisualMedia()) {
+                receive(context, state, it)
+            }
+            capture = registry.register(state.key + ".capture", object : ActivityResultContract<Capture, Boolean>() {
+                override fun createIntent(context: Context, input: Capture): Intent {
+                    val intent = if (input.video) ActivityResultContracts.CaptureVideo().createIntent(context, input.uri)
+                    else ActivityResultContracts.TakePicture().createIntent(context, input.uri)
+                    intent.clipData = ClipData.newRawUri("Capture", input.uri)
+                    intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (input.front) intent.putExtra("android.intent.extras.CAMERA_FACING", 1)
+                    if (input.video) {
+                        if (input.duration > 0) intent.putExtra(MediaStore.EXTRA_DURATION_LIMIT, input.duration)
+                        intent.putExtra(MediaStore.EXTRA_VIDEO_QUALITY, if (input.quality == "low") 0 else 1)
                     }
-                } else state.finish(operation, JSONArray(), null)
+                    return intent
+                }
+                override fun parseResult(resultCode: Int, intent: Intent?) = resultCode == Activity.RESULT_OK
+            }) { success ->
+                val operation = state.pending
+                if (operation != null) {
+                    val file = operation.capture
+                    if (success && file != null) {
+                        worker.execute {
+                            val type = if (operation.operation == "video") "video/mp4" else "image/jpeg"
+                            val result = runCatching { JSONArray().put(describe(file, file.name, type)) }
+                            main.post { state.finish(operation, result.getOrNull(), if (result.isFailure) "io" else null) }
+                        }
+                    } else state.finish(operation, JSONArray(), null)
+                }
             }
+            return true
+        }
+
+        bind(runtime.activeActivity)
+        val windowListener = runtime.addWindowLifecycleListener { window, attached ->
+            if (attached) bind(window.activity)
+            else if (boundActivity === window.activity) unbindLaunchers()
         }
         state.delivery = { id, result, error ->
-            if (error == null) host.completeNativeRequest(id, result.toString())
-            else host.completeNativeRequest(id, null, JSONObject().put("code", error).put("message", "Media import failed").toString())
+            if (error == null) runtime.completeNativeRequest(id, result.toString())
+            else runtime.completeNativeRequest(id, null, JSONObject().put("code", error).put("message", "Media import failed").toString())
         }
         main.post(state::deliver)
-        host.registerNativePlugin(name, hasPendingState = { state.pending != null }, detach = { retain ->
+        runtime.registerNativePlugin(name, hasPendingState = { state.pending != null }, detach = { retain ->
+            windowListener.close()
             if (!retain) {
                 state.pending?.let { state.finish(it, null, "cancelled") }
                 state.close()
             }
             state.delivery = null
-            single?.unregister()
-            multiple?.unregister()
-            capture?.unregister()
+            unbindLaunchers()
             state.takeIf { retain && it.pending != null }
         }) { request ->
             try {
                 val action = request.operation.substringAfterLast('/')
                 when {
-                    registry == null -> request.fail("host-unavailable", "The host has no Activity Result registry")
                     action == "checkCamera" -> checkCamera(context, request, "camera" in enabled)
+                    !bind(request.activity) -> request.fail("host-unavailable", "The host has no Activity Result registry")
                     state.pending != null -> request.fail("busy", "A media picker is already open")
                     else -> {
                         val options = JSONObject(request.payload)

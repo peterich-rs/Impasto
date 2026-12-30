@@ -12,8 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import androidx.core.content.FileProvider
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -32,10 +32,10 @@ object ClipboardPlugin {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    fun register(host: ImpastoHost) {
-        val session = Session(host)
-        val retained = host.takeRetainedPluginState(name) == true
-        host.registerNativePlugin(name, hasPendingState = { session.listening }, detach = { retain ->
+    fun register(runtime: ImpastoRuntime) {
+        val session = Session(runtime)
+        val retained = runtime.takeRetainedPluginState(name) == true
+        runtime.registerNativePlugin(name, hasPendingState = { session.listening }, detach = { retain ->
             val listening = session.listening
             session.stop()
             (retain && listening).takeIf { it }
@@ -43,11 +43,11 @@ object ClipboardPlugin {
         if (retained) session.start()
     }
 
-    private class Session(private val host: ImpastoHost) {
-        private val app = host.activity.applicationContext
-        private val clipboard = checkNotNull(host.activity.getSystemService(ClipboardManager::class.java))
+    private class Session(private val runtime: ImpastoRuntime) {
+        private val app = runtime.applicationContext
+        private val clipboard = checkNotNull(app.getSystemService(ClipboardManager::class.java))
         private val listener = ClipboardManager.OnPrimaryClipChangedListener {
-            if (listening) host.emitPluginEvent(topic, JSONArray(formats()).toString())
+            if (listening) runtime.emitPluginEvent(topic, JSONArray(formats()).toString())
         }
         var listening = false
             private set

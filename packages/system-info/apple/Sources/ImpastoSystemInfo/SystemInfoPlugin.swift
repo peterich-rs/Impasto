@@ -8,7 +8,7 @@ import UIKit
 public final class ImpastoSystemInfoPlugin: ImpastoPlugin {
     public let identifier = "@impasto/system-info"
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         switch request.operation {

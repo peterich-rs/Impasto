@@ -12,6 +12,7 @@ pub use embedder::config::{
 };
 #[cfg(debug_assertions)]
 pub use embedder::dev_channel;
+pub use embedder::display_clock::{SurfaceVsync, WindowDisplayClock};
 pub use embedder::error::{self, BootError, SessionError};
 pub use embedder::host_helpers::{
     c_str_to_string, external_texture_source, ffi_guard, ffi_guard_with,
@@ -20,6 +21,13 @@ pub use embedder::load_packaged_asset_bytes;
 pub use embedder::ptr::{self, NativePtr};
 pub use embedder::restoration::{self, Restoration};
 pub use embedder::rt::{self, RuntimeLimits, WeakWorkerPool, WorkerPool};
+pub use embedder::runtime_model::{
+    AttachScriptOptions, AttachmentGeneration, EngineBackendFactory, EvictReport,
+    MemoryPressureLevel, RuntimeHandle, RuntimeId, RuntimeSpec, ScriptContextId,
+    ScriptEvictionPolicy, ScriptExecutionPolicy, ScriptHandle, ScriptSpec, ScriptState,
+    SurfaceHandle, SurfaceSpec, WindowCallbacks, WindowHandle, WindowId, WindowLifecycle,
+    WindowSpec, install_backend_factory, installed_backend_factory,
+};
 pub use embedder::task_runner::{
     self, CancelHook, MainThreadPoster, ManualTaskRunner, PlatformTaskRunner, SwitchableTaskRunner,
     Task, TaskHandle, TaskQueueId, TaskRunner, TaskRunners, ThreadTaskRunner,
@@ -32,15 +40,18 @@ pub use embedder::vsync::{
     FramePerformanceHint, FrameRateHint, PowerSource, Vsync, pixel_size, sanitize_vsync_frame_time,
     snapped_refresh_rate,
 };
-pub use embedder::window_session::{self, WindowSession};
+pub use embedder::window_arbiter::{
+    BackArbiter, FocusArbiter, FocusTransition, InsetProjector, WindowSpaceInsets,
+};
+pub use embedder::window_session::{self, SharedStateGroup, StateEndpointId, WindowSession};
 
 mod command;
 mod diagnostics;
 mod exec;
 mod images;
 mod input;
-mod launcher;
 mod log_sub;
+pub mod multi_window;
 mod plugins;
 mod present;
 mod queue;
@@ -76,9 +87,12 @@ pub use images::{
     ImportExternalFrame, asset_image_candidates, pixel_count_ok, read_packaged_file,
     unpremultiply_rgba,
 };
-pub use launcher::HostEngineLauncher;
 pub use log_sub::install as install_log;
 pub use log_sub::{log_filter_text, set_log_targets};
+pub use multi_window::{
+    EvictionController, HostEngineBackendFactory, RuntimeCore, ScriptCore, ScriptLanePool,
+    SharedFontRegistry, SharedImageService, SharedRasterEngine, SurfaceCore, WindowCore,
+};
 pub use present::{AfterPresent, after_present};
 pub use runtime::{
     DropWait, Link, Poster, console_log, start, start_async, start_async_with_exit, start_on,

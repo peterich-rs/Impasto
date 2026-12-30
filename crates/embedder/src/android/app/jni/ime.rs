@@ -1,22 +1,23 @@
 //! IME input-connection synchronization and action JNI entrypoints.
 
+use crate::PlatformCommand;
 use crate::types::{InputEvent as EditEvent, Key};
 use jni::EnvUnowned;
 use jni::objects::{JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
 
 use super::{java_string, jni_guard, with_env};
-use crate::android::app::{IME_HIDE, IME_UPDATE, host};
+use crate::android::app::{IME_HIDE, IME_UPDATE, surface_handle};
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeDismissIme(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
 ) {
     jni_guard(|| {
-        if let Some(host) = host(handle) {
-            host.link.post(crate::PlatformCommand::ImeDismissed);
+        if let Some(surf) = surface_handle(surface) {
+            surf.surface.post_command(PlatformCommand::ImeDismissed);
         }
     })
 }
@@ -25,7 +26,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeDismissIme(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSync<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     client: jlong,
     sequence: jlong,
     text: JString<'local>,
@@ -35,7 +36,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSync<'local>(
     comp_end: jint,
 ) {
     with_env(&mut env, |env| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return Ok(());
         };
         let text = java_string(env, &text)?.unwrap_or_default();
@@ -48,7 +49,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSync<'local>(
         };
         let client = u64::from_ne_bytes(client.to_ne_bytes());
         let sequence = u64::from_ne_bytes(sequence.to_ne_bytes());
-        let accepted = host.ui(|ui| {
+        let accepted = surf.ui(|ui| {
             if client == 0 || ui.ime.editing_client != client || sequence <= ui.ime.edit_sequence {
                 return false;
             }
@@ -60,8 +61,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSync<'local>(
         if !accepted {
             return Ok(());
         }
-        host.link
-            .post(crate::PlatformCommand::Input(EditEvent::ReplaceIme {
+        surf.surface
+            .post_command(PlatformCommand::Input(EditEvent::ReplaceIme {
                 client,
                 sequence,
                 text,
@@ -78,16 +79,17 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeSync<'local>(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAction(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
-        host.clear_pending();
-        host.link.post(crate::PlatformCommand::Input(EditEvent::Key(
-            crate::types::KeyPress::new(Key::Enter),
-        )));
+        surf.clear_pending();
+        surf.surface
+            .post_command(PlatformCommand::Input(EditEvent::Key(
+                crate::types::KeyPress::new(Key::Enter),
+            )));
     })
 }
 
@@ -95,14 +97,14 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAction(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeImeAction(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
     client: jlong,
     action: jint,
 ) {
     jni_guard(|| {
         use crate::types::TextInputAction;
 
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
         let action = match action {
@@ -114,9 +116,9 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeImeAction(
             7 => TextInputAction::Previous,
             _ => TextInputAction::None,
         };
-        host.clear_pending();
-        host.link
-            .post(crate::PlatformCommand::Input(EditEvent::ImeAction {
+        surf.clear_pending();
+        surf.surface
+            .post_command(PlatformCommand::Input(EditEvent::ImeAction {
                 client: u64::from_ne_bytes(client.to_ne_bytes()),
                 action,
             }));
@@ -127,7 +129,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeImeAction(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAccept<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     op: jint,
     client: jlong,
     text: JString<'local>,
@@ -137,12 +139,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeAccept<'local>(
     comp_end: jint,
 ) -> jboolean {
     with_env(&mut env, |env| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return Ok(false);
         };
         let text = java_string(env, &text)?.unwrap_or_default();
         let client = u64::from_ne_bytes(client.to_ne_bytes());
-        let accept = host.ui(|ui| {
+        let accept = surf.ui(|ui| {
             if op == IME_HIDE {
                 ui.ime.client.apply_state("", 0..0, None);
                 ui.ime.pending_user = None;

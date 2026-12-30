@@ -17,8 +17,8 @@ import androidx.core.location.LocationListenerCompat
 import androidx.core.location.LocationManagerCompat
 import androidx.core.location.LocationRequestCompat
 import android.os.CancellationSignal
-import dev.impasto.host.ImpastoHost
 import dev.impasto.host.ImpastoNativeRequest
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONObject
 
 object GeolocatorPlugin {
@@ -26,14 +26,14 @@ object GeolocatorPlugin {
     private const val positions = "$name/position"
     private const val service = "$name/service"
 
-    fun register(host: ImpastoHost, enabled: Set<String> = emptySet()) {
-        val session = Session(host, "background" in enabled)
-        host.registerNativePlugin(name, detach = { session.close(); null }) { session.handle(it) }
+    fun register(runtime: ImpastoRuntime, enabled: Set<String> = emptySet()) {
+        val session = Session(runtime, "background" in enabled)
+        runtime.registerNativePlugin(name, detach = { session.close(); null }) { session.handle(it) }
     }
 
     @SuppressLint("MissingPermission")
-    private class Session(private val host: ImpastoHost, private val background: Boolean) {
-        private val context = host.activity.applicationContext
+    private class Session(private val runtime: ImpastoRuntime, private val background: Boolean) {
+        private val context = runtime.applicationContext
         private val manager = checkNotNull(context.getSystemService(LocationManager::class.java))
         private val main = Handler(Looper.getMainLooper())
         private val executor = ContextCompat.getMainExecutor(context)
@@ -179,7 +179,7 @@ object GeolocatorPlugin {
                 if (point.hasAccuracy() && (prior == null || point.elapsedRealtimeNanos > prior.elapsedRealtimeNanos &&
                     (point.accuracy <= prior.accuracy * 2 || point.elapsedRealtimeNanos - prior.elapsedRealtimeNanos > 2_000_000_000L))) {
                     newest = point
-                    host.emitPluginEvent(positions, json(point).toString())
+                    runtime.emitPluginEvent(positions, json(point).toString())
                 }
             }
             var registered = false
@@ -202,7 +202,7 @@ object GeolocatorPlugin {
             publishService()
         }
         private fun publishService() {
-            host.emitPluginEvent(service, if (LocationManagerCompat.isLocationEnabled(manager)) "\"enabled\"" else "\"disabled\"")
+            runtime.emitPluginEvent(service, if (LocationManagerCompat.isLocationEnabled(manager)) "\"enabled\"" else "\"disabled\"")
         }
         private fun stopWatch() { listener?.let(manager::removeUpdates); listener = null }
         private fun stopService() { receiver?.let(context::unregisterReceiver); receiver = null }

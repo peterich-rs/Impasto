@@ -32,7 +32,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 @RunWith(Parameterized::class)
-class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
+class PlatformContentTest(private val renderer: ImpastoGraphicsBackend) {
     companion object {
         @JvmStatic
         @Parameterized.Parameters(name = "{0}")
@@ -47,7 +47,8 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
             .putExtra("script", "host-test/platform-views.js")
             .putExtra("impasto.renderer", "gles")
         ActivityScenario.launch<ImpastoActivity>(intent).use { scenario ->
-            lateinit var host: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var surface: ImpastoSurface
             lateinit var web: WebView
             val presented = CountDownLatch(1)
             val loaded = CountDownLatch(1)
@@ -74,31 +75,41 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                     override fun prefersSceneCompositing() = true
                     override fun dispose(view: View) { (view as WebView).destroy() }
                 }
-                host = requireNotNull(ImpastoHost.attach(
-                    activity, activity, script = script, renderer = renderer,
-                    platformViewFactories = mapOf("web" to factory),
-                    onStartupFailure = { code -> throw AssertionError("WebView fixture failed to start: $code") },
-                    onFirstFrameSubmitted = presented::countDown,
-                ))
-                activity.setContentView(host.view)
+                runtime = ImpastoRuntime.create(
+                    activity.applicationContext,
+                    ImpastoRuntimeConfig(graphicsBackend = renderer),
+                )
+                val window = runtime.createWindow(activity, activity)
+                surface = window.createSurface(
+                    ImpastoSurfaceConfig(
+                        platformViewFactories = mapOf("web" to factory),
+                        onFirstFrameSubmitted = presented::countDown,
+                    ),
+                )
+                val scriptCtx = runtime.createScriptContext(ImpastoScriptContextConfig(script = script))
+                scriptCtx.prepare {
+                    if (it.isFailure) throw AssertionError("WebView fixture failed to start: ${it.exceptionOrNull()}")
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
+                activity.setContentView(surface.view)
             }
             try {
                 assertTrue(presented.await(10, TimeUnit.SECONDS))
-                val supported = host.view.canSceneComposite("web")
+                val supported = surface.view.canSceneComposite("web")
                 assumeTrue("Renderer cannot import hardware buffers", supported)
                 assertTrue(loaded.await(10, TimeUnit.SECONDS))
-                awaitColor(scenario, host.view, 96, "blue WebView") {
+                awaitColor(scenario, surface.view, 96, "blue WebView") {
                     Color.blue(it) > 230 && Color.red(it) < 30
                 }
-                awaitColor(scenario, host.view, 32, "WebView through the red overlay") {
+                awaitColor(scenario, surface.view, 32, "WebView through the red overlay") {
                     Color.red(it) > 90 && Color.blue(it) > 90 && Color.green(it) < 30
                 }
-                scenario.onActivity { tap(host.view, 32) }
-                awaitColor(scenario, host.view, 96, "blue WebView after covered tap") {
+                scenario.onActivity { tap(surface.view, 32) }
+                awaitColor(scenario, surface.view, 96, "blue WebView after covered tap") {
                     Color.blue(it) > 230 && Color.red(it) < 30
                 }
-                scenario.onActivity { tap(host.view, 96) }
-                awaitColor(scenario, host.view, 96, "green WebView after uncovered tap") {
+                scenario.onActivity { tap(surface.view, 96) }
+                awaitColor(scenario, surface.view, 96, "green WebView after uncovered tap") {
                     Color.green(it) > 230 && Color.blue(it) < 30
                 }
                 scenario.onActivity {
@@ -106,7 +117,7 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                 }
                 assertEquals("1", evaluate(scenario, web, "window.clicks"))
 
-                scenario.onActivity { tap(host.view, 130) }
+                scenario.onActivity { tap(surface.view, 130) }
                 await { evaluate(scenario, web, "document.activeElement.id") == "\"editor\"" }
                 await {
                     var committed = false
@@ -118,20 +129,21 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                 }
                 await { evaluate(scenario, web, "document.getElementById('editor').value") == "\"Impasto\"" }
             } finally {
-                scenario.onActivity { host.close() }
+                scenario.onActivity { runtime.close() }
             }
         }
     }
 
     @Test
     fun glesWebViewUsesRectOverlayFallbackAndHandlesTouch() {
-        assumeTrue("GLES fallback test runs only on GLES renderer", renderer == ImpastoHost.Renderer.GLES)
+        assumeTrue("GLES fallback test runs only on GLES renderer", renderer == ImpastoGraphicsBackend.GLES)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val intent = Intent(context, ImpastoActivity::class.java)
             .putExtra("script", "host-test/platform-views.js")
             .putExtra("impasto.renderer", "gles")
         ActivityScenario.launch<ImpastoActivity>(intent).use { scenario ->
-            lateinit var host: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var surface: ImpastoSurface
             lateinit var web: WebView
             val presented = CountDownLatch(1)
             val loaded = CountDownLatch(1)
@@ -154,27 +166,39 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                     override fun prefersSceneCompositing() = true
                     override fun dispose(view: View) { (view as WebView).destroy() }
                 }
-                host = requireNotNull(ImpastoHost.attach(
-                    activity, activity, script = "host-test/composited-webview.js", renderer = renderer,
-                    platformViewFactories = mapOf("web" to factory),
-                    onStartupFailure = { code -> throw AssertionError("GLES WebView fixture failed: $code") },
-                    onFirstFrameSubmitted = presented::countDown,
-                ))
-                activity.setContentView(host.view)
+                runtime = ImpastoRuntime.create(
+                    activity.applicationContext,
+                    ImpastoRuntimeConfig(graphicsBackend = renderer),
+                )
+                val window = runtime.createWindow(activity, activity)
+                surface = window.createSurface(
+                    ImpastoSurfaceConfig(
+                        platformViewFactories = mapOf("web" to factory),
+                        onFirstFrameSubmitted = presented::countDown,
+                    ),
+                )
+                val scriptCtx = runtime.createScriptContext(
+                    ImpastoScriptContextConfig(script = "host-test/composited-webview.js"),
+                )
+                scriptCtx.prepare {
+                    if (it.isFailure) throw AssertionError("GLES WebView fixture failed: ${it.exceptionOrNull()}")
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
+                activity.setContentView(surface.view)
             }
             try {
                 assertTrue(presented.await(10, TimeUnit.SECONDS))
-                assertFalse("GLES must fall back to RECT_OVERLAY", host.view.canSceneComposite("web"))
+                assertFalse("GLES must fall back to RECT_OVERLAY", surface.view.canSceneComposite("web"))
                 assertTrue(loaded.await(10, TimeUnit.SECONDS))
                 await {
                     var ready = false
                     scenario.onActivity { ready = web.isAttachedToWindow && web.width > 0 && web.height > 0 }
                     ready
                 }
-                scenario.onActivity { tapAt(host.view, 96f, 80f) }
+                scenario.onActivity { tapAt(surface.view, 96f, 80f) }
                 await { evaluate(scenario, web, "window.overlayClicks") == "1" }
             } finally {
-                scenario.onActivity { host.close() }
+                scenario.onActivity { runtime.close() }
             }
         }
     }
@@ -186,7 +210,8 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
             .putExtra("script", "host-test/platform-views.js")
             .putExtra("impasto.renderer", "gles")
         ActivityScenario.launch<ImpastoActivity>(intent).use { scenario ->
-            lateinit var host: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var surface: ImpastoSurface
             lateinit var quadWeb: WebView
             lateinit var roundWeb: WebView
             lateinit var xformWeb: WebView
@@ -244,48 +269,60 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                         </body>
                     """.trimIndent()) { mainWeb = it },
                 )
-                host = requireNotNull(ImpastoHost.attach(
-                    activity, activity, script = "host-test/composited-webview-matrix.js", renderer = renderer,
-                    platformViewFactories = factories,
-                    onStartupFailure = { code -> throw AssertionError("Matrix fixture failed: $code") },
-                    onFirstFrameSubmitted = presented::countDown,
-                ))
-                activity.setContentView(host.view)
+                runtime = ImpastoRuntime.create(
+                    activity.applicationContext,
+                    ImpastoRuntimeConfig(graphicsBackend = renderer),
+                )
+                val window = runtime.createWindow(activity, activity)
+                surface = window.createSurface(
+                    ImpastoSurfaceConfig(
+                        platformViewFactories = factories,
+                        onFirstFrameSubmitted = presented::countDown,
+                    ),
+                )
+                val scriptCtx = runtime.createScriptContext(
+                    ImpastoScriptContextConfig(script = "host-test/composited-webview-matrix.js"),
+                )
+                scriptCtx.prepare {
+                    if (it.isFailure) throw AssertionError("Matrix fixture failed: ${it.exceptionOrNull()}")
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
+                activity.setContentView(surface.view)
             }
             try {
                 assertTrue(presented.await(10, TimeUnit.SECONDS))
-                assumeTrue("Renderer cannot import hardware buffers", host.view.canSceneComposite("webQuad"))
+                assumeTrue("Renderer cannot import hardware buffers", surface.view.canSceneComposite("webQuad"))
                 assertTrue(allLoaded.await(10, TimeUnit.SECONDS))
 
                 // 1. Partial top-left clip: (50, 50) must show bottom-right YELLOW (#ffff00) quadrant without offset drift.
-                awaitColorAt(scenario, host.view, 50f, 50f, "partial top-left clipped bottom-right yellow quadrant") {
+                awaitColorAt(scenario, surface.view, 50f, 50f, "partial top-left clipped bottom-right yellow quadrant") {
                     Color.red(it) > 220 && Color.green(it) > 220 && Color.blue(it) < 35
                 }
 
                 // 2. Rounded corner clipping: (4, 114) outside r=48 is magenta (#ff00ff), tap passes through to cyan (#00ffff).
-                awaitColorAt(scenario, host.view, 4f, 114f, "rounded corner outside clip shows magenta background") {
+                awaitColorAt(scenario, surface.view, 4f, 114f, "rounded corner outside clip shows magenta background") {
                     Color.red(it) > 220 && Color.green(it) < 35 && Color.blue(it) > 220
                 }
-                scenario.onActivity { tapAt(host.view, 4f, 114f) }
-                awaitColorAt(scenario, host.view, 4f, 114f, "rounded corner tap turns background cyan") {
+                scenario.onActivity { tapAt(surface.view, 4f, 114f) }
+                awaitColorAt(scenario, surface.view, 4f, 114f, "rounded corner tap turns background cyan") {
                     Color.red(it) < 35 && Color.green(it) > 220 && Color.blue(it) > 220
                 }
                 assertEquals("null", evaluate(scenario, roundWeb, "window.roundClicks"))
-                scenario.onActivity { tapAt(host.view, 70f, 180f) }
+                scenario.onActivity { tapAt(surface.view, 70f, 180f) }
                 await { evaluate(scenario, roundWeb, "window.roundClicks") == "1" }
 
                 // 3. Opacity 0.5 + scale 0.75: edge (205, 15) is unclipped white, center (260, 70) is blended pink & clickable.
-                awaitColorAt(scenario, host.view, 205f, 15f, "scaled outer corner is white") {
+                awaitColorAt(scenario, surface.view, 205f, 15f, "scaled outer corner is white") {
                     Color.red(it) > 235 && Color.green(it) > 235 && Color.blue(it) > 235
                 }
-                awaitColorAt(scenario, host.view, 260f, 70f, "opacity 0.5 red over white blends to salmon") {
+                awaitColorAt(scenario, surface.view, 260f, 70f, "opacity 0.5 red over white blends to salmon") {
                     Color.red(it) > 220 && Color.green(it) in 80..220 && Color.blue(it) in 80..220
                 }
-                scenario.onActivity { tapAt(host.view, 260f, 70f) }
+                scenario.onActivity { tapAt(surface.view, 260f, 70f) }
                 await { evaluate(scenario, xformWeb, "window.xformClicks") == "1" }
 
                 // 4. WebView <input> + <textarea> CJK IME composition & commit + focus round-trip with Impasto field.
-                scenario.onActivity { tapAt(host.view, 50f, 296f) }
+                scenario.onActivity { tapAt(surface.view, 50f, 296f) }
                 await { evaluate(scenario, mainWeb, "document.activeElement.id") == "\"inp\"" }
                 await {
                     var ok = false
@@ -299,16 +336,16 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                 }
                 await { evaluate(scenario, mainWeb, "document.getElementById('inp').value") == "\"你好Impasto\"" }
 
-                scenario.onActivity { tapAt(host.view, 50f, 340f) }
+                scenario.onActivity { tapAt(surface.view, 50f, 340f) }
                 await { evaluate(scenario, mainWeb, "document.activeElement.id") == "\"ta\"" }
                 // Round-trip focus to Impasto field at (260, 294) -> turns green (#00ff00), then back to WebView.
-                scenario.onActivity { tapAt(host.view, 260f, 294f) }
-                awaitColorAt(scenario, host.view, 260f, 294f, "Impasto field focused turns green") {
+                scenario.onActivity { tapAt(surface.view, 260f, 294f) }
+                awaitColorAt(scenario, surface.view, 260f, 294f, "Impasto field focused turns green") {
                     Color.green(it) > 220 && Color.red(it) < 35
                 }
                 scenario.onActivity { assertFalse(mainWeb.hasFocus()) }
-                scenario.onActivity { tapAt(host.view, 50f, 296f) }
-                awaitColorAt(scenario, host.view, 260f, 294f, "Impasto field blurred restores dark gray") {
+                scenario.onActivity { tapAt(surface.view, 50f, 296f) }
+                awaitColorAt(scenario, surface.view, 260f, 294f, "Impasto field blurred restores dark gray") {
                     Color.green(it) < 90 && Color.red(it) < 90
                 }
 
@@ -325,17 +362,17 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                     })()
                 """.trimIndent())
                 // WebGL rendered inside WebView canvas; log PixelCopy color at canvas region (40, 390) before scrolling.
-                val canvasPx = sampleAt(scenario, host.view, 40f, 390f)
+                val canvasPx = sampleAt(scenario, surface.view, 40f, 390f)
                 Log.i("ImpastoMatrix", "WebGL present=$webGl glReadPixels=$glColor scenePixel=${canvasPx?.let { Integer.toHexString(it) }}")
                 scenario.onActivity { mainWeb.scrollTo(0, 60) }
                 await { evaluate(scenario, mainWeb, "window.scrollY > 0") == "true" }
 
                 // 6. Mid-gesture cancelIfCovered + accessibility hide when overlay covers mainWeb.
                 evaluate(scenario, mainWeb, "window.downs = 0; window.cancels = 0; true")
-                scenario.onActivity { tapAt(host.view, 260f, 408f) }
+                scenario.onActivity { tapAt(surface.view, 260f, 408f) }
                 scenario.onActivity {
-                    val down = MotionEvent.obtain(SystemClock.uptimeMillis(), SystemClock.uptimeMillis(), MotionEvent.ACTION_DOWN, 120f * host.view.density, 390f * host.view.density, 0)
-                    host.view.dispatchTouchEvent(down)
+                    val down = MotionEvent.obtain(SystemClock.uptimeMillis(), SystemClock.uptimeMillis(), MotionEvent.ACTION_DOWN, 120f * surface.view.density, 390f * surface.view.density, 0)
+                    surface.view.dispatchTouchEvent(down)
                     down.recycle()
                 }
                 await { evaluate(scenario, mainWeb, "window.downs") == "1" }
@@ -372,7 +409,7 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                 val p95 = sortedMs[(sortedMs.size * 95) / 100]
                 Log.i("ImpastoMatrix", "Pixel9 frame intervals ms: p50=${"%.2f".format(p50)} p95=${"%.2f".format(p95)} samples=${sortedMs.size}")
             } finally {
-                scenario.onActivity { host.close() }
+                scenario.onActivity { runtime.close() }
             }
         }
     }
@@ -450,7 +487,8 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
             .putExtra("script", "host-test/platform-views.js")
             .putExtra("impasto.renderer", "gles")
         ActivityScenario.launch<ImpastoActivity>(intent).use { scenario ->
-            lateinit var host: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var surface: ImpastoSurface
             lateinit var stream: ExternalTexture
             val presented = CountDownLatch(1)
             val destroyed = CountDownLatch(1)
@@ -461,25 +499,38 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                     override fun create(context: android.content.Context) = EditText(context)
                     override fun dispose(view: View) { destroyed.countDown() }
                 }
-                host = requireNotNull(ImpastoHost.attach(
-                    activity, activity, script = "host-test/platform-views.js", renderer = renderer,
-                    platformViewFactories = mapOf("edit" to editor),
-                    onFirstFrameSubmitted = presented::countDown,
-                ))
-                activity.setContentView(host.view)
-                stream = host.view.openExternalTexture("camera", 16, 16)
+                runtime = ImpastoRuntime.create(
+                    activity.applicationContext,
+                    ImpastoRuntimeConfig(graphicsBackend = renderer),
+                )
+                val window = runtime.createWindow(activity, activity)
+                surface = window.createSurface(
+                    ImpastoSurfaceConfig(
+                        platformViewFactories = mapOf("edit" to editor),
+                        onFirstFrameSubmitted = presented::countDown,
+                    ),
+                )
+                val scriptCtx = runtime.createScriptContext(
+                    ImpastoScriptContextConfig(script = "host-test/platform-views.js"),
+                )
+                scriptCtx.prepare {
+                    assertTrue(it.isSuccess)
+                    assertTrue(surface.attachScript(scriptCtx) != 0L)
+                }
+                activity.setContentView(surface.view)
+                stream = surface.openExternalTexture("camera", 16, 16)
             }
             assertTrue(presented.await(10, TimeUnit.SECONDS))
             await {
                 var ready = false
-                scenario.onActivity { ready = editor(host.view)?.width?.let { it > 0 } ?: false }
+                scenario.onActivity { ready = editor(surface.view)?.width?.let { it > 0 } ?: false }
                 ready
             }
             scenario.onActivity {
-                val field = requireNotNull(editor(host.view))
+                val field = requireNotNull(editor(surface.view))
                 field.requestFocus()
                 val key = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A)
-                assertTrue(host.view.dispatchKeyEvent(key))
+                assertTrue(surface.view.dispatchKeyEvent(key))
                 assertEquals("a", field.text.toString())
             }
             try {
@@ -487,22 +538,22 @@ class PlatformContentTest(private val renderer: ImpastoHost.Renderer) {
                     val canvas = stream.surface.lockCanvas(null)
                     canvas.drawColor(color)
                     stream.surface.unlockCanvasAndPost(canvas)
-                    await { pixel(scenario, host.view, color) }
+                    await { pixel(scenario, surface.view, color) }
                 }
                 scenario.onActivity {
                     stream.close()
-                    stream = host.view.openExternalTexture("camera", 16, 16, ExternalTexture.Format.CAMERA_YUV)
+                    stream = surface.openExternalTexture("camera", 16, 16, ExternalTexture.Format.CAMERA_YUV)
                 }
                 ImageWriter.newInstance(stream.surface, 2).use { writer ->
                     queueYuv(writer, 128, 128, 128)
-                    await { pixel(scenario, host.view, Color.rgb(130, 130, 130), tolerance = 2) }
+                    await { pixel(scenario, surface.view, Color.rgb(130, 130, 130), tolerance = 2) }
                     queueYuv(writer, 81, 90, 240)
-                    await { pixel(scenario, host.view, Color.RED, tolerance = 40) }
+                    await { pixel(scenario, surface.view, Color.RED, tolerance = 40) }
                     queueYuv(writer, 41, 240, 110)
-                    await { pixel(scenario, host.view, Color.BLUE, tolerance = 40) }
+                    await { pixel(scenario, surface.view, Color.BLUE, tolerance = 40) }
                 }
             } finally {
-                scenario.onActivity { host.close() }
+                scenario.onActivity { runtime.close() }
             }
             assertTrue(destroyed.await(2, TimeUnit.SECONDS))
         }

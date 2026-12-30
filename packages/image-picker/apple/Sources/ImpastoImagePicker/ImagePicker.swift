@@ -49,7 +49,7 @@ private struct Staged: Encodable, Sendable {
 @MainActor
 public final class ImpastoImagePickerPlugin: NSObject, ImpastoPlugin {
     public let identifier = "@impasto/image-picker"
-    private weak var host: ImpastoHost?
+    private weak var host: ImpastoRuntime?
     private var pending: ImpastoNativeRequest?
     private var options: Selection?
     private var importing: Task<Void, Never>?
@@ -60,13 +60,13 @@ public final class ImpastoImagePickerPlugin: NSObject, ImpastoPlugin {
     private var panel: NSOpenPanel?
     #endif
 
-    public static func register(with host: ImpastoHost) { host.registerPlugin(Self()) }
-    public static func register(with host: ImpastoHost, enabled: Set<String>, registrars: [any ImpastoImagePickerFeature.Type]) {
+    public static func register(with runtime: ImpastoRuntime) { runtime.registerPlugin(Self()) }
+    public static func register(with runtime: ImpastoRuntime, enabled: Set<String>, registrars: [any ImpastoImagePickerFeature.Type]) {
         let plugin = Self()
         plugin.camera = enabled.contains("camera")
-        host.registerPlugin(plugin)
+        runtime.registerPlugin(plugin)
     }
-    public func installed(in host: ImpastoHost) { self.host = host }
+    public func installed(in runtime: ImpastoRuntime) { self.host = runtime }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {
         guard request.operation.hasPrefix("\(identifier)/") else { return false }

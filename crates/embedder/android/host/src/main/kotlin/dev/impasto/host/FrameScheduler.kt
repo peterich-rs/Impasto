@@ -4,8 +4,8 @@ import android.os.Build
 import android.view.Choreographer
 import androidx.annotation.RequiresApi
 
-/** Coalesces queued requests into a single Choreographer callback. */
-internal class FrameScheduler(private val view: ImpastoView) {
+/** Coalesces queued window frame requests into a single Choreographer callback per OS window. */
+internal class FrameScheduler(private val window: ImpastoWindow) {
     private val choreographer = Choreographer.getInstance()
     private val frameCallback = Choreographer.FrameCallback { frame ->
         val interval = frameInterval()
@@ -78,19 +78,20 @@ internal class FrameScheduler(private val view: ImpastoView) {
 
     private fun deliver(frame: Long, target: Long, interval: Long) {
         posted = false
-        // Rust can have armed a newer token while its Handler message is still queued.
         val token = if (primedByTouch) 0L else pending
         primedByTouch = false
         pending = null
-        if (token == null || view.handle == 0L) return
-        val consumedOrder = NativeBridge.nativeOnVsync(view.handle, token, frame, target, interval)
+        val h = window.handle
+        if (token == null || h == 0L) return
+        val consumedOrder = NativeBridge.nativeWindowOnVsync(h, token, frame, target, interval)
         if (java.lang.Long.compareUnsigned(consumedOrder, latestOrder) > 0) {
             latestOrder = consumedOrder
         }
     }
 
     private fun frameInterval(): Long {
-        val rate = view.display?.refreshRate ?: 60f
+        val display = window.primaryView?.display ?: window.activity.window?.decorView?.display
+        val rate = display?.refreshRate ?: 60f
         return (1_000_000_000.0 / if (rate.isFinite() && rate > 1f) rate else 60f).toLong()
     }
 

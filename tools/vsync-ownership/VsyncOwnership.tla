@@ -3,8 +3,9 @@ EXTENDS Naturals, FiniteSets
 
 \* Bounds for finite-state TLC verification.
 \* MaxUiTok bounds UI frame tokens (1..MaxUiTok); MaxRasterTok bounds Raster
-\* compositor tokens (101..100+MaxRasterTok).
-CONSTANTS MaxUiTok, MaxRasterTok
+\* compositor tokens (101..100+MaxRasterTok); MaxAttachGen bounds cross-generation
+\* DetachScript / AttachScript transitions (1..MaxAttachGen).
+CONSTANTS MaxUiTok, MaxRasterTok, MaxAttachGen
 
 NONE == 0
 UiToks == 1..MaxUiTok
@@ -53,7 +54,8 @@ VARIABLES
     rasterUiFrames,    \* 0..1: raster_frame closures queued on Raster runner
     rasterCompQueue,   \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
     bootState,         \* Boot-phase Inbox binding, queued SurfaceReady, and DropWait fast-ack
-    hostClock          \* Async host vsync dispatch channel with monotonic order tags & surface/clock preservation
+    hostClock,         \* Async host vsync dispatch channel with monotonic order tags & surface/clock preservation
+    scriptAttach       \* Cross-generation ImpastoSurface <-> ImpastoScriptContext attachment state
 
 coreVars == <<
     vsyncPending, vsyncInFlight,
@@ -66,7 +68,7 @@ coreVars == <<
     rasterUiFrames, rasterCompQueue
 >>
 
-vars == << coreVars, prefetch, motionDeadline, bootState, hostClock >>
+vars == << coreVars, prefetch, motionDeadline, bootState, hostClock, scriptAttach >>
 
 TypeOK ==
     /\ vsyncPending \in AllToks
@@ -105,6 +107,7 @@ TypeOK ==
                       asyncTok: AllToks,
                       asyncIsCancel: BOOLEAN,
                       asyncFresh: BOOLEAN]
+    /\ scriptAttach \in [attached: BOOLEAN, gen: 1..MaxAttachGen, staleTick: BOOLEAN]
 
 EmptyPrefetch == [window |-> "idle", pending |-> FALSE, lastToken |-> NONE]
 InitialBoot == [bound |-> FALSE, queuedReady |-> FALSE, pendingAck |-> FALSE]
@@ -114,6 +117,7 @@ InitialHostClock == [surfaceReady |-> TRUE,
                      asyncTok |-> NONE,
                      asyncIsCancel |-> FALSE,
                      asyncFresh |-> FALSE]
+InitialScriptAttach == [attached |-> TRUE, gen |-> 1, staleTick |-> FALSE]
 
 Init ==
     /\ vsyncPending = NONE
@@ -146,6 +150,7 @@ Init ==
     /\ rasterCompQueue = {}
     /\ bootState = InitialBoot
     /\ hostClock = InitialHostClock
+    /\ scriptAttach = InitialScriptAttach
 
 \* ---------------------------------------------------------------------------
 \* Helper predicates for the two-step UI actions (on_command -> stop -> arm)
@@ -623,6 +628,7 @@ UiFinishRasterFrameActivate ==
            newComps == inboxCompletions - 1
        IN
        /\ uiCompGen = NONE
+       /\ ~schedInFlight
        /\ newInFlight = 0
        /\ ~uiPaused
        /\ uiSurfaceOpen
@@ -803,6 +809,117 @@ UiHandleCommitCompositorState ==
                                rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
+\* 17b. Cross-generation DetachScript / EvictScript, AttachScript & async
+\*      multi-window FrameTicket settlement (surface_core.rs, script_core.rs)
+\* ---------------------------------------------------------------------------
+
+\* SurfaceCore::on_vsync_tick accepts an armed UI token and dispatches an async
+\* FrameTicket to ScriptCore::tick_frame, leaving schedInFlight = TRUE until
+\* settled by UiCompleteScriptFrame or revoked by UiDetachScript.
+UiAcceptScriptFrame ==
+    /\ scriptAttach.attached
+    /\ uiCompGen = NONE
+    /\ compExpected = NONE
+    /\ ~schedInFlight
+    /\ \E t \in inboxFrames :
+        /\ schedArmed = t
+        /\ inboxFrames' = inboxFrames \ {t}
+        /\ schedArmed' = NONE
+        /\ schedInFlight' = TRUE
+        /\ UNCHANGED << vsyncPending, vsyncInFlight,
+                        schedNext, schedPending,
+                        uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                        compExpected, compNext, compActiveGen,
+                        rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                        inboxCommits, inboxWakes, inboxInterrupt,
+                        inboxCompletions, inboxRetire, inboxOpen,
+                        rasterUiFrames, rasterCompQueue, scriptAttach >>
+
+\* Live FrameTicket::finish (again = TRUE/FALSE) or FrameTicket::drop (again = FALSE)
+\* settles schedInFlight for the active generation and arms any pending follow-up frame.
+UiCompleteScriptFrame ==
+    /\ scriptAttach.attached
+    /\ schedInFlight
+    /\ uiCompGen = NONE
+    /\ compExpected = NONE
+    /\ \E again \in BOOLEAN :
+        /\ (again => ~uiPaused)
+        /\ CanEndFrameFromInFlight(schedArmed, schedPending, again)
+        /\ LET ef == EndFrameFromInFlight(schedArmed, schedPending, vsyncPending, again) IN
+           /\ schedNext' = ef.next
+           /\ schedArmed' = ef.armed
+           /\ schedInFlight' = ef.inFlight
+           /\ schedPending' = ef.pending
+           /\ vsyncPending' = ef.vsync
+        /\ UNCHANGED << vsyncInFlight,
+                        uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                        compExpected, compNext, compActiveGen,
+                        rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                        inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                        inboxCompletions, inboxRetire, inboxOpen,
+                        rasterUiFrames, rasterCompQueue, scriptAttach >>
+
+\* Orphaned old-generation FrameTicket wakes up or drops after detach/reattach.
+\* Because SurfaceCore validates (generation, seq), stale settlement is a strict no-op
+\* and cannot clobber a newer generation's schedInFlight or schedArmed state.
+UiDropStaleScriptTick ==
+    /\ scriptAttach.staleTick
+    /\ scriptAttach' = [scriptAttach EXCEPT !.staleTick = FALSE]
+    /\ UNCHANGED coreVars
+
+\* SurfaceCore::detach_script / evict_script atomically bumps AttachmentGeneration,
+\* stops CompositorMode, cancels armed UI vsync, and immediately settles any in-flight
+\* old-generation frame so a newly attached script is never blocked on the old lane.
+UiDetachScript ==
+    /\ scriptAttach.attached
+    /\ scriptAttach.gen < MaxAttachGen
+    /\ LET st == StopCompositorStep(vsyncPending)
+           cv == CancelUiVsyncStep(st.vsync)
+       IN
+       /\ uiCompGen' = st.uiGen
+       /\ compExpected' = st.expected
+       /\ compActiveGen' = st.activeGen
+       /\ schedArmed' = cv.armed
+       /\ schedInFlight' = FALSE
+       /\ schedPending' = cv.pending
+       /\ vsyncPending' = cv.vsync
+    /\ scriptAttach' = [attached |-> FALSE,
+                        gen |-> scriptAttach.gen + 1,
+                        staleTick |-> scriptAttach.staleTick \/ schedInFlight]
+    /\ UNCHANGED << vsyncInFlight, schedNext,
+                    uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compNext,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* SurfaceCore::attach_script bumps AttachmentGeneration and arms a fresh UI frame
+\* when unpaused (preserving SingleVsyncOwner and NoOrphanedUiToken across generations).
+UiAttachScript ==
+    /\ ~scriptAttach.attached
+    /\ scriptAttach.gen < MaxAttachGen
+    /\ IF ~uiPaused THEN
+           /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
+           /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
+              /\ schedNext' = armRes.next
+              /\ schedArmed' = armRes.armed
+              /\ schedPending' = armRes.pending
+              /\ vsyncPending' = armRes.vsync
+       ELSE
+           UNCHANGED << schedNext, schedArmed, schedPending, vsyncPending >>
+    /\ scriptAttach' = [attached |-> TRUE,
+                        gen |-> scriptAttach.gen + 1,
+                        staleTick |-> scriptAttach.staleTick]
+    /\ UNCHANGED << vsyncInFlight, schedInFlight,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
+
+\* ---------------------------------------------------------------------------
 \* 18. BoundReached: clean quiescence when finite token bounds are exhausted
 \* ---------------------------------------------------------------------------
 
@@ -821,30 +938,35 @@ BoundReached ==
     /\ bootState = InitialBoot
     /\ hostClock = InitialHostClock
     /\ InboxEmpty(inboxFrames, inboxCommits, inboxWakes, inboxInterrupt, inboxCompletions, inboxRetire, inboxOpen)
-    /\ UNCHANGED coreVars
+    /\ UNCHANGED << coreVars, scriptAttach >>
 
 CoreNext ==
-    \/ PlatformTickPop
-    \/ PlatformRouteUiToken
-    \/ PlatformRouteRasterToken
-    \/ PostInterrupt
-    \/ PostWake
-    \/ UiHandleFrame
-    \/ UiHandleWake
-    \/ UiHandleInterrupt
-    \/ UiLifecyclePause
-    \/ UiLifecycleResume
-    \/ RasterRetireSurface
-    \/ UiDidRetireSurface
-    \/ RasterOpenSurface
-    \/ UiApplySurfaceOpened
-    \/ RasterRunUiFrame
-    \/ UiFinishRasterFrameActivate
-    \/ UiFinishRasterFrameNormal
-    \/ RasterStartCompositorFrame
-    \/ RasterCompositorContinue
-    \/ RasterCompositorHandoff
-    \/ UiHandleCommitCompositorState
+    \/ (scriptAttach.attached /\ PlatformTickPop /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ PlatformRouteUiToken /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ PlatformRouteRasterToken /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ PostInterrupt /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ PostWake /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiHandleFrame /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiHandleWake /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiHandleInterrupt /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiLifecyclePause /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiLifecycleResume /\ UNCHANGED scriptAttach)
+    \/ (RasterRetireSurface /\ UNCHANGED scriptAttach)
+    \/ (UiDidRetireSurface /\ UNCHANGED scriptAttach)
+    \/ (RasterOpenSurface /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiApplySurfaceOpened /\ UNCHANGED scriptAttach)
+    \/ (RasterRunUiFrame /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiFinishRasterFrameActivate /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiFinishRasterFrameNormal /\ UNCHANGED scriptAttach)
+    \/ (RasterStartCompositorFrame /\ UNCHANGED scriptAttach)
+    \/ (RasterCompositorContinue /\ UNCHANGED scriptAttach)
+    \/ (RasterCompositorHandoff /\ UNCHANGED scriptAttach)
+    \/ (scriptAttach.attached /\ UiHandleCommitCompositorState /\ UNCHANGED scriptAttach)
+    \/ UiAcceptScriptFrame
+    \/ UiCompleteScriptFrame
+    \/ UiDropStaleScriptTick
+    \/ UiDetachScript
+    \/ UiAttachScript
     \/ BoundReached
 
 \* A timer deadline or a Raster request claims the idle window. Model one
@@ -1014,13 +1136,13 @@ HostSyncAsync ==
                          !.asyncFresh = TRUE]
 
 Next ==
-    \/ (BootQueueSurfaceReady /\ UNCHANGED hostClock)
-    \/ (BootFastAckRetire /\ UNCHANGED hostClock)
-    \/ (BootBindInbox /\ UNCHANGED hostClock)
-    \/ PostBindRequestRetire
-    \/ HostDeliverAsync
-    \/ HostPrimeTouch
-    \/ HostSurfaceToggle
+    \/ (BootQueueSurfaceReady /\ UNCHANGED << hostClock, scriptAttach >>)
+    \/ (BootFastAckRetire /\ UNCHANGED << hostClock, scriptAttach >>)
+    \/ (BootBindInbox /\ UNCHANGED << hostClock, scriptAttach >>)
+    \/ (PostBindRequestRetire /\ UNCHANGED scriptAttach)
+    \/ (HostDeliverAsync /\ UNCHANGED scriptAttach)
+    \/ (HostPrimeTouch /\ UNCHANGED scriptAttach)
+    \/ (HostSurfaceToggle /\ UNCHANGED scriptAttach)
     \/ /\ bootState.bound
        /\ CoreNext
        /\ (vsyncPending' = NONE /\ vsyncInFlight' = vsyncPending) =>
@@ -1035,12 +1157,12 @@ Next ==
        /\ motionDeadline' = IF uiPaused' \/ schedArmed' /= NONE \/ compExpected' /= NONE \/ uiCompGen' /= NONE
                             THEN "idle" ELSE motionDeadline
        /\ (hostClock' = HostSyncInline \/ HostSyncAsync)
-    \/ /\ bootState.bound /\ UiPrepareContent /\ UNCHANGED << motionDeadline, bootState, hostClock >>
-    \/ /\ bootState.bound /\ UiAbortPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock >>
-    \/ /\ bootState.bound /\ UiPublishPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock >>
-    \/ /\ bootState.bound /\ RasterInstallPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock >>
-    \/ /\ bootState.bound /\ UiArmMotionDeadline /\ UNCHANGED << bootState, hostClock >>
-    \/ /\ bootState.bound /\ UiSettleMotionDeadline /\ UNCHANGED << bootState, hostClock >>
+    \/ /\ bootState.bound /\ scriptAttach.attached /\ UiPrepareContent /\ UNCHANGED << motionDeadline, bootState, hostClock, scriptAttach >>
+    \/ /\ bootState.bound /\ UiAbortPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock, scriptAttach >>
+    \/ /\ bootState.bound /\ scriptAttach.attached /\ UiPublishPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock, scriptAttach >>
+    \/ /\ bootState.bound /\ RasterInstallPrefetch /\ UNCHANGED << motionDeadline, bootState, hostClock, scriptAttach >>
+    \/ /\ bootState.bound /\ scriptAttach.attached /\ UiArmMotionDeadline /\ UNCHANGED << bootState, hostClock, scriptAttach >>
+    \/ /\ bootState.bound /\ scriptAttach.attached /\ UiSettleMotionDeadline /\ UNCHANGED << bootState, hostClock, scriptAttach >>
 
 Spec == Init /\ [][Next]_vars
 
@@ -1101,5 +1223,10 @@ HostPendingTokenPreserved ==
 HostNoPhantomToken ==
     (vsyncPending = NONE /\ ~hostClock.asyncFresh) =>
         (hostClock.hostTok = NONE)
+
+\* A detached or evicted surface holds neither an armed/in-flight UI frame nor CompositorMode ownership.
+DetachedOwnsNoVsync ==
+    ~scriptAttach.attached =>
+        (schedArmed = NONE /\ ~schedInFlight /\ compExpected = NONE /\ uiCompGen = NONE)
 
 ====

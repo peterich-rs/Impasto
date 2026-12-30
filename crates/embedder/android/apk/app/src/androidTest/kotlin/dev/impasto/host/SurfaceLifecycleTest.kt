@@ -18,10 +18,11 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.protobuf.CodedInputStream
 import com.google.protobuf.WireFormat
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
@@ -29,7 +30,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
 @RunWith(Parameterized::class)
-class SurfaceLifecycleTest(private val renderer: ImpastoHost.Renderer) {
+class SurfaceLifecycleTest(private val renderer: ImpastoGraphicsBackend) {
     companion object {
         @JvmStatic
         @Parameterized.Parameters(name = "{0}")
@@ -76,49 +77,64 @@ class SurfaceLifecycleTest(private val renderer: ImpastoHost.Renderer) {
     }
 
     @Test
-    fun aSecondHostCanPresentAndCloseInAnExistingActivity() {
+    fun aSecondSurfaceCanPresentAndCloseInAnExistingActivity() {
         launchFixture().use { scenario ->
-            lateinit var embedded: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var embedded: ImpastoSurface
             scenario.onActivity { activity ->
-                embedded = requireNotNull(ImpastoHost.attach(
-                    activity, activity,
-                    renderer = renderer,
-                ))
+                runtime = ImpastoRuntime.create(
+                    activity.applicationContext,
+                    ImpastoRuntimeConfig(graphicsBackend = renderer),
+                )
+                val window = runtime.createWindow(activity, activity)
+                embedded = window.createSurface()
+                val script = runtime.createScriptContext()
+                script.prepare { result ->
+                    assertTrue(result.isSuccess)
+                    assertNotEquals(0L, embedded.attachScript(script))
+                }
                 assertNotEquals(hostView(activity).handle, embedded.view.handle)
                 activity.addContentView(embedded.view, FrameLayout.LayoutParams(640, 640))
             }
             awaitPresentedBuffer(scenario) { embedded.view }
             scenario.onActivity {
                 (embedded.view.parent as ViewGroup).removeView(embedded.view)
-                embedded.close()
+                runtime.close()
             }
             awaitPresentedBuffer(scenario)
         }
     }
 
     @Test
-    fun aLiveSessionCanMoveBetweenWindows() {
+    fun aLiveScriptCanMoveBetweenWindows() {
         launchFixture().use { scenario ->
-            lateinit var original: ImpastoHost
-            lateinit var moved: ImpastoHost
+            lateinit var runtime: ImpastoRuntime
+            lateinit var original: ImpastoSurface
+            lateinit var moved: ImpastoSurface
             lateinit var dialog: Dialog
             scenario.onActivity { activity ->
-                original = requireNotNull(ImpastoHost.attach(
-                    activity, activity,
-                    renderer = renderer,
-                ))
+                runtime = ImpastoRuntime.create(
+                    activity.applicationContext,
+                    ImpastoRuntimeConfig(graphicsBackend = renderer),
+                )
+                val win1 = runtime.createWindow(activity, activity)
+                original = win1.createSurface()
+                val script = runtime.createScriptContext()
+                script.prepare { result ->
+                    assertTrue(result.isSuccess)
+                    assertNotEquals(0L, original.attachScript(script))
+                }
                 activity.addContentView(original.view, FrameLayout.LayoutParams(480, 560))
             }
             awaitPresentedBuffer(scenario) { original.view }
             scenario.onActivity { activity ->
-                val handle = original.view.handle
-                val session = original.retainSession()
-                assertEquals(0L, original.view.handle)
-                assertFalse(original.view.sessionReady)
+                val detached = requireNotNull(original.detachScript(keepSnapshot = true))
                 (original.view.parent as ViewGroup).removeView(original.view)
+                original.close()
                 dialog = Dialog(activity)
-                moved = requireNotNull(ImpastoHost.attach(activity, activity, session = session))
-                assertEquals(handle, moved.view.handle)
+                val win2 = runtime.createWindow(activity, activity)
+                moved = win2.createSurface()
+                moved.attachScript(detached, restoreFromSurfaceState = false)
                 dialog.setContentView(moved.view)
                 dialog.show()
                 dialog.window?.setLayout(600, 480)
@@ -128,7 +144,7 @@ class SurfaceLifecycleTest(private val renderer: ImpastoHost.Renderer) {
             } finally {
                 scenario.onActivity {
                     dialog.dismiss()
-                    moved.close()
+                    runtime.close()
                 }
             }
             awaitPresentedBuffer(scenario)

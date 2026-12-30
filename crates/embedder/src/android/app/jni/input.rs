@@ -1,33 +1,70 @@
 //! Back, pointer, zoom, key, and context-menu JNI entrypoints.
 
-use crate::types::{InputEvent as EditEvent, Key};
+use crate::PlatformCommand;
+use crate::types::{BackGesture, InputEvent as EditEvent, Key};
 use jni::EnvUnowned;
 use jni::objects::{JDoubleArray, JObject};
-use jni::sys::{jint, jlong};
+use jni::sys::{jboolean, jint, jlong};
 
 use super::{jni_guard, with_env};
-use crate::android::app::{edit_event, host};
+use crate::android::app::{edit_event, surface_handle, window_handle};
 use crate::android::insets::scene_point;
 use crate::android::motion::android_wheel;
 use crate::android::textinput::{self, KeyOutcome};
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeWindowBack(
+    _env: EnvUnowned<'_>,
+    _class: JObject<'_>,
+    window: jlong,
+) -> jboolean {
+    jni_guard(|| {
+        window_handle(window).is_some_and(|win| win.window.dispatch_back(BackGesture::Committed))
+    })
+}
+
+#[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
+pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeWindowBackGesture(
+    _env: EnvUnowned<'_>,
+    _class: JObject<'_>,
+    window: jlong,
+    phase: jint,
+    value: f32,
+) -> jboolean {
+    jni_guard(|| {
+        let Some(win) = window_handle(window) else {
+            return false;
+        };
+        let event = match phase {
+            0 => BackGesture::Started {
+                from_right: value > 0.0,
+            },
+            1 if value.is_finite() => BackGesture::Progress(value.clamp(0.0, 1.0)),
+            2 => BackGesture::Cancelled,
+            3 => BackGesture::Committed,
+            _ => return false,
+        };
+        win.window.dispatch_back(event)
+    })
+}
+
+#[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeBack(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
-        host.clear_pending();
-        let visible = host.ui(|ui| ui.ime.ime_client || ui.ime.ime_bottom > 0);
+        surf.clear_pending();
+        let visible = surf.ui(|ui| ui.ime.ime_client || ui.ime.ime_bottom > 0);
         if visible {
-            host.link.post(crate::PlatformCommand::ImeDismissed);
+            surf.surface.post_command(PlatformCommand::ImeDismissed);
         } else {
-            host.link
-                .post(crate::PlatformCommand::Input(EditEvent::Back));
+            surf.surface
+                .post_command(PlatformCommand::Input(EditEvent::Back));
         }
     })
 }
@@ -36,13 +73,12 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeBack(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeBackGesture(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
     phase: jint,
     value: f32,
 ) {
     jni_guard(|| {
-        use crate::types::BackGesture;
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
         let event = match phase {
@@ -54,7 +90,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeBackGesture(
             3 => BackGesture::Committed,
             _ => return,
         };
-        host.link.post(crate::PlatformCommand::BackGesture(event));
+        surf.surface
+            .post_command(PlatformCommand::BackGesture(event));
     })
 }
 
@@ -62,7 +99,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeBackGesture(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePointer<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     phase: jint,
     pointer_id: jlong,
     x: f32,
@@ -80,7 +117,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePointer<'local>(
 ) {
     use crate::types::{PointerHistory, PointerSample};
 
-    let Some(host) = host(handle) else {
+    let Some(surf) = surface_handle(surface) else {
         return;
     };
     let (x, y) = match scene_point(x, y, density) {
@@ -107,7 +144,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePointer<'local>(
         event.pointer = crate::types::PointerId(pointer_id as u64);
         event.kind = kind;
         event.modifiers = crate::types::Modifiers::from_bits(modifiers as u8);
-        host.link.post(crate::PlatformCommand::Pointer(event));
+        surf.surface.post_command(PlatformCommand::Pointer(event));
         return;
     }
     let (x, y) = if phase == 6 { (-1.0, -1.0) } else { (x, y) };
@@ -164,19 +201,19 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePointer<'local>(
                     history.push(PointerSample { x, y, time_ms });
                 }
             }
-            host.link
-                .post(crate::PlatformCommand::PointerMoves { event, history });
+            surf.surface
+                .post_command(PlatformCommand::PointerMoves { event, history });
             return;
         }
     }
-    host.link.post(crate::PlatformCommand::Pointer(event));
+    surf.surface.post_command(PlatformCommand::Pointer(event));
 }
 
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeZoom(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
     scale: f32,
     x: f32,
     y: f32,
@@ -184,7 +221,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeZoom(
     density: f32,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
         let Some((x, y)) = scene_point(x, y, density) else {
@@ -195,7 +232,7 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeZoom(
         }
         let mut event = crate::types::PointerEvent::zoom(x, y, time_ms as f64, scale);
         event.kind = crate::types::PointerKind::Touch;
-        host.link.post(crate::PlatformCommand::Pointer(event));
+        surf.surface.post_command(PlatformCommand::Pointer(event));
     })
 }
 
@@ -203,20 +240,20 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeZoom(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
     action: jint,
     key_code: jint,
     meta: jint,
     unicode: jint,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
         let down = action == 0;
         let shift = meta & 1 != 0;
         let ctrl = meta & 2 != 0;
-        let ime = host.ui(|ui| ui.ime.ime_client);
+        let ime = surf.ui(|ui| ui.ime.ime_client);
         let modifiers = crate::types::Modifiers::from_bits(meta as u8);
         let character = char::from_u32(unicode as u32).filter(|ch| !ch.is_control());
         if !down {
@@ -234,8 +271,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
             if action == 1
                 && let Some(key) = key
             {
-                host.link
-                    .post(crate::PlatformCommand::Input(EditEvent::KeyUp(
+                surf.surface
+                    .post_command(PlatformCommand::Input(EditEvent::KeyUp(
                         crate::types::KeyPress::with_modifiers(key, modifiers),
                     )));
             }
@@ -244,63 +281,65 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
         if down {
             let code = key_code as u32;
             if code == textinput::KEY_COPY {
-                host.clear_pending();
-                host.link
-                    .post(crate::PlatformCommand::Input(EditEvent::Copy));
+                surf.clear_pending();
+                surf.surface
+                    .post_command(PlatformCommand::Input(EditEvent::Copy));
                 return;
             }
             if code == textinput::KEY_CUT {
-                host.clear_pending();
-                host.link
-                    .post(crate::PlatformCommand::Input(EditEvent::Cut));
+                surf.clear_pending();
+                surf.surface
+                    .post_command(PlatformCommand::Input(EditEvent::Cut));
                 return;
             }
             if code == textinput::KEY_PASTE {
-                host.clear_pending();
-                let text = host.bridge.clipboard_text();
-                host.link
-                    .post(crate::PlatformCommand::Input(EditEvent::Paste {
+                surf.clear_pending();
+                let text = surf.bridge.clipboard_text();
+                surf.surface
+                    .post_command(PlatformCommand::Input(EditEvent::Paste {
                         plain: text,
                         html: None,
                     }));
                 return;
             }
             if !ime && let Some(text) = character {
-                let key_cmd = crate::PlatformCommand::Input(EditEvent::Key(
+                let key_cmd = PlatformCommand::Input(EditEvent::Key(
                     crate::types::KeyPress::with_modifiers(Key::Char(text), modifiers),
                 ));
                 if ctrl || modifiers.contains(crate::types::Modifiers::META) || text == ' ' {
-                    host.link.post(key_cmd);
+                    surf.surface.post_command(key_cmd);
                     return;
                 }
-                let edits = host.ui(|ui| {
+                let edits = surf.ui(|ui| {
                     let edits = ui.ime.client.commit(&text.to_string());
                     if !edits.is_empty() {
                         ui.ime.pending_user = Some(ui.ime.client.text());
                     }
                     edits
                 });
-                host.link
-                    .post_batch(std::iter::once(key_cmd).chain(edits.into_iter().filter_map(
-                        |edit| edit_event(edit, false).map(crate::PlatformCommand::Input),
-                    )));
+                let mut batch = std::iter::once(key_cmd).chain(
+                    edits
+                        .into_iter()
+                        .filter_map(|edit| edit_event(edit, false).map(PlatformCommand::Input)),
+                );
+                surf.surface.post_command_batch(&mut batch);
                 return;
             }
         }
         match textinput::map_key(down, key_code as u32, ime, shift, ctrl) {
             Some(KeyOutcome::Dismiss) => {
-                host.clear_pending();
-                host.link.post(crate::PlatformCommand::ImeDismissed);
+                surf.clear_pending();
+                surf.surface.post_command(PlatformCommand::ImeDismissed);
             }
             Some(KeyOutcome::Back) => {
-                host.clear_pending();
-                host.link
-                    .post(crate::PlatformCommand::Input(EditEvent::Back));
+                surf.clear_pending();
+                surf.surface
+                    .post_command(PlatformCommand::Input(EditEvent::Back));
             }
             Some(KeyOutcome::Edit { edit, shift }) => {
-                host.clear_pending();
+                surf.clear_pending();
                 if let Some(event) = edit_event(edit, shift) {
-                    host.link.post(crate::PlatformCommand::Input(event));
+                    surf.surface.post_command(PlatformCommand::Input(event));
                 }
             }
             None => {}
@@ -312,32 +351,32 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeKey(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeContext(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
     kind: jint,
 ) {
     jni_guard(|| {
-        let Some(host) = host(handle) else {
+        let Some(surf) = surface_handle(surface) else {
             return;
         };
-        host.clear_pending();
+        surf.clear_pending();
         match kind {
-            1 => host
-                .link
-                .post(crate::PlatformCommand::Input(EditEvent::Copy)),
-            2 => host
-                .link
-                .post(crate::PlatformCommand::Input(EditEvent::Cut)),
+            1 => surf
+                .surface
+                .post_command(PlatformCommand::Input(EditEvent::Copy)),
+            2 => surf
+                .surface
+                .post_command(PlatformCommand::Input(EditEvent::Cut)),
             3 => {
-                let text = host.bridge.clipboard_text();
-                host.link
-                    .post(crate::PlatformCommand::Input(EditEvent::Paste {
+                let text = surf.bridge.clipboard_text();
+                surf.surface
+                    .post_command(PlatformCommand::Input(EditEvent::Paste {
                         plain: text,
                         html: None,
                     }));
             }
-            4 => host
-                .link
-                .post(crate::PlatformCommand::Input(EditEvent::SelectAll)),
+            4 => surf
+                .surface
+                .post_command(PlatformCommand::Input(EditEvent::SelectAll)),
             _ => {}
         }
     })

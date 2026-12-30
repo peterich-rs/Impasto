@@ -20,44 +20,34 @@ import androidx.annotation.Keep
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 
-/** Owns the render surface, viewport, and input endpoints for one native session. */
+/** Owns the render surface, viewport, and input endpoints for one [ImpastoSurface]. */
 @Keep
 class ImpastoView internal constructor(
-    val activity: Activity,
-    private val startupFailure: (Int) -> Unit,
+    internal val window: ImpastoWindow,
     private val firstFrameSubmitted: () -> Unit,
     private val exit: () -> Unit,
     platformViewFactories: Map<String, PlatformViewFactory>,
-) : FrameLayout(activity) {
+) : FrameLayout(window.activity) {
+    val activity: Activity get() = window.activity
     private val handler = Handler(Looper.getMainLooper())
     private val surface = ImpastoSurfaceView(this)
-    private val frames = FrameScheduler(this)
-    private val viewport = ViewportObserver(activity, this)
+    private val viewport = ViewportObserver(window.activity, this)
     private val pointer = PointerInput(this)
     private val text = TextInput(this)
     private val textures = mutableMapOf<String, ExternalTexture>()
     private val platformViews = PlatformViewLayer(
-        activity,
+        window.activity,
         platformViewFactories,
         openTexture = { name, width, height -> openExternalTexture(name, width, height) },
         supportsHardwareTextures = { supportsHardwareTextures },
     )
-    private val semanticsHost = object : View(activity) {
+    private val semanticsHost = object : View(window.activity) {
         override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider? = access.nodeProvider
     }
     private val access: AccessibilityBridge = AccessibilityBridge(this, semanticsHost)
     private val autofillBridge = if (Build.VERSION.SDK_INT >= 26) AutofillBridge(this) else null
     private var accessibilityEnabled = false
     private var firstFrameReported = false
-    internal var windowFocusChanged: ((Boolean) -> Unit)? = null
-    internal var windowAttachmentChanged: ((Boolean) -> Unit)? = null
-    internal var backEnabledChanged: ((Boolean) -> Unit)? = null
-    internal var backFallback: (() -> Unit)? = null
-    internal var backEnabled = false
-        private set
-    internal var sessionReady = false
-        private set
-    internal var nativeRequests: ((Long, String, String) -> Unit)? = null
     @Volatile
     internal var handle: Long = 0L
         private set
@@ -77,29 +67,25 @@ class ImpastoView internal constructor(
 
     private fun fillParent() = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
 
-    internal fun attach(handle: Long, ready: Boolean = false) {
+    internal fun attach(handle: Long) {
         check(this.handle == 0L && handle != 0L)
         this.handle = handle
-        sessionReady = ready
+    }
+
+    internal fun requestFrameRate(rate: Int) {
+        surface.requestFrameRate(rate)
     }
 
     internal fun release() {
         textures.values.toList().forEach(ExternalTexture::close)
         platformViews.clear()
         surface.release()
-        frames.cancel()
         viewport.detach()
         text.release()
         if (Build.VERSION.SDK_INT >= 26) autofillBridge?.clear()
         access.detach()
-        windowFocusChanged = null
-        windowAttachmentChanged = null
-        backEnabledChanged = null
-        backFallback = null
-        nativeRequests = null
         handle = 0L
         semanticsRevision = 0L
-        sessionReady = false
     }
 
     fun registerPlatformView(kind: String, factory: PlatformViewFactory): Boolean {
@@ -115,7 +101,7 @@ class ImpastoView internal constructor(
     fun canSceneComposite(kind: String): Boolean = platformViews.canSceneComposite(kind)
 
     val supportsHardwareTextures: Boolean
-        get() = Build.VERSION.SDK_INT >= 33 && NativeBridge.nativeSupportsHardwareTextures(handle)
+        get() = Build.VERSION.SDK_INT >= 33 && handle != 0L && NativeBridge.nativeSupportsHardwareTextures(handle)
 
     /** Call on the main thread. Stop the producer before closing its surface. */
     fun openExternalTexture(
@@ -144,9 +130,8 @@ class ImpastoView internal constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        windowFocusChanged?.invoke(hasWindowFocus())
-        windowAttachmentChanged?.invoke(true)
-        frames.resume()
+        window.onSurfaceWindowFocusChanged(hasWindowFocus())
+        window.onSurfaceAttachmentChanged(true)
         access.attach()
         viewport.attach()
         ViewCompat.requestApplyInsets(this)
@@ -154,10 +139,9 @@ class ImpastoView internal constructor(
 
     override fun onDetachedFromWindow() {
         platformViews.clear()
-        windowAttachmentChanged?.invoke(false)
+        window.onSurfaceAttachmentChanged(false)
         if (Build.VERSION.SDK_INT >= 26) autofillBridge?.clear()
         access.detach()
-        frames.pause()
         text.release()
         viewport.detach()
         super.onDetachedFromWindow()
@@ -166,7 +150,7 @@ class ImpastoView internal constructor(
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!hasWindowFocus) platformViews.cancelCompositedTouch()
-        windowFocusChanged?.invoke(hasWindowFocus)
+        window.onSurfaceWindowFocusChanged(hasWindowFocus)
         if (Build.VERSION.SDK_INT >= 26) autofillBridge?.windowFocusChanged(hasWindowFocus)
         if (hasWindowFocus) updateSemanticsSubscription()
     }
@@ -217,9 +201,10 @@ class ImpastoView internal constructor(
         }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             requestFocus()
+            NativeBridge.nativeSurfaceRequestFocus(handle)
         }
         if (pointer.touch(event)) {
-            frames.primeTouch()
+            window.primeTouch()
             return true
         }
         return super.onTouchEvent(event)
@@ -246,7 +231,7 @@ class ImpastoView internal constructor(
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
         if (handle != 0L && pointer.hover(event)) {
-            frames.primeTouch()
+            window.primeTouch()
             return true
         }
         return super.onHoverEvent(event)
@@ -254,7 +239,7 @@ class ImpastoView internal constructor(
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (handle != 0L && pointer.scroll(event)) {
-            frames.primeTouch()
+            window.primeTouch()
             return true
         }
         return super.onGenericMotionEvent(event)
@@ -275,20 +260,7 @@ class ImpastoView internal constructor(
         return true
     }
 
-    // Called by the native Bridge. View updates are dispatched to the main thread.
-    fun scheduleFrame(order: Long, token: Long, rate: Int) = onMain {
-        if (handle != 0L && frames.update(order, token) && token != 0L) {
-            surface.requestFrameRate(rate)
-        }
-    }
-
-    fun onSessionStarted(status: Int) = onMain {
-        if (status == 0) {
-            sessionReady = true
-            NativeBridge.nativeSessionReady(handle)
-        } else startupFailure(status)
-    }
-
+    // Called by the native surface Bridge. View updates are dispatched to the main thread.
     fun onFirstFrameSubmitted(surfaceId: Long) = onMain {
         if (!firstFrameReported && NativeBridge.nativeIsCurrentSurface(handle, surfaceId)) {
             firstFrameReported = true
@@ -297,27 +269,11 @@ class ImpastoView internal constructor(
     }
 
     fun finishHost() = onMain(exit)
-    fun setBackEnabled(enabled: Boolean) = onMain {
-        backEnabled = enabled
-        backEnabledChanged?.invoke(enabled)
-    }
-    fun dispatchBackFallback() = onMain { backFallback?.invoke() }
-
-    fun dispatchNativeRequest(id: Long, operation: String, payload: String): Boolean {
-        val owner = handle
-        return owner != 0L && handler.post {
-            if (handle == owner) {
-                nativeRequests?.invoke(id, operation, payload)
-                    ?: NativeBridge.nativePlatformResult(owner, id, null, "Platform window is detached")
-            } else {
-                NativeBridge.nativePlatformResult(owner, id, null, "Platform window is detached")
-            }
-        }
-    }
 
     fun documentDirectory(): String = context.filesDir.absolutePath
 
-    fun downloadsDirectory(): String? = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
+    fun downloadsDirectory(): String? =
+        context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
 
     fun readClipboard(): String =
         context.getSystemService(ClipboardManager::class.java)?.primaryClip
@@ -359,7 +315,10 @@ class ImpastoView internal constructor(
     ) = onMain {
         if (handle != 0L && revision > semanticsRevision) {
             semanticsRevision = revision
-            access.update(ids, roles, labels, values, flags, actions, selection, scroll, descriptions, parents, bounds, reset)
+            access.update(
+                ids, roles, labels, values, flags, actions, selection, scroll,
+                descriptions, parents, bounds, reset,
+            )
             if (Build.VERSION.SDK_INT >= 26 && autofillBridge?.enabled == true && isAttachedToWindow) {
                 autofillBridge.update(ids, autofillHints, autofillValues, flags, bounds, reset)
             }
@@ -370,7 +329,10 @@ class ImpastoView internal constructor(
         op: Int, client: Long, value: String, selStart: Int, selEnd: Int, compStart: Int, compEnd: Int,
         caretX: Float, caretY: Float, caretW: Float, caretH: Float, inputType: Int, imeAction: Int,
     ) = onMain {
-        text.apply(op, client, value, selStart, selEnd, compStart, compEnd, caretX, caretY, caretW, caretH, inputType, imeAction)
+        text.apply(
+            op, client, value, selStart, selEnd, compStart, compEnd,
+            caretX, caretY, caretW, caretH, inputType, imeAction,
+        )
     }
 
     private fun onMain(action: () -> Unit) {

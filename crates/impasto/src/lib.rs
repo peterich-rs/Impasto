@@ -142,13 +142,13 @@ pub mod host {
 pub mod app {
     use std::sync::Arc;
 
-    pub use engine::host::HostEngineLauncher;
+    pub use engine::host::HostEngineBackendFactory;
     pub use engine::plugin::{PluginBundle, PluginServices};
     pub use engine::session::{ProgramLoader, ProgramRequest};
 
-    /// Installs the engine launcher for the current process.
-    pub fn install_launcher(loader: Arc<dyn ProgramLoader>) {
-        HostEngineLauncher::install(loader);
+    /// Installs the 4-object backend factory for the current process.
+    pub fn install_backend_factory(loader: Arc<dyn ProgramLoader>) {
+        HostEngineBackendFactory::install(loader);
     }
 
     #[cfg(target_os = "macos")]
@@ -156,33 +156,27 @@ pub mod app {
         use std::process::ExitCode;
         use std::sync::Arc;
 
-        pub use engine::embedder::macos::{Callbacks, OpenUrl};
+        pub use engine::embedder::macos::install_plugins;
         pub use engine::plugin::PluginBundle;
 
-        use crate::app::HostEngineLauncher;
+        use crate::app::HostEngineBackendFactory;
         use crate::session::ProgramLoader;
 
-        pub fn main_with_launcher(
+        /// Installs the 4-object backend factory and application plugin bundle for
+        /// control-inverted AppKit hosts (`ImpastoRuntime` / `ImpastoWindow` /
+        /// `ImpastoSurface` / `ImpastoScriptContext`).
+        pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
+            HostEngineBackendFactory::install(loader);
+            install_plugins(plugins)
+        }
+
+        /// Thin CLI default runner launching one window over the 4-object backend factory.
+        pub fn main_with_factory(
             loader: Arc<dyn ProgramLoader>,
             plugins: Option<PluginBundle>,
         ) -> ExitCode {
-            engine::embedder::macos::main_with_launcher(
-                Arc::new(HostEngineLauncher::new(loader)),
-                plugins,
-            )
-        }
-
-        #[doc(hidden)]
-        pub fn exit_status_with_plugins(
-            loader: Arc<dyn ProgramLoader>,
-            open_url: Option<OpenUrl>,
-            callbacks: Option<Callbacks>,
-            plugins: Option<PluginBundle>,
-        ) -> u8 {
-            engine::embedder::macos::exit_status_with_plugins(
-                Arc::new(HostEngineLauncher::new(loader)),
-                open_url,
-                callbacks,
+            engine::embedder::macos::main_with_factory(
+                Arc::new(HostEngineBackendFactory::new(loader)),
                 plugins,
             )
         }
@@ -194,12 +188,12 @@ pub mod app {
 
         pub use engine::embedder::ios::*;
 
-        use crate::app::HostEngineLauncher;
+        use crate::app::HostEngineBackendFactory;
         use crate::session::ProgramLoader;
 
-        /// Installs both the language runtime launcher and the application plugin bundle.
+        /// Installs both the 4-object backend factory and the application plugin bundle.
         pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
-            HostEngineLauncher::install(loader);
+            HostEngineBackendFactory::install(loader);
             install_plugins(plugins)
         }
     }
@@ -210,11 +204,12 @@ pub mod app {
 
         pub use engine::embedder::android::*;
 
-        use crate::app::HostEngineLauncher;
+        use crate::app::HostEngineBackendFactory;
         use crate::session::ProgramLoader;
 
+        /// Installs both the 4-object backend factory and the application plugin bundle.
         pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
-            HostEngineLauncher::install(loader);
+            HostEngineBackendFactory::install(loader);
             install_plugins(plugins)
         }
     }
@@ -225,12 +220,12 @@ pub mod app {
 
         pub use engine::embedder::ohos::*;
 
-        use crate::app::HostEngineLauncher;
+        use crate::app::HostEngineBackendFactory;
         use crate::session::ProgramLoader;
 
-        /// Installs both the language runtime launcher and the application plugin bundle.
+        /// Installs both the 4-object backend factory and the application plugin bundle.
         pub fn install_app(loader: Arc<dyn ProgramLoader>, plugins: PluginBundle) -> bool {
-            HostEngineLauncher::install(loader);
+            HostEngineBackendFactory::install(loader);
             install_plugins(plugins)
         }
     }

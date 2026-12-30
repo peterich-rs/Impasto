@@ -710,6 +710,12 @@ impl Rasterizer {
         let encode_start = Instant::now();
         let mut out = if self.frame.is_some() {
             self.encode_frame_slice(surface, pixels, None, None, None)
+        } else if let Some(snapshot) = self.active_snapshot.as_ref() {
+            snapshot.draw_onto(
+                surface.canvas(),
+                Rect::from_wh(pixels.width as f32, pixels.height as f32),
+            );
+            PlaybackOutput::default()
         } else {
             surface.canvas().clear(Color::TRANSPARENT);
             PlaybackOutput::default()
@@ -731,7 +737,14 @@ impl Rasterizer {
     ) -> PlaybackOutput {
         let elapsed_secs = self.elapsed_shader_time_secs();
         let (Some(device), Some(frame)) = (self.device.as_ref(), self.frame.as_ref()) else {
-            surface.canvas().clear(Color::TRANSPARENT);
+            if let Some(snapshot) = self.active_snapshot.as_ref() {
+                snapshot.draw_onto(
+                    surface.canvas(),
+                    Rect::from_wh(pixels.width as f32, pixels.height as f32),
+                );
+            } else {
+                surface.canvas().clear(Color::TRANSPARENT);
+            }
             return PlaybackOutput::default();
         };
         let mut pic_cache = device.picture_cache.borrow_mut();

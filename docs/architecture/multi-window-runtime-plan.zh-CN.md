@@ -1,97 +1,103 @@
-# Impasto 多窗口与嵌入式宿主架构规划
+# Impasto 多窗口与嵌入式宿主目标架构规划
 
-> 本文基于真实 App 开发者的精细化控制诉求（原生嵌入、多窗口、单窗口多表面、预热、可控销毁与回收）设计，不以当前代码的历史结构为前提；最后两节给出与当前仓库现状的映射差距及分阶段迁移与验证路线。
+> 本文是 Impasto 面向 **Android / iOS / macOS / HarmonyOS (OHOS)** 四端同步落地的统一多窗口、单窗口多表面与嵌入式宿主架构规范。设计完全回归 Impasto 四层架构（`embedder → engine → impasto → javascript`）与同步响应树/渲染管线的物理本质；**不做旧 `ImpastoHost` / `ImpastoWindowSession` / `ImpastoWindowGroup` 兼容层，直接切换至目标四对象模型并清理历史冗余代码**。
 
 ---
 
-## 1. 设计目标与工程铁律
+## 1. 设计目标与不可妥协的工程铁律
 
 ### 1.1 目标场景
-1. **默认壳开箱即用**：继承 `ImpastoActivity` / `ImpastoViewController` / `ImpastoAbility` 即可运行单页或默认多窗口应用。
-2. **原生 App 深度嵌入**：开发者可自行控制框架总入口的创建、持有方式（全局单例或业务域多实例）与彻底释放。
-3. **PC / 平板真正多窗口**：同一应用可同时打开多个独立 OS 窗口，共享重资源与可选跨窗口状态，互不干扰。
-4. **单窗口多表面嵌入**：一个原生 `Window`（如 Android `Activity`、桌面分栏窗口）内可同时挂载多个独立的 Impasto 区域。
-5. **可控预热与内存回收**：支持提前创建/预加载 `JavaScriptContext`、分层响应 `trimMemory`，并支持在超 LRU 上限或显式触发时销毁后台 `JavaScriptContext` 而保留共享热缓存、恢复状态与末帧快照。
+1. **默认壳开箱即用**：继承 `ImpastoActivity` / `ImpastoFragment` / `ImpastoViewController` / `ImpastoWindowController` / `ImpastoAbility` 即可运行单页或多窗口应用，内部完全基于底层四对象组合实现。
+2. **原生 App 深度嵌入（四端对称）**：四端一律由原生宿主拥有事件循环控制权（含彻底解除 macOS 当前 `AppDelegate` 独占 `main()` 的控制权反转）；开发者显式控制框架总入口的创建、持有作用域（进程单例或业务域多实例隔离）与确定性释放。
+3. **PC / 平板真正多窗口**：同一应用可同时打开多个独立 OS 窗口（Android Multi-Window、iPadOS `UIWindowScene`、macOS 多 `NSWindow`、OHOS 多 `UIAbility` / 自由多窗），共享重资源与显式跨窗口状态，互不干扰。
+4. **单窗口多表面嵌入**：一个原生 `Window`（`Activity`、`UIWindowScene`、`NSWindow`、`window.Window`）内可同时挂载多个独立的 `ImpastoSurface` 区域，系统监听仅注册 1 份，且具备窗口级焦点/IME/预测性返回仲裁与局部安全区投影。
+5. **可控预热、无损迁移与分级回收**：支持在无窗口时提前创建并预热 `ImpastoScriptContext`；支持跨窗口/Activity 重建无损搬移活会话；支持分层 `trimMemory` 及显式 `evictScript(keepSnapshot = true)` 卸载后台脚本并保留两级末帧快照与恢复态，切回前台零白屏闪现。
 
-### 1.2 核心约束（避免常见反模式）
-1. **单一公共编排入口，拒绝多头 Manager**：不拆出平级的 `EngineRuntimeManager` / `JavaScriptRuntimeManager` / `SessionManager` 造成状态分裂；外部只面对 `ImpastoRuntime`、`ImpastoWindow`、`ImpastoSurface`、`JavaScriptContext` 四个一等对象，策略通过接口/配置注入。
-2. **所有权严格单向**：`JavaScriptContext` 只持有一个可吊销的窄接口句柄（`SceneEndpoint`）向 `ImpastoSurface` 提交变更，**绝不强持有** `ImpastoRuntime`、`ImpastoWindow` 或 `ImpastoSurface`。
-3. **逻辑表面与 OS 缓冲分离**：`ImpastoSurface` 是跨平台统一的逻辑渲染/交互单元；随前后台销毁重建的 `android.view.Surface` / `CAMetalLayer` drawable / `XComponent` 作为内部 `NativeSurfaceHandle`（`SurfaceId` + 同步 `DropWait`）挂载其下。
-4. **先回收缓存，再淘汰脚本**：遵循移动端真实内存分布（GPU/图片/Raster 缓存通常远大于轻量 QuickJS 堆），`trimMemory` 默认顺序为：非可见 Surface 缓冲 / 冷 GPU & 图片缓存 → JS GC → 仅在策略允许或显式调用时淘汰后台 `JavaScriptContext`。
-5. **内部调度抽象，外部受约束预设**：内部使用 `RuntimeThreadDispatcher` 管理 Lane 亲和性；对外只暴露经过全平台验证的 3 种 `ThreadTopology` 预设，避免自由拼装线程引发死锁和 ANR。
-6. **遵守仓库既有工程标准**：不为了拆分模块而新建多余 crate（遵循 [framework-refactoring-plan.md](framework-refactoring-plan.md) 的 0–1 新 crate 原则）；跨窗口共享物理文件/目录资源继续按规范化路径协调（见 [AGENTS.md](../../AGENTS.md)）。
+### 1.2 核心约束与架构本质
+1. **单一公共编排入口，拒绝多头 Manager**：外部只面对四个一等对象——`ImpastoRuntime`、`ImpastoWindow`、`ImpastoSurface`、`ImpastoScriptContext`（外加可选的跨窗口状态组 `SharedStateGroup`）。90% 状态机、仲裁逻辑与生命周期管理下沉至 Rust 单一实现，四端原生代码收敛为薄 OS 适配器。
+2. **所有权严格单向，代数令牌隔离**：宿主 → `ImpastoRuntime` → `ImpastoWindow` → `ImpastoSurface`（强树状归属，物理 `ImpastoSurface` **不跨窗口搬移**）；`ImpastoRuntime` → `ImpastoScriptContext`。`ImpastoScriptContext` 绝不强持有 `Runtime`、`Window` 或 `Surface`，仅持有带递增 `AttachmentGeneration(u64)` 的弱句柄 `WeakSurfaceEndpoint`。
+3. **尊重 `JsVm ↔ Tree` 同步闭环，切分缝隙落在 `LayerTree / FrameOutput`**：
+   - `Tree`（DOM + Style Cascade + Taffy Layout + `SkiaShaper` + `MotionGraph` + `ListStore`）与 QuickJS VM 存在同步几何测量、4 轮样式/布局收敛及 `preventDefault` 手势闭环，因此 `SceneRoot(Tree)` 留在 `ImpastoScriptContext` 的单线程执行域内（维持零 FFI 退化，严格遵守 `check_engine_tree_boundaries` 禁止 `embedder` / `engine::host` / `engine::raster` 触碰 `engine::tree` 的门禁）。
+   - `ImpastoScriptContext` 与 `ImpastoSurface` 之间的真正解耦缝隙（Seam）是 `SurfaceEndpoint(generation)`：上行投递视口 `Metrics` / 输入 / `FrameTime`，下行提交不可变 `FrameOutput`（`Arc<LayerTree>` + `SceneDelta` + `ImeUpdate` + `SemanticsPatch` + `PlatformViewPlacement`）。
+   - 如此一来，`detachScript → attachScript` 跨窗口迁移可无损搬移整棵活 UI 树与滚动/输入状态；`evictScript()` 可将 `JsVm` 与占内存更大的 `Tree` / Taffy / Paragraph 缓存一并彻底释放。
+4. **共享单渲染线程 `SharedRasterEngine`**：每个 `ImpastoRuntime` 共享 **1 条渲染线程 + 1 个 `Rasterizer`（共享 GPU Device/Context）**，复用 `RasterBackendHost` 已有的多 `RenderSurfaceId(u64)` 能力，实现全窗口/全表面 100% 共享字形图集、SkSL 管线、GPU 图片纹理与快照纹理，且彻底避免多线程共享 GPU Context 同步风险与多卡片线程爆炸。
+5. **物理文件锁必须进程全局**：遵循 [AGENTS.md](../../AGENTS.md) Rule 3，`CanonicalPathRegistry` 保持**进程级全局**（跨同一进程内多个 `ImpastoRuntime` 协调 SQLite WAL/SHM、MMKV、DiskCache 与 HTTP `.part` 租约），不可降级为 `ImpastoRuntime` 私有表。
+6. **保留动态线程迁移与 Vsync 形式化不变量**：遵守 `check-javascript-boundaries.py` 禁令，不重新引入静态 `ThreadTopology`；保留后台冷启动 `ui-boot` → 首帧后迁入主线程（`MainInteractive`）的动态机制，并提供受限后台池（`BackgroundPool { max_lanes }`）。`ImpastoWindow` 复用单个 OS Vsync 源为每个 `ImpastoSurface` 分发独立虚拟 `SurfaceVsync`，完整保持 [VsyncOwnership.tla](../../tools/vsync-ownership/VsyncOwnership.tla) 六条形式化不变量。
+7. **默认回收策略与 0 新增 Crate**：`evictionPolicy` 默认为 **`Never`**（仅执行分级 `trimMemory` 缓存回收与显式 `evictScript()`）；整个重构在现有 `embedder` / `engine` / `impasto` / `javascript` 四层内完成，不新增 Crate。
 
 ---
 
 ## 2. 总体架构与对象模型
 
-### 2.1 四层对象拓扑图
+### 2.1 四对象拓扑图
 
 ```text
-宿主 App（原生工程 / 默认壳 ImpastoActivity / ViewController / UIAbility）
+宿主 App（原生工程 / 默认壳 ImpastoActivity / ImpastoFragment / ViewController / WindowController / UIAbility）
    │  决定 ImpastoRuntime 为进程单例，或按业务域多实例隔离
    ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│ 1. ImpastoRuntime  （框架级总入口：create / trimMemory / close）         │
-│    ├─ SharedResourcePool                                                │
-│    │    └─ GPU Device/Context, Pipeline/Shader Cache, FontCollection,   │
-│    │       ImageCache, HttpClient, Canonical PathRegistry               │
-│    ├─ WorkerPool                  // 共享 Tokio / 异步 IO / 解码线程池   │
-│    ├─ SharedStateGroup[]          // 可选跨窗口/跨表面 KV 状态广播组      │
-│    ├─ RuntimeThreadDispatcher (internal)                                │
-│    │    └─ 按 ThreadTopology 分发 platform / js / layout / raster / io  │
-│    ├─ EvictionController (internal)                                     │
-│    │    └─ 执行 JavaScriptEvictionPolicy（默认 Never，支持 LRU/显式）    │
-│    └─ AppPluginScope              // 应用级长生命周期插件与共享服务       │
-└──────────────────────────┬──────────────────────────────────────────────┘
-                           │ owns / tracks (1 : N)
-            ┌──────────────┴─────────────────────┐
-            ▼                                    ▼
-┌─────────────────────────────────┐  ┌────────────────────────────────────┐
-│ 2. ImpastoWindow  (1:N OS 窗口) │  │ 4. JavaScriptContext (脚本执行单元) │
-│  ├─ WindowLifecycle             │  │  ├─ JS VM 堆 / 定时器 / Promise     │
-│  │    (Hidden/Inactive/Resumed) │  │  ├─ ScriptScoped 插件代理与订阅     │
-│  ├─ WindowFocus & Display       │  │  ├─ 仅持 SceneEndpoint 弱/可吊销句柄│
-│  │    (刷新率 / DPI / 色域)      │  │  └─ 状态机: Created -> Preparing ->│
-│  ├─ Configuration & Settings    │  │             Ready -> Attached ->   │
-│  │    (暗黑 / 语言 / 字体缩放)   │  │             Detached -> Disposed   │
-│  ├─ Back 分发 / DeepLink /      │  └────────────────────────────────────┘
-│  │  ActivityResult / 权限回调    │                    ▲
-│  ├─ WindowPluginScope           │                    │ bind / unbind
-│  │                              │                    │ (支持预热 / 迁移 /
-│  └─ 3. ImpastoSurface (1:N)     │                    │  卸载保快照重建)
-│       ├─ Scene / Layout /       │                    │
-│       │  Compositor (独立视口)  ├────────────────────┘
-│       ├─ Pointer / Hover / IME /│    SceneEndpoint (窄接口 + generation)
-│       │  A11y / PlatformViews   │
-│       ├─ SnapshotBuffer (可选)  │    // 卸载 JS 后保留末帧，避免白屏闪现
-│       ├─ SurfaceStateStore      │    // 独立于 JS 存活的恢复态快照
-│       ├─ SurfacePluginScope     │
-│       └─ NativeSurfaceHandle    │    // 底层 OS drawable（SurfaceId +
-│            (可反复销毁重建)      │    // 同步 DropWait 退出契约）
-└─────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ 1. ImpastoRuntime  （框架级总入口 · Rust RuntimeCore）                         │
+│    ├─ WorkerPool                 // 显式拥有的 Tokio / 异步 IO / 解码线程池     │
+│    ├─ SharedFontRegistry         // 共享字体字节与 Typeface 注册表              │
+│    ├─ SharedImageService         // 跨窗口去重请求、解码缓存与磁盘缓存          │
+│    ├─ SharedRasterEngine         // 共享单渲染线程 + 单 GPU Context + 多 Surface│
+│    ├─ ScriptLanePool             // 后台预热队列 + MainInteractive / 后台池     │
+│    ├─ EvictionController         // 分级 trimMemory + 淘汰策略（默认 Never）    │
+│    ├─ SharedStateGroup[]         // 跨窗口/跨表面 KV 状态广播组（防自回显）      │
+│    └─ RuntimePluginScope         // 应用级长生命周期插件（HTTP/SQLite/Storage） │
+└──────────────┬──────────────────────────────────────────────────┬────────────┘
+               │ owns (1 : N)                                     │ owns (1 : N)
+               ▼                                                  ▼
+┌──────────────────────────────────────────┐  ┌─────────────────────────────────────────┐
+│ 2. ImpastoWindow (1:N OS 窗口·WindowCore)│  │ 4. ImpastoScriptContext (ScriptCore)    │
+│  ├─ WindowLifecycle & Focus              │  │  ├─ JsVm (QuickJS) + Solid2 Reactive    │
+│  ├─ WindowDisplayClock (1 OS Vsync → N)  │  │  ├─ SceneRoot (DOM/Style/Taffy/Motion)  │
+│  ├─ FocusArbiter (焦点/IME 互斥)          │  │  ├─ ScriptPluginScope (CancelToken/     │
+│  ├─ BackArbiter (预测性返回锁定路由)      │  │  │    Timers/EventEmitters/Resources)  │
+│  ├─ InsetProjector (安全区/键盘局部投影)  │  │  ├─ WeakSurfaceEndpoint (generation)    │
+│  ├─ Configuration / Settings / Power     │  │  └─ 状态: Created -> Preparing -> Ready │
+│  ├─ Platform WindowAnchor & WindowPlugins│  │          -> Attached -> Detached        │
+│  └─ owns (1 : N 强归属，不跨窗搬移)        │  │          -> Disposed                   │
+│       ▼                                  │  └────────────────────▲────────────────────┘
+│  3. ImpastoSurface (视口·SurfaceCore)     │                       │ attach / detach / evict
+│     ├─ Platform ImpastoView (原生视图)    │                       │
+│     ├─ NativeSurfaceHandle               │◄──────────────────────┘
+│     │    (RenderSurfaceId + DropWait)    │   SurfaceEndpoint (generation: u64)
+│     ├─ Virtual SurfaceVsync / Scheduler  │   上行: Metrics / Input / Vsync / Lifecycle
+│     │    / CompositorMode (独立 TLA+ 域) │   下行: FrameOutput (Arc<LayerTree> / IME /
+│     ├─ Pointer / Hover / IME / A11y /    │         Semantics / PlatformViews / Back)
+│     │    PlatformViewLayer               │
+│     ├─ 两级 SnapshotBuffer               │   // Tier1 GPU SkImage + Tier2 0.5x 位图
+│     ├─ SurfaceStateStore (Restoration)   │   // 脱离 ScriptContext 存活，可导入导出
+│     └─ SurfacePluginScope                │
+└──────────────────────────────────────────┘
+       ┆ 遵守 AGENTS.md Rule 3（进程级全局协调）
+       ▼
+Process-Global CanonicalPathRegistry（跨所有 ImpastoRuntime 的物理文件/目录租约表）
 ```
 
 ### 2.2 基数关系表
 
 | 关系 | 基数 | 说明 |
 | :--- | :--- | :--- |
-| `App` ↔ `ImpastoRuntime` | `1 : 1` 或 `1 : N` | 宿主决定单例或业务域隔离 |
-| `ImpastoRuntime` ↔ `ImpastoWindow` | `1 : N` | 共享 `SharedResourcePool` 与 `WorkerPool` |
-| `ImpastoRuntime` ↔ `JavaScriptContext` | `1 : N` | 可预热创建，不绑定任何 `ImpastoSurface` |
-| `ImpastoWindow` ↔ `ImpastoSurface` | `1 : N` | 同一窗口内可嵌多个独立区域，共享窗口级系统监听 |
-| `ImpastoSurface` ↔ `JavaScriptContext` | `1 : 0..1`（常规） | 允许为 `0`（预热占位 / 卸载保快照） |
-| `ImpastoSurface` ↔ `NativeSurfaceHandle` | `1 : 0..1` | OS 后台回收 Surface 时仅置空 backing handle，不销毁逻辑表面 |
-| `SharedStateGroup` ↔ `ImpastoSurface` | `1 : N` | 显式 opt-in 的跨窗口/跨表面 KV 状态同步组 |
-| `JavaScriptContext` ↔ `ImpastoSurface`（远期扩展） | `1 : N` | 如未来支持单业务驱动多窗口，仅需允许挂载多个 `SceneEndpoint` |
+| `App` ↔ `ImpastoRuntime` | `1 : 1` 或 `1 : N` | 宿主决定单例或业务域隔离；跨 Runtime 共享进程级 `CanonicalPathRegistry` |
+| `ImpastoRuntime` ↔ `ImpastoWindow` | `1 : N` | 共享 `WorkerPool`、`SharedRasterEngine`、`SharedFontRegistry`、`SharedImageService` |
+| `ImpastoRuntime` ↔ `ImpastoScriptContext` | `1 : N` | 可脱离窗口提前创建与 `prepare()` 预热 |
+| `ImpastoWindow` ↔ `ImpastoSurface` | `1 : N` | **强树状归属，物理 Surface 不跨窗口搬移**；共享窗口级系统监听与四大仲裁器 |
+| `ImpastoSurface` ↔ `ImpastoScriptContext` | `1 : 0..1` | 允许为 `0`（等待挂载占位 / 卸载或淘汰后保留 `SnapshotBuffer` 与 `SurfaceStateStore`） |
+| `ImpastoSurface` ↔ `NativeSurfaceHandle` | `1 : 0..1` | OS 后台回收 Drawable 时仅释放 backing handle（同步 `DropWait`），逻辑表面存活 |
+| `SharedStateGroup` ↔ `ImpastoSurface` | `1 : N` | 显式 opt-in 跨窗口/跨表面 KV 状态同步组（携带来源端点 ID 与版本号，避免自我回显） |
+| `ImpastoScriptContext` ↔ `ImpastoSurface`（远期扩展） | `1 : N` | 未来如需单脚本驱动多视口/弹窗，在同一脚本 Lane 内挂载多个 `SceneRoot` 即可，不改 `SurfaceEndpoint` 契约 |
 
 ---
 
-## 3. 核心对象契约设计
+## 3. 核心对象契约设计（四端同构语义）
 
-### 3.1 `ImpastoRuntime`（框架总入口）
-- **职责**：持有共享重资源、线程池、内部线程分发器、淘汰控制器、应用级插件及所有子对象注册表。
-- **不包含 `start()` / `stop()`**：多窗口下各窗口可见性独立，顶层不存在单一运行/暂停状态。
+> 下方伪代码以类型化签名展示四端统一的领域模型（Android Kotlin、iOS Swift、macOS Swift、OHOS ArkTS 仅做语言惯例映射，**禁止在公共跨端接口泄漏 `onNewIntent` / `ActivityResult` 等单平台具象方法**）。
+
+### 3.1 `ImpastoRuntime`（框架级总入口）
+- **职责**：拥有共享线程池、共享字体/图片服务、共享单线程 GPU 渲染器、脚本执行池、内存压力与淘汰控制器、`RuntimeScope` 插件及子对象注册表。
+- **不包含 `start()` / `stop()`**：多窗口下可见性归属于各自 `ImpastoWindow`。
 
 ```kotlin
 class ImpastoRuntime private constructor(...) : AutoCloseable {
@@ -100,67 +106,69 @@ class ImpastoRuntime private constructor(...) : AutoCloseable {
     }
 
     fun createSharedStateGroup(): SharedStateGroup
-    fun createWindow(config: ImpastoWindowConfig): ImpastoWindow
-    fun createJavaScriptContext(config: JavaScriptContextConfig): JavaScriptContext
+    fun createWindow(anchor: PlatformWindowAnchor, config: ImpastoWindowConfig = ...): ImpastoWindow
+    fun createScriptContext(config: ImpastoScriptContextConfig): ImpastoScriptContext
 
+    fun openUrl(url: String): Boolean // 应用级 DeepLink 路由（支持 macOS 无窗口唤醒）
     fun trimMemory(level: MemoryPressureLevel)
-    override fun close() // 严格逆序: Windows/Surfaces -> JavaScriptContexts -> SharedResources -> WorkerPool
+    override fun close() // 严格逆序: Windows(含 Surface DropWait) -> ScriptContexts -> SharedRaster/Image/Font -> WorkerPool
 }
 
 data class ImpastoRuntimeConfig(
-    val threadTopology: ThreadTopology = ThreadTopology.MERGED_UI,
+    val executionPolicy: ScriptExecutionPolicy = ScriptExecutionPolicy.MainInteractive,
     val memoryBudget: MemoryBudget = MemoryBudget.default(),
-    val evictionPolicy: JavaScriptEvictionPolicy = JavaScriptEvictionPolicy.Never,
+    val evictionPolicy: ScriptEvictionPolicy = ScriptEvictionPolicy.Never, // 默认 Never
     val graphicsBackend: GraphicsBackend = GraphicsBackend.AUTO,
-    val appPlugins: List<ImpastoAppPlugin> = emptyList(),
     val cacheDir: Path? = null,
     val debugConfig: DebugConfig? = null,
 )
+
+sealed interface ScriptExecutionPolicy {
+    /** 后台预热（ui-boot），首帧就绪后自动迁入 OS 主线程（默认，零输入/IME/PlatformView 延迟） */
+    data object MainInteractive : ScriptExecutionPolicy
+    /** 驻留在 Runtime 受限后台脚本池（maxLanes = 1 等价于共享脚本线程，maxLanes = N 等价于隔离脚本线程） */
+    data class BackgroundPool(val maxLanes: Int = 1) : ScriptExecutionPolicy
+}
 ```
 
-### 3.2 `ImpastoWindow`（OS 窗口级）
-- **职责**：聚合单一 OS 窗口（`Activity` / `UIWindowScene` / `NSWindow` / `WindowStage`）的全部系统监听，避免同窗口多 `ImpastoSurface` 时重复注册 `SettingsObserver`、`OnBackPressedCallback`、`ActivityResult` 等。
+### 3.2 `ImpastoWindow`（OS 窗口级 + 四大仲裁器）
+- **职责**：绑定一个 OS 窗口锚点（`ComponentActivity` / `UIWindowScene` / `NSWindow` / `window.Window`），统一注册系统监听，并内建四大窗口级仲裁器：
+  1. **`WindowDisplayClock`**：聚合单窗口单个 OS Vsync，按子 `Surface` 最高帧率投票，分发独立虚拟 `SurfaceVsync`。
+  2. **`InsetProjector`**：按各 `ImpastoSurface` 在窗口中的 `frameInWindow` 裁剪安全区、挖孔与软键盘遮挡，并将桌面 `WindowDragRegion` 反向偏移到窗口坐标。
+  3. **`FocusArbiter`**：保证单窗口同一时刻最多一个 `ImpastoSurface` 持有键盘焦点与活跃 IME。
+  4. **`BackArbiter`**：汇总激活 `Surface` 的 `backEnabled` 驱动窗口级返回手势可用状态；一旦手势开始（`Started`），锁定目标 `SurfaceId` 直至 `Committed` 或 `Cancelled`。
 
 ```kotlin
 class ImpastoWindow internal constructor(...) : AutoCloseable {
     val id: WindowId
-    val lifecycle: WindowLifecycle // Hidden / Inactive / Resumed（叠加 focus）
+    val lifecycle: WindowLifecycle // Hidden / Inactive / Resumed（与 focus 联动）
 
-    fun createSurface(config: ImpastoSurfaceConfig): ImpastoSurface
-    fun attachSurface(surface: ImpastoSurface)   // 支持跨窗口迁移
-    fun detachSurface(surface: ImpastoSurface)
-
+    fun createSurface(config: ImpastoSurfaceConfig = ...): ImpastoSurface
     fun setLifecycle(state: WindowLifecycle)
     fun setFocus(focused: Boolean)
-    fun onDisplayChanged(display: DisplayInfo)
-    fun onConfigurationChanged(settings: PlatformSettings)
-    fun onBackPressed(): Boolean
-    fun onNewIntent(url: String)
-
-    fun registerPlugin(plugin: ImpastoWindowPlugin)
-    override fun close()
+    fun openUrl(url: String)
+    override fun close() // 自动关闭并同步等待名下所有 ImpastoSurface
 }
 ```
 
-### 3.3 `ImpastoSurface`（可嵌入逻辑渲染与交互区域）
-- **职责**：真正的 UI 合成、交互与脚本挂载点；拥有独立视口、`Scene / Layout / Compositor`、`SnapshotBuffer`、`SurfaceStateStore` 与 `NativeSurfaceHandle`。
+### 3.3 `ImpastoSurface`（窗口内嵌逻辑视口与呈现单元）
+- **职责**：强隶属于所属 `ImpastoWindow`（不跨窗口迁移）；暴露原生视图 `view` 供宿主挂载；独立维护 `NativeSurfaceHandle`（`RenderSurfaceId` + 同步 `DropWait`）、局部视口、IME/A11y/Pointer/`PlatformViewLayer`、两级 `SnapshotBuffer` 与 `SurfaceStateStore`。
 
 ```kotlin
 class ImpastoSurface internal constructor(...) : AutoCloseable {
     val id: SurfaceId
-    val view: PlatformSurfaceView // 供宿主挂载到原生 View 层级
+    val view: ImpastoView // Android FrameLayout / iOS UIView / macOS NSView / OHOS ArkUI View
 
-    // 脚本挂载/卸载/淘汰（与底层 NativeSurfaceHandle 生命周期解耦）
-    fun attachScript(context: JavaScriptContext, options: AttachScriptOptions = ...)
-    fun detachScript(keepSnapshot: Boolean = true): JavaScriptContext?
+    // 脚本挂载、无损迁移解绑与显式淘汰（与 NativeSurfaceHandle 生命周期彻底正交）
+    fun attachScript(context: ImpastoScriptContext, options: AttachScriptOptions = ...)
+    fun detachScript(keepSnapshot: Boolean = true): ImpastoScriptContext?
     fun evictScript(keepSnapshot: Boolean = true)
 
-    // 显式状态保存/恢复（脱离 JavaScriptContext 存活）
-    fun saveState(): SurfaceStateSnapshot
-    fun restoreState(snapshot: SurfaceStateSnapshot)
+    // 显式状态导出/导入（脱离 ImpastoScriptContext 存活，可接入 SavedStateRegistry / NSUserActivity）
+    fun exportState(): String?
+    fun importState(snapshot: String)
 
-    // 区域级扩展点
-    fun registerPlugin(plugin: ImpastoSurfacePlugin)
+    // 区域级原生视图与外接纹理
     fun registerPlatformView(kind: String, factory: PlatformViewFactory)
     fun openExternalTexture(spec: ExternalTextureSpec): ExternalTexture
 
@@ -168,128 +176,87 @@ class ImpastoSurface internal constructor(...) : AutoCloseable {
 }
 ```
 
-### 3.4 `JavaScriptContext`（脚本执行单元）
-- **职责**：纯粹的 JS 执行环境（堆、模块、字节码、定时器、Promise、脚本级事件订阅）。
-- **硬边界**：不强持有 `ImpastoWindow` / `ImpastoSurface` / `Activity`；通过窄接口 `SceneEndpoint` 通信：
+### 3.4 `ImpastoScriptContext`（脚本与界面树执行单元）
+- **职责**：拥有 QuickJS VM、Solid2 响应式图、本地 `SceneRoot(Tree)` 及 `ScriptPluginScope`（定时器、Promise、事件订阅、原生资源句柄）。
+- **硬边界**：不强持有 `Runtime` / `Window` / `Surface`；通过 `WeakSurfaceEndpoint(generation: u64)` 交换 `FrameOutput` 与输入事件。每次 `attachScript` 生成递增 `generation`，`detachScript` / `evictScript` 瞬间递增吊销旧代，所有在飞提交与回调 O(1) 丢弃。
 
-```text
-JavaScriptContext ──commitMutations(gen, batch)──► SceneEndpoint ──► ImpastoSurface (Scene/Layout)
-JavaScriptContext ◄──dispatchEvent(gen, event)──── SceneEndpoint ◄── ImpastoSurface (Input/Vsync/Lifecycle)
+```kotlin
+class ImpastoScriptContext internal constructor(...) : AutoCloseable {
+    val id: ScriptContextId
+    val state: ScriptContextState // Created / Preparing / Ready / Attached / Detached / Failed / Disposed
+
+    fun prepare(onReady: ((Result<Unit>) -> Unit)? = null) // 后台预热，无需窗口或 Surface
+    fun runGc()
+    override fun close()
+}
 ```
 
-每次 `attachScript` 生成递增的 `generation: u64`；一旦 `detachScript` / `evictScript`，`SceneEndpoint` 立刻标记该 `generation` 失效，所有在飞的提交/Vsync/回调全部静默丢弃。
+### 3.5 插件四级作用域与延迟能力路由
 
-### 3.5 插件作用域划分（解决“杀 JS 不崩插件”）
+JS 在 `ImpastoScriptContext.prepare()` 期即静态 `import` 所有原生模块（此时可能尚无 `Window` / `Surface`），挂载后还可能跨窗口迁移。因此**模块表在 `ImpastoRuntime` 统一声明，运行时按 `(ScriptContextId, CurrentAttachment)` 延迟寻址到四级能力作用域**：
 
-| 层级 | 生命周期归属 | 典型插件 | `evictScript()` 时的行为 |
-| :--- | :--- | :--- | :--- |
-| **`ImpastoAppPlugin`** | `ImpastoRuntime` | HTTP 连接池、SQLite（路径锁）、日志、全局缓存 | **保持存活**，仅取消被卸载脚本名下的请求/订阅 |
-| **`ImpastoWindowPlugin`** | `ImpastoWindow` | 权限申请、ActivityResult、DeepLink、系统 UI | **保持存活**，释放已卸载 Surface/脚本的回调引用 |
-| **`ImpastoSurfacePlugin`** | `ImpastoSurface` | 局部 PlatformView（WebView/Video/Map）、区域级手势桥接 | 按插件声明选择“随脚本销毁”或“随 Surface 保留” |
-| **Script 订阅 / 回调** | `JavaScriptContext` | 定时器、`EventEmitter`、未完成 Promise | **强制取消并清理**，禁止回调到已销毁 VM |
+| 作用域 | 实例归属与创建时机 | 典型能力 / 插件 | 预热期（无窗口）行为 | 跨窗口迁移行为 | `evictScript()` 行为 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`RuntimeScope`** | `ImpastoRuntime` 创建时建 **1 份** | `http`、`sqlite`、`storage`、`crypto`、`file-system`、`connectivity`、`system-info`、`intl` | 正常可用 | 无感共用 | 保持存活；仅按 `ScriptContextId` 取消该脚本名下请求 |
+| **`WindowScope`** | `ImpastoWindow` 持有平台 `WindowAnchor` | `permissions`、`share`、`image-picker`、`biometrics`、`linking`、系统栏 | 模块可 `import`；调用弹窗能力返回确定性 `HostDetached` | 自动路由到新 `WindowAnchor` | 保持存活；取消已淘汰脚本挂起回调 |
+| **`SurfaceScope`** | `ImpastoSurface` 视口容器 | `webview`、`video`、`camera` 预览、`ExternalTexture`、`haptics` | 延迟到首次挂载提交首帧时实例化 | 旧 Surface 释放视图，新 Surface 首帧重建 | 先截入 `SnapshotBuffer`、可选保存轻量恢复态至 `SurfaceStateStore`，**默认立即销毁原生 `PlatformView`** |
+| **`ScriptScope`** | `ImpastoScriptContext` 独占 | 定时器、`Promise`、`EventEmitter`、`websocket` / `audio` 句柄、`CancelToken` | 正常可用 | 完整保留存活 | **触发根 `CancelToken`，原子清空全部订阅与句柄** |
 
 ---
 
-## 4. 线程模型：`RuntimeThreadDispatcher` 与 `ThreadTopology`
+## 4. 内存管理、两级快照与零白屏恢复
 
-内部 `RuntimeThreadDispatcher` 维护 5 类带亲和性约束的逻辑 Lane：
-- `platform`：OS 主线程（Window、Surface 回调、IME、A11y、PlatformView）
-- `js`：每个 `JavaScriptContext` 强钉死在单一串行 Lane
-- `layout`：Scene/Layout 计算队列
-- `raster`：每个 `ImpastoSurface` 的 GPU 提交队列（共享 `SharedResourcePool` 的基础资源）
-- `io`：全局共享 `WorkerPool`（Tokio + 图片解码 + 后台任务）
+### 4.1 `trimMemory` 分级回收矩阵
 
-对外仅开放 3 种经过全平台回归验证的预设枚举：
+| 资源 | 归属 | `Moderate` | `Background` | `Critical` | `evictScript()` | `Runtime.close()` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| GPU Device / Pipeline Cache | `SharedRasterEngine` | 保留 | 持久化并按预算收缩 | 收缩 | **保留** | 释放 |
+| `SharedFontRegistry` | `ImpastoRuntime` | 保留 | 淘汰冷字形图集 | 收缩 | **保留** | 释放 |
+| `SharedImageService` & GPU 纹理 | `ImpastoRuntime` | 淘汰冷项 | 清空非可见 GPU 纹理 | 清空冷缓存 | **保留**（受预算控制） | 释放 |
+| `RuntimeScope` 插件连接池 | `ImpastoRuntime` | 保留 | 关闭空闲连接 | 关闭空闲连接 | **保留** | 释放 |
+| `NativeSurfaceHandle` / Swapchain | `ImpastoSurface` | 保留 | 非可见由 OS 回收 | 非可见由 OS 回收 | 视可见性 | 同步 `DropWait` 销毁 |
+| `SnapshotBuffer`（两级快照） | `ImpastoSurface` | 保留 Tier 1 GPU 纹理 | **降级为 Tier 2 0.5x 压缩位图** | 释放位图，**保留末帧 Theme 底色** | 按参数保留 | 释放 |
+| `SurfaceStateStore`（恢复态） | `ImpastoSurface` | 保留 | 保留 | 保留 | **保留** | 释放 |
+| `ImpastoScriptContext`（`JsVm + Tree`） | `ImpastoScriptContext` | 可选增量 GC | 强制 GC | 强制 GC（`Never` 默认不淘汰；若策略开启 LRU 则淘汰） | **彻底销毁** | 销毁 |
 
-| 预设 | `js` Lane | `layout` Lane | `raster` Lane | 适用场景 |
+### 4.2 `evictScript(keepSnapshot = true)` 与零白屏恢复时序
+
+```text
+[淘汰阶段]
+1. SurfaceCore 原子递增 attachment_generation（立即阻断所有在飞 FrameOutput / IME / 回调）
+2. 停止该 Surface 的 CompositorMode 并 cancel_vsync（满足 VsyncOwnership.tla 不变量）
+3. 若 keepSnapshot == true：在 SharedRasterEngine 零拷贝锁存 Tier 1 GPU SkImage 快照（含已合成的 PlatformView 画面）与末帧背景色
+4. 导出最新 SurfaceStateStore 快照（含可选的 PlatformView 轻量恢复元数据）
+5. 触发 ScriptScope CancelToken；销毁该 Surface 的 PlatformView 实例并清空 IME/A11y
+6. 在目标脚本 Lane 销毁 ImpastoScriptContext（同时释放 JsVm 堆 + 整棵 Tree / Taffy / Paragraph 内存）
+
+[前台切回恢复阶段]
+7. OS 触发 SurfaceReady -> SharedRasterEngine 第 0ms 立即将 SnapshotBuffer（Tier 1 / Tier 2 / Theme 底色）绘制上屏
+8. 宿主创建新 ImpastoScriptContext 并调用 surface.attachScript(newCtx, restoreFromSurfaceState = true)
+9. 渲染线程保持展示 SnapshotBuffer，直至新脚本提交第一帧非空 LayerTree，在同一 present() 中原子切换 -> 零白屏闪现
+```
+
+---
+
+## 5. 四端同步映射与平台关键重构点
+
+| 概念 | Android (Kotlin + JNI) | iOS / iPadOS (Swift + C ABI) | macOS (Swift/AppKit + C ABI) | OHOS (ArkTS + N-API + NDK) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`MergedUI`**（默认） | 主线程（启动后迁入） | 主线程 | 独立渲染线程 | 移动端最低输入/IME/PlatformView 延迟 |
-| **`DedicatedJS`** | 每 `JavaScriptContext` 独立线程 | 跟随 JS 或独立 | 独立渲染线程 | 重 JS 计算，隔离主线程手势/转场 |
-| **`SharedJS`** | 同组多 `JavaScriptContext` 共享 1 条 JS 线程 | 跟随 JS | 独立渲染线程 | 多卡片/多标签，控制线程数与栈内存 |
-
-**不可妥协的同步契约**：无论哪种拓扑，OS `surfaceDestroyed` 返回前，渲染线程必须已通过 `beginDestroy(id)` + 同步 `DropWait.wait(id)` 停止触碰底层 `NativeSurfaceHandle`。
-
----
-
-## 5. 内存管理与 `trimMemory` 分级矩阵
-
-| 资源 | 归属 | `Moderate` | `Background / Critical` | `evictScript()` | `Runtime.close()` |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| GPU Device / Pipeline Cache | `SharedResourcePool` | 保留 | 按预算收缩 | **保留** | 释放 |
-| FontCollection / Shaping Cache | `SharedResourcePool` | 保留 | 淘汰冷字体 | **保留** | 释放 |
-| Image Decode / GPU Texture Cache | `SharedResourcePool` | 淘汰冷项 | 清空非可见纹理 | **保留**（受预算控制） | 释放 |
-| HttpClient / DiskCache / 路径锁 | `SharedResourcePool` | 保留 | 关闭空闲连接 | **保留** | 释放 |
-| `NativeSurfaceHandle` / Swapchain | `ImpastoSurface` | 保留 | 非可见由 OS 回收 | 视可见性 | 同步销毁 |
-| `Scene` / `Layout` 树 | `ImpastoSurface` | 保留 | 保留/降级 | 释放（可留快照） | 释放 |
-| `SnapshotBuffer`（末帧纹理） | `ImpastoSurface` | 保留 | 丢弃释放 | 按参数决定 | 释放 |
-| `SurfaceStateStore`（恢复态） | `ImpastoSurface` | 保留 | 保留 | **保留** | 释放 |
-| `JavaScriptContext` VM / 堆 | `JavaScriptContext` | 可选 GC | 强制 GC | **销毁** | 销毁 |
+| `ImpastoRuntime` | `Application` 或 DI Scope 持有；对接 `onTrimMemory` | `@main App` / `AppDelegate` 持有；监听内存告警 | `NSApplicationDelegate` 或业务模块持有（解除进程单例） | `AbilityStage` 持有（跨多 `UIAbility` 窗口共享） |
+| `ImpastoWindow` | 绑定 `ComponentActivity`（统一收口 Lifecycle / Settings / Back / Insets / ActivityResult） | 绑定 `UIWindowScene`（原生支持 iPadOS 多窗与独立刷新率） | 绑定 `NSWindow`（以 `NotificationCenter` 监听，**不劫持宿主 `NSWindow.delegate` / `main()`**） | 绑定 `window.Window` + `UIAbilityContext`（原生支持多窗） |
+| `ImpastoSurface` | `surface.view: ImpastoView` (`FrameLayout`) | `surface.view: ImpastoView` (`UIView` + `CAMetalLayer`，不再强绑 `UIViewController`) | `surface.view: ImpastoView` (`NSView` + `CAMetalLayer`，支持 `NSSplitView` 单窗多表面) | `@Component ImpastoView({ surface })`（优先 `OH_ArkUI_SurfaceHolder`，**废除 `'impasto_surface_0'` 冲突**） |
+| `ImpastoScriptContext` | 后台预热，跨 Activity 重建通过 `detachScript` → `attachScript` 无损搬移 | `async throws prepare()`，支持跨 `UIWindowScene` 迁移 | `async throws prepare()`，支持标签页撕出独立 `NSWindow` | `prepare(): Promise<void>`，支持 `AbilityStage` 预热 |
+| 默认薄壳 | `ImpastoActivity`、`ImpastoFragment`（同 Activity 多 Fragment 通过 `decorView` tag 自动共享同一 `ImpastoWindow`） | `ImpastoViewController`（自动关联所在 `UIWindowScene` 的 `ImpastoWindow`） | `ImpastoWindowController` + CLI 运行器 `main_with_launcher`（退化为四对象上层薄壳） | `ImpastoAbility`（自动关联 `AbilityStage` 默认 Runtime 与 Window） |
 
 ---
 
-## 6. 关键状态机与安全时序
+## 6. Rust 四层 Crate 落位与分阶段落地路线（无历史包袱，四端同步切换）
 
-### 6.1 `evictScript(keepSnapshot = true)` 时序
-```text
-1. 递增/吊销 SceneEndpoint generation（立即阻断在飞提交与回调）
-2. 若 keepSnapshot == true，从 Compositor 截取/锁存一帧轻量 SnapshotBuffer
-3. 保存最新 SurfaceStateSnapshot 到 ImpastoSurface.SurfaceStateStore
-4. 取消 Script 级订阅、未完成原生请求与定时器；通知 SurfacePlugin 解绑脚本
-5. 清理 Scene/Layout 树（按声明决定 PlatformView 暂挂或销毁）
-6. 在该上下文绑定的 jsLane 上执行 JavaScriptContext.dispose()
-7. 若之后重新 attachScript(newCtx, restoreFrom)：
-   新脚本首帧提交完成 -> 原子替换 SnapshotBuffer -> 恢复正常帧循环
-```
+所有改动限制在现有 `crates/embedder`、`crates/engine`、`crates/impasto`、`crates/javascript` 与 `crates/cli/templates`、`examples/*` 内，**不新增 Crate**。
 
-### 6.2 多窗口/嵌套场景组合验证
-| 场景 | 对象组合 |
-| :--- | :--- |
-| 移动端全屏单页（默认壳） | `1 Runtime` → `1 Window` → `1 Surface` → `1 JavaScriptContext` |
-| PC / iPadOS 多窗口 | `1 Runtime` → `N Window` → 各 `1 Surface` → 各 `1 JavaScriptContext` |
-| 原生 Activity 内嵌多 Impasto 区域 | `1 Runtime` → `1 Window` → `N Surface` → 各 `1 JavaScriptContext` |
-| 启动预热 | `1 Runtime` → 提前创建 `JavaScriptContext.prepare()`，打开窗口再 `attachScript()` |
-| Activity 配置重建 | `oldWindow.detachSurface(surface)` → `newWindow.attachSurface(surface)`（`JavaScriptContext` 无感存活） |
-| 后台 LRU 回收重 JS 页面 | 保留 `Runtime` + `Window` + `Surface`（含 Snapshot & StateStore），仅销毁 `JavaScriptContext` |
-
----
-
-## 7. 跨平台映射表
-
-| 概念 | Android (Kotlin) | iOS (Swift) | OHOS (ArkTS) | macOS (Swift) | Rust (`embedder` + `engine`) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `ImpastoRuntime` | `ImpastoRuntime` | `ImpastoRuntime` | `ImpastoRuntime` | `ImpastoRuntime` | `RuntimeHandle`（显式持有 `WorkerPool` + 共享资源 + Dispatcher） |
-| `SharedStateGroup` | `SharedStateGroup` | `SharedStateGroup` | `SharedStateGroup` | `SharedStateGroup` | `WindowSession`（现有 [window_session.rs](../../crates/embedder/src/window_session.rs)） |
-| `ImpastoWindow` | `ImpastoWindow` | `ImpastoWindow` | `ImpastoWindow` | `ImpastoWindow` | `WindowHost`（聚合生命周期 / Display / Focus / Configuration） |
-| `ImpastoSurface` | `ImpastoSurface`（+ `ImpastoView`） | `ImpastoSurface`（+ `UIView`） | `ImpastoSurface` | `ImpastoSurface`（+ `NSView`） | `SurfaceHost`（`Scene` / `Layout` / `Compositor` / `StateStore` / `SnapshotBuffer`） |
-| `NativeSurfaceHandle` | `ImpastoSurfaceView` | `CAMetalLayer` | `XComponent` | `CAMetalLayer` | `Surface` + `SurfaceId` + `DropWait` |
-| `JavaScriptContext` | `JavaScriptContext` | `JavaScriptContext` | `JavaScriptContext` | `JavaScriptContext` | `ScriptHost`（QuickJS VM + `SceneEndpoint`） |
-| 默认壳 | `ImpastoActivity` / `ImpastoFragment` | `ImpastoViewController` | `ImpastoAbility` | `ImpastoWindowController` | — |
-
----
-
-## 8. 与当前仓库现状的差距及分阶段落地计划
-
-### 8.1 当前代码主要差距
-- **全局隐式状态**：Android 与 OHOS 的 `SHARED_RUNTIME (WeakWorkerPool)`、`WINDOW_SESSIONS`、`HOSTS` 均放在 Rust 全局 `static` 表中（见 [android/app/mod.rs](../../crates/embedder/src/android/app/mod.rs)、[android/app/lifecycle.rs](../../crates/embedder/src/android/app/lifecycle.rs)、[ohos/host.rs](../../crates/embedder/src/ohos/host.rs)）。
-- **macOS 仍为单例**：[macos/host/ImpastoHost.swift](../../crates/embedder/macos/host/ImpastoHost.swift) 强校验 `Self.current == nil`，[macos/app.rs](../../crates/embedder/src/macos/app.rs) 独立创建 `WorkerPool::new()`。
-- **OHOS 未暴露共享状态组**：`ImpastoHost.ets` 固定在 `start()` 内新建 `windowSessionId`。
-- **Window 与 Surface 未显式分层**：Android 上每个 [ImpastoHost.kt](../../crates/embedder/android/host/src/main/kotlin/dev/impasto/host/ImpastoHost.kt) 各自注册一份 `SettingsObserver`、`OnBackPressedCallback` 与 `ActivityResult` 监听；同 Activity 内嵌多表面时存在重复监听。
-- **JS 与 Engine 紧耦合**：[crates/engine/src/host/runtime/boot.rs](../../crates/engine/src/host/runtime/boot.rs) 中 `UiEngine` 直接拥有 QuickJS VM/`Session`，尚无 `SceneEndpoint` 解绑与 `generation` 吊销协议。
-
-### 8.2 分阶段迁移路线（每阶段独立可交付、可回滚）
-
-| 阶段 | 核心交付 | 风险与兼容性 | 验收标准 |
+| 阶段 | 核心交付 | 清理与重构动作 | 验收门禁 |
 | :--- | :--- | :--- | :--- |
-| **Phase 1：引入 `ImpastoRuntime` + 统一四端多窗口** | Android/iOS/OHOS/macOS 暴露 `ImpastoRuntime`（显式持有 `WorkerPool`、`SharedStateGroup`、`close()`、`trimMemory()`）；消除 macOS 单例限制；补齐 OHOS 外部 `SharedStateGroup`；保持 `ImpastoActivity` 等默认壳兼容 | 低（不改 JS/渲染核心） | 四端均可创建双窗口共享 `SharedStateGroup`；最后一个实例释放后无残留线程/内存；现有 `SharedWindowsTest.kt` 等全绿 |
-| **Phase 2：拆分 `ImpastoWindow` 与 `ImpastoSurface`** | 将窗口级 `Lifecycle / Focus / Display / Settings / Back / Permission` 上移到 `ImpastoWindow`；`ImpastoSurface` 专注区域级渲染/交互/迁移；同步支持“单 Window 挂多 Surface” | 中（涉及各平台宿主壳重构） | Android 单 Activity 内嵌 2 个 `ImpastoSurface` 时系统监听仅注册 1 份，且独立视口、独立焦点/IME、可单独关闭 |
-| **Phase 3：解耦 `JavaScriptContext` 与 `SceneEndpoint`** | 在 `crates/engine` 与 `crates/javascript` 间定义窄接口 `SceneEndpoint` + `generation` token；支持 `prepare()`、`attachScript()`、`detachScript()`；划分 `App/Window/Surface/Script` 插件作用域 | 高（触碰核心 FFI 与线程迁移） | 覆盖异常传播、getter 重入、GC/finalizer、VM 销毁重建、跨代丢弃、线程切换、提前退出清理等全套单测与压力测试；release A/B 基准（`bench_calls` / `bench_list_scroll` / `bench_gc_animation`）无退化 |
-| **Phase 4：分级回收 + `SnapshotBuffer` + `ThreadTopology` 预设** | 落地 `SnapshotBuffer` 原子替换、`JavaScriptEvictionPolicy`（默认 `Never`，提供 LRU 与显式 `evictScript()`）；收敛内部 `RuntimeThreadDispatcher` 与 3 种对外预设，替换分散的 `dedicated_ui: bool` | 中 | 后台 `evictScript(keepSnapshot = true)` → 切回重建首帧无白屏闪现；无悬挂回调与内存泄漏；`just check` 及各平台 GPU/表面生命周期测试通过 |
-
----
-
-## 9. 动手前需拍板的关键决策
-
-1. **首期重点优先级**：是优先推进 **Phase 1（`ImpastoRuntime` + 解除 macOS 单例 + 四端对齐）**，还是先做 **Android 端的 `ImpastoWindow` / `ImpastoSurface` 拆分原型**？
-2. **后台 `evictScript` 时的 `PlatformView` 语义**：当某 `ImpastoSurface` 的 `JavaScriptContext` 被销毁但表面保留快照时，其内部挂载的原生 `WebView` / `Video` / `MapView` 默认是**一并销毁**，还是允许插件声明**暂挂保留**？
-3. **`SharedResourcePool` 的 GPU Context 策略**：Phase 1–2 是否先共享 `WorkerPool` + `ImageCache` + `FontCollection` + `PipelineCache` 文件缓存（实现简单、无跨上下文同步风险），还是在目标平台（如 Vulkan/Metal）进一步推进进程级共享 GPU Device/Context？
-4. **旧 API 兼容策略**：现有的 `ImpastoHost` / `ImpastoWindowSession`（Android）/ `ImpastoWindowGroup`（iOS）是直接作为薄适配层保留并标记 `@Deprecated`，还是在 0.x 阶段直接切换为新 API？
+| **Stage 1：Rust 核心四对象正交化 + `SharedRasterEngine`** | `crates/embedder/src/{bridge.rs, window_session.rs}`、`crates/engine/src/host/*` | 1. 建立正交 `EngineBackendFactory` / `RuntimeHandle` / `WindowHandle` / `SurfaceHandle` / `ScriptHandle` 契约。<br>2. 落地 `WindowDisplayClock`、`FocusArbiter`、`BackArbiter`、`InsetProjector` 四大窗口仲裁器。<br>3. 拆分 `RuntimeCore`、`WindowCore`、`SurfaceCore`、`ScriptCore` 与单线程多 `RenderSurfaceId` 的 `SharedRasterEngine` + `SharedFontRegistry` + `SharedImageService`。<br>4. 升级 `WindowSession` 消除自回显。 | `just check` 全绿；`just vsync-check` 全绿；`bench_calls` / `bench_list_scroll` / `bench_gc_animation` 无退化 |
+| **Stage 2：插件四级作用域与无窗预热路由** | `crates/embedder/src/plugin/*`、`crates/engine/src/host/plugins.rs`、`crates/impasto` | 1. 确立进程级全局 `CanonicalPathRegistry`。<br>2. 实现 `RuntimeScope` / `WindowScope` / `SurfaceScope` / `ScriptScope` 延迟路由与 `ScriptContextId` 级 `CancelToken`。<br>3. 跑通无窗口 `prepare()`、挂载、跨窗迁移、销毁取消八项 FFI/生命周期单测矩阵（[AGENTS.md](../../AGENTS.md) Rule 5）。 | 全套预热/迁移/销毁取消压力测试通过，零泄漏与零悬空回调 |
+| **Stage 3：四端原生层同步切换终态四对象 API 并彻底清理旧代码** | `crates/embedder/{android,ios,macos,ohos}`、`crates/cli/templates`、`examples/*` | 1. Android / iOS / macOS / OHOS **同步切换**到 `ImpastoRuntime` / `ImpastoWindow` / `ImpastoSurface` / `ImpastoScriptContext` / `SharedStateGroup`。<br>2. **彻底删除**旧 `ImpastoHost`、`ImpastoWindowSession`、`ImpastoWindowGroup`、旧 `EngineLauncher::start_async_with_exit`、以及四端散落的全局 `HOSTS` / `WINDOW_SESSIONS` / `SHARED_RUNTIME` 静态表和 OHOS 全局插件覆盖 Bug。<br>3. 完成 macOS 控制权反转（可嵌入 `NSView`/`NSWindow` + 薄 CLI 默认壳）。 | 四端同步验证：<br>① 双 OS 窗口共享 `SharedStateGroup` 与 GPU 缓存；<br>② 单 OS 窗口内嵌 2 个 `ImpastoSurface`（监听 1 份，焦点/IME/返回仲裁与局部 Insets 正确）；<br>③ 预热与跨窗口迁移无损 |
+| **Stage 4：两级 `SnapshotBuffer` + 分级 `trimMemory` + 淘汰控制器** | `crates/engine/src/host/*`、`crates/engine/src/raster/*`、四端内存告警接入 | 1. 落地 Tier 1 GPU `SkImage` + Tier 2 0.5x 压缩位图 + Theme 底色兜底，及首帧非空 `LayerTree` 原子替换。<br>2. 落地 `EvictionController`（默认 `Never`，支持显式 `evictScript(keepSnapshot)` 与可选 LRU 策略）。<br>3. 扩展 [VsyncOwnership.tla](../../tools/vsync-ownership/VsyncOwnership.tla) 形式化验证 `DetachScript` / `AttachScript` 跨代转换。 | 后台 `evictScript(keepSnapshot = true)` 且 OS 回收 Surface 后切回：**首帧 0 白屏**，`PlatformView` 与恢复态重建完整，`Runtime.close()` 后零残留线程与内存；`just check` + `just vsync-check` 全绿 |

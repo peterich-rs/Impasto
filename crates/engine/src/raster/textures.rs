@@ -50,7 +50,7 @@ pub struct GpuImage {
     lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub width: u32,
     pub height: u32,
-    original_size: Option<[u32; 2]>,
+    pub(crate) original_size: Option<[u32; 2]>,
     pub geometry: embedder::plugin::FrameGeometry,
     /// Device generation the image belongs to.
     pub device: u64,

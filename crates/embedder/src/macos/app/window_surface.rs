@@ -1,4 +1,3 @@
-use crate::PlatformCommand as Command;
 use crate::types::Rect;
 use crate::types::{Insets, Metrics};
 use objc2::rc::Retained;
@@ -92,18 +91,6 @@ pub(super) fn window_metrics(window: &NSWindow, size: CGSize, scale: f64) -> Met
     .with_titlebar(titlebar_area, fullscreen)
 }
 
-fn resize_command(surface: Option<crate::SurfaceId>, metrics: Metrics) -> Command {
-    if let Some(id) = surface {
-        crate::PlatformCommand::SurfaceChanged {
-            id,
-            metrics,
-            pixels: crate::pixel_size(metrics),
-        }
-    } else {
-        crate::PlatformCommand::Metrics(metrics)
-    }
-}
-
 pub(super) fn point_scale(window: &NSWindow, mtm: MainThreadMarker) -> f64 {
     let screen = window.screen().or_else(|| NSScreen::mainScreen(mtm));
     let factor = screen
@@ -143,9 +130,6 @@ impl AppDelegate {
         layer.setContentsScale(scale);
         layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
         layer.setDrawableSize(CGSize::new(size.width * scale, size.height * scale));
-        if let Some(native) = self.ivars().native.borrow().as_ref() {
-            native.drawable_resized();
-        }
         size
     }
 
@@ -162,26 +146,31 @@ impl AppDelegate {
     pub(super) fn post_metrics(&self) {
         let scale = point_scale(&self.ivars().window, self.mtm());
         let metrics = self.measure_and_update_metrics(scale);
-        let command = resize_command(self.ivars().surface.get(), metrics);
-        self.ivars().link.post(command);
+        let pixels = crate::pixel_size(metrics);
+        self.ivars()
+            .window_handle
+            .update_window_insets(crate::WindowSpaceInsets::from_metrics(metrics));
+        self.ivars().surface_handle.update_bounds_in_window(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: metrics.width,
+                h: metrics.height,
+            },
+            pixels,
+        );
+        if let Some(id) = self.ivars().surface.get() {
+            self.ivars()
+                .surface_handle
+                .native_surface_changed(id, pixels);
+        }
     }
 }
 
 #[cfg(test)]
 #[test]
-fn resize_with_surface_posts_surface_changed_with_scaled_pixels() {
-    let id = crate::SurfaceId::fresh();
-    let command = resize_command(Some(id), Metrics::new(800.0, 600.0, 2.0));
-    assert!(matches!(
-        command,
-        crate::PlatformCommand::SurfaceChanged {
-            id: changed_id,
-            pixels,
-            ..
-        } if changed_id == id && pixels.width == 1600 && pixels.height == 1200
-    ));
-    assert!(matches!(
-        resize_command(None, Metrics::new(800.0, 600.0, 2.0)),
-        crate::PlatformCommand::Metrics(_)
-    ));
+fn pixel_size_scales_metrics_dimensions() {
+    let pixels = crate::pixel_size(Metrics::new(800.0, 600.0, 2.0));
+    assert_eq!(pixels.width, 1600);
+    assert_eq!(pixels.height, 1200);
 }

@@ -13,7 +13,7 @@ use jni::sys::{jboolean, jint, jlong};
 #[cfg(debug_assertions)]
 use super::{java_string, jni_guard, with_env};
 #[cfg(debug_assertions)]
-use crate::android::app::host;
+use crate::android::app::surface_handle;
 
 #[cfg(debug_assertions)]
 #[cfg_attr(not(feature = "app-entry"), unsafe(no_mangle))]
@@ -46,28 +46,23 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativePrepareDevelopme
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeStartDevelopment<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     package: JString<'local>,
 ) -> jint {
     with_env(&mut env, |env| {
-        let (Some(host), Some(dev), Some(package)) = (
-            host(handle),
+        let (Some(surf), Some(dev), Some(package)) = (
+            surface_handle(surface),
             crate::dev_channel::current(),
             java_string(env, &package)?,
         ) else {
             return Ok(0);
         };
-        let mut slot = host
+        let mut slot = surf
             .development
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.take();
-        match crate::dev_channel::Server::listen_tcp(
-            Arc::clone(dev),
-            host.link.poster(),
-            package,
-            0,
-        ) {
+        match crate::dev_channel::Server::listen_tcp(Arc::clone(dev), surf.poster(), package, 0) {
             Ok((server, port)) => {
                 *slot = Some(server);
                 Ok(jint::from(port))
@@ -82,11 +77,11 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeStartDevelopment
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeStopDevelopment(
     _env: EnvUnowned<'_>,
     _class: JObject<'_>,
-    handle: jlong,
+    surface: jlong,
 ) {
     jni_guard(|| {
-        if let Some(host) = host(handle) {
-            host.development
+        if let Some(surf) = surface_handle(surface) {
+            surf.development
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
@@ -99,17 +94,17 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeStopDevelopment(
 pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeDevelopmentFile<'local>(
     mut env: EnvUnowned<'local>,
     _class: JObject<'local>,
-    handle: jlong,
+    surface: jlong,
     revision: jlong,
 ) {
     with_env(&mut env, |_| {
-        if let Some(host) = host(handle)
-            && let Some(files) = &host.bridge.document_dir
+        if let Some(surf) = surface_handle(surface)
+            && let Some(files) = &surf.bridge.document_dir
             && let Ok(revision) = u64::try_from(revision)
             && let Some(dev) = crate::dev_channel::current()
         {
             dev.serve_file(
-                host.link.poster(),
+                surf.poster(),
                 std::path::Path::new(files).join("impasto-debug"),
                 revision,
             );

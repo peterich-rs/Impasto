@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::apple_compositor::Targets;
 use crate::types::Status;
-use crate::{AppleCompositor, Link, RetainedLayer};
+use crate::{AppleCompositor, PlatformCommand, RetainedLayer, SurfaceHandle};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -106,7 +106,7 @@ impl Compositor {
         serial: u64,
         submitted: bool,
         events: &Events,
-        link: &Link,
+        handle: &dyn SurfaceHandle,
     ) {
         let Some(ack) = self.inner.finish_frame(surface, serial, submitted) else {
             return;
@@ -126,7 +126,7 @@ impl Compositor {
             events.send(Event::FrameSubmitted, surface, None);
         }
         if !ack.submitted {
-            link.post(crate::PlatformCommand::Invalidate);
+            handle.post_command(PlatformCommand::Invalidate);
         }
     }
 }

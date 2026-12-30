@@ -11,6 +11,8 @@ use futures_channel::oneshot;
 pub enum ChannelError {
     /// The window session was closed before the request could be dispatched.
     SessionClosed,
+    /// The script context is not attached to any host window (e.g. during off-window `prepare()`).
+    HostDetached,
     /// The platform window detached while the request was in flight.
     WindowDetached,
     /// The platform window is unavailable or declined to dispatch the call.
@@ -25,6 +27,9 @@ impl fmt::Display for ChannelError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SessionClosed => out.write_str("the platform session is closed"),
+            Self::HostDetached => {
+                out.write_str("the script context is detached from any host window")
+            }
             Self::WindowDetached => out.write_str("the platform window detached"),
             Self::WindowUnavailable => out.write_str("the platform window is unavailable"),
             Self::Exhausted => out.write_str("native request identifiers are exhausted"),

@@ -77,8 +77,8 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
     private let queue = DispatchQueue(label: "dev.impasto.storage.keychain", qos: .utility)
     private let defaultService = Bundle.main.bundleIdentifier ?? "dev.impasto.storage"
 
-    public static func register(with host: ImpastoHost) {
-        host.registerPlugin(Self())
+    public static func register(with runtime: ImpastoRuntime) {
+        runtime.registerPlugin(Self())
     }
 
     public func handle(_ request: ImpastoNativeRequest) -> Bool {

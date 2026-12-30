@@ -17,7 +17,7 @@ import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import dev.impasto.host.ImpastoHost
+import dev.impasto.host.ImpastoRuntime
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -78,39 +78,63 @@ object SharePlugin {
         }
     }
 
-    fun register(host: ImpastoHost) {
-        val activity = host.activity
-        val state = host.takeRetainedPluginState(name) as? State ?: State(activity.applicationContext)
-        val launcher = (activity as? ActivityResultRegistryOwner)?.activityResultRegistry?.register(
-            state.key, ActivityResultContracts.StartActivityForResult(),
-        ) { result ->
-            val id = state.request
-            if (result.resultCode == Activity.RESULT_OK) state.finish("success")
-            else main.postDelayed({ if (id != null && state.request == id) state.finish("dismissed") }, 350)
+    fun register(runtime: ImpastoRuntime) {
+        val state = runtime.takeRetainedPluginState(name) as? State ?: State(runtime.applicationContext)
+        var boundActivity: Activity? = null
+        var launcher: androidx.activity.result.ActivityResultLauncher<Intent>? = null
+
+        fun unbind() {
+            launcher?.unregister()
+            launcher = null
+            boundActivity = null
         }
-        state.delivery = { id, status -> host.completeNativeRequest(id, JSONObject().put("status", status).toString()) }
+
+        fun bind(activity: Activity?): androidx.activity.result.ActivityResultLauncher<Intent>? {
+            if (activity === boundActivity && launcher != null) return launcher
+            unbind()
+            val registry = (activity as? ActivityResultRegistryOwner)?.activityResultRegistry ?: return null
+            boundActivity = activity
+            launcher = registry.register(
+                state.key, ActivityResultContracts.StartActivityForResult(),
+            ) { result ->
+                val id = state.request
+                if (result.resultCode == Activity.RESULT_OK) state.finish("success")
+                else main.postDelayed({ if (id != null && state.request == id) state.finish("dismissed") }, 350)
+            }
+            return launcher
+        }
+
+        bind(runtime.activeActivity)
+        val windowListener = runtime.addWindowLifecycleListener { window, attached ->
+            if (attached) bind(window.activity)
+            else if (boundActivity === window.activity) unbind()
+        }
+        state.delivery = { id, status -> runtime.completeNativeRequest(id, JSONObject().put("status", status).toString()) }
         main.post(state::deliver)
-        host.registerNativePlugin(name, hasPendingState = { state.request != null }, detach = { retain ->
+        runtime.registerNativePlugin(name, hasPendingState = { state.request != null }, detach = { retain ->
+            windowListener.close()
             if (!retain) {
-                state.request?.let { id -> host.completeNativeRequest(id, null,
+                state.request?.let { id -> runtime.completeNativeRequest(id, null,
                     JSONObject().put("code", "host-unavailable").put("message", "The share sheet detached").toString()) }
                 state.close()
             }
             state.delivery = null
-            launcher?.unregister()
+            unbind()
             state.takeIf { retain && it.request != null }
         }) { request ->
+            val activity = request.activity
+            val activeLauncher = bind(activity)
             when {
                 request.operation != "$name/share" -> request.fail("Unknown share operation")
                 state.request != null -> request.fail("busy", "A share sheet is already open")
-                launcher == null -> request.fail("host-unavailable", "The window has no Activity Result registry")
+                activity == null || activeLauncher == null -> request.fail("host-unavailable", "The window has no Activity Result registry")
                 else -> {
                     try {
                         val options = JSONObject(request.payload)
                         val intent = send(activity, options)
                         state.request = request.id
                         val chooser = Intent.createChooser(intent, options.nonNull("title"), state.selection().intentSender)
-                        launcher.launch(chooser)
+                        activeLauncher.launch(chooser)
                     } catch (_: ActivityNotFoundException) {
                         state.finish("unavailable")
                     } catch (error: Exception) {

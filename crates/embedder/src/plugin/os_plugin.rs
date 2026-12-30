@@ -67,6 +67,10 @@ impl NativePluginError {
                 code: "cancelled".into(),
                 message: error.to_string(),
             },
+            ChannelError::HostDetached => Self {
+                code: "host-detached".into(),
+                message: error.to_string(),
+            },
             ChannelError::WindowUnavailable => Self::host_unavailable(&error.to_string()),
             ChannelError::Exhausted => Self::platform(error),
             ChannelError::Platform(message) => {

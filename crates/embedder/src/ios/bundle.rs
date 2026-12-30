@@ -1,4 +1,4 @@
-//! Installed resources, JavaScript entry point and enabled host modules.
+//! Installed resources, JavaScript entry point and enabled host modules for iOS.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -6,71 +6,99 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ios::decode;
-use crate::{BootError, ImageDecoder, ProgramRequest};
+use crate::{AppPaths, BootError, ImageDecoder, PluginBundle, ProgramRequest};
 use objc2_foundation::{NSBundle, NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask};
 
 const FONT_FAMILY: &str = "Sans";
 
-pub(crate) struct Bundle {
-    pub program: ProgramRequest,
+pub(crate) struct RuntimeBundle {
+    pub root: PathBuf,
     pub font_family: String,
     pub font: Arc<[u8]>,
     pub decoder: Arc<dyn ImageDecoder>,
-    pub plugins: Option<crate::PluginBundle>,
+    pub plugins: Option<PluginBundle>,
     pub devtools: bool,
-    pub plugin_services: crate::PluginServices,
+    pub paths: AppPaths,
 }
 
-pub(crate) fn prepare(
+pub(crate) fn prepare_runtime(
     root: PathBuf,
     default_font: &'static [u8],
-    native_channel: crate::plugin::os::NativeChannel,
-    native_events: crate::plugin::os::NativeEventChannel,
-) -> Result<Bundle, BootError> {
+) -> Result<RuntimeBundle, BootError> {
     objc2::rc::autoreleasepool(|_| {
         let enabled = enabled_modules(&root)?;
         let devtools = is_enabled(&enabled, "devtools");
         let plugins = crate::ios::installed_plugins();
-        let program = load_program(&root)?;
+        let paths = AppPaths::new(
+            sandbox_directory(NSSearchPathDirectory::DocumentDirectory)
+                .ok()
+                .map(PathBuf::from),
+            sandbox_directory(NSSearchPathDirectory::CachesDirectory)
+                .ok()
+                .map(PathBuf::from),
+            Some(std::env::temp_dir()),
+        )
+        .with_data_dir(
+            sandbox_directory(NSSearchPathDirectory::ApplicationSupportDirectory)
+                .ok()
+                .map(PathBuf::from),
+        );
+        Ok(RuntimeBundle {
+            decoder: Arc::new(decode::Decoder::new(root.join("assets"))),
+            root,
+            font_family: FONT_FAMILY.into(),
+            font: Arc::from(default_font),
+            plugins,
+            devtools,
+            paths,
+        })
+    })
+}
+
+pub(crate) fn load_script_program(
+    bundle_root: &Path,
+    entry_path: Option<&str>,
+) -> Result<ProgramRequest, BootError> {
+    objc2::rc::autoreleasepool(|_| {
         let trace = std::env::var("IMPASTO_TRACE").as_deref() == Ok("1");
+        if let Some(entry) = entry_path.filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(entry);
+            let resolved = if path.is_absolute() {
+                path
+            } else {
+                bundle_root.join(path)
+            };
+            let bytecode = resolved.extension().is_some_and(|e| e == "bin");
+            if bytecode {
+                verify_in_main_bundle(&resolved)?;
+            }
+            let bytes = fs::read(&resolved).map_err(|error| read_error(&resolved, error))?;
+            let modules_dir = resolved.parent().unwrap_or(bundle_root);
+            let enabled = enabled_modules(modules_dir)?;
+            return Ok(ProgramRequest {
+                name: resolved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("app.js")
+                    .to_owned(),
+                bytes,
+                bytecode,
+                modules: Some(enabled),
+                trace,
+            });
+        }
+        let enabled = enabled_modules(bundle_root)?;
+        let program = load_default_program(bundle_root)?;
         let (bytes, bytecode) = match program {
             Program::Source(bytes) => (bytes, false),
             Program::Bytecode(bytes) => (bytes, true),
         };
-        let program = ProgramRequest {
+        Ok(ProgramRequest {
             name: "app.js".to_owned(),
             bytes,
             bytecode,
             modules: Some(enabled),
             trace,
-        };
-
-        Ok(Bundle {
-            program,
-            font_family: FONT_FAMILY.into(),
-            font: Arc::from(default_font),
-            decoder: Arc::new(decode::Decoder::new(root.join("assets"))),
-            plugins,
-            devtools,
-            plugin_services: crate::PluginServices {
-                initial_lifecycle: Default::default(),
-                native_channel: Some(native_channel),
-                native_events: Some(native_events),
-                paths: crate::AppPaths::new(
-                    sandbox_directory(NSSearchPathDirectory::DocumentDirectory)
-                        .ok()
-                        .map(PathBuf::from),
-                    sandbox_directory(NSSearchPathDirectory::CachesDirectory)
-                        .ok()
-                        .map(PathBuf::from),
-                    Some(std::env::temp_dir()),
-                )
-                .with_data_dir(
-                    sandbox_directory(NSSearchPathDirectory::ApplicationSupportDirectory)
-                        .ok()
-                        .map(PathBuf::from),
-                ),
-            },
         })
     })
 }
@@ -80,7 +108,23 @@ enum Program {
     Bytecode(Vec<u8>),
 }
 
-fn load_program(root: &Path) -> Result<Program, BootError> {
+fn verify_in_main_bundle(path: &Path) -> Result<PathBuf, BootError> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| read_error(path, error))?;
+    let bundle = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
+    let bundle = bundle
+        .canonicalize()
+        .map_err(|error| read_error(&bundle, error))?;
+    if !canonical.starts_with(bundle) {
+        return Err(BootError::Platform(
+            "app.bin must be in the installed application bundle".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn load_default_program(root: &Path) -> Result<Program, BootError> {
     let source = root.join("app.js");
     let bytecode = root.join("app.bin");
     match fs::metadata(&bytecode) {
@@ -94,18 +138,7 @@ fn load_program(root: &Path) -> Result<Program, BootError> {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(read_error(&source, error)),
             }
-            let path = bytecode
-                .canonicalize()
-                .map_err(|error| read_error(&bytecode, error))?;
-            let bundle = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
-            let bundle = bundle
-                .canonicalize()
-                .map_err(|error| read_error(&bundle, error))?;
-            if !path.starts_with(bundle) {
-                return Err(BootError::Platform(
-                    "app.bin must be in the installed application bundle".into(),
-                ));
-            }
+            let path = verify_in_main_bundle(&bytecode)?;
             fs::read(&path)
                 .map(Program::Bytecode)
                 .map_err(|error| read_error(&path, error))

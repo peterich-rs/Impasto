@@ -34,6 +34,9 @@ Covered files and symbols:
 - `crates/engine/src/host/runtime/session_cmds.rs`: `handle` (`Command::Development` / `development` / `update_source`), `lifecycle` (pause/resume)
 - `crates/engine/src/host/runtime/surface_cmds.rs`: `retire`, `did_retire`, `ready`, `retry`, `open`, `apply`
 - `crates/engine/src/host/queue.rs`: `Inbox` (`take_work`, `has_pending`, `discard_surface`, `admits_surface`)
+- `crates/engine/src/host/multi_window/surface_core.rs`: `SurfaceCore` (`on_vsync_tick`, `on_script_frame`, `abort_script_frame`, `FrameTicket`, `attach_script`, `detach_script`, `evict_script`, `on_present_complete`, `on_script_disposed`, `cancel_armed_vsync`, `arm_vsync`)
+- `crates/engine/src/host/multi_window/script_core.rs`: `ScriptCore` (`tick_frame`, `deliver_command_batch`, `reserve_attach`, `finish_attach`, `detach_from_surface`, `try_handoff_to_platform_ui`, `finish_pending_handoff`, `close_inner`)
+- `crates/embedder/src/display_clock.rs`: `WindowDisplayClock`, `SurfaceVsync` (`request_frame_with_rate`, `cancel_if_token`, fan-out dispatch)
 - `crates/embedder/src/android/vsync.rs`: `FrameClock` (`on_vsync`, `publish`, `request_frame_with_rate`, `cancel_if_token`)
 - `crates/embedder/src/macos/vsync.rs`: `WindowClock` / `WindowTarget` (`tick`, `request_frame_with_rate`, `cancel_if_token`)
 - `crates/embedder/src/ios/vsync.rs`: `DisplayLink` (`frame`, `request_frame_with_rate`, `cancel_if_token`)
@@ -72,8 +75,8 @@ When TLC fails:
 
 ## Scope, bounds & exclusions
 
-- **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
-- **Last verified baseline**: Passing (`13,987,243` states generated, `1,398,664` distinct states, search depth `41`, including Android/OHOS `primedByTouch` / `consumedOrder` invalidation, OHOS `OhosFrameClock` / `OhosVsyncDriver`, and `raster_engine.rs` hardware image materialization; recorded against the PR #87 squash commit `b621b0f5f82eb7c2cac541bcc93c0236ecfd0ca7` with identical covered file hashes in [covered.sha256](../../../tools/vsync-ownership/covered.sha256)).
+- **Bounds**: `MaxUiTok = 3` (up to 3 UI tokens), `MaxRasterTok = 3` (up to 3 Raster compositor tokens), `MaxAttachGen = 3` (script attach/detach generations), and `FramePipeline` single-frame in-flight gating `in_flight: bool` (matching TLA+ `uiFramesInFlight \in 0..1`).
+- **Last verified baseline**: Passing (`44,450,035` states generated, `4,395,648` distinct states, search depth `43`, including `UiAcceptScriptFrame` / `UiCompleteScriptFrame` / `UiDropStaleScriptTick` / `UiDetachScript` / `UiAttachScript` / `DetachedOwnsNoVsync`, Android/OHOS `primedByTouch` / `consumedOrder` invalidation, OHOS `OhosFrameClock` / `OhosVsyncDriver`, and `raster_engine.rs` hardware image materialization; covered file hashes recorded in [covered.sha256](../../../tools/vsync-ownership/covered.sha256)).
 - **Not covered**:
   - Single-threaded `RasterPort::Local` rendering and `FrameScheduler::prepare_next`.
   - Platform-specific Objective-C/Kotlin/Swift display-link internals below the Rust `Vsync` trait (`CADisplayLink`, `Choreographer`, iOS `DisplayLink`).

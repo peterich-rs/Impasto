@@ -100,7 +100,7 @@ final class ImpastoAccessibility {
         var insertedProxy = false
         for id in order {
             if nodes[id]?.platformView == true {
-                if let native = controller.host.accessibilityView(for: id) { ordered.append(native) }
+                if let native = controller.surface.accessibilityView(for: id) { ordered.append(native) }
             } else if id == focused, let proxy {
                 ordered.append(proxy)
                 insertedProxy = true
@@ -125,10 +125,10 @@ final class ImpastoAccessibility {
     fileprivate func activate(_ id: UInt64) -> Bool {
         guard let controller, let node = nodes[id], !node.disabled else { return false }
         if node.editable {
-            return controller.host.semanticsAction(controller, node: id, action: .focus)
+            return controller.surface.semanticsAction(controller, node: id, action: .focus)
         }
         if node.canActivate {
-            return controller.host.semanticsAction(controller, node: id, action: .activate)
+            return controller.surface.semanticsAction(controller, node: id, action: .activate)
         }
         return false
     }
@@ -138,10 +138,10 @@ final class ImpastoAccessibility {
         switch command {
         case .setText:
             guard node.actions & 4 != 0, let text = UIPasteboard.general.string else { return false }
-            return controller.host.semanticsAction(controller, node: id, action: command, text: text)
+            return controller.surface.semanticsAction(controller, node: id, action: command, text: text)
         case .setSelection:
             guard node.actions & 8 != 0, !node.password else { return false }
-            return controller.host.semanticsAction(
+            return controller.surface.semanticsAction(
                 controller, node: id, action: command, end: UInt32(clamping: node.value.utf16.count)
             )
         default:
@@ -190,7 +190,7 @@ final class ImpastoAccessibility {
         let x = horizontal ? min(max(node.scrollX + step.x, 0), node.contentWidth - node.w) - node.scrollX : 0
         let y = vertical ? min(max(node.scrollY + step.y, 0), node.contentHeight - node.h) - node.scrollY : 0
         if abs(x) <= 0.5 && abs(y) <= 0.5 { return false }
-        let accepted = controller.host.semanticsAction(controller, node: node.id, action: .scroll, dx: x, dy: y)
+        let accepted = controller.surface.semanticsAction(controller, node: node.id, action: .scroll, dx: x, dy: y)
         if accepted {
             pendingScroll = PendingScroll(node: node.id, oldOffset: CGPoint(x: node.scrollX, y: node.scrollY))
         }

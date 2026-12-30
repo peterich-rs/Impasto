@@ -218,18 +218,18 @@ final class ExternalTextureRegistry {
     private var active = false
 
     #if os(macOS)
-    init(host: @escaping @MainActor () -> UInt64) {
-        publish = { name, frame in name.withCString { impasto_macos_texture_publish(host(), $0, frame) } }
-        remove = { name in name.withCString { impasto_macos_texture_unregister(host(), $0) } }
-        geometry = { name, bits, aspect in name.withCString { impasto_macos_texture_geometry(host(), $0, bits, aspect) } }
-        reject = { impasto_macos_texture_rejected(host()) }
+    init(surface: @escaping @MainActor () -> OpaquePointer?) {
+        publish = { name, frame in name.withCString { impasto_macos_surface_texture_publish(surface(), $0, frame) } }
+        remove = { name in name.withCString { impasto_macos_surface_texture_unregister(surface(), $0) } }
+        geometry = { name, bits, aspect in name.withCString { impasto_macos_surface_texture_geometry(surface(), $0, bits, aspect) } }
+        reject = { impasto_macos_surface_texture_rejected(surface()) }
     }
     #else
-    init(host: @escaping @MainActor () -> OpaquePointer?) {
-        publish = { name, frame in name.withCString { impasto_ios_texture_publish(host(), $0, frame) } }
-        remove = { name in name.withCString { impasto_ios_texture_unregister(host(), $0) } }
-        geometry = { name, bits, aspect in name.withCString { impasto_ios_texture_geometry(host(), $0, bits, aspect) } }
-        reject = { impasto_ios_texture_rejected(host()) }
+    init(surface: @escaping @MainActor () -> OpaquePointer?) {
+        publish = { name, frame in name.withCString { impasto_ios_surface_texture_publish(surface(), $0, frame) } }
+        remove = { name in name.withCString { impasto_ios_surface_texture_unregister(surface(), $0) } }
+        geometry = { name, bits, aspect in name.withCString { impasto_ios_surface_texture_geometry(surface(), $0, bits, aspect) } }
+        reject = { impasto_ios_surface_texture_rejected(surface()) }
     }
     #endif
 

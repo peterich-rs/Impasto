@@ -380,7 +380,7 @@ fn accessible_children(nodes: &[Retained<A11yNode>]) -> Retained<NSArray<AnyObje
             if crate::types::SemanticsFlags(node.ivars().flags.get())
                 .contains(crate::types::SemanticsFlags::PLATFORM_VIEW)
             {
-                crate::macos::native::accessibility_view(node.ivars().id.0)
+                None
             } else {
                 let object: &AnyObject = node.as_ref();
                 Some(object.retain())
