@@ -316,6 +316,52 @@ impl MetalContext {
         }
     }
 
+    pub(crate) fn read_downscaled_image(
+        &mut self,
+        image: &skia_safe::Image,
+        info: &ImageInfo,
+        rgba: &mut [u8],
+        row_bytes: usize,
+    ) -> bool {
+        if self.is_lost() {
+            return false;
+        }
+        let Some(mut surf) = self.make_render_target(info) else {
+            return false;
+        };
+        let dest = skia_safe::Rect::from_wh(info.width() as f32, info.height() as f32);
+        let sampling = skia_safe::SamplingOptions::new(
+            skia_safe::FilterMode::Linear,
+            skia_safe::MipmapMode::None,
+        );
+        let mut paint = skia_safe::Paint::default();
+        paint.set_blend_mode(skia_safe::BlendMode::Src);
+        surf.canvas()
+            .draw_image_rect_with_sampling_options(image, None, dest, sampling, &paint);
+        match &mut self.engine {
+            MetalEngine::Graphite(state) => {
+                if let Some(mut recording) = state.recorder.snap() {
+                    let insert = graphite::InsertRecordingInfo::new(&mut recording);
+                    if state.context.insert_recording(&insert) != graphite::InsertStatus::Success {
+                        return false;
+                    }
+                }
+                let ok = state
+                    .context
+                    .read_pixels(&mut surf, info, rgba, row_bytes, (0, 0));
+                state.context.check_async_work_completion();
+                ok
+            }
+            MetalEngine::Ganesh(state) => {
+                if state.direct_context.abandoned() {
+                    return false;
+                }
+                let _ = state.direct_context.flush_surface(&mut surf);
+                surf.read_pixels(info, rgba, row_bytes, (0, 0))
+            }
+        }
+    }
+
     pub(crate) fn flush_surface(&mut self, surface: &mut Surface) -> Result<(), Status> {
         match &mut self.engine {
             MetalEngine::Graphite(_) => {

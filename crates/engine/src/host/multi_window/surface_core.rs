@@ -1,29 +1,37 @@
 //! Embeddable visual surface (`ImpastoSurface`) strongly owned by one [`WindowCore`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use embedder::plugin::{
-    ExternalTextureOp, ExternalTextureRegistry, SurfacePluginEndpoint, TextureFrame,
-};
+use embedder::plugin::{ExternalTextureRegistry, SurfacePluginEndpoint};
 use embedder::types::semantics_project::Projection;
-use embedder::types::{ImeUpdate, PixelSize, PlatformSettings, Rect, WindowDisplay};
+use embedder::types::{PixelSize, PlatformSettings, Rect, WindowDisplay};
 use embedder::{
     AttachScriptOptions, AttachmentGeneration, DropWait, EvictReport, FrameRateHint, FrameToken,
-    Lifecycle, Metrics, PlatformCommand, PlatformCommandSink, Poster, Presented, Restoration,
-    ScriptContextId, ScriptHandle, Services, SessionError, SharedStateGroup, SnapshotTierKind,
-    StateEndpointId, SurfaceHandle, SurfaceId, SurfaceSpec, SurfaceTarget, SurfaceVsync,
-    TaskHandle, Vsync, WindowId,
+    Lifecycle, Metrics, PlatformCommand, Poster, Presented, Restoration, RuntimeId,
+    ScriptContextId, ScriptHandle, Services, SessionError, SharedStateGroup, StateEndpointId,
+    SurfaceId, SurfaceSpec, SurfaceTarget, SurfaceVsync, TaskHandle, Vsync, WindowId,
 };
 
-use super::script_core::{ScriptCore, SurfaceSnapshot};
-use super::shared_raster::{SharedRasterEngine, SurfaceDropAcks};
+mod handle;
+mod services_bridge;
+mod setup;
+
+use self::services_bridge::{FrameSideEffects, ProjectedFrameOverlays};
+use self::setup::AttachCandidate;
+use super::compositor::SurfaceCompositorState;
+use super::script_core::ScriptCore;
+use super::shared_raster::{
+    CompositorFrameOutcome, NativeSurfaceOpenOutcome, SharedRasterEngine, SurfaceDropAcks,
+};
 use super::window_core::WindowCore;
+use crate::host::diagnostics::DiagnosticsStore;
 use crate::host::present::{AfterPresent, after_present, present_retry_delay_ms};
 use crate::host::scheduler::FrameScheduler;
-use crate::scene::LayerTree;
-use crate::session::{FrameOutput, ImageCacheScope, ImageErrorCode};
+use crate::host::surface::{Changed, OpenRetry, PendingMetrics};
+use crate::scene::{CompositorSnapshot, LayerTree, PlatformViewPlacement};
+use crate::session::{FrameOutput, FrameRatePolicy};
 
 /// One-shot RAII settlement voucher for a frame accepted by [`SurfaceCore`].
 ///
@@ -77,31 +85,6 @@ impl Drop for FrameTicket {
     }
 }
 
-struct SurfacePosterSink {
-    surface: Weak<SurfaceCore>,
-}
-
-impl PlatformCommandSink for SurfacePosterSink {
-    fn post(&self, command: PlatformCommand) {
-        if let Some(surface) = self.surface.upgrade() {
-            surface.post_command(command);
-        }
-    }
-
-    fn post_batch(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
-        if let Some(surface) = self.surface.upgrade() {
-            surface.post_command_batch(commands);
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    fn post_development(&self, command: PlatformCommand) -> bool {
-        self.surface
-            .upgrade()
-            .is_some_and(|surface| surface.post_development(command))
-    }
-}
-
 struct SurfaceStateInner {
     bounds_in_window: Rect,
     pixels: PixelSize,
@@ -113,20 +96,44 @@ struct SurfaceStateInner {
     attached_script: Option<(AttachmentGeneration, Arc<ScriptCore>)>,
     latest_tree: Option<Arc<LayerTree>>,
     semantics: Option<Projection>,
-    last_platform_views: Option<Arc<[crate::scene::PlatformViewPlacement]>>,
+    last_platform_views: Option<Arc<[PlatformViewPlacement]>>,
     snapshot_retained: bool,
-    in_flight_present: bool,
+    in_flight_present: Option<(AttachmentGeneration, u64)>,
+    next_present_seq: u64,
     present_failures: u32,
     present_retry_timer: Option<TaskHandle>,
+    open_retry_timer: Option<TaskHandle>,
+    pending_open_retry: bool,
+    last_open_error: Option<crate::raster::Status>,
     gpu_dead: bool,
     scheduler: FrameScheduler,
     in_flight_frame: Option<(AttachmentGeneration, u64)>,
     next_frame_seq: u64,
+    compositor_generation: Option<u64>,
+    last_vsync_ms: f64,
+    frame_rate_policy: FrameRatePolicy,
     active_native_surface: Option<SurfaceId>,
+    surface_open: bool,
     closed: bool,
 }
 
 impl SurfaceStateInner {
+    fn is_paused(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            Lifecycle::Hidden | Lifecycle::Paused | Lifecycle::Detached
+        )
+    }
+
+    fn can_schedule_frame(&self) -> bool {
+        !self.closed
+            && !self.gpu_dead
+            && self.surface_open
+            && !self.is_paused()
+            && self.attached_script.is_some()
+            && self.compositor_generation.is_none()
+    }
+
     fn cancel_armed_and_in_flight(&mut self) -> (Option<FrameToken>, Option<TaskHandle>) {
         let armed = self.scheduler.cancel();
         if self.in_flight_frame.take().is_some() {
@@ -135,16 +142,41 @@ impl SurfaceStateInner {
         let timer = self.present_retry_timer.take();
         (armed, timer)
     }
+
+    fn cancel_all_scheduling(
+        &mut self,
+    ) -> (Option<FrameToken>, Option<TaskHandle>, Option<TaskHandle>) {
+        let (armed, present_timer) = self.cancel_armed_and_in_flight();
+        let open_timer = self.open_retry_timer.take();
+        (armed, present_timer, open_timer)
+    }
+
+    fn clear_attached_presentation_state(&mut self, clear_tree: bool) {
+        self.semantics = None;
+        self.last_platform_views = None;
+        self.in_flight_present = None;
+        if clear_tree {
+            self.latest_tree = None;
+        }
+    }
+}
+
+fn tree_has_compositor_tracks(tree: &LayerTree) -> bool {
+    !tree.tracks.is_empty() || !tree.programs.is_empty() || !tree.scroll_programs.is_empty()
 }
 
 /// Rust backend for one `ImpastoSurface`.
-pub struct SurfaceCore {
+pub(crate) struct SurfaceCore {
     id: SurfaceId,
+    runtime_id: RuntimeId,
     self_weak: Weak<Self>,
     window_id: WindowId,
     window: Weak<WindowCore>,
     raster: Arc<SharedRasterEngine>,
     vsync: Arc<SurfaceVsync>,
+    compositor_enabled: bool,
+    compositor: Arc<SurfaceCompositorState>,
+    diagnostics: Option<Arc<DiagnosticsStore>>,
     generation: AtomicU64,
     retired_surface_gate: Arc<AtomicU64>,
     acks: Arc<SurfaceDropAcks>,
@@ -174,162 +206,83 @@ impl SurfaceCore {
         initial_focus: bool,
         initial_settings: PlatformSettings,
         initial_display: WindowDisplay,
+        compositor_enabled: bool,
+        diagnostics: Option<Arc<DiagnosticsStore>>,
     ) -> Arc<Self> {
-        let id = SurfaceId::fresh();
-        let retired_surface_gate = Arc::new(AtomicU64::new(0));
-        raster.register_surface(
-            id,
-            spec.open_surface,
-            Arc::clone(&retired_surface_gate),
-            spec.initial_backdrop_argb,
-            spec.initial_pixels,
-        );
-
-        let raster_for_tex = Arc::downgrade(&raster);
-        let textures = ExternalTextureRegistry::new(move |name, op| {
-            let Some(raster) = raster_for_tex.upgrade() else {
-                return false;
-            };
-            let source = format!("external:{name}");
-            match op {
-                ExternalTextureOp::Publish(TextureFrame::Rgba(frame)) => {
-                    raster.apply_external_rgba(
-                        id,
-                        source,
-                        Some(embedder::ExternalFrame {
-                            cpu_readback: false,
-                            size: [frame.width, frame.height],
-                            pixels: frame.pixels,
-                            geometry: frame.geometry,
-                        }),
-                    );
-                }
-                #[cfg(any(target_os = "ios", target_os = "macos"))]
-                ExternalTextureOp::Publish(TextureFrame::Metal {
-                    texture,
-                    chroma,
-                    size,
-                    geometry,
-                }) => {
-                    raster.apply_external_gpu(
-                        id,
-                        source,
-                        Some(embedder::bridge::metal_frame(
-                            texture, chroma, size, geometry, false,
-                        )),
-                    );
-                }
-                #[cfg(any(target_os = "android", target_env = "ohos"))]
-                ExternalTextureOp::Publish(TextureFrame::HardwareBuffer { .. }) => {
-                    // Hardware buffer import is routed via PlatformCommand::ExternalGpuTexture on Android/OHOS.
-                }
-                ExternalTextureOp::UpdateGeometry(geometry) => {
-                    raster.update_external_geometry(id, source, geometry);
-                }
-                ExternalTextureOp::Clear => {
-                    raster.apply_external_rgba(id, source, None);
-                }
-            }
-            true
-        });
-
-        let restoration = Arc::new(Mutex::new(
-            spec.services
-                .restoration()
-                .unwrap_or_else(|| Restoration::new(spec.restored_state)),
-        ));
-        let shared_state = spec.shared_state_group;
-
-        let surface = Arc::new_cyclic(|self_weak| Self {
-            id,
-            self_weak: Weak::clone(self_weak),
-            window_id: window.id(),
-            window: Arc::downgrade(window),
+        let surface = Self::new_unbound(
+            window,
             raster,
-            vsync: Arc::clone(&vsync),
-            generation: AtomicU64::new(0),
-            retired_surface_gate,
-            acks: Arc::new(SurfaceDropAcks::new()),
-            restoration,
-            shared_state,
-            state_endpoint_id: Mutex::new(None),
-            _state_poster: Mutex::new(None),
-            textures,
-            plugin_endpoint: Mutex::new(None),
-            services: Mutex::new(spec.services),
-            attach_op: Mutex::new(()),
-            inner: Mutex::new(SurfaceStateInner {
-                bounds_in_window: spec.initial_bounds_in_window,
-                pixels: spec.initial_pixels,
-                metrics: initial_metrics,
-                lifecycle: initial_lifecycle,
-                focused: initial_focus,
-                settings: initial_settings,
-                display: initial_display,
-                attached_script: None,
-                latest_tree: None,
-                semantics: None,
-                last_platform_views: None,
-                snapshot_retained: false,
-                in_flight_present: false,
-                present_failures: 0,
-                present_retry_timer: None,
-                gpu_dead: false,
-                scheduler: FrameScheduler::new(),
-                in_flight_frame: None,
-                next_frame_seq: 0,
-                active_native_surface: None,
-                closed: false,
-            }),
-        });
-
-        // Connect echo-free SharedStateGroup endpoint if provided.
-        let endpoint_id = if let Some(group) = surface.shared_state.as_ref() {
-            let poster = Arc::new(Poster::new(Arc::new(SurfacePosterSink {
-                surface: Arc::downgrade(&surface),
-            })));
-            let ep_id = group.connect_endpoint(&poster);
-            *surface
-                ._state_poster
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(poster);
-            *surface
-                .state_endpoint_id
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(ep_id);
-            Some(ep_id)
-        } else {
-            None
-        };
-        let plugin_ep = Arc::new(SurfacePluginEndpoint::new(
-            surface.textures.clone(),
-            Arc::clone(&surface.restoration),
-            surface.shared_state.clone(),
-            endpoint_id,
-        ));
-        *surface
-            .plugin_endpoint
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(plugin_ep);
-
+            Arc::clone(&vsync),
+            spec,
+            initial_metrics,
+            initial_lifecycle,
+            initial_focus,
+            initial_settings,
+            initial_display,
+            compositor_enabled,
+            diagnostics,
+            FrameScheduler::new(),
+        );
         let weak = Arc::downgrade(&surface);
         vsync.bind(Arc::new(move |token, time| {
             if let Some(surface) = weak.upgrade() {
-                surface.on_vsync_tick(token, time);
+                if SurfaceCompositorState::is_raster_token(token) {
+                    surface.on_compositor_vsync_tick(token, time);
+                } else {
+                    surface.on_vsync_tick(token, time);
+                }
             }
         }));
         surface
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, SurfaceStateInner> {
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn lock_attach_op(&self) -> MutexGuard<'_, ()> {
+        self.attach_op
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn cancel_scheduling_handles(
+        &self,
+        token: Option<FrameToken>,
+        present_timer: Option<TaskHandle>,
+        open_timer: Option<TaskHandle>,
+    ) {
+        if let Some(timer) = present_timer {
+            timer.cancel();
+        }
+        if let Some(timer) = open_timer {
+            timer.cancel();
+        }
+        if let Some(token) = token {
+            self.vsync.cancel_if_token(token);
+        }
+    }
+
+    fn apply_power_source(&self, source: embedder::PowerSource) {
+        let policy = match source {
+            embedder::PowerSource::Battery => FrameRatePolicy::Adaptive,
+            embedder::PowerSource::External => FrameRatePolicy::High,
+        };
+        self.lock_inner().frame_rate_policy = policy;
+        self.compositor.set_policy(policy);
     }
 
     pub(super) fn id(&self) -> SurfaceId {
         self.id
     }
 
-    pub(super) fn bounds_in_window(&self) -> Rect {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .bounds_in_window
+    #[cfg(test)]
+    pub(super) fn compositor_running(&self) -> bool {
+        self.compositor.running() || self.lock_inner().compositor_generation.is_some()
+    }
+
+    fn admits_native_surface(&self, id: SurfaceId) -> bool {
+        id.0 > self.retired_surface_gate.load(Ordering::Acquire)
     }
 
     pub(super) fn current_generation(&self) -> AttachmentGeneration {
@@ -341,24 +294,114 @@ impl SurfaceCore {
         AttachmentGeneration(next)
     }
 
-    fn cancel_armed_vsync(&self) {
-        let (token, timer) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .cancel_armed_and_in_flight();
-        if let Some(timer) = timer {
-            timer.cancel();
+    /// Stops Raster `CompositorMode` first, cancels its vsync token, clears the
+    /// raster installed scene if motion tracks were active, and commits the latest
+    /// compositor snapshot back to the attached script.
+    fn stop_compositor(&self, announced: Option<Arc<CompositorSnapshot>>) -> bool {
+        let (comp_gen, attached) = {
+            let mut inner = self.lock_inner();
+            let Some(comp_gen) = inner.compositor_generation.take() else {
+                return false;
+            };
+            (comp_gen, inner.attached_script.clone())
+        };
+        let stopped = self
+            .compositor
+            .cancel_and_take(self.vsync.as_ref(), comp_gen);
+        let (attach_gen, snapshot) = if let Some(stopped) = stopped {
+            if stopped.has_motion_tracks {
+                self.raster.clear_installed_scene(self.id);
+            }
+            if let Some(last_vsync) = stopped.last_vsync {
+                self.lock_inner().last_vsync_ms = last_vsync.target_ms;
+            }
+            (
+                Some(stopped.attach_generation),
+                stopped.latest.or(announced),
+            )
+        } else {
+            (None, announced)
+        };
+        if let Some(snapshot) = snapshot
+            && let Some((att_gen, script)) = attached
+            && attach_gen.is_none_or(|expected| expected == att_gen)
+        {
+            script.commit_compositor_state(self.id, att_gen, snapshot);
         }
-        if let Some(token) = token {
-            self.vsync.cancel_if_token(token);
+        true
+    }
+
+    fn on_compositor_vsync_tick(&self, token: FrameToken, time: embedder::FrameTime) {
+        if !self.compositor.expects(token) {
+            return;
         }
+        let weak = Weak::clone(&self.self_weak);
+        let vsync: Arc<dyn Vsync> = Arc::clone(&self.vsync) as Arc<dyn Vsync>;
+        let posted =
+            self.raster
+                .run_compositor_frame(self.id, token, time, vsync, move |outcome| {
+                    if let Some(surface) = weak.upgrade() {
+                        surface.on_compositor_frame_outcome(outcome);
+                    }
+                });
+        if !posted && self.compositor.cancel_callback(token) {
+            let _ = self.stop_compositor(None);
+        }
+    }
+
+    fn on_compositor_frame_outcome(&self, outcome: CompositorFrameOutcome) {
+        match outcome {
+            CompositorFrameOutcome::Ignored | CompositorFrameOutcome::Continued => {}
+            CompositorFrameOutcome::Handoff {
+                generation,
+                attach_generation,
+                snapshot,
+            } => {
+                let matches_active = {
+                    let inner = self.lock_inner();
+                    !inner.closed
+                        && inner.compositor_generation == Some(generation)
+                        && self.current_generation() == attach_generation
+                };
+                if !matches_active {
+                    return;
+                }
+                let _ = self.stop_compositor(snapshot);
+                self.arm_vsync(FrameRateHint::Display);
+            }
+            CompositorFrameOutcome::Stop {
+                attach_generation,
+                fatal,
+            } => {
+                if self.current_generation() != attach_generation {
+                    return;
+                }
+                let _ = self.stop_compositor(None);
+                let (cancel_token, old_present_timer, old_open_timer) = {
+                    let mut inner = self.lock_inner();
+                    if inner.closed {
+                        return;
+                    }
+                    if fatal {
+                        inner.gpu_dead = true;
+                    }
+                    inner.cancel_all_scheduling()
+                };
+                self.cancel_scheduling_handles(cancel_token, old_present_timer, old_open_timer);
+                self.lock_services().request_exit();
+            }
+        }
+    }
+
+    fn cancel_all_scheduling(&self) {
+        let (token, present_timer, open_timer) = self.lock_inner().cancel_all_scheduling();
+        self.cancel_scheduling_handles(token, present_timer, open_timer);
     }
 
     fn arm_vsync(&self, hint: FrameRateHint) {
         let token = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed || inner.gpu_dead || inner.attached_script.is_none() {
+            let mut inner = self.lock_inner();
+            if !inner.can_schedule_frame() {
                 return;
             }
             inner.scheduler.request()
@@ -369,12 +412,22 @@ impl SurfaceCore {
     }
 
     fn on_vsync_tick(&self, token: FrameToken, time: embedder::FrameTime) {
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        if let Some(hub) = self.diagnostics.as_ref() {
+            hub.note_actual_refresh_rate(embedder::snapped_refresh_rate(time.interval_ms));
+        }
         let target = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed || inner.gpu_dead || !inner.scheduler.accept(token) {
+            let mut inner = self.lock_inner();
+            if inner.closed || !inner.scheduler.accept(token) {
                 return;
             }
-            if inner.in_flight_present {
+            inner.last_vsync_ms = time.target_ms;
+            if !inner.can_schedule_frame() {
+                let _ = inner.scheduler.cancel();
+                let _ = inner.scheduler.finish(false);
+                return;
+            }
+            if inner.in_flight_present.is_some() {
                 // Backpressure: wait for the current raster present to complete before ticking next frame.
                 let next = inner.scheduler.finish(true);
                 drop(inner);
@@ -395,6 +448,7 @@ impl SurfaceCore {
                 let ticket = FrameTicket::new(Weak::clone(&self.self_weak), generation, seq);
                 Some((generation, script, ticket))
             } else {
+                let _ = inner.scheduler.cancel();
                 let _ = inner.scheduler.finish(false);
                 None
             }
@@ -406,19 +460,17 @@ impl SurfaceCore {
 
     fn abort_script_frame(&self, generation: AttachmentGeneration, seq: u64) {
         let next_token = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut inner = self.lock_inner();
             if inner.in_flight_frame != Some((generation, seq)) {
                 return;
             }
             inner.in_flight_frame = None;
-            let next = inner.scheduler.finish(false);
-            if inner.closed || inner.gpu_dead || inner.attached_script.is_none() {
-                if next.is_some() {
-                    let _ = inner.scheduler.cancel();
-                }
+            if !inner.can_schedule_frame() {
+                let _ = inner.scheduler.cancel();
+                let _ = inner.scheduler.finish(false);
                 None
             } else {
-                next
+                inner.scheduler.finish(false)
             }
         };
         if let Some(token) = next_token {
@@ -430,31 +482,81 @@ impl SurfaceCore {
     fn on_present_complete(
         &self,
         generation: AttachmentGeneration,
+        present_seq: u64,
         result: Result<Presented, crate::raster::Status>,
         again: bool,
+        compositor_candidate: Option<(Arc<LayerTree>, Arc<[PlatformViewPlacement]>)>,
     ) {
         let after = after_present(result, again);
-        let (rearm_now, retry_delay_ms, cancel_token, old_timer, request_exit) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            inner.in_flight_present = false;
+        let (
+            rearm_now,
+            retry_delay_ms,
+            cancel_token,
+            old_present_timer,
+            old_open_timer,
+            request_exit,
+        ) = {
+            let mut inner = self.lock_inner();
             if inner.closed {
                 return;
             }
+            // Generation check MUST run before mutating `in_flight_present` or acting on
+            // `Stop`/`Fatal`/`Retry`/`Shown` so a stale callback cannot clobber a new binding.
             let same_gen =
                 self.current_generation() == generation && inner.attached_script.is_some();
+            if !same_gen {
+                return;
+            }
+            if inner.in_flight_present == Some((generation, present_seq)) {
+                inner.in_flight_present = None;
+            }
+            let can_schedule = inner.can_schedule_frame();
             match after {
                 AfterPresent::Shown { again } => {
                     inner.present_failures = 0;
                     let old_timer = inner.present_retry_timer.take();
-                    (again && same_gen, None, None, old_timer, false)
+                    let activated_compositor = if again
+                        && can_schedule
+                        && self.compositor_enabled
+                        && inner.in_flight_frame.is_none()
+                        && inner.in_flight_present.is_none()
+                        && let Some((tree, views)) = compositor_candidate
+                        && inner
+                            .latest_tree
+                            .as_ref()
+                            .is_some_and(|latest| Arc::ptr_eq(latest, &tree))
+                    {
+                        let cancel_ui = inner.scheduler.cancel();
+                        let raster_token = self.compositor.activate(
+                            self.vsync.as_ref(),
+                            cancel_ui,
+                            generation,
+                            tree,
+                            views,
+                            inner.frame_rate_policy,
+                            inner.last_vsync_ms,
+                        );
+                        inner.compositor_generation = Some(raster_token.0);
+                        true
+                    } else {
+                        false
+                    };
+                    (
+                        again && can_schedule && !activated_compositor,
+                        None,
+                        None,
+                        old_timer,
+                        None,
+                        false,
+                    )
                 }
                 AfterPresent::Retry => {
                     inner.present_failures = inner.present_failures.saturating_add(1);
                     let delay_ms = present_retry_delay_ms(inner.present_failures);
                     let old_timer = inner.present_retry_timer.take();
-                    if same_gen {
+                    if can_schedule {
                         match delay_ms {
-                            None => (true, None, None, old_timer, false),
+                            None => (true, None, None, old_timer, None, false),
                             Some(ms) => {
                                 tracing::warn!(
                                     target: "impasto::render::surface",
@@ -463,22 +565,22 @@ impl SurfaceCore {
                                     delay_ms = ms,
                                     "multi-window present retry entering backoff"
                                 );
-                                (false, Some(ms), None, old_timer, false)
+                                (false, Some(ms), None, old_timer, None, false)
                             }
                         }
                     } else {
-                        (false, None, None, old_timer, false)
+                        (false, None, None, old_timer, None, false)
                     }
                 }
                 AfterPresent::Rejected => {
                     inner.present_failures = 0;
                     let old_timer = inner.present_retry_timer.take();
-                    (false, None, None, old_timer, false)
+                    (false, None, None, old_timer, None, false)
                 }
                 AfterPresent::Stop => {
                     inner.present_failures = 0;
-                    let (token, old_timer) = inner.cancel_armed_and_in_flight();
-                    (false, None, token, old_timer, true)
+                    let (token, old_timer, open_timer) = inner.cancel_all_scheduling();
+                    (false, None, token, old_timer, open_timer, true)
                 }
                 AfterPresent::Fatal => {
                     inner.present_failures = 0;
@@ -488,63 +590,323 @@ impl SurfaceCore {
                         surface = self.id.0,
                         "fatal raster device error on surface; stopping presentation"
                     );
-                    let (token, old_timer) = inner.cancel_armed_and_in_flight();
-                    (false, None, token, old_timer, true)
+                    let (token, old_timer, open_timer) = inner.cancel_all_scheduling();
+                    (false, None, token, old_timer, open_timer, true)
                 }
             }
         };
-        if let Some(timer) = old_timer {
-            timer.cancel();
-        }
-        if let Some(token) = cancel_token {
-            self.vsync.cancel_if_token(token);
-        }
+        self.cancel_scheduling_handles(cancel_token, old_present_timer, old_open_timer);
         if request_exit {
-            self.services
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .request_exit();
+            self.lock_services().request_exit();
             return;
         }
         if rearm_now {
             self.arm_vsync(FrameRateHint::Display);
         } else if let Some(ms) = retry_delay_ms {
-            let weak = Weak::clone(&self.self_weak);
-            let handle = self.raster.schedule_after(
-                Duration::from_millis(u64::try_from(ms).unwrap_or(16)),
-                move || {
-                    if let Some(surface) = weak.upgrade() {
-                        surface.on_present_retry_timer(generation);
-                    }
-                },
+            self.schedule_present_retry(generation, ms);
+        }
+    }
+
+    fn schedule_present_retry(&self, generation: AttachmentGeneration, delay_ms: i64) {
+        let weak = Weak::clone(&self.self_weak);
+        let handle = self.raster.schedule_after(
+            Duration::from_millis(u64::try_from(delay_ms).unwrap_or(16)),
+            move || {
+                if let Some(surface) = weak.upgrade() {
+                    surface.on_present_retry_timer(generation);
+                }
+            },
+        );
+        let mut inner = self.lock_inner();
+        if self.current_generation() == generation && inner.can_schedule_frame() {
+            if let Some(prev) = inner.present_retry_timer.replace(handle) {
+                prev.cancel();
+            }
+        } else {
+            drop(inner);
+            handle.cancel();
+        }
+    }
+
+    fn on_present_retry_timer(&self, generation: AttachmentGeneration) {
+        let should_arm = {
+            let mut inner = self.lock_inner();
+            inner.present_retry_timer = None;
+            self.current_generation() == generation && inner.can_schedule_frame()
+        };
+        if should_arm {
+            self.arm_vsync(FrameRateHint::Display);
+        }
+    }
+
+    fn trigger_pending_open_retry(&self, generation: AttachmentGeneration, rearm_gave_up: bool) {
+        let should_post = {
+            let inner = self.lock_inner();
+            !inner.closed
+                && !inner.gpu_dead
+                && !inner.surface_open
+                && !inner.is_paused()
+                && inner.pending_open_retry
+        };
+        if !should_post {
+            return;
+        }
+        let weak = Weak::clone(&self.self_weak);
+        self.raster.retry_pending_native_surface(
+            self.id,
+            rearm_gave_up,
+            Arc::clone(&self.acks),
+            move |outcome| {
+                if let Some(surface) = weak.upgrade() {
+                    surface.on_native_surface_open_result(generation, outcome);
+                }
+            },
+        );
+    }
+
+    fn on_open_retry_timer(&self, generation: AttachmentGeneration, native_id: SurfaceId) {
+        let should_retry = {
+            let mut inner = self.lock_inner();
+            inner.open_retry_timer = None;
+            !inner.closed
+                && !inner.gpu_dead
+                && !inner.surface_open
+                && !inner.is_paused()
+                && inner.pending_open_retry
+                && self.admits_native_surface(native_id)
+        };
+        if should_retry {
+            self.trigger_pending_open_retry(generation, false);
+        }
+    }
+
+    fn on_native_surface_open_result(
+        &self,
+        generation: AttachmentGeneration,
+        outcome: NativeSurfaceOpenOutcome,
+    ) {
+        match outcome {
+            NativeSurfaceOpenOutcome::Stale => {}
+            NativeSurfaceOpenOutcome::Opened { id, .. } => self.handle_native_surface_opened(id),
+            NativeSurfaceOpenOutcome::Retry {
+                id,
+                attempts,
+                retry,
+            } => self.handle_native_surface_open_retry(generation, id, attempts, retry),
+            NativeSurfaceOpenOutcome::Failed { id, status } => {
+                self.handle_native_surface_open_failed(generation, id, status);
+            }
+        }
+    }
+
+    fn handle_native_surface_opened(&self, id: SurfaceId) {
+        let (accepted, old_present_timer, old_open_timer, should_arm) = {
+            let mut inner = self.lock_inner();
+            if inner.closed
+                || !self.admits_native_surface(id)
+                || inner
+                    .active_native_surface
+                    .is_some_and(|active| active.0 > id.0)
+            {
+                (false, None, None, false)
+            } else {
+                inner.active_native_surface = Some(id);
+                inner.surface_open = true;
+                inner.pending_open_retry = false;
+                inner.last_open_error = None;
+                inner.present_failures = 0;
+                let old_present_timer = inner.present_retry_timer.take();
+                let old_open_timer = inner.open_retry_timer.take();
+                let should_arm = inner.can_schedule_frame();
+                (true, old_present_timer, old_open_timer, should_arm)
+            }
+        };
+        self.cancel_scheduling_handles(None, old_present_timer, old_open_timer);
+        if !accepted {
+            return;
+        }
+        self.lock_services().surface_attached(id);
+        if should_arm {
+            self.arm_vsync(FrameRateHint::Display);
+        }
+    }
+
+    fn handle_native_surface_open_retry(
+        &self,
+        generation: AttachmentGeneration,
+        id: SurfaceId,
+        attempts: u32,
+        retry: OpenRetry,
+    ) {
+        let (should_schedule, old_open_timer) = {
+            let mut inner = self.lock_inner();
+            if inner.closed
+                || inner.gpu_dead
+                || !self.admits_native_surface(id)
+                || inner
+                    .active_native_surface
+                    .is_some_and(|active| active.0 >= id.0)
+            {
+                (false, None)
+            } else {
+                inner.pending_open_retry = true;
+                inner.last_open_error = Some(crate::raster::Status::NotReady);
+                let old_open_timer = inner.open_retry_timer.take();
+                let should_schedule = matches!(retry, OpenRetry::Again) && !inner.is_paused();
+                (should_schedule, old_open_timer)
+            }
+        };
+        self.cancel_scheduling_handles(None, None, old_open_timer);
+        if should_schedule {
+            tracing::warn!(
+                target: "impasto::render::surface",
+                surface = self.id.0,
+                native = id.0,
+                attempts,
+                "native surface open not ready; scheduling retry"
             );
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let weak = Weak::clone(&self.self_weak);
+            let handle = self
+                .raster
+                .schedule_after(Duration::from_millis(16), move || {
+                    if let Some(surface) = weak.upgrade() {
+                        surface.on_open_retry_timer(generation, id);
+                    }
+                });
+            let mut inner = self.lock_inner();
             if !inner.closed
                 && !inner.gpu_dead
-                && self.current_generation() == generation
-                && inner.attached_script.is_some()
+                && !inner.surface_open
+                && !inner.is_paused()
+                && inner.pending_open_retry
+                && self.admits_native_surface(id)
             {
-                if let Some(prev) = inner.present_retry_timer.replace(handle) {
+                if let Some(prev) = inner.open_retry_timer.replace(handle) {
                     prev.cancel();
                 }
             } else {
                 drop(inner);
                 handle.cancel();
             }
+        } else if matches!(retry, OpenRetry::GaveUp) {
+            tracing::error!(
+                target: "impasto::render::surface",
+                surface = self.id.0,
+                native = id.0,
+                attempts,
+                "native surface open failed; stopping retry until resume or resize"
+            );
         }
     }
 
-    fn on_present_retry_timer(&self, generation: AttachmentGeneration) {
-        let should_arm = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            inner.present_retry_timer = None;
-            !inner.closed
-                && !inner.gpu_dead
-                && self.current_generation() == generation
-                && inner.attached_script.is_some()
+    fn handle_native_surface_open_failed(
+        &self,
+        generation: AttachmentGeneration,
+        id: SurfaceId,
+        status: crate::raster::Status,
+    ) {
+        let (cancel_token, old_present_timer, old_open_timer, request_exit) = {
+            let mut inner = self.lock_inner();
+            if inner.closed
+                || !self.admits_native_surface(id)
+                || inner
+                    .active_native_surface
+                    .is_some_and(|active| active.0 > id.0)
+            {
+                return;
+            }
+            inner.last_open_error = Some(status);
+            inner.pending_open_retry = false;
+            let same_gen = self.current_generation() == generation;
+            if same_gen
+                && matches!(
+                    status,
+                    crate::raster::Status::DeviceLost | crate::raster::Status::NoDevice(_)
+                )
+            {
+                inner.gpu_dead = true;
+                let (token, present_timer, open_timer) = inner.cancel_all_scheduling();
+                (token, present_timer, open_timer, true)
+            } else {
+                let open_timer = inner.open_retry_timer.take();
+                (None, None, open_timer, false)
+            }
         };
-        if should_arm {
-            self.arm_vsync(FrameRateHint::Display);
+        self.cancel_scheduling_handles(cancel_token, old_present_timer, old_open_timer);
+        tracing::error!(
+            target: "impasto::render::surface",
+            surface = self.id.0,
+            native = id.0,
+            %status,
+            "native surface open failed"
+        );
+        if request_exit {
+            self.lock_services().request_exit();
+        }
+    }
+
+    fn on_native_surface_changed(
+        &self,
+        generation: AttachmentGeneration,
+        native_id: SurfaceId,
+        changed: Changed,
+        pending: PendingMetrics,
+    ) {
+        match (changed, pending) {
+            (Changed::Staged { resized: true }, _) => {
+                let should_arm = {
+                    let inner = self.lock_inner();
+                    inner.active_native_surface == Some(native_id) && inner.can_schedule_frame()
+                };
+                if should_arm {
+                    self.arm_vsync(FrameRateHint::Display);
+                }
+            }
+            (_, PendingMetrics::Rearm) => {
+                let should_retry = {
+                    let mut inner = self.lock_inner();
+                    if !inner.closed
+                        && !inner.gpu_dead
+                        && !inner.surface_open
+                        && self.admits_native_surface(native_id)
+                    {
+                        inner.pending_open_retry = true;
+                        !inner.is_paused()
+                    } else {
+                        false
+                    }
+                };
+                if should_retry {
+                    self.trigger_pending_open_retry(generation, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_native_surface_retired(&self, native_id: SurfaceId, dropped: bool) {
+        if self.lock_inner().active_native_surface == Some(native_id) {
+            let _ = self.stop_compositor(None);
+        }
+        let (token, present_timer, open_timer) = {
+            let mut inner = self.lock_inner();
+            if inner.active_native_surface == Some(native_id) {
+                inner.active_native_surface = None;
+                inner.surface_open = false;
+                inner.in_flight_present = None;
+                inner.cancel_all_scheduling()
+            } else {
+                (None, None, None)
+            }
+        };
+        self.cancel_scheduling_handles(token, present_timer, open_timer);
+        if dropped {
+            tracing::info!(
+                target: "impasto::render::surface",
+                surface = self.id.0,
+                native = native_id.0,
+                "native surface retired"
+            );
         }
     }
 
@@ -553,12 +915,18 @@ impl SurfaceCore {
         generation: AttachmentGeneration,
         script_id: ScriptContextId,
     ) {
-        let _op = self
-            .attach_op
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _op = self.lock_attach_op();
+        let is_current = self
+            .lock_inner()
+            .attached_script
+            .as_ref()
+            .is_some_and(|(g, s)| *g == generation && s.id() == script_id);
+        if !is_current {
+            return;
+        }
+        let _ = self.stop_compositor(None);
         let (matched, token, timer) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut inner = self.lock_inner();
             let is_current = inner
                 .attached_script
                 .as_ref()
@@ -567,25 +935,15 @@ impl SurfaceCore {
                 return;
             }
             inner.attached_script = None;
-            inner.semantics = None;
-            inner.last_platform_views = None;
-            inner.latest_tree = None;
+            inner.clear_attached_presentation_state(true);
             let (token, timer) = inner.cancel_armed_and_in_flight();
             (true, token, timer)
         };
         if matched {
             let _ = self.bump_generation();
-            if let Some(timer) = timer {
-                timer.cancel();
-            }
-            if let Some(token) = token {
-                self.vsync.cancel_if_token(token);
-            }
+            self.cancel_scheduling_handles(token, timer, None);
             self.clear_surface_ui_overlays();
-            if let Some(window) = self.window.upgrade() {
-                window.set_surface_back_enabled(self.id, false);
-                window.set_surface_ime_active(self.id, false);
-            }
+            self.clear_window_surface_controls();
         }
     }
 
@@ -593,87 +951,12 @@ impl SurfaceCore {
         self.arm_vsync(FrameRateHint::Display);
     }
 
-    pub(super) fn notify_prefetch_done(
-        &self,
-        source: Arc<str>,
-        status: Result<(), (ImageErrorCode, String)>,
-    ) {
-        let script = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .attached_script
-            .as_ref()
-            .map(|(_, s)| Arc::clone(s));
-        if let Some(script) = script {
-            script.notify_prefetch_done(source, status);
-        }
-    }
-
-    pub(super) fn notify_image_cache_cleared(&self, scope: ImageCacheScope) {
-        let script = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .attached_script
-            .as_ref()
-            .map(|(_, s)| Arc::clone(s));
-        if let Some(script) = script {
-            script.notify_image_cache_cleared(scope);
-        }
-    }
-
     pub(super) fn request_frame_from_script(&self, generation: AttachmentGeneration) {
         if self.current_generation() != generation {
             return;
         }
+        let _ = self.stop_compositor(None);
         self.arm_vsync(FrameRateHint::Display);
-    }
-
-    pub(super) fn note_script_back_enabled(&self, generation: AttachmentGeneration, enabled: bool) {
-        if self.current_generation() != generation {
-            return;
-        }
-        if let Some(window) = self.window.upgrade() {
-            window.set_surface_back_enabled(self.id, enabled);
-        }
-    }
-
-    pub(super) fn note_script_cursor(
-        &self,
-        generation: AttachmentGeneration,
-        cursor: crate::style::Cursor,
-    ) {
-        if self.current_generation() != generation {
-            return;
-        }
-        self.services
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .set_cursor(cursor);
-    }
-
-    pub(super) fn note_script_ime(&self, generation: AttachmentGeneration, ime: ImeUpdate) {
-        if self.current_generation() != generation {
-            return;
-        }
-        let active = !matches!(ime, ImeUpdate::Hide);
-        self.services
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .apply_ime(&ime);
-        if let Some(window) = self.window.upgrade() {
-            window.set_surface_ime_active(self.id, active);
-        }
-    }
-
-    pub(super) fn note_unhandled_back(&self, generation: AttachmentGeneration) {
-        if self.current_generation() != generation {
-            return;
-        }
-        if let Some(window) = self.window.upgrade() {
-            window.notify_unhandled_back();
-        }
     }
 
     pub(super) fn on_script_frame(
@@ -695,31 +978,16 @@ impl SurfaceCore {
             window.set_surface_back_enabled(self.id, enabled);
         }
 
-        let include_pv_semantics = self
-            .services
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .semantics_include_platform_views();
-
+        let include_pv_semantics = self.lock_services().semantics_include_platform_views();
         let output_again = output.again;
-        let (
-            tree_to_present,
-            scale,
-            next_token,
-            drag_regions,
-            ime,
-            clipboard,
-            exit,
-            semantics_nodes,
-            platform_views_update,
-            views_for_raster,
-        ) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let (tree_to_present, present_seq, scale, next_token, side_effects, views_for_raster) = {
+            let mut inner = self.lock_inner();
             if inner.in_flight_frame != Some((generation, seq)) {
                 return;
             }
             inner.in_flight_frame = None;
-            if inner.closed || inner.gpu_dead || self.current_generation() != generation {
+            if self.current_generation() != generation || !inner.can_schedule_frame() {
+                let _ = inner.scheduler.cancel();
                 let _ = inner.scheduler.finish(false);
                 return;
             }
@@ -730,99 +998,58 @@ impl SurfaceCore {
                     inner.snapshot_retained = false;
                 }
             }
-            let semantics_nodes = output.semantics.and_then(|patch| {
-                let projection = inner
-                    .semantics
-                    .get_or_insert_with(|| Projection::new(patch.root));
-                projection
-                    .apply(&patch, include_pv_semantics)
-                    .map(|nodes| nodes.to_vec())
-            });
-            let views_for_raster = output
-                .platform_views
-                .clone()
-                .or_else(|| inner.last_platform_views.clone())
-                .unwrap_or_default();
-            let platform_views_update = match output.platform_views {
-                Some(views) => {
-                    let changed = inner
-                        .last_platform_views
-                        .as_ref()
-                        .is_none_or(|prev| !Arc::ptr_eq(prev, &views));
-                    if changed {
-                        inner.last_platform_views = Some(Arc::clone(&views));
-                        Some(views)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
-
+            let ProjectedFrameOverlays {
+                semantics_nodes,
+                platform_views,
+                views_for_raster,
+            } = inner.project_frame_semantics_and_views(
+                output.semantics,
+                output.platform_views,
+                include_pv_semantics,
+            );
             let tree = inner.latest_tree.clone();
             let scale = inner.metrics.device_pixel_ratio;
-            let next_token = inner.scheduler.finish(output.again);
-            if tree.is_some() {
-                inner.in_flight_present = true;
-            }
+            let has_compositor_tracks = self.compositor_enabled
+                && output.again
+                && tree.as_deref().is_some_and(tree_has_compositor_tracks);
+            // Defer pre-arming the next UI token when this frame is eligible to hand off
+            // to Raster `CompositorMode` on present completion.
+            let next_token = inner
+                .scheduler
+                .finish(output.again && !has_compositor_tracks);
+            let present_seq = if tree.is_some() {
+                inner.next_present_seq = inner.next_present_seq.wrapping_add(1);
+                let seq = inner.next_present_seq;
+                inner.in_flight_present = Some((generation, seq));
+                seq
+            } else {
+                0
+            };
+            let side_effects = FrameSideEffects {
+                drag_regions: output.window_drag_regions,
+                ime: output.ime,
+                clipboard: output.clipboard,
+                exit: output.exit,
+                cursor,
+                semantics_nodes,
+                platform_views,
+            };
             (
                 tree,
+                present_seq,
                 scale,
                 next_token,
-                output.window_drag_regions,
-                output.ime,
-                output.clipboard,
-                output.exit,
-                semantics_nodes,
-                platform_views_update,
+                side_effects,
                 views_for_raster,
             )
         };
 
-        if let Some(regions) = drag_regions.as_deref()
-            && let Some(window) = self.window.upgrade()
-        {
-            window.update_surface_drag_regions(self.id, regions);
-        }
-        if ime.is_some()
-            || clipboard.is_some()
-            || exit
-            || cursor.is_some()
-            || semantics_nodes.is_some()
-            || platform_views_update.is_some()
-        {
-            let ime_active_update = ime.as_ref().map(|u| !matches!(u, ImeUpdate::Hide));
-            {
-                let services = self
-                    .services
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if let Some(ime_update) = ime.as_ref() {
-                    services.apply_ime(ime_update);
-                }
-                if let Some(c) = cursor {
-                    services.set_cursor(c);
-                }
-                if let Some(nodes) = semantics_nodes.as_deref() {
-                    services.semantics(nodes);
-                }
-                if let Some(views) = platform_views_update.as_deref() {
-                    services.platform_views(self.id, views);
-                }
-                if let Some(text) = clipboard.as_deref() {
-                    let _ = services.set_clipboard(text);
-                }
-                if exit {
-                    services.request_exit();
-                }
-            }
-            if let Some(active) = ime_active_update
-                && let Some(window) = self.window.upgrade()
-            {
-                window.set_surface_ime_active(self.id, active);
-            }
-        }
+        self.apply_frame_side_effects(side_effects);
         if let Some(tree) = tree_to_present {
+            self.record_frame_diagnostics(present_seq, &tree);
+            let compositor_candidate =
+                (self.compositor_enabled && output_again && tree_has_compositor_tracks(&tree))
+                    .then(|| (Arc::clone(&tree), Arc::clone(&views_for_raster)));
             let weak_self = Weak::clone(&self.self_weak);
             let posted = self.raster.submit_and_present(
                 self.id,
@@ -832,15 +1059,21 @@ impl SurfaceCore {
                 views_for_raster,
                 move |result| {
                     if let Some(surface) = weak_self.upgrade() {
-                        surface.on_present_complete(generation, result, output_again);
+                        surface.on_present_complete(
+                            generation,
+                            present_seq,
+                            result,
+                            output_again,
+                            compositor_candidate,
+                        );
                     }
                 },
             );
             if !posted {
-                self.inner
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .in_flight_present = false;
+                let mut inner = self.lock_inner();
+                if inner.in_flight_present == Some((generation, present_seq)) {
+                    inner.in_flight_present = None;
+                }
             }
         }
         if let Some(token) = next_token {
@@ -850,8 +1083,9 @@ impl SurfaceCore {
     }
 
     pub(super) fn apply_projected_metrics(&self, metrics: Metrics) {
+        let _ = self.stop_compositor(None);
         let target = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut inner = self.lock_inner();
             if inner.closed || inner.metrics == metrics {
                 return;
             }
@@ -861,287 +1095,198 @@ impl SurfaceCore {
                 .as_ref()
                 .map(|(generation, script)| (*generation, Arc::clone(script)))
         };
+        if let Some(hub) = self.diagnostics.as_ref() {
+            hub.note_metrics(metrics);
+        }
         if let Some((generation, script)) = target {
             script.deliver_command(self.id, generation, PlatformCommand::Metrics(metrics));
         }
     }
 
-    pub(super) fn apply_window_lifecycle(&self, lifecycle: Lifecycle) {
-        let target = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+    fn transition_lifecycle(
+        &self,
+        lifecycle: Lifecycle,
+    ) -> Option<(AttachmentGeneration, Arc<ScriptCore>)> {
+        let entering_pause = matches!(
+            lifecycle,
+            Lifecycle::Hidden | Lifecycle::Paused | Lifecycle::Detached
+        );
+        // Stop CompositorMode FIRST before cancelling UI vsync on Hidden/Paused/Detached.
+        if entering_pause {
+            let _ = self.stop_compositor(None);
+        }
+        let (
+            changed,
+            target,
+            cancel_token,
+            old_present_timer,
+            old_open_timer,
+            should_arm,
+            should_retry_open,
+        ) = {
+            let mut inner = self.lock_inner();
             if inner.closed || inner.lifecycle == lifecycle {
-                return;
+                return None;
             }
+            let was_paused = inner.is_paused();
             inner.lifecycle = lifecycle;
-            inner
+            let now_paused = inner.is_paused();
+            let target = inner
                 .attached_script
                 .as_ref()
-                .map(|(generation, script)| (*generation, Arc::clone(script)))
+                .map(|(generation, script)| (*generation, Arc::clone(script)));
+            if now_paused {
+                let (token, present_timer, open_timer) = inner.cancel_all_scheduling();
+                (true, target, token, present_timer, open_timer, false, false)
+            } else if was_paused {
+                let should_arm = inner.can_schedule_frame();
+                let should_retry_open = !should_arm
+                    && inner.pending_open_retry
+                    && !inner.surface_open
+                    && !inner.gpu_dead;
+                (
+                    true,
+                    target,
+                    None,
+                    None,
+                    None,
+                    should_arm,
+                    should_retry_open,
+                )
+            } else {
+                (true, target, None, None, None, false, false)
+            }
         };
-        if let Some((generation, script)) = target {
+        if !changed {
+            return None;
+        }
+        self.cancel_scheduling_handles(cancel_token, old_present_timer, old_open_timer);
+        if should_arm {
+            self.arm_vsync(FrameRateHint::Display);
+        } else if should_retry_open {
+            self.trigger_pending_open_retry(self.current_generation(), true);
+        }
+        target
+    }
+
+    pub(super) fn apply_window_lifecycle(&self, lifecycle: Lifecycle) {
+        if let Some((generation, script)) = self.transition_lifecycle(lifecycle) {
             script.deliver_command(self.id, generation, PlatformCommand::Lifecycle(lifecycle));
         }
     }
 
-    pub(super) fn apply_surface_focus(&self, focused: bool) {
-        let target = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed || inner.focused == focused {
-                return;
-            }
-            inner.focused = focused;
-            inner
-                .attached_script
-                .as_ref()
-                .map(|(generation, script)| (*generation, Arc::clone(script)))
-        };
-        if let Some((generation, script)) = target {
-            script.deliver_command(self.id, generation, PlatformCommand::WindowFocus(focused));
-            if !focused {
-                script.deliver_command(self.id, generation, PlatformCommand::ImeDismissed);
-            }
-        }
-    }
-
-    pub(super) fn apply_window_settings(&self, settings: PlatformSettings) {
-        let target = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed || inner.settings == settings {
-                return;
-            }
-            inner.settings = settings.clone();
-            inner
-                .attached_script
-                .as_ref()
-                .map(|(generation, script)| (*generation, Arc::clone(script)))
-        };
-        if let Some((generation, script)) = target {
-            script.deliver_command(self.id, generation, PlatformCommand::Settings(settings));
-        }
-    }
-
-    pub(super) fn apply_window_display(&self, display: WindowDisplay) {
-        let target = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed || inner.display == display {
-                return;
-            }
-            inner.display = display.clone();
-            inner
-                .attached_script
-                .as_ref()
-                .map(|(generation, script)| (*generation, Arc::clone(script)))
-        };
-        if let Some((generation, script)) = target {
-            script.deliver_command(self.id, generation, PlatformCommand::WindowDisplay(display));
-        }
-    }
-
-    fn clear_surface_ui_overlays(&self) {
-        let services = self
-            .services
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        services.platform_views(self.id, &[]);
-        services.apply_ime(&ImeUpdate::Hide);
-        services.semantics(&[]);
-    }
-
-    pub fn has_retained_snapshot(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .snapshot_retained
-    }
-
     pub(super) fn close_inner(&self, notify_window: bool) {
-        let _op = self
-            .attach_op
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _op = self.lock_attach_op();
+        let _ = self.stop_compositor(None);
         let detached_script = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut inner = self.lock_inner();
             if inner.closed {
                 return;
             }
             inner.closed = true;
             inner.snapshot_retained = false;
-            inner.latest_tree = None;
-            inner.semantics = None;
-            inner.last_platform_views = None;
+            inner.clear_attached_presentation_state(true);
             inner.attached_script.take()
         };
         let _ = self.bump_generation();
-        self.cancel_armed_vsync();
+        self.cancel_all_scheduling();
         self.clear_surface_ui_overlays();
-        if let Some(ep) = self
-            .plugin_endpoint
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            ep.close();
-        }
-        *self
-            ._state_poster
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
         if let Some((generation, script)) = detached_script {
             script.detach_from_surface(self.id, generation);
         }
-        self.raster.unregister_surface_sync(self.id);
-        self.acks.close();
-        if notify_window && let Some(window) = self.window.upgrade() {
-            window.unregister_surface(self.id);
-        }
-    }
-}
-
-impl SurfaceHandle for SurfaceCore {
-    fn id(&self) -> SurfaceId {
-        self.id
+        self.teardown_surface_endpoints(notify_window);
     }
 
-    fn window_id(&self) -> WindowId {
-        self.window_id
-    }
-
-    fn attachment_generation(&self) -> AttachmentGeneration {
-        self.current_generation()
-    }
-
-    fn attached_script_id(&self) -> Option<ScriptContextId> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .attached_script
-            .as_ref()
-            .map(|(_, script)| script.id())
-    }
-
-    fn current_metrics(&self) -> Metrics {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .metrics
-    }
-
-    fn update_bounds_in_window(&self, frame_in_window: Rect, pixels: PixelSize) {
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed {
-                return;
-            }
-            inner.bounds_in_window = frame_in_window;
-            inner.pixels = pixels;
-        }
-        if let Some(window) = self.window.upgrade() {
-            window.reproject_surface(self.id);
-        }
-    }
-
-    fn native_surface_ready(&self, target: SurfaceTarget) {
+    fn native_surface_ready_inner(&self, target: SurfaceTarget) {
         let native_id = target.id;
-        let old_timer = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed {
+        if !self.admits_native_surface(native_id) {
+            return;
+        }
+        let _ = self.stop_compositor(None);
+        let generation = self.current_generation();
+        let (old_present_timer, old_open_timer) = {
+            let mut inner = self.lock_inner();
+            if inner.closed || inner.gpu_dead {
                 return;
             }
-            inner.active_native_surface = Some(native_id);
             inner.present_failures = 0;
-            inner.present_retry_timer.take()
+            inner.pending_open_retry = false;
+            inner.last_open_error = None;
+            (
+                inner.present_retry_timer.take(),
+                inner.open_retry_timer.take(),
+            )
         };
-        if let Some(timer) = old_timer {
-            timer.cancel();
-        }
-        self.services
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .surface_attached(native_id);
+        self.cancel_scheduling_handles(None, old_present_timer, old_open_timer);
+        let weak = Weak::clone(&self.self_weak);
         self.raster
-            .open_native_surface(self.id, target, Arc::clone(&self.acks));
-        self.arm_vsync(FrameRateHint::Display);
+            .open_native_surface(self.id, target, Arc::clone(&self.acks), move |outcome| {
+                if let Some(surface) = weak.upgrade() {
+                    surface.on_native_surface_open_result(generation, outcome);
+                }
+            });
     }
 
-    fn native_surface_changed(&self, id: SurfaceId, pixels: PixelSize) {
-        let metrics = self.current_metrics();
+    fn native_surface_changed_inner(&self, id: SurfaceId, pixels: PixelSize) {
+        let generation = self.current_generation();
+        let metrics = self.lock_inner().metrics;
+        let weak = Weak::clone(&self.self_weak);
         self.raster
-            .change_native_surface(self.id, id, metrics, pixels);
+            .change_native_surface(self.id, id, metrics, pixels, move |changed, pending| {
+                if let Some(surface) = weak.upgrade() {
+                    surface.on_native_surface_changed(generation, id, changed, pending);
+                }
+            });
     }
 
-    fn begin_destroy_native_surface(&self, id: SurfaceId) -> DropWait {
+    fn begin_destroy_native_surface_inner(&self, id: SurfaceId) -> DropWait {
         self.retired_surface_gate.fetch_max(id.0, Ordering::AcqRel);
         if self.acks.arm(id) {
-            {
-                let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-                if inner.active_native_surface == Some(id) {
+            // Stop CompositorMode FIRST, then cancel armed UI vsync and timers.
+            let _ = self.stop_compositor(None);
+            let (token, present_timer, open_timer) = {
+                let mut inner = self.lock_inner();
+                if inner
+                    .active_native_surface
+                    .is_none_or(|active| active.0 <= id.0)
+                {
                     inner.active_native_surface = None;
+                    inner.surface_open = false;
+                    inner.pending_open_retry = false;
+                    inner.in_flight_present = None;
+                    inner.cancel_all_scheduling()
+                } else {
+                    (None, None, None)
                 }
-            }
-            self.cancel_armed_vsync();
-            self.raster
-                .retire_native_surface(self.id, id, Arc::clone(&self.acks));
+            };
+            self.cancel_scheduling_handles(token, present_timer, open_timer);
+            let weak = Weak::clone(&self.self_weak);
+            self.raster.retire_native_surface(
+                self.id,
+                id,
+                Arc::clone(&self.acks),
+                move |dropped| {
+                    if let Some(surface) = weak.upgrade() {
+                        surface.on_native_surface_retired(id, dropped);
+                    }
+                },
+            );
         }
         self.acks.waiter()
     }
 
-    fn poll_native_surface_dropped(&self, id: SurfaceId) -> bool {
-        self.acks.poll(id)
-    }
-
-    fn attach_script(
+    fn attach_script_inner(
         &self,
         script: Arc<dyn ScriptHandle>,
         options: AttachScriptOptions,
     ) -> Result<AttachmentGeneration, SessionError> {
-        let _op = self
-            .attach_op
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(script_core) = script
-            .as_any()
-            .downcast_ref::<ScriptCore>()
-            .and_then(ScriptCore::self_arc)
-        else {
-            return Err(SessionError::Runtime);
-        };
-        let Some(self_arc) = self.self_weak.upgrade() else {
-            return Err(SessionError::Runtime);
-        };
-        let Some(window) = self.window.upgrade() else {
-            return Err(SessionError::Runtime);
-        };
-        let Some(surface_endpoint) = self
-            .plugin_endpoint
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-        else {
-            return Err(SessionError::Runtime);
-        };
-
-        let supports_window_drag_regions = self
-            .services
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .supports_window_drag_regions();
-        let snapshot = {
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed {
-                return Err(SessionError::Runtime);
-            }
-            SurfaceSnapshot {
-                metrics: inner.metrics,
-                settings: inner.settings.clone(),
-                display: inner.display.clone(),
-                lifecycle: inner.lifecycle,
-                focused: inner.focused,
-                window_anchor: window.plugin_anchor(),
-                surface_endpoint,
-                platform_runner: window.platform_runner(),
-                supports_window_drag_regions,
-            }
-        };
+        let _op = self.lock_attach_op();
+        let AttachCandidate {
+            script_core,
+            self_arc,
+            window,
+            snapshot,
+        } = self.validate_attach_candidate(script)?;
 
         // Reserve the candidate script BEFORE mutating restoration, detaching
         // the current script, or bumping generation so a failed attach leaves
@@ -1150,16 +1295,15 @@ impl SurfaceHandle for SurfaceCore {
         script_core.reserve_attach(&self_arc, generation, &snapshot)?;
 
         if !options.restore_from_surface_state {
-            *self
-                .restoration
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Restoration::new(None);
+            self.clear_restoration_state();
         }
         self.generation.store(generation.0, Ordering::Release);
+        let _ = self.stop_compositor(None);
         let script_id = script_core.id();
         let (previous, armed_token, retry_timer) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut inner = self.lock_inner();
             let (armed_token, retry_timer) = inner.cancel_armed_and_in_flight();
+            inner.in_flight_present = None;
             let previous = inner
                 .attached_script
                 .replace((generation, Arc::clone(&script_core)));
@@ -1169,12 +1313,7 @@ impl SurfaceHandle for SurfaceCore {
             }
             (previous, armed_token, retry_timer)
         };
-        if let Some(timer) = retry_timer {
-            timer.cancel();
-        }
-        if let Some(token) = armed_token {
-            self.vsync.cancel_if_token(token);
-        }
+        self.cancel_scheduling_handles(armed_token, retry_timer, None);
         if let Some((prev_gen, prev_script)) = previous {
             self.clear_surface_ui_overlays();
             prev_script.detach_from_surface(self.id, prev_gen);
@@ -1188,74 +1327,48 @@ impl SurfaceHandle for SurfaceCore {
         Ok(generation)
     }
 
-    fn detach_script(&self, keep_snapshot: bool) -> Option<Arc<dyn ScriptHandle>> {
-        let _op = self
-            .attach_op
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+    fn detach_script_inner(&self, keep_snapshot: bool) -> Option<Arc<dyn ScriptHandle>> {
+        let _op = self.lock_attach_op();
+        // Stop CompositorMode FIRST, then cancel UI vsync and timers.
+        let _ = self.stop_compositor(None);
         let detached = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut inner = self.lock_inner();
             let taken = inner.attached_script.take();
             if taken.is_some() {
-                inner.semantics = None;
-                inner.last_platform_views = None;
-                if !keep_snapshot {
-                    inner.latest_tree = None;
-                }
+                inner.clear_attached_presentation_state(!keep_snapshot);
             }
             taken
         };
         let (old_gen, script) = detached?;
         let _ = self.bump_generation();
-        self.cancel_armed_vsync();
-        let tier = self.raster.latch_snapshot_sync(self.id, keep_snapshot);
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            inner.snapshot_retained = tier != SnapshotTierKind::None;
-            inner.latest_tree = None;
-        }
+        self.cancel_all_scheduling();
+        let _ = self.latch_snapshot_and_clear_tree(keep_snapshot);
         self.clear_surface_ui_overlays();
         script.detach_from_surface(self.id, old_gen);
-        if let Some(window) = self.window.upgrade() {
-            window.note_script_detached(script.id());
-            window.set_surface_back_enabled(self.id, false);
-            window.set_surface_ime_active(self.id, false);
-        }
+        self.note_window_script_detached(script.id());
         Some(script as Arc<dyn ScriptHandle>)
     }
 
-    fn evict_script(&self, keep_snapshot: bool) -> EvictReport {
-        let _op = self
-            .attach_op
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+    fn evict_script_inner(&self, keep_snapshot: bool) -> EvictReport {
+        let _op = self.lock_attach_op();
         // Section 4.2 exact 6-step eviction sequence:
         // 1. Atomic bump of attachment_generation (revokes all in-flight FrameOutput/IME/callbacks).
         let revoked_generation = self.bump_generation();
-        // 2. Stop CompositorMode & cancel armed vsync (preserves VsyncOwnership.tla invariants).
-        self.cancel_armed_vsync();
+        // 2. Stop CompositorMode FIRST, then cancel armed UI vsync (preserves VsyncOwnership.tla invariants).
+        let _ = self.stop_compositor(None);
+        self.cancel_all_scheduling();
         let detached = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut inner = self.lock_inner();
             let taken = inner.attached_script.take();
-            inner.semantics = None;
-            inner.last_platform_views = None;
+            inner.clear_attached_presentation_state(false);
             taken
         };
         // 3. Zero-copy latch Tier 1 GPU SkImage snapshot + theme backdrop color on SharedRasterEngine.
-        let tier = self.raster.latch_snapshot_sync(self.id, keep_snapshot);
-        let kept_snapshot = keep_snapshot && tier != SnapshotTierKind::None;
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            inner.snapshot_retained = kept_snapshot;
-            inner.latest_tree = None;
-        }
+        let kept_snapshot = self.latch_snapshot_and_clear_tree(keep_snapshot);
         // 4. SurfaceStateStore (Restoration) remains intact on SurfaceCore automatically.
         // 5. Destroy PlatformView instances & clear IME/A11y/Back arbiter immediately.
         self.clear_surface_ui_overlays();
-        if let Some(window) = self.window.upgrade() {
-            window.set_surface_back_enabled(self.id, false);
-            window.set_surface_ime_active(self.id, false);
-        }
+        self.clear_window_surface_controls();
         // 6. Trigger ScriptScope CancelToken and destroy ImpastoScriptContext (JsVm + Tree) on its lane.
         let evicted_script = detached.map(|(old_gen, script)| {
             let id = script.id();
@@ -1273,167 +1386,62 @@ impl SurfaceHandle for SurfaceCore {
         }
     }
 
-    fn export_state(&self) -> Option<String> {
-        self.restoration
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .saved_state()
-    }
-
-    fn import_state(&self, snapshot: Option<&str>) {
-        *self
-            .restoration
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) =
-            Restoration::new(snapshot.map(str::to_owned));
-    }
-
-    fn snapshot_tier(&self) -> SnapshotTierKind {
-        self.raster.snapshot_tier_sync(self.id)
-    }
-
-    fn set_backdrop_argb(&self, argb: u32) {
-        self.raster.set_backdrop_argb(self.id, argb);
-    }
-
-    fn external_textures(&self) -> ExternalTextureRegistry {
-        self.textures.clone()
-    }
-
-    fn request_focus(&self) {
-        if let Some(window) = self.window.upgrade() {
-            window.request_surface_focus(self.id);
+    fn post_command_inner(&self, command: PlatformCommand) {
+        if let PlatformCommand::PowerSource(source) = command {
+            self.apply_power_source(source);
+            return;
+        }
+        let _ = self.stop_compositor(None);
+        match self.try_apply_raster_command(command) {
+            None => self.arm_vsync(FrameRateHint::Display),
+            Some(PlatformCommand::Lifecycle(lifecycle)) => {
+                if let Some((generation, script)) = self.transition_lifecycle(lifecycle) {
+                    script.deliver_command(
+                        self.id,
+                        generation,
+                        PlatformCommand::Lifecycle(lifecycle),
+                    );
+                }
+            }
+            Some(other) => {
+                if let Some((generation, script)) = self.attached_target_if_open() {
+                    script.deliver_command(self.id, generation, other);
+                }
+            }
         }
     }
 
-    fn set_back_enabled(&self, enabled: bool) {
-        if let Some(window) = self.window.upgrade() {
-            window.set_surface_back_enabled(self.id, enabled);
-        }
-    }
-
-    fn set_ime_active(&self, active: bool) {
-        if let Some(window) = self.window.upgrade() {
-            window.set_surface_ime_active(self.id, active);
-        }
-    }
-
-    fn post_command(&self, command: PlatformCommand) {
-        match command {
-            PlatformCommand::ExternalTexture { source, frame } => {
-                self.raster.apply_external_rgba(self.id, source, frame);
-                self.arm_vsync(FrameRateHint::Display);
-                return;
-            }
-            PlatformCommand::ExternalGpuTexture { source, frame } => {
-                self.raster.apply_external_gpu(self.id, source, frame);
-                self.arm_vsync(FrameRateHint::Display);
-                return;
-            }
-            PlatformCommand::ExternalTextureGeometry { source, geometry } => {
-                self.raster
-                    .update_external_geometry(self.id, source, geometry);
-                self.arm_vsync(FrameRateHint::Display);
-                return;
-            }
-            PlatformCommand::ReloadImage(source) => {
-                self.raster.reload_image(source);
-                self.arm_vsync(FrameRateHint::Display);
-                return;
-            }
-            PlatformCommand::ImageSchemeChanged(scheme) => {
-                self.raster.reload_image_scheme(scheme);
-                self.arm_vsync(FrameRateHint::Display);
-                return;
-            }
-            _ => {}
-        }
-        let target = {
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed {
-                return;
-            }
-            inner
-                .attached_script
-                .as_ref()
-                .map(|(generation, script)| (*generation, Arc::clone(script)))
-        };
-        if let Some((generation, script)) = target {
-            script.deliver_command(self.id, generation, command);
-        }
-    }
-
-    fn post_command_batch(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
+    fn post_command_batch_inner(&self, commands: &mut dyn Iterator<Item = PlatformCommand>) {
         let mut script_cmds = Vec::new();
         let mut rearm = false;
+        let mut interrupt_compositor = false;
         for command in commands {
             match command {
-                PlatformCommand::ExternalTexture { source, frame } => {
-                    self.raster.apply_external_rgba(self.id, source, frame);
-                    rearm = true;
+                PlatformCommand::PowerSource(source) => self.apply_power_source(source),
+                PlatformCommand::Lifecycle(lifecycle) => {
+                    interrupt_compositor = true;
+                    let _ = self.transition_lifecycle(lifecycle);
+                    script_cmds.push(PlatformCommand::Lifecycle(lifecycle));
                 }
-                PlatformCommand::ExternalGpuTexture { source, frame } => {
-                    self.raster.apply_external_gpu(self.id, source, frame);
-                    rearm = true;
+                other => {
+                    interrupt_compositor = true;
+                    match self.try_apply_raster_command(other) {
+                        None => rearm = true,
+                        Some(cmd) => script_cmds.push(cmd),
+                    }
                 }
-                PlatformCommand::ExternalTextureGeometry { source, geometry } => {
-                    self.raster
-                        .update_external_geometry(self.id, source, geometry);
-                    rearm = true;
-                }
-                PlatformCommand::ReloadImage(source) => {
-                    self.raster.reload_image(source);
-                    rearm = true;
-                }
-                PlatformCommand::ImageSchemeChanged(scheme) => {
-                    self.raster.reload_image_scheme(scheme);
-                    rearm = true;
-                }
-                other => script_cmds.push(other),
             }
+        }
+        if interrupt_compositor {
+            let _ = self.stop_compositor(None);
         }
         if rearm {
             self.arm_vsync(FrameRateHint::Display);
         }
-        if script_cmds.is_empty() {
-            return;
-        }
-        let target = {
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed {
-                return;
-            }
-            inner
-                .attached_script
-                .as_ref()
-                .map(|(generation, script)| (*generation, Arc::clone(script)))
-        };
-        if let Some((generation, script)) = target {
+        if !script_cmds.is_empty()
+            && let Some((generation, script)) = self.attached_target_if_open()
+        {
             script.deliver_command_batch(self.id, generation, script_cmds);
         }
-    }
-
-    #[cfg(debug_assertions)]
-    fn post_development(&self, command: PlatformCommand) -> bool {
-        let target = {
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.closed {
-                return false;
-            }
-            inner
-                .attached_script
-                .as_ref()
-                .map(|(generation, script)| (*generation, Arc::clone(script)))
-        };
-        if let Some((generation, script)) = target {
-            script.deliver_command(self.id, generation, command);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn close(&self) {
-        self.close_inner(true);
     }
 }

@@ -549,27 +549,10 @@ fn versions_method() -> Result<PluginValue, String> {
         ),
         (
             "skiaSafe",
-            PluginValue::Str(locked_version("skia-safe").to_owned()),
+            PluginValue::Str(env!("IMPASTO_SKIA_SAFE_VERSION").to_owned()),
         ),
         ("quickjsPin", PluginValue::Str(quickjs_pin().to_owned())),
     ]))
-}
-
-fn locked_version(package: &str) -> &'static str {
-    include_str!("../../../../../Cargo.lock")
-        .split("[[package]]")
-        .find_map(|entry| {
-            let mut lines = entry.lines().filter(|line| !line.is_empty());
-            let name = lines.next()?.strip_prefix("name = \"")?.strip_suffix('"')?;
-            if name != package {
-                return None;
-            }
-            lines
-                .next()?
-                .strip_prefix("version = \"")?
-                .strip_suffix('"')
-        })
-        .unwrap_or("unknown")
 }
 
 fn quickjs_pin() -> &'static str {
@@ -719,4 +702,28 @@ fn open_source(context: &DevtoolsContext, args: &[PluginValue]) -> Result<Plugin
     }
     command.spawn().map_err(|error| error.to_string())?;
     Ok(PluginValue::Bool(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_method_reads_in_crate_metadata_without_workspace_cargo_lock() {
+        let PluginValue::Map(entries) = versions_method().expect("versions") else {
+            panic!("expected map");
+        };
+        let skia_safe = entries
+            .iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("skiaSafe", PluginValue::Str(version)) => Some(version.as_str()),
+                _ => None,
+            })
+            .expect("skiaSafe version");
+        assert_ne!(skia_safe, "unknown");
+        assert!(
+            skia_safe.contains('.'),
+            "unexpected skiaSafe version: {skia_safe}"
+        );
+    }
 }

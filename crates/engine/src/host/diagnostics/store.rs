@@ -8,8 +8,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// One filtered log event copied for the devtools console.
@@ -880,27 +882,6 @@ impl DiagnosticsStore {
     }
 
     #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn tracks_repaints(&self) -> bool {
-        self.frame.repaint_readers.load(Ordering::Relaxed) != 0
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn note_repaints(
-        &self,
-        batch: Option<crate::session::FrameRepaintBatch>,
-        picked: Option<crate::session::PickedViewEvent>,
-    ) {
-        if batch.is_some() || picked.is_some() {
-            lock(&self.frame.repaints).push(|seq| RepaintUpdate {
-                seq,
-                batch: batch.map(Arc::new),
-                picked,
-            });
-            self.bump();
-        }
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
     pub(super) fn frame_repaints(&self, id: u64) -> Option<Arc<crate::session::FrameRepaintBatch>> {
         lock(&self.frame.repaints)
             .buf
@@ -964,60 +945,12 @@ impl DiagnosticsStore {
         }
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn reads_runtime(&self) -> bool {
-        self.rt.runtime_readers.load(Ordering::Relaxed) != 0
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn reads_resources(&self) -> bool {
-        self.rt.resource_readers.load(Ordering::Relaxed) != 0
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn note_runtime(&self, value: serde_json::Value) {
-        self.record_runtime(&self.rt.runtime, value);
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn note_resources(&self, value: serde_json::Value) {
-        self.record_runtime(&self.rt.resources, value);
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    fn record_runtime(&self, ring: &Mutex<Ring<RuntimeUpdate>>, value: serde_json::Value) {
-        lock(ring).push(|seq| RuntimeUpdate {
-            seq,
-            at_ms: crate::host::timing::mono_ms(),
-            observation: Arc::new(value),
-        });
-        self.bump();
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools-server"))]
-    pub(crate) fn note_js_samples(&self, frame_id: u64, samples: Vec<crate::session::StackSample>) {
-        if samples.is_empty() {
-            return;
-        }
-        let mut ring = lock(&self.rt.resources);
-        for sample in samples {
-            let value = serde_json::json!({
-                "kind": "stack", "frame_id": frame_id, "entry": sample.entry, "stack": sample.stack,
-            });
-            ring.push(|seq| RuntimeUpdate {
-                seq,
-                at_ms: super::telemetry::mono_ns_at(sample.at) as f64 / 1_000_000.0,
-                observation: Arc::new(value),
-            });
-        }
-        self.bump();
-    }
-
     pub(crate) fn collects_frames(&self) -> bool {
         self.frame.profile.load(Ordering::Relaxed) != TelemetryProfile::Off as u8
             || self.recording()
     }
 
+    #[cfg(test)]
     pub(crate) fn collects_gpu(&self) -> bool {
         self.frame.profile.load(Ordering::Relaxed) >= TelemetryProfile::GpuAndTimeline as u8
             || (self.recording() && self.capture.gpu.load(Ordering::Relaxed))
@@ -1060,6 +993,7 @@ impl DiagnosticsStore {
         Some(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn track_frame(self: &Arc<Self>, started_ns: u64) -> Option<CaptureFrame> {
         if !self.recording() {
             return None;
@@ -1157,6 +1091,7 @@ impl DiagnosticsStore {
         self.bump();
     }
 
+    #[cfg(test)]
     pub(crate) fn patch_gpu_timing(&self, update: crate::raster::GpuTimingUpdate) {
         let timing = update.timing.map(Arc::new);
         let patch = |frame: &mut FrameSample| {
@@ -1270,11 +1205,13 @@ struct ActiveCapture {
 }
 
 /// Holds the capture open while an admitted frame is in the host pipeline.
+#[cfg(test)]
 pub(crate) struct CaptureFrame {
     hub: Weak<DiagnosticsStore>,
     id: u64,
 }
 
+#[cfg(test)]
 impl Drop for CaptureFrame {
     fn drop(&mut self) {
         if let Some(hub) = self.hub.upgrade()

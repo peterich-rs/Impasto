@@ -13,22 +13,25 @@ use embedder::bridge::SurfaceDropWait;
 use embedder::plugin::FrameGeometry;
 use embedder::plugin::image::ImageRegistry;
 use embedder::{
-    BootError, DropWait, ExternalFrame, ImageHandle, ImageReady, ImportExternalFrame,
-    MemoryPressureLevel, OpenSurface, Presented, RasterBackendHost as _, ScriptContextId,
-    SnapshotTierKind, SurfaceId, SurfaceTarget, TaskHandle, TaskRunner, ThreadRole,
-    ThreadTaskRunner, scale_bucket,
+    AttachmentGeneration, BootError, DropWait, ExternalFrame, FrameTime, FrameToken, ImageHandle,
+    ImageReady, ImportExternalFrame, MemoryPressureLevel, OpenSurface, Presented,
+    RasterBackendHost as _, ScriptContextId, SnapshotTierKind, SurfaceId, SurfaceTarget,
+    TaskHandle, TaskRunner, ThreadRole, ThreadTaskRunner, Vsync, scale_bucket,
 };
 
+use super::compositor::SurfaceCompositorState;
 use super::shared_images::{is_packaged_asset, parse_scoped_asset_source, scoped_asset_source};
 
 use crate::host::images::{ImageCache, ImageLoader};
-use crate::host::surface::{Changed, Destroyed, PendingMetrics, Ready, SurfaceLifecycle};
+use crate::host::surface::{
+    Changed, Destroyed, OpenRetry, PendingMetrics, Ready, SurfaceLifecycle,
+};
 use crate::host::task_runner::ThreadBound;
 use crate::raster::{
     FontLibrary, GpuImage, PixelSize, RasterFrame, RasterOptions, Rasterizer, SnapshotBuffer,
     Status, TextureFactory,
 };
-use crate::scene::{LayerTree, PlatformViewPlacement};
+use crate::scene::{CompositorSnapshot, LayerTree, PlatformViewPlacement};
 use crate::session::Metrics;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -147,6 +150,39 @@ impl SurfaceDropWait for SharedSurfaceDropWait {
     }
 }
 
+const MAX_DEVICE_RECOVERIES: u32 = 2;
+
+pub(super) enum NativeSurfaceOpenOutcome {
+    Opened {
+        id: SurfaceId,
+        replaced: Option<SurfaceId>,
+    },
+    Retry {
+        id: SurfaceId,
+        attempts: u32,
+        retry: OpenRetry,
+    },
+    Failed {
+        id: SurfaceId,
+        status: Status,
+    },
+    Stale,
+}
+
+pub(super) enum CompositorFrameOutcome {
+    Ignored,
+    Continued,
+    Handoff {
+        generation: u64,
+        attach_generation: AttachmentGeneration,
+        snapshot: Option<Arc<CompositorSnapshot>>,
+    },
+    Stop {
+        attach_generation: AttachmentGeneration,
+        fatal: bool,
+    },
+}
+
 struct ExternalGpuEntry {
     image: GpuImage,
     geometry: FrameGeometry,
@@ -155,6 +191,7 @@ struct ExternalGpuEntry {
 struct SurfaceRasterSlot {
     surfaces: SurfaceLifecycle,
     open_surface: OpenSurface,
+    compositor: Arc<SurfaceCompositorState>,
     frame: Option<RasterFrame>,
     backdrop_argb: u32,
     showing_snapshot: bool,
@@ -170,10 +207,12 @@ impl SurfaceRasterSlot {
         retired_gate: Arc<AtomicU64>,
         backdrop_argb: u32,
         initial_pixels: PixelSize,
+        compositor: Arc<SurfaceCompositorState>,
     ) -> Self {
         Self {
             surfaces: SurfaceLifecycle::with_gate(retired_gate),
             open_surface,
+            compositor,
             frame: None,
             backdrop_argb,
             showing_snapshot: false,
@@ -198,6 +237,7 @@ struct SharedRasterState {
     image_loader: Option<ImageLoader>,
     image_registry: Option<ImageRegistry>,
     upload_slot: Option<Arc<Mutex<Option<TextureFactory>>>>,
+    device_recoveries: u32,
     slots: HashMap<SurfaceId, SurfaceRasterSlot>,
 }
 
@@ -209,6 +249,7 @@ impl SharedRasterState {
             image_loader: None,
             image_registry: None,
             upload_slot: None,
+            device_recoveries: 0,
             slots: HashMap::new(),
         }
     }
@@ -242,13 +283,20 @@ impl SharedRasterState {
         retired_gate: Arc<AtomicU64>,
         backdrop_argb: u32,
         initial_pixels: PixelSize,
+        compositor: Arc<SurfaceCompositorState>,
     ) {
         if let Some(mut existing) = self.slots.remove(&surface_id) {
             existing.surfaces.clear(&mut self.raster);
         }
         self.slots.insert(
             surface_id,
-            SurfaceRasterSlot::new(open_surface, retired_gate, backdrop_argb, initial_pixels),
+            SurfaceRasterSlot::new(
+                open_surface,
+                retired_gate,
+                backdrop_argb,
+                initial_pixels,
+                compositor,
+            ),
         );
     }
 
@@ -260,14 +308,71 @@ impl SharedRasterState {
         }
     }
 
-    fn open_native_surface(&mut self, surface_id: SurfaceId, target: SurfaceTarget) -> Ready {
-        let pixels = target.pixels;
+    fn recover_device(&mut self, primary_surface_id: SurfaceId) -> Result<(), Status> {
+        if self.device_recoveries >= MAX_DEVICE_RECOVERIES {
+            return Err(Status::DeviceLost);
+        }
+        self.device_recoveries += 1;
+        tracing::warn!(
+            target: "impasto::render::gpu",
+            surface = primary_surface_id.0,
+            attempts = self.device_recoveries,
+            "shared raster graphics device lost, rebuilding"
+        );
+        if let Some(upload_slot) = self.upload_slot.as_ref() {
+            *lock(upload_slot) = None;
+        }
+        self.images.invalidate_gpu();
+        {
+            let Some(primary) = self.slots.get_mut(&primary_surface_id) else {
+                return Err(Status::DeviceLost);
+            };
+            primary.external_gpu.clear();
+            primary.installed_scale = None;
+            primary.needs_present = true;
+            primary.surfaces.recover_device(&mut self.raster)?;
+        }
+        for (&sid, slot) in &mut self.slots {
+            if sid == primary_surface_id {
+                continue;
+            }
+            slot.external_gpu.clear();
+            slot.installed_scale = None;
+            slot.needs_present = true;
+            if slot.surfaces.is_open()
+                && let Err(err) = slot.surfaces.recover_device(&mut self.raster)
+            {
+                tracing::warn!(
+                    target: "impasto::render::gpu",
+                    surface = sid.0,
+                    %err,
+                    "sibling surface device recovery failed"
+                );
+            }
+        }
+        self.refresh_upload_factory();
+        Ok(())
+    }
+
+    fn open_target_attempt(
+        &mut self,
+        surface_id: SurfaceId,
+        target: SurfaceTarget,
+        attempts: u32,
+    ) -> NativeSurfaceOpenOutcome {
+        let native_id = target.id;
+        let kept = SurfaceTarget {
+            id: native_id,
+            metrics: target.metrics,
+            pixels: target.pixels,
+            layer: target.layer,
+        };
         let ready = {
             let Some(slot) = self.slots.get_mut(&surface_id) else {
-                return Ready::Stale;
+                return NativeSurfaceOpenOutcome::Stale;
             };
-            if pixels.is_usable() {
-                slot.last_pixels = pixels;
+            if kept.pixels.is_usable() {
+                slot.last_pixels = kept.pixels;
             }
             let ready = slot
                 .surfaces
@@ -278,23 +383,94 @@ impl SharedRasterState {
             }
             ready
         };
-        if matches!(ready, Ready::Opened { .. }) {
-            self.refresh_upload_factory();
-            // Zero-white-flash 0ms snapshot presentation on surface reopen!
-            if let Some(slot) = self.slots.get_mut(&surface_id)
-                && slot.showing_snapshot
-                && slot
-                    .frame
-                    .as_ref()
-                    .and_then(RasterFrame::snapshot)
-                    .is_some()
-            {
-                self.raster.swap_frame(&mut slot.frame);
-                let _ = slot.surfaces.present(&mut self.raster, &[]);
-                self.raster.swap_frame(&mut slot.frame);
+        match ready {
+            Ready::Opened { id, replaced } => {
+                self.device_recoveries = 0;
+                self.refresh_upload_factory();
+                // Zero-white-flash 0ms snapshot presentation on surface reopen!
+                if let Some(slot) = self.slots.get_mut(&surface_id)
+                    && slot.showing_snapshot
+                    && slot
+                        .frame
+                        .as_ref()
+                        .and_then(RasterFrame::snapshot)
+                        .is_some()
+                {
+                    self.raster.swap_frame(&mut slot.frame);
+                    let _ = slot.surfaces.present(&mut self.raster, &[]);
+                    self.raster.swap_frame(&mut slot.frame);
+                }
+                NativeSurfaceOpenOutcome::Opened { id, replaced }
             }
+            Ready::Failed(Status::NotReady | Status::SurfaceLost | Status::AcquireMiss) => {
+                let Some(slot) = self.slots.get_mut(&surface_id) else {
+                    return NativeSurfaceOpenOutcome::Stale;
+                };
+                let retry = slot.surfaces.fail_attempt(kept, attempts);
+                NativeSurfaceOpenOutcome::Retry {
+                    id: native_id,
+                    attempts: attempts.saturating_add(1),
+                    retry,
+                }
+            }
+            Ready::Failed(Status::DeviceLost) => {
+                if self.recover_device(surface_id).is_ok() {
+                    let Some(slot) = self.slots.get_mut(&surface_id) else {
+                        return NativeSurfaceOpenOutcome::Stale;
+                    };
+                    let retry = slot.surfaces.fail_attempt(kept, attempts);
+                    NativeSurfaceOpenOutcome::Retry {
+                        id: native_id,
+                        attempts: attempts.saturating_add(1),
+                        retry,
+                    }
+                } else {
+                    NativeSurfaceOpenOutcome::Failed {
+                        id: native_id,
+                        status: Status::DeviceLost,
+                    }
+                }
+            }
+            Ready::Failed(status) => NativeSurfaceOpenOutcome::Failed {
+                id: native_id,
+                status,
+            },
+            Ready::Stale => NativeSurfaceOpenOutcome::Stale,
         }
-        ready
+    }
+
+    fn open_native_surface(
+        &mut self,
+        surface_id: SurfaceId,
+        target: SurfaceTarget,
+    ) -> NativeSurfaceOpenOutcome {
+        let attempts = {
+            let Some(slot) = self.slots.get_mut(&surface_id) else {
+                return NativeSurfaceOpenOutcome::Stale;
+            };
+            slot.surfaces.take_prior_attempts(target.id)
+        };
+        self.open_target_attempt(surface_id, target, attempts)
+    }
+
+    fn retry_pending_native_surface(
+        &mut self,
+        surface_id: SurfaceId,
+        rearm_gave_up: bool,
+    ) -> NativeSurfaceOpenOutcome {
+        let attempt = {
+            let Some(slot) = self.slots.get_mut(&surface_id) else {
+                return NativeSurfaceOpenOutcome::Stale;
+            };
+            if rearm_gave_up {
+                let _ = slot.surfaces.rearm_pending();
+            }
+            slot.surfaces.take_attempt()
+        };
+        let Some((target, attempts)) = attempt else {
+            return NativeSurfaceOpenOutcome::Stale;
+        };
+        self.open_target_attempt(surface_id, target, attempts)
     }
 
     fn change_native_surface(
@@ -430,7 +606,135 @@ impl SharedRasterState {
             Err(status) => Err(status),
         };
         self.raster.swap_frame(&mut slot.frame);
-        outcome
+        match outcome {
+            Ok(presented) => {
+                self.device_recoveries = 0;
+                Ok(presented)
+            }
+            Err(Status::DeviceLost) => {
+                if self.recover_device(surface_id).is_ok() {
+                    Err(Status::SurfaceLost)
+                } else {
+                    Err(Status::DeviceLost)
+                }
+            }
+            Err(status) => Err(status),
+        }
+    }
+
+    fn clear_installed_scene(&mut self, surface_id: SurfaceId) {
+        if let Some(slot) = self.slots.get_mut(&surface_id) {
+            slot.installed_scale = None;
+            slot.needs_present = true;
+        }
+    }
+
+    fn run_compositor_frame(
+        &mut self,
+        surface_id: SurfaceId,
+        token: FrameToken,
+        time: FrameTime,
+        vsync: &dyn Vsync,
+    ) -> CompositorFrameOutcome {
+        let Some(compositor) = self
+            .slots
+            .get(&surface_id)
+            .map(|slot| Arc::clone(&slot.compositor))
+        else {
+            return CompositorFrameOutcome::Ignored;
+        };
+        let Some(input) = compositor.begin_frame(token) else {
+            return CompositorFrameOutcome::Ignored;
+        };
+        let can_present = self.slots.get(&surface_id).is_some_and(|slot| {
+            slot.surfaces.is_open() && !slot.showing_snapshot && slot.frame.is_some()
+        });
+        if !can_present {
+            return match compositor.handoff_snapshot(token, input.generation) {
+                Some((attach_generation, snapshot)) => CompositorFrameOutcome::Handoff {
+                    generation: input.generation,
+                    attach_generation,
+                    snapshot,
+                },
+                None => CompositorFrameOutcome::Ignored,
+            };
+        }
+        let Some(slot) = self.slots.get_mut(&surface_id) else {
+            return CompositorFrameOutcome::Ignored;
+        };
+        self.raster.swap_frame(&mut slot.frame);
+        let motion_digest = self
+            .raster
+            .tick_compositor_tracks(input.tree.epoch, time.target_ms);
+        if motion_digest.is_none() {
+            self.raster.swap_frame(&mut slot.frame);
+            return match compositor.handoff_snapshot(token, input.generation) {
+                Some((attach_generation, snapshot)) => CompositorFrameOutcome::Handoff {
+                    generation: input.generation,
+                    attach_generation,
+                    snapshot,
+                },
+                None => CompositorFrameOutcome::Ignored,
+            };
+        }
+        if !compositor.expects(token) {
+            self.raster.swap_frame(&mut slot.frame);
+            return CompositorFrameOutcome::Ignored;
+        }
+        let presented = slot
+            .surfaces
+            .present(&mut self.raster, &input.platform_views);
+        let mut next_rate = None;
+        if matches!(presented, Ok(Presented::Continue)) {
+            next_rate = Some(compositor.record_shown(input.generation, time, |snap| {
+                self.raster.export_shown_compositor_state_into(snap);
+            }));
+        }
+        self.raster.swap_frame(&mut slot.frame);
+        match presented {
+            Ok(Presented::Continue) => {
+                self.device_recoveries = 0;
+                let _ = compositor.continue_or_cancel(
+                    vsync,
+                    token,
+                    next_rate.unwrap_or(embedder::FrameRateHint::Display),
+                );
+                CompositorFrameOutcome::Continued
+            }
+            Ok(Presented::Stop) => {
+                let _ = compositor.cancel_callback(token);
+                CompositorFrameOutcome::Stop {
+                    attach_generation: input.attach_generation,
+                    fatal: false,
+                }
+            }
+            Err(Status::DeviceLost) => {
+                if self.recover_device(surface_id).is_ok() {
+                    match compositor.handoff_snapshot(token, input.generation) {
+                        Some((attach_generation, snapshot)) => CompositorFrameOutcome::Handoff {
+                            generation: input.generation,
+                            attach_generation,
+                            snapshot,
+                        },
+                        None => CompositorFrameOutcome::Ignored,
+                    }
+                } else {
+                    let _ = compositor.cancel_callback(token);
+                    CompositorFrameOutcome::Stop {
+                        attach_generation: input.attach_generation,
+                        fatal: true,
+                    }
+                }
+            }
+            Err(_) => match compositor.handoff_snapshot(token, input.generation) {
+                Some((attach_generation, snapshot)) => CompositorFrameOutcome::Handoff {
+                    generation: input.generation,
+                    attach_generation,
+                    snapshot,
+                },
+                None => CompositorFrameOutcome::Ignored,
+            },
+        }
     }
 
     fn latch_snapshot_and_clear_frame(
@@ -591,13 +895,14 @@ impl SharedRasterState {
                 for source in self.images.clear_inactive_memory_sources() {
                     self.raster.forget_texture(&source);
                 }
-                self.raster.trim();
-                // Tier 1 GPU SkImage -> Tier 2 0.5x compressed CPU bitmap.
+                // Demote Tier 1 GPU SkImage -> Tier 2 0.5x CPU bitmap BEFORE trimming GPU caches,
+                // so readback uses the live GPU context and `trim()` can reclaim the freed textures.
                 for slot in self.slots.values_mut() {
                     if let Some(snap) = slot.frame.as_mut().and_then(RasterFrame::snapshot_mut) {
-                        snap.demote_to_tier2();
+                        self.raster.demote_snapshot_to_tier2(snap);
                     }
                 }
+                self.raster.trim();
             }
             MemoryPressureLevel::Critical => {
                 self.raster.persist_pipeline_cache();
@@ -770,6 +1075,7 @@ impl SharedRasterEngine {
         retired_gate: Arc<AtomicU64>,
         backdrop_argb: u32,
         initial_pixels: PixelSize,
+        compositor: Arc<SurfaceCompositorState>,
     ) {
         let _ = self.post_work(move |state| {
             state.register_surface(
@@ -778,6 +1084,7 @@ impl SharedRasterEngine {
                 retired_gate,
                 backdrop_argb,
                 initial_pixels,
+                compositor,
             );
         });
     }
@@ -793,16 +1100,57 @@ impl SharedRasterEngine {
         surface_id: SurfaceId,
         target: SurfaceTarget,
         acks: Arc<SurfaceDropAcks>,
+        on_done: impl FnOnce(NativeSurfaceOpenOutcome) + Send + 'static,
     ) {
-        let _ = self.post_work(move |state| {
-            if let Ready::Opened {
+        let native_id = target.id;
+        let on_done = Arc::new(Mutex::new(Some(on_done)));
+        let cb_in_work = Arc::clone(&on_done);
+        let posted = self.post_work(move |state| {
+            let outcome = state.open_native_surface(surface_id, target);
+            if let NativeSurfaceOpenOutcome::Opened {
                 replaced: Some(old),
                 ..
-            } = state.open_native_surface(surface_id, target)
+            } = outcome
             {
                 acks.signal(old);
             }
+            if let Some(cb) = lock(&cb_in_work).take() {
+                cb(outcome);
+            }
         });
+        if !posted && let Some(cb) = lock(&on_done).take() {
+            cb(NativeSurfaceOpenOutcome::Failed {
+                id: native_id,
+                status: Status::NotReady,
+            });
+        }
+    }
+
+    pub(super) fn retry_pending_native_surface(
+        &self,
+        surface_id: SurfaceId,
+        rearm_gave_up: bool,
+        acks: Arc<SurfaceDropAcks>,
+        on_done: impl FnOnce(NativeSurfaceOpenOutcome) + Send + 'static,
+    ) {
+        let on_done = Arc::new(Mutex::new(Some(on_done)));
+        let cb_in_work = Arc::clone(&on_done);
+        let posted = self.post_work(move |state| {
+            let outcome = state.retry_pending_native_surface(surface_id, rearm_gave_up);
+            if let NativeSurfaceOpenOutcome::Opened {
+                replaced: Some(old),
+                ..
+            } = outcome
+            {
+                acks.signal(old);
+            }
+            if let Some(cb) = lock(&cb_in_work).take() {
+                cb(outcome);
+            }
+        });
+        if !posted && let Some(cb) = lock(&on_done).take() {
+            cb(NativeSurfaceOpenOutcome::Stale);
+        }
     }
 
     pub(super) fn change_native_surface(
@@ -811,9 +1159,12 @@ impl SharedRasterEngine {
         native_id: SurfaceId,
         metrics: Metrics,
         pixels: PixelSize,
+        on_done: impl FnOnce(Changed, PendingMetrics) + Send + 'static,
     ) {
         let _ = self.post_work(move |state| {
-            let _ = state.change_native_surface(surface_id, native_id, metrics, pixels);
+            let (changed, pending) =
+                state.change_native_surface(surface_id, native_id, metrics, pixels);
+            on_done(changed, pending);
         });
     }
 
@@ -822,14 +1173,23 @@ impl SharedRasterEngine {
         surface_id: SurfaceId,
         native_id: SurfaceId,
         acks: Arc<SurfaceDropAcks>,
+        on_done: impl FnOnce(bool) + Send + 'static,
     ) {
         let fallback_acks = Arc::clone(&acks);
+        let on_done = Arc::new(Mutex::new(Some(on_done)));
+        let cb_in_work = Arc::clone(&on_done);
         let posted = self.post_work(move |state| {
-            let _ = state.retire_native_surface(surface_id, native_id);
+            let dropped = state.retire_native_surface(surface_id, native_id);
             acks.signal(native_id);
+            if let Some(cb) = lock(&cb_in_work).take() {
+                cb(dropped);
+            }
         });
         if !posted {
             fallback_acks.signal(native_id);
+            if let Some(cb) = lock(&on_done).take() {
+                cb(false);
+            }
         }
     }
 
@@ -845,6 +1205,26 @@ impl SharedRasterEngine {
         self.post_work(move |state| {
             let result = state.submit_and_present(surface_id, script_id, tree, scale, &views);
             on_done(result);
+        })
+    }
+
+    pub(super) fn clear_installed_scene(&self, surface_id: SurfaceId) {
+        let _ = self.post_work(move |state| {
+            state.clear_installed_scene(surface_id);
+        });
+    }
+
+    pub(super) fn run_compositor_frame(
+        &self,
+        surface_id: SurfaceId,
+        token: FrameToken,
+        time: FrameTime,
+        vsync: Arc<dyn Vsync>,
+        on_done: impl FnOnce(CompositorFrameOutcome) + Send + 'static,
+    ) -> bool {
+        self.post_work(move |state| {
+            let outcome = state.run_compositor_frame(surface_id, token, time, vsync.as_ref());
+            on_done(outcome);
         })
     }
 

@@ -1,42 +1,40 @@
 //! Render-thread stall detector. It never touches the engine or the session.
 //! A quiet `inbox.recv` is not a stall: `since_ms == 0` means the thread is idle.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
-
-use crate::host::diagnostics::DiagnosticsStore;
+#[cfg(test)]
+use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How long one command may run after the first successful present.
 pub(crate) const STALL_MS: u64 = 5_000;
-const TICK: Duration = Duration::from_millis(500);
 
+#[cfg(test)]
 pub(crate) struct Busy {
     since_ms: AtomicU64,
     tag: Mutex<&'static str>,
-    armed: AtomicBool,
-    reported: AtomicBool,
 }
 
 /// RAII guard that marks a host thread busy until dropped, even across early returns or panics.
+#[cfg(test)]
 #[must_use = "dropping BusyGuard immediately marks the thread idle"]
 pub(crate) struct BusyGuard<'a> {
     busy: &'a Busy,
 }
 
+#[cfg(test)]
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         self.busy.leave();
     }
 }
 
+#[cfg(test)]
 impl Busy {
     pub(crate) fn new() -> Self {
         Self {
             since_ms: AtomicU64::new(0),
             tag: Mutex::new("idle"),
-            armed: AtomicBool::new(false),
-            reported: AtomicBool::new(false),
         }
     }
 
@@ -59,69 +57,15 @@ impl Busy {
         self.since_ms.store(0, Ordering::Release);
     }
 
-    pub(crate) fn arm(&self) {
-        self.armed.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
     pub(crate) fn is_busy(&self) -> bool {
         self.since_ms.load(Ordering::Acquire) != 0
     }
 }
 
 /// `since_ms == 0` is idle. The clock starts only after the first present.
+#[cfg(test)]
 pub(crate) fn stalled(armed: bool, since_ms: u64, now_ms: u64) -> bool {
     armed && since_ms != 0 && now_ms.saturating_sub(since_ms) >= STALL_MS
-}
-
-pub(crate) fn spawn(
-    runtime: &tokio::runtime::Handle,
-    role: &'static str,
-    busy: Weak<Busy>,
-    hub: Option<Arc<DiagnosticsStore>>,
-) {
-    runtime.spawn(async move {
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            let Some(state) = busy.upgrade() else {
-                break;
-            };
-            let since = state.since_ms.load(Ordering::Acquire);
-            let now = crate::host::timing::ms_i64(crate::host::timing::mono_ms()).max(1) as u64;
-            let armed = state.armed.load(Ordering::Acquire);
-            if !stalled(armed, since, now) {
-                if state.reported.swap(false, Ordering::AcqRel) {
-                    tracing::info!(target: "impasto::watchdog", role, "host thread recovered");
-                }
-                continue;
-            }
-            if state.reported.swap(true, Ordering::AcqRel) {
-                continue;
-            }
-            let tag = *state
-                .tag
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let stalled_ms = now.saturating_sub(since);
-            tracing::error!(
-                target: "impasto::watchdog",
-                role,
-                tag,
-                stalled_ms,
-                "host thread stalled"
-            );
-            if let Some(hub) = hub.as_ref() {
-                hub.error(
-                    "watchdog",
-                    &format!("{role} thread stalled in {tag}"),
-                    None,
-                    None,
-                );
-            }
-        }
-    });
 }
 
 #[cfg(test)]

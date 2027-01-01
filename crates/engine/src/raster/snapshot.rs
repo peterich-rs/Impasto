@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use embedder::SnapshotTierKind;
 use skia_safe::{
-    AlphaType, Canvas, Color, ColorSpace, ColorType, CubicResampler, FilterMode, Image, ImageInfo,
-    MipmapMode, Paint, Rect, SamplingOptions, image, surfaces,
+    AlphaType, BlendMode, Canvas, Color, ColorSpace, ColorType, CubicResampler, FilterMode, Image,
+    ImageInfo, MipmapMode, Paint, Rect, SamplingOptions, surfaces,
 };
 
 use crate::raster::present::BackingPresentMode;
+use crate::raster::submit::GpuBackend;
 use crate::raster::{PixelSize, Rasterizer};
 
 #[derive(Clone)]
@@ -78,8 +79,17 @@ impl SnapshotBuffer {
         self.backdrop = Color::new(argb);
     }
 
-    /// Demotes Tier 1 GPU image -> Tier 2 downscaled 0.5x CPU RGBA bitmap, releasing GPU memory.
+    /// Demotes Tier 1 image -> Tier 2 downscaled 0.5x CPU RGBA bitmap, releasing GPU memory.
+    ///
+    /// Texture-backed GPU images cannot be drawn onto a CPU raster canvas without a live
+    /// GPU context; callers with a [`Rasterizer`] should prefer
+    /// [`Rasterizer::demote_snapshot_to_tier2`]. If GPU readback is unavailable or fails,
+    /// degrades cleanly to Tier 3 (`BackdropOnly`) instead of faking a Tier 2 bitmap.
     pub fn demote_to_tier2(&mut self) {
+        self.demote_to_tier2_with_gpu(None);
+    }
+
+    pub(crate) fn demote_to_tier2_with_gpu(&mut self, gpu: Option<&mut GpuBackend>) {
         let SnapshotPayload::Tier1Gpu { image, size } = &self.payload else {
             return;
         };
@@ -95,27 +105,30 @@ impl SnapshotBuffer {
             AlphaType::Premul,
             Some(ColorSpace::new_srgb()),
         );
-        let Some(mut surf) = surfaces::raster(&info, None, None) else {
+        let Some(row_bytes) = (target_w as usize).checked_mul(4) else {
             self.payload = SnapshotPayload::Tier3Backdrop;
             return;
         };
-        let dest = Rect::from_wh(target_w as f32, target_h as f32);
-        let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
-        let paint = Paint::default();
-        surf.canvas().clear(self.backdrop);
-        surf.canvas()
-            .draw_image_rect_with_sampling_options(image, None, dest, sampling, &paint);
-
-        let row_bytes = (target_w as usize).saturating_mul(4);
-        let total = row_bytes.saturating_mul(target_h as usize);
+        let Some(total) = row_bytes.checked_mul(target_h as usize) else {
+            self.payload = SnapshotPayload::Tier3Backdrop;
+            return;
+        };
         let mut rgba = vec![0u8; total];
-        let ok = surf.image_snapshot().read_pixels(
-            &info,
-            &mut rgba,
-            row_bytes,
-            (0, 0),
-            image::CachingHint::Disallow,
-        );
+        let ok = if image.is_texture_backed() {
+            gpu.is_some_and(|backend| {
+                backend.read_downscaled_image(image, &info, &mut rgba, row_bytes)
+            })
+        } else if let Some(mut surf) = surfaces::raster(&info, None, None) {
+            let dest = Rect::from_wh(target_w as f32, target_h as f32);
+            let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+            let mut paint = Paint::default();
+            paint.set_blend_mode(BlendMode::Src);
+            surf.canvas()
+                .draw_image_rect_with_sampling_options(image, None, dest, sampling, &paint);
+            surf.read_pixels(&info, &mut rgba, row_bytes, (0, 0))
+        } else {
+            false
+        };
         if ok {
             self.payload = SnapshotPayload::Tier2Bitmap05x {
                 width: target_w,
@@ -212,6 +225,14 @@ impl Rasterizer {
         self.active_snapshot = snapshot;
     }
 
+    /// Demotes a Tier 1 snapshot using this rasterizer's live GPU context when available,
+    /// falling back cleanly to Tier 3 (`BackdropOnly`) if GPU readback is unavailable or fails.
+    pub fn demote_snapshot_to_tier2(&mut self, snapshot: &mut SnapshotBuffer) {
+        let mut gpu_guard = self.device.as_ref().map(|device| device.gpu.borrow_mut());
+        let gpu = gpu_guard.as_mut().and_then(|slot| slot.as_mut());
+        snapshot.demote_to_tier2_with_gpu(gpu);
+    }
+
     pub fn active_snapshot_tier(&self) -> SnapshotTierKind {
         self.active_snapshot
             .as_ref()
@@ -269,5 +290,86 @@ mod tests {
         raster.set_active_snapshot(Some(snap));
         let rgba3 = raster.render_rgba(pixels).expect("render tier 3");
         assert_eq!(&rgba3[0..4], &[0x10, 0x20, 0x30, 255]);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_metal_snapshot_gpu_readback_and_degrade(arch: crate::raster::SkiaArchitecture) {
+        let mut raster = Rasterizer::headless(
+            RasterOptions {
+                backend: Some(crate::raster::RasterBackend::Metal),
+                architecture: arch,
+                ..RasterOptions::default()
+            },
+            FontLibrary::new(),
+        )
+        .expect("headless");
+        let metal =
+            crate::raster::metal::MetalContext::new(None, arch).expect("MetalContext on macOS");
+        let _ = raster.ensure_device();
+        {
+            let device = raster.device.as_ref().expect("device");
+            *device.gpu.borrow_mut() = Some(GpuBackend::Metal(metal));
+        }
+
+        let pixels = PixelSize::new(64, 48);
+        let info = ImageInfo::new(
+            (64, 48),
+            ColorType::RGBA8888,
+            AlphaType::Premul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let gpu_image = {
+            let device = raster.device.as_ref().expect("device");
+            let mut gpu = device.gpu.borrow_mut();
+            let mut surf = gpu
+                .as_mut()
+                .expect("gpu")
+                .make_render_target(&info)
+                .expect("gpu render target");
+            surf.canvas().clear(Color::from_argb(255, 20, 120, 220));
+            surf.image_snapshot()
+        };
+        assert!(
+            gpu_image.is_texture_backed(),
+            "Metal offscreen snapshot must be GPU texture-backed"
+        );
+
+        // 1. Without a GPU context, demote_to_tier2() MUST NOT fake Tier 2 with backdrop pixels;
+        //    it must degrade cleanly to Tier 3 (`BackdropOnly`).
+        let mut snap_no_gpu = SnapshotBuffer::from_image(gpu_image.clone(), pixels, 0xFFAA5511);
+        snap_no_gpu.demote_to_tier2();
+        assert_eq!(
+            snap_no_gpu.tier_kind(),
+            SnapshotTierKind::BackdropOnly,
+            "GPU texture-backed snapshot without GPU readback context must degrade to Tier 3"
+        );
+
+        // 2. With live Metal GPU context, demote_snapshot_to_tier2() reads back the REAL pixels!
+        let mut snap_with_gpu = SnapshotBuffer::from_image(gpu_image, pixels, 0xFFAA5511);
+        raster.demote_snapshot_to_tier2(&mut snap_with_gpu);
+        assert_eq!(
+            snap_with_gpu.tier_kind(),
+            SnapshotTierKind::Bitmap05x,
+            "live Metal GPU readback must succeed into Tier 2"
+        );
+        raster.set_active_snapshot(Some(snap_with_gpu));
+        let rgba = raster.render_rgba(pixels).expect("render tier 2 bitmap");
+        assert_eq!(
+            &rgba[0..4],
+            &[20, 120, 220, 255],
+            "Tier 2 bitmap must contain real GPU pixels, not backdrop 0xAA/0x55/0x11"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_graphite_snapshot_demote_reads_gpu_pixels_and_degrades_without_gpu() {
+        assert_metal_snapshot_gpu_readback_and_degrade(crate::raster::SkiaArchitecture::Graphite);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_ganesh_snapshot_demote_reads_gpu_pixels_and_degrades_without_gpu() {
+        assert_metal_snapshot_gpu_readback_and_degrade(crate::raster::SkiaArchitecture::Ganesh);
     }
 }

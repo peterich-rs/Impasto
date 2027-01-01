@@ -2,6 +2,7 @@
 
 #[cfg(any(debug_assertions, feature = "devtools-server"))]
 mod discovery;
+#[cfg(test)]
 mod inspect;
 mod net_bodies;
 mod plugin_record;
@@ -18,8 +19,6 @@ pub(crate) mod remote_views;
 pub(crate) mod snapshot;
 pub(crate) mod store;
 
-pub use inspect::write_frame;
-pub(crate) use store::CaptureFrame;
 pub use store::{
     DiagnosticsStore, FrameSample, LogEntry, LogSource, NetEntry, NetKind, NetState, PhaseSample,
 };

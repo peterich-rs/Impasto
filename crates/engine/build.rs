@@ -1,12 +1,44 @@
 use std::env;
 use std::path::PathBuf;
 
+fn extract_dep_version(cargo_toml: &str, dep: &str) -> Option<String> {
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(dep) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('=') {
+            continue;
+        }
+        if let Some(idx) = rest.find("version") {
+            let after = rest[idx + "version".len()..]
+                .trim_start()
+                .strip_prefix('=')?
+                .trim_start();
+            if let Some(quoted) = after.strip_prefix('"')
+                && let Some(end) = quoted.find('"')
+            {
+                return Some(quoted[..end].to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_vendor = env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+
+    let skia_safe_version = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|toml| extract_dep_version(&toml, "skia-safe"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=IMPASTO_SKIA_SAFE_VERSION={skia_safe_version}");
 
     if env::var_os("CARGO_FEATURE_HOST").is_some() {
         let signpost = manifest_dir.join("src/host/diagnostics/signpost.c");

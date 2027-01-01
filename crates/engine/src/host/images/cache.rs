@@ -25,8 +25,6 @@ enum Entry {
     },
     Failed {
         at: Instant,
-        code: crate::session::ImageErrorCode,
-        message: String,
     },
 }
 
@@ -70,32 +68,6 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
-    pub(crate) fn status(
-        &self,
-        source: &Arc<str>,
-        bucket: u8,
-    ) -> Option<crate::session::ImageLoadStatus> {
-        use crate::session::ImageLoadStatus;
-        let key = CacheKey {
-            source: Arc::clone(source),
-            bucket,
-        };
-        let entry = self.entries.get(&key)?;
-        if !self.fresh(entry) {
-            return None;
-        }
-        Some(match entry {
-            Entry::Ready { handle, .. } => {
-                let [width, height] = handle.natural_size();
-                ImageLoadStatus::Loaded { width, height }
-            }
-            Entry::Missing { .. } => ImageLoadStatus::Missing,
-            Entry::Failed { code, message, .. } => ImageLoadStatus::Failed {
-                code: *code,
-                message: message.clone(),
-            },
-        })
-    }
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
@@ -116,6 +88,7 @@ impl ImageCache {
             .retain(|key, at| at.elapsed() < FAILED_TTL && self.entries.contains_key(key));
     }
 
+    #[cfg(test)]
     pub(crate) fn set_layout_targets(&mut self, extents: HashMap<Arc<str>, [f32; 2]>, scale: f32) {
         self.targets = extents
             .into_iter()
@@ -125,21 +98,7 @@ impl ImageCache {
             .collect();
     }
 
-    pub(crate) fn retire(&mut self, source: &str, generation: u64) -> bool {
-        let key = self
-            .pending
-            .iter()
-            .find(|(key, p)| key.source.as_ref() == source && p.generation == generation)
-            .map(|(key, _)| key.clone());
-        key.is_some_and(|key| self.pending.remove(&key).is_some())
-    }
-
-    pub(crate) fn accepts(&self, source: &str, generation: u64) -> bool {
-        self.pending
-            .iter()
-            .any(|(key, pending)| key.source.as_ref() == source && pending.generation == generation)
-    }
-
+    #[cfg(test)]
     pub fn pin_sources<'a>(&mut self, sources: impl IntoIterator<Item = &'a str>, bucket: u8) {
         self.pinned.clear();
         for source in sources {
@@ -153,6 +112,7 @@ impl ImageCache {
         }
     }
 
+    #[cfg(test)]
     pub fn snapshot_requirements(
         &mut self,
         requirements: &[(Arc<str>, bool)],
@@ -168,6 +128,7 @@ impl ImageCache {
         )
     }
 
+    #[cfg(test)]
     fn snapshot_pinned<'a>(
         &mut self,
         sources: impl IntoIterator<Item = &'a str>,
@@ -259,22 +220,6 @@ impl ImageCache {
             Some(entry @ (Entry::Missing { .. } | Entry::Failed { .. })) => self.fresh(entry),
             _ => false,
         }
-    }
-
-    /// One log line for a required image that is missing or failed.
-    pub fn take_required_log(&mut self, source: &str, bucket: u8) -> Option<String> {
-        let key = CacheKey {
-            source: Arc::from(source),
-            bucket,
-        };
-        let kind = match self.entries.get(&key) {
-            Some(Entry::Missing { .. }) => "missing",
-            Some(Entry::Failed { .. }) => "failed",
-            _ => return None,
-        };
-        self.logged_missing
-            .insert(key)
-            .then(|| format!("image {kind}: {}", source_log(source)))
     }
 
     fn fresh(&self, entry: &Entry) -> bool {
@@ -373,14 +318,8 @@ impl ImageCache {
             ImageReady::Aliased { .. } => None,
             ImageReady::Decoded(handle) => {
                 if !pixel_count_ok(handle.size) {
-                    self.entries.insert(
-                        key,
-                        Entry::Failed {
-                            at: Instant::now(),
-                            code: crate::session::ImageErrorCode::TooLarge,
-                            message: "image pixel count exceeds limit".to_owned(),
-                        },
-                    );
+                    self.entries
+                        .insert(key, Entry::Failed { at: Instant::now() });
                     return Some(format!(
                         "image failed: {} (pixel limit)",
                         source_log(&source)
@@ -400,14 +339,8 @@ impl ImageCache {
                         self.entries.insert(key, previous);
                         return None;
                     }
-                    self.entries.insert(
-                        key,
-                        Entry::Failed {
-                            at: Instant::now(),
-                            code: crate::session::ImageErrorCode::TooLarge,
-                            message: "image cache over budget".to_owned(),
-                        },
-                    );
+                    self.entries
+                        .insert(key, Entry::Failed { at: Instant::now() });
                     if !self.logged_over_budget {
                         self.logged_over_budget = true;
                         return Some("image cache over budget".to_owned());
@@ -434,19 +367,10 @@ impl ImageCache {
                     .then(|| format!("image missing: {}", source_log(&source)))
             }
             ImageReady::Failed {
-                source,
-                code,
-                message,
-                ..
+                source, message, ..
             } => {
-                self.entries.insert(
-                    key.clone(),
-                    Entry::Failed {
-                        at: Instant::now(),
-                        code,
-                        message: message.clone(),
-                    },
-                );
+                self.entries
+                    .insert(key.clone(), Entry::Failed { at: Instant::now() });
                 self.logged_missing
                     .insert(key)
                     .then(|| format!("image failed: {} ({message})", source_log(&source)))
@@ -509,25 +433,6 @@ impl ImageCache {
             }
         }
         (count, bytes)
-    }
-
-    /// Drops decoded pixels and in-flight keys. A late decode for the old generation is ignored.
-    /// Retains uploaded textures into the raster cache for this scale bucket.
-    /// Submit then blits them and does not create textures on the render thread.
-    pub fn install_uploaded(&self, raster: &mut crate::raster::Rasterizer, bucket: u8) {
-        for (key, entry) in &self.entries {
-            if key.bucket != bucket {
-                continue;
-            }
-            if let Entry::Ready { handle, .. } = entry
-                && let Some(gpu) = handle
-                    .gpu
-                    .as_ref()
-                    .and_then(|gpu| gpu.downcast_ref::<crate::raster::GpuImage>())
-            {
-                raster.install_uploaded(key.source.as_ref(), gpu);
-            }
-        }
     }
 
     /// Installs an already-uploaded GPU texture cached under `cache_source` into
@@ -716,6 +621,7 @@ impl ImageCache {
     }
 
     /// Cancel in-flight decodes for sources whose live count became 0.
+    #[cfg(test)]
     pub fn sync_counts(&mut self, counts: &HashMap<Arc<str>, u32>) {
         let previous = std::mem::take(&mut self.counts);
         for (source, count) in counts {
@@ -732,6 +638,7 @@ impl ImageCache {
         }
     }
 
+    #[cfg(test)]
     fn cancel_source(&mut self, source: &str) {
         self.pending.retain(|key, _| key.source.as_ref() != source);
     }

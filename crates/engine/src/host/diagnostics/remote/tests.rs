@@ -23,7 +23,7 @@ fn test_agent(token: Arc<str>, hub: &Arc<DiagnosticsStore>) -> Arc<Agent> {
     Arc::new(Agent {
         token,
         hub: Arc::clone(hub),
-        poster: None,
+        ui: None,
         name: "Example".to_owned(),
         os: String::new(),
         console_eval: false,
@@ -94,8 +94,10 @@ fn batches_channels_with_independent_resets_and_returns_binary_replies() {
     runtime.handle().block_on(async {
         let hub = Arc::new(DiagnosticsStore::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}/devtools", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/devtools");
         let _server = Server {
+            addr,
             task: tokio::spawn(listen(listener, test_agent(TOKEN.into(), &hub))),
             _registration: None,
         };
@@ -155,9 +157,11 @@ fn subscription_backfills_gpu_and_exports_a_trace() {
     runtime.handle().block_on(async {
         let hub = Arc::new(DiagnosticsStore::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}/devtools", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/devtools");
         let config = Config::parse("8765", TOKEN).unwrap();
         let server = Server {
+            addr,
             task: tokio::spawn(listen(listener, test_agent(config.token, &hub))),
             _registration: None,
         };
