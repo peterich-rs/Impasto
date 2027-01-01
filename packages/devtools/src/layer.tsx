@@ -1,4 +1,5 @@
-import { View, Stack, ErrorBoundary, computed, selector, signal, effect, cleanup, debug, onBack, type Node, Scroll, Text, windowMetrics } from "impasto";
+import { View, Stack, ErrorBoundary, computed, selector, signal, effect, cleanup, onBack, type Node, Scroll, Text, windowMetrics } from "impasto";
+import { debug } from "impasto/debug";
 import { Button, Row, useTheme } from "./ui.tsx";
 /**
  * Devtools top layer: floating button, error banner, and the panel shell.

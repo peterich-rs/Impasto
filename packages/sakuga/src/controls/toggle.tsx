@@ -5,12 +5,12 @@ import {
   type Node,
   View,
   effect,
-  invalidateCanvas,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { invalidateCanvas } from "impasto/canvas";
 import {
   TOGGLE_FPS,
   TOGGLE_FRAME_COUNT,

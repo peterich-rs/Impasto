@@ -1,4 +1,5 @@
-import { Canvas, type Child, Path2D, type Path } from "impasto";
+import { Canvas, type Child, type Path } from "impasto";
+import { Path2D } from "impasto/canvas";
 
 // Module-scope pre-built Path2D icons (never constructed inside Canvas draw).
 export const ICON_PATHS: Record<string, { vb: number; path: Path; fill?: boolean }> = {

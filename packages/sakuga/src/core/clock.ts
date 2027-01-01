@@ -4,10 +4,10 @@ import {
   type FrameClock,
   type Node,
   createFrameClock,
-  invalidateCanvas,
   platformSettings,
   untracked,
 } from "impasto";
+import { invalidateCanvas } from "impasto/canvas";
 import { clamp } from "./math.ts";
 import { tune } from "./theme.ts";
 

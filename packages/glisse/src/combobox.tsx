@@ -1,5 +1,4 @@
 import {
-  bindMotion,
   cleanup,
   effect,
   Overlay,
@@ -17,6 +16,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import { forwardNodeRef, Glass } from "./glass";
 import { Input } from "./input";
 import { useControllable } from "./internal/controllable";
@@ -367,7 +367,7 @@ export function Combobox(props: ComboboxProps) {
                           focusable={!isDisabled()}
                           accessibilityLabel={labelOf(item())}
                           state={{ selected: isChosen(), disabled: isDisabled() }}
-                          onHover={() => {
+                          onPointerEnter={() => {
                             if (!isDisabled()) activeValue.set(item().value);
                           }}
                           onClick={() => choose(item())}

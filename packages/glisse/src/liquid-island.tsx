@@ -1,17 +1,9 @@
 import {
-  bindMotion,
   Canvas,
   cleanup,
-  delay,
   effect,
-  invalidateCanvas,
-  motionValue,
-  parallel,
-  play,
-  sequence,
   signal,
   split,
-  timing,
   View,
   type AnimationHandle,
   type Child,
@@ -21,6 +13,8 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, delay, motionValue, parallel, play, sequence, timing } from "impasto/motion";
+import { invalidateCanvas } from "impasto/canvas";
 import { forwardNodeRef, Glass } from "./glass";
 import { createLayoutSpring } from "./internal/motion";
 import { type FeatherGradientConfig } from "./internal/shader";

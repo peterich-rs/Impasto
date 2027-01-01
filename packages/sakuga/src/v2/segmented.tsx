@@ -3,15 +3,14 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  multiply,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, mul } from "impasto/motion";
 import {
   SakugaLayerHost,
   type SakugaPad,
@@ -74,7 +73,7 @@ export function SakugaSegmented(props: SakugaSegmentedProps): Child {
   const sy = createSakugaSpring(1, 460, 14);
   const rot = createSakugaSpring(0, 320, 12);
   const wScale = createSakugaSpring(1, 360, 18);
-  const rotRad = multiply(rot.value, DEG_TO_RAD);
+  const rotRad = mul(rot.value, DEG_TO_RAD);
 
   const initialized = signal(false);
   let seq = 0;

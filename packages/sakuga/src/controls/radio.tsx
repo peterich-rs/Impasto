@@ -4,15 +4,14 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  interpolate,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, interpolate } from "impasto/motion";
 import {
   type SakugaNativeSpring,
   SakugaLocalCanvas,

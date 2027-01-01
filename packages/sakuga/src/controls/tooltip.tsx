@@ -4,15 +4,13 @@ import {
   Overlay,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  multiply,
   signal,
-  subtract,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, mul, sub } from "impasto/motion";
 import {
   SakugaLayerHost,
   SakugaLocalCanvas,
@@ -59,8 +57,8 @@ export function SakugaTooltip(props: SakugaTooltipProps): Child {
   const bs = useSquashy({ low: 0.78, wide: 0.3 });
   const tipSpring = createSakugaSpring(0, 460, 15);
   const tipScale = tipSpring.value.clamp(0, 1.35);
-  const oneMinusTip = subtract(1, tipScale);
-  const tipRotRad = multiply(oneMinusTip, (-10 * Math.PI) / 180);
+  const oneMinusTip = sub(1, tipScale);
+  const tipRotRad = mul(oneMinusTip, (-10 * Math.PI) / 180);
 
   cleanup(() => {
     cancelShow?.();
@@ -215,7 +213,7 @@ export function SakugaTooltip(props: SakugaTooltipProps): Child {
               <SakugaLayerHost front={tipFront} pad={TIP_PAD}>
                 <View
                   ref={tipNode}
-                  role={open() ? "tooltip" : undefined}
+                  role={open() ? "status" : undefined}
                   pointerEvents="none"
                   style={{
                     minWidth: 120,

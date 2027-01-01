@@ -4,22 +4,15 @@ import {
   type Node,
   Text,
   View,
-  add,
-  bindMotion,
   cleanup,
   effect,
   flush,
-  motionValue,
-  multiply,
-  parallel,
-  play,
   signal,
-  spring,
-  subtract,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { add, bindMotion, motionValue, mul, parallel, play, spring, sub } from "impasto/motion";
 import {
   SakugaLocalCanvas,
   type SakugaPad,
@@ -88,17 +81,17 @@ export function SakugaTabs(props: SakugaTabsProps): Child {
   const wBase = motionValue(72);
   const up = createSakugaSpring(0, 420, 13);
 
-  const rawLag = subtract(xLead, xTrail);
+  const rawLag = sub(xLead, xTrail);
   const lagRight = rawLag.clamp(0, MAX_STRETCH);
   const lagLeftNeg = rawLag.clamp(-MAX_STRETCH, 0);
-  const lagLeft = multiply(lagLeftNeg, -1);
-  const leftEff = subtract(xLead, lagRight);
+  const lagLeft = mul(lagLeftNeg, -1);
+  const leftEff = sub(xLead, lagRight);
   const baseRight = add(xLead, wBase);
   const rightEff = add(baseRight, lagLeft);
-  const widthEff = subtract(rightEff, leftEff);
+  const widthEff = sub(rightEff, leftEff);
   const midX = add(leftEff, CAP_W - OVERLAP);
-  const bodyScaleX = subtract(widthEff, (CAP_W - OVERLAP) * 2).clamp(0, 2000);
-  const rightX = subtract(rightEff, CAP_W);
+  const bodyScaleX = sub(widthEff, (CAP_W - OVERLAP) * 2).clamp(0, 2000);
+  const rightX = sub(rightEff, CAP_W);
 
   let seq = 0;
   let lastIdx = untracked(() => selectedIdx());

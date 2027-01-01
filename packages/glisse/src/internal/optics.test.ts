@@ -1,4 +1,4 @@
-import { registerShaderProgram } from "impasto";
+import { registerShaderProgram } from "impasto/canvas";
 import { assert, test } from "impasto:test";
 import {
   AURORA_SKSL,

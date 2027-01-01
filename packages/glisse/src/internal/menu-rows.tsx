@@ -1,7 +1,5 @@
 import {
-  bindMotion,
   cleanup,
-  divide,
   effect,
   signal,
   Text,
@@ -14,6 +12,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, div } from "impasto/motion";
 import { Glass } from "../glass";
 import { createMotionSpring } from "./motion";
 import {
@@ -69,7 +68,7 @@ export function MenuCard(props: MenuCardProps) {
   const rowNodes = new Map<number, Node>();
   const topSpring = createMotionSpring(0, ...PLATE_SPRING, reduceMotion);
   const heightSpring = createMotionSpring(ROW_HEIGHT, ...PLATE_SPRING, reduceMotion);
-  const heightScale = divide(heightSpring.value, ROW_HEIGHT);
+  const heightScale = div(heightSpring.value, ROW_HEIGHT);
   const opacitySpring = createMotionSpring(0, 560, 42, reduceMotion);
   const dxSpring = createMotionSpring(0, 460, 34, reduceMotion);
   const dySpring = createMotionSpring(0, 460, 34, reduceMotion);
@@ -383,10 +382,10 @@ export function MenuCard(props: MenuCardProps) {
                           heightSpring.set(size.height, { instant: !hasShownPlate });
                         }
                       }}
-                      onHover={() => {
+                      onPointerEnter={() => {
                         if (!isDisabled()) activeIdx.set(rowIdx());
                       }}
-                      onLeave={() => {
+                      onPointerLeave={() => {
                         if (activeIdx() === rowIdx()) activeIdx.set(-1);
                       }}
                       onFocus={() => {

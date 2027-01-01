@@ -1,4 +1,5 @@
-import { View, computed, Text, windowMetrics, debug } from "impasto";
+import { View, computed, Text, windowMetrics } from "impasto";
+import { debug } from "impasto/debug";
 import { useTheme } from "../ui.tsx";
 /** Info page: platform, versions, memory. */
 

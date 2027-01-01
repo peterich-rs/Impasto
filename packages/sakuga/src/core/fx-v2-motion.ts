@@ -1,4 +1,5 @@
-import { type Path, Path2D } from "impasto";
+import { type Path } from "impasto";
+import { Path2D } from "impasto/canvas";
 import { add, type SakugaLayer } from "./clock.ts";
 import { shape, type LayerOption } from "./fx-v1.ts";
 import { back, clamp, inn, lerp, out, rnd, TAU } from "./math.ts";

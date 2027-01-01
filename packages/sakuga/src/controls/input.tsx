@@ -3,7 +3,6 @@ import {
   View,
   type Child,
   type Node,
-  bindMotion,
   effect,
   signal,
   untracked,
@@ -11,6 +10,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import {
   SakugaLocalCanvas,
   type SakugaPad,

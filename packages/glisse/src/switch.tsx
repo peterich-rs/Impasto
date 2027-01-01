@@ -1,4 +1,5 @@
-import { add, bindMotion, cleanup, effect, multiply, signal, split, subtract, View, type Node, type Ref, type ViewProps } from "impasto";
+import { cleanup, effect, signal, split, View, type Node, type Ref, type ViewProps } from "impasto";
+import { add, bindMotion, mul, sub } from "impasto/motion";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { createMotionSpring } from "./internal/motion";
@@ -56,9 +57,9 @@ export function Switch(props: SwitchProps) {
 
   const xSpring = createMotionSpring(checked() ? TRAVEL : 0, 560, 38, reduceMotion);
   const liftSpring = createMotionSpring(0, 620, 40, reduceMotion);
-  const scaleX = add(1, multiply(liftSpring.value, 0.42));
-  const scaleY = add(1, multiply(liftSpring.value, 0.48));
-  const faceOpacity = subtract(1, multiply(liftSpring.value, 0.88)).clamp(0, 1);
+  const scaleX = add(1, mul(liftSpring.value, 0.42));
+  const scaleY = add(1, mul(liftSpring.value, 0.48));
+  const faceOpacity = sub(1, mul(liftSpring.value, 0.88)).clamp(0, 1);
 
   let dragging = false;
   let pointerMoved = false;

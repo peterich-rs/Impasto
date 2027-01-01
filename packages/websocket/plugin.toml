@@ -6,7 +6,7 @@ min_impasto_version = "0.1.0"
 path = "rust"
 
 [dependencies]
-"@impasto/connectivity" = "builtin"
+"@impasto/connectivity" = { path = "../connectivity" }
 
 [android]
 path = "android"

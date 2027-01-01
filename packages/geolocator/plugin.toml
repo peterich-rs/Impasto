@@ -11,7 +11,7 @@ package = "@impasto/geolocator-ohos"
 plugin_class = "GeolocatorPlugin"
 
 [dependencies]
-"@impasto/permissions" = "builtin"
+"@impasto/permissions" = { path = "../permissions" }
 
 [ios]
 path = "apple/ios"

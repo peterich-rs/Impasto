@@ -2,15 +2,13 @@ import {
   type Child,
   type Node,
   View,
-  bindMotion,
   cleanup,
-  multiply,
   signal,
-  subtract,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, mul, sub } from "impasto/motion";
 import {
   SakugaIcon,
   SakugaLayerHost,
@@ -57,8 +55,8 @@ export function SakugaRating(props: SakugaRatingProps): Child {
   const starNodes: (Node | null)[] = [null, null, null, null, null];
   const starMotions = STARS.map(() => {
     const spring = createSakugaSpring(1, 560, 12);
-    const delta = subtract(1, spring.value);
-    const rotateRad = multiply(delta, ROT_PER_SCALE_DELTA);
+    const delta = sub(1, spring.value);
+    const rotateRad = mul(delta, ROT_PER_SCALE_DELTA);
     cleanup(() => {
       rotateRad.dispose();
       delta.dispose();

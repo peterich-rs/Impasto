@@ -338,5 +338,5 @@ test("Liquid Glass spec primitives (InsetCard, DisclosureCard, StatusPill, Glass
   // Button height matches converged lg=44pt
   const primaryBtn = await screen.byRole("button", { name: "Toggle Yield" });
   const btnRect = screen.rect(primaryBtn)!;
-  assert.ok(Math.abs(btnRect.h - 44) < 0.25, `expected lg button height ~44, got ${btnRect.h}`);
+  assert.ok(Math.abs(btnRect.height - 44) < 0.25, `expected lg button height ~44, got ${btnRect.height}`);
 });

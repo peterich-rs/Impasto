@@ -1,12 +1,8 @@
 import {
-  add,
-  bindMotion,
   cleanup,
   effect,
-  multiply,
   signal,
   split,
-  subtract,
   Text,
   View,
   type Child,
@@ -17,6 +13,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { add, bindMotion, mul, sub } from "impasto/motion";
 import { forwardNodeRef, Glass } from "../glass";
 import { useControllable } from "./controllable";
 import { createMotionSpring } from "./motion";
@@ -120,8 +117,8 @@ export function Segments(props: SegmentsProps) {
 
   const xSpring = createMotionSpring(0, ...REST_X, reduceMotion);
   const liftSpring = createMotionSpring(0, ...REST_LIFT, reduceMotion);
-  const restOpacity = subtract(1, multiply(liftSpring.value, 0.85)).clamp(0, 1);
-  const lensOpacity = multiply(liftSpring.value, 1.15).clamp(0, 1);
+  const restOpacity = sub(1, mul(liftSpring.value, 0.85)).clamp(0, 1);
+  const lensOpacity = mul(liftSpring.value, 1.15).clamp(0, 1);
 
   let dragging = false;
   let pointerMoved = false;
@@ -191,8 +188,8 @@ export function Segments(props: SegmentsProps) {
     if (!restNode && !lensNode) return;
     const gx = growX() / Math.max(20, thumbWidth());
     const gy = growY() / Math.max(16, rowHeight());
-    const sx = add(1, multiply(liftSpring.value, gx));
-    const sy = add(1, multiply(liftSpring.value, gy));
+    const sx = add(1, mul(liftSpring.value, gx));
+    const sy = add(1, mul(liftSpring.value, gy));
     const unbinds: (() => void)[] = [];
     if (restNode) {
       unbinds.push(

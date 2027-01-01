@@ -1,4 +1,5 @@
-import { View, debug } from "impasto";
+import { View } from "impasto";
+import { debug } from "impasto/debug";
 import { assert, fire, screen, test } from "impasto:test";
 
 import { InspectorPage } from "./inspector.tsx";

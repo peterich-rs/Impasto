@@ -7,22 +7,15 @@ import {
   type ScrollController,
   Text,
   View,
-  bindMotion,
   cleanup,
-  createOffscreenCanvas,
   effect,
-  invalidateCanvas,
-  keyframes,
-  loop,
-  motionValue,
-  parallel,
-  play,
-  sequence,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, keyframes, loop, motionValue, parallel, play, sequence } from "impasto/motion";
+import { createOffscreenCanvas, invalidateCanvas } from "impasto/canvas";
 import {
   P,
   SakugaLayerHost,

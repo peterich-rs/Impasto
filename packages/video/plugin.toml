@@ -11,7 +11,7 @@ package = "@impasto/video-ohos"
 plugin_class = "VideoPlugin"
 
 [dependencies]
-"@impasto/media-session" = "builtin"
+"@impasto/media-session" = { path = "../media-session" }
 
 [ios]
 path = "apple/ios"

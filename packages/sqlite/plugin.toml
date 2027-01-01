@@ -9,5 +9,5 @@ path = "rust"
 sqlcipher = ["sqlcipher"]
 
 [dependencies]
-"@impasto/file-system" = "builtin"
-"@impasto/crypto" = "builtin"
+"@impasto/file-system" = { path = "../file-system" }
+"@impasto/crypto" = { path = "../crypto" }

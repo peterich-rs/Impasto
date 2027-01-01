@@ -1,4 +1,4 @@
-import { Path2D } from "impasto";
+import { Path2D } from "impasto/canvas";
 import { add } from "./clock.ts";
 import { animeBolt } from "./fx-v2-energy.ts";
 import { shape, type LayerOption } from "./fx-v1.ts";

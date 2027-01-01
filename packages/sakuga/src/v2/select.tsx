@@ -5,18 +5,14 @@ import {
   Overlay,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  motionValue,
-  play,
   signal,
-  spring,
-  stagger,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, motionValue, play, spring, stagger } from "impasto/motion";
 import {
   SakugaIcon,
   SakugaLayerHost,

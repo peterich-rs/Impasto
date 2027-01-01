@@ -4,23 +4,18 @@ import {
   type Child,
   type Node,
   type ScrollController,
-  Path2D,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  invalidateCanvas,
-  keyframes,
-  motionValue,
-  play,
   signal,
-  timing,
   untracked,
   type StyleProp,
   type ViewStyle,
   windowMetrics,
 } from "impasto";
+import { bindMotion, keyframes, motionValue, play, timing } from "impasto/motion";
+import { Path2D, invalidateCanvas } from "impasto/canvas";
 import {
   P,
   SakugaLayerHost,

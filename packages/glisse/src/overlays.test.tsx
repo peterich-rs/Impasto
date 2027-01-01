@@ -112,16 +112,16 @@ test("ContextMenu opens on long-press and selects action", async () => {
   await fire.pointer("down", {
     kind: "touch",
     id: 1,
-    x: rect.x + rect.w * 0.5,
-    y: rect.y + rect.h * 0.5,
+    x: rect.x + rect.width * 0.5,
+    y: rect.y + rect.height * 0.5,
   });
   await clock.advance(650);
   await screen.advanceFrames(3);
   await fire.pointer("up", {
     kind: "touch",
     id: 1,
-    x: rect.x + rect.w * 0.5,
-    y: rect.y + rect.h * 0.5,
+    x: rect.x + rect.width * 0.5,
+    y: rect.y + rect.height * 0.5,
   });
   await screen.advanceFrames(6);
 
@@ -225,7 +225,7 @@ test("Dialog and Modal (shorthand + compound) open, cascade size, and dismiss cl
   // Verify size="sm" (28px) propagated to Done button inside Modal
   const doneBtn = await screen.byRole("button", { name: "Done" });
   const doneRect = screen.rect(doneBtn)!;
-  assert.ok(Math.abs(doneRect.h - 28) < 0.25, `expected sm button height ~28, got ${doneRect.h}`);
+  assert.ok(Math.abs(doneRect.height - 28) < 0.25, `expected sm button height ~28, got ${doneRect.height}`);
 
   await fire.click(await screen.byRole("button", { name: "Dismiss" }));
   await screen.advanceFrames(10);

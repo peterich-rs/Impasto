@@ -3,15 +3,13 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  interpolate,
-  motionValue,
   signal,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, interpolate, motionValue } from "impasto/motion";
 import {
   SakugaLayerHost,
   type SakugaPad,

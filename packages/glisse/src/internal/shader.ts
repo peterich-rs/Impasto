@@ -1,4 +1,4 @@
-import { registerShaderProgram } from "impasto";
+import { registerShaderProgram } from "impasto/canvas";
 import { AURORA_PRESETS, GLASS_SPEC, type AuroraPresetName } from "./tokens";
 
 export interface FeatherGradientConfig {
