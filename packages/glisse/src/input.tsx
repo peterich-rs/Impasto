@@ -4,8 +4,10 @@ import {
   split,
   Text,
   View,
+  type AutofillHint,
   type Child,
   type ImeAction,
+  type KeyboardType,
   type Node,
   type Ref,
   type StyleProp,
@@ -57,9 +59,9 @@ export interface InputProps extends Omit<ViewProps, "children"> {
   secure?: boolean;
   readOnly?: boolean;
   disabled?: boolean;
-  keyboardType?: string;
-  returnKeyType?: string;
-  autofill?: string;
+  keyboardType?: KeyboardType;
+  returnKeyType?: ImeAction;
+  autofill?: AutofillHint;
   onSubmit?: () => void;
   onImeAction?: (action: ImeAction) => boolean | void;
   onSelectionChange?: (start: number, end: number) => void;

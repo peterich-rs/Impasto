@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -40,6 +40,7 @@ impl TempBundle {
         javascript::bundler::bundle(javascript::bundler::BundleOptions {
             root: dir,
             entry,
+            plugins: Some(network_plugin_manifest(&root)),
             framework: root,
             ..Default::default()
         })
@@ -72,6 +73,40 @@ impl MethodExec for TestExec {
     fn now(&self, settle: Settle, result: PluginResult) {
         settle.send(result);
     }
+}
+
+fn network_plugin_manifest(root: &Path) -> javascript::bundler::PluginManifest {
+    let packages = root.join("packages");
+    let entries = [
+        ("@impasto/http", "http/src/index.ts"),
+        ("@impasto/http/fetch", "http/src/fetch.ts"),
+        ("@impasto/http/polyfill", "http/src/polyfill.ts"),
+        ("@impasto/websocket", "websocket/src/index.ts"),
+        ("@impasto/websocket/compat", "websocket/src/compat.ts"),
+        ("@impasto/websocket/polyfill", "websocket/src/polyfill.ts"),
+    ]
+    .into_iter()
+    .map(|(spec, rel)| (spec.to_owned(), packages.join(rel)))
+    .collect();
+    let mut registrar = impasto::PluginRegistrar::default();
+    impasto_http::register(&mut registrar);
+    impasto_websocket::register(&mut registrar);
+    let modules = registrar
+        .describe()
+        .expect("describe network plugin modules")
+        .into_iter()
+        .map(|module| {
+            (
+                module.specifier.to_owned(),
+                module.exports.into_iter().map(str::to_owned).collect(),
+            )
+        });
+    javascript::bundler::PluginManifest::new(
+        "macos".to_owned(),
+        entries,
+        Default::default(),
+        modules,
+    )
 }
 
 fn run_bundled_module(bundled_js: &str, hub: Option<Arc<DiagnosticsStore>>) -> Result<(), String> {

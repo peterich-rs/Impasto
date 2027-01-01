@@ -106,10 +106,17 @@ mod tests {
         .expect("devtools package.json");
         fs::write(
             devtools_dir.join("rust/Cargo.toml"),
-            "[package]\nname = \"fixture-devtools\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            format!(
+                "[package]\nname = \"fixture-devtools\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nimpasto = {{ version = {:?}, registry = \"impasto\" }}\n",
+                impasto::VERSION
+            ),
         )
         .expect("devtools Cargo.toml");
-        fs::write(devtools_dir.join("rust/src/lib.rs"), "").expect("devtools lib.rs");
+        fs::write(
+            devtools_dir.join("rust/src/lib.rs"),
+            "pub fn register(_registrar: &mut impasto::PluginRegistrar) {}\n",
+        )
+        .expect("devtools lib.rs");
         fs::write(
             devtools_dir.join("plugin.toml"),
             format!(
