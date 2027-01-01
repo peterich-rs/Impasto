@@ -3,13 +3,13 @@
 Impasto applications start from `src/main.tsx` (or `src/main.<platform>.tsx` when a platform-specific entry exists). Applications can expose private native modules under `@app/*` from a local `rust/` crate, and share reusable capabilities through packages declared in `app.toml` under `[dependencies]`.
 
 
-Use `impasto` for app UI and reactive state. Declare plugins in `app.toml` when you need platform capabilities or app-local Rust exports.
+Use `"impasto"` (and `"impasto/motion"`, `"impasto/canvas"`, `"impasto/debug"`) for core UI, animations, Canvas 2D, and diagnostics. Official capability packages under `packages/*` are independent packages and are **not** bundled into the Framework SDK—declare them in `app.toml` via `{ path = "..." }` or `{ git = "...", tag = "..." }` (legacy `"builtin"` declarations have been removed).
 
 ## Application vs. Plugin Structure
 
-Run `impasto create demo --with-rust` (or `impasto init-rust` inside an existing app) to add an application Rust crate. Run `impasto create my-plugin --plugin --platforms ios,android` to scaffold a standalone plugin with Rust bindings, runnable headless tests, and a host `example/` app wired to `{ path = ".." }` for end-to-end native verification (`cd my-plugin/example && impasto run`).
+Run `impasto create demo --with-rust` (or `impasto init-rust` inside an existing app) to add an application Rust crate. Run `impasto create my-plugin --plugin --platforms ios,android` (or include `macos`, experimental `ohos`) to scaffold a standalone plugin with Rust bindings, runnable headless tests, and a host `example/` app wired to `{ path = ".." }` for end-to-end native verification (`cd my-plugin/example && impasto run`).
 
-The camera plugin has Android, iOS, and macOS projects. See [`packages/camera`](../../packages/camera).
+The camera plugin has Android, iOS, macOS, and experimental HarmonyOS / OpenHarmony (`ohos/`) projects. See [`packages/camera`](../../packages/camera).
 
 ```text
 packages/camera/
@@ -25,19 +25,22 @@ packages/camera/
 │   ├── build.gradle.kts
 │   ├── consumer-rules.pro
 │   └── src/main/
-└── apple/
-    ├── Sources/ImpastoCamera/
-    ├── ios/
-    │   └── Package.swift
-    └── macos/
-        └── Package.swift
+├── apple/
+│   ├── Sources/ImpastoCamera/
+│   ├── ios/
+│   │   └── Package.swift
+│   └── macos/
+│       └── Package.swift
+└── ohos/                      # Experimental
+    ├── oh-package.json5
+    └── src/main/ets/
 ```
 
 ### `plugin.toml`
 
 ```toml
 [plugin]
-platforms = ["ios", "macos", "android"]
+platforms = ["ios", "macos", "android", "ohos"]
 min_impasto_version = "0.1.0"
 
 [rust]
@@ -62,6 +65,11 @@ module = "ImpastoCamera"
 plugin_class = "CameraPlugin"
 usage_description_keys = ["NSCameraUsageDescription"]
 
+[ohos]
+path = "ohos"
+package = "@impasto/camera-ohos"
+plugin_class = "CameraPlugin"
+
 [android.permissions]
 "android.permission.CAMERA" = ["@impasto/camera/native#openCamera"]
 ```
@@ -79,11 +87,13 @@ usage_description_keys = ["NSCameraUsageDescription"]
 
 - **Android**: plugins use standard Gradle Library modules (referencing host types via `compileOnly(project(":impasto-host"))`). Permissions declared under `[android.permissions]` map each permission to `<native_specifier>#<export>` entries (or `[]` for plugin-init permissions). Release builds merge only permissions reachable from live imports; namespace/object imports or Rust-to-Rust calls preserve associated permissions conservatively.
 - **Apple (iOS / macOS)**: plugins use Swift Packages depending on `ImpastoHost` as needed. `impasto sync` generates a local `ImpastoGeneratedPlugins` umbrella package under `.impasto/darwin/<platform>/`. Applications declare usage descriptions and entitlements in `app.toml` (and matching `Runner` Xcode targets).
+- **HarmonyOS / OpenHarmony (experimental)**: ArkTS plugins live in `ohos/` (`oh-package.json5` depending on `@impasto/host`, staged into `.impasto/ohos/host` via relative paths). `@impasto/permissions`'s `PermissionsPlugin` defaults to `"denied"` for any unknown or ungranted permission.
 - **Scoped capabilities**: `[plugins."@impasto/permissions"]` supports `enabled = ["camera", "photos"]` to lock enabled capabilities across debug and release builds (filtering linked SwiftPM products and generated Android manifests). Set `android_bluetooth_never_for_location = true` to emit `neverForLocation` on Bluetooth scan permissions.
+- **Unified TLS**: owned Rust networking plugins (`@impasto/http`, `@impasto/websocket`) and engine remote image loading share `rustls` (`aws_lc_rs`) + `webpki-roots` across all targets (see [Unified Network & TLS Stack](../architecture/network-tls-stack.md)).
 
 ## Exporting Rust Modules to JavaScript
 
-Plugins and application Rust crates depend on the `impasto` SDK crate rather than `engine`, `raster`, `embedder*`, or QuickJS directly:
+Plugins and application Rust crates depend on the `impasto` SDK crate rather than `impasto-engine`, `impasto-embedder`, or `impasto-javascript` directly:
 
 ```rust
 #[impasto::module(name = "Orders", specifier = "@app/orders")]
@@ -122,7 +132,7 @@ Continuous events use package-prefixed topics (e.g., `@impasto/connectivity/stat
 
 ## Cross-Package Rust Dependencies
 
-Add built-in or third-party Rust-backed plugins with `impasto add @impasto/http --rust`, or declare them directly in `rust/Cargo.toml`:
+Add independent first-party or third-party Rust-backed plugins with `impasto add @impasto/http --path <path> --rust` (or `--git <url> --tag <tag> --rust`), or declare them directly in `rust/Cargo.toml`:
 
 ```toml
 [dependencies]

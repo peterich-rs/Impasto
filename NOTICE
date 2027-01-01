@@ -16,18 +16,27 @@ limitations under the License.
 The rendering and text components use the following projects:
 
 Skia (BSD-3-Clause) — https://skia.org
+Copyright (c) 2011 Google Inc. All rights reserved.
 rust-skia / skia-safe (MIT) — https://github.com/rust-skia/rust-skia
+Copyright (c) 2019 LongYinan & Armin Sander
+Copyright (c) 2019 rust-skia Contributors
+
+Optional experimental OpenHarmony ARM64 prebuilt Skia archives under
+tools/ohos-skia/ carry their full upstream license texts in
+tools/ohos-skia/LICENSE_SKIA and tools/ohos-skia/LICENSE_RUST_SKIA (and
+statically link Skia's bundled text/image codecs such as ICU, HarfBuzz,
+FreeType, libjpeg-turbo, zlib, and Expat).
 
 The complete Apache-2.0 license text is included in LICENSE.
 
 Impasto incorporates and modifies code from longbridge/nsh (Apache-2.0).
 https://github.com/longbridge/nsh
 
-- Reactive graph (crates/reactive).
+- Reactive graph (crates/javascript/src/reactive).
 - QuickJS reactive and resource bindings and heap allocator (crates/javascript).
-- CSS and Tailwind CSS v4 style engine (crates/style).
-- JSX compiler, class and import passes, and DOM runtime contract (crates/bundler
-  and crates/engine).
+- CSS and Tailwind CSS v4 style engine (crates/engine/src/style).
+- JSX compiler, class and import passes, and DOM runtime contract
+  (crates/javascript/src/bundler and crates/engine).
 - Core benchmark workloads, comparison/jank harnesses, and showcase demos
   (examples/bench, tools/engine-bench-compare.py, tools/bench.py, examples/showcase).
 
@@ -75,6 +84,11 @@ Tencent/MMKV v2.4.3 — https://github.com/Tencent/MMKV
 (including its embedded AES/MD5 subset derived from OpenSSL 1.1.0i and its
 embedded CRC-32 subset derived from zlib v1.2.11; see
 packages/storage/rust/mmkv-sys/mmkv/LICENSE.TXT for all component notices).
+
+This product includes software developed by the OpenSSL Project for use in the
+OpenSSL Toolkit (http://www.openssl.org/).
+This product includes cryptographic software written by Eric Young
+(eay@cryptsoft.com).
 
 Copyright (C) 2018 THL A29 Limited, a Tencent company. All rights reserved.
 

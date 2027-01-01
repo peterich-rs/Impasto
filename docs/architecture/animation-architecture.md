@@ -1,11 +1,11 @@
 # Animation Architecture (v2)
 
-> Status: Adopted design baseline (replaces single-property `CompositorTrack`-only animation expansion).
-> Scope: `crates/engine/src/motion`, `crates/engine/src/scene`, `crates/runtime-js`, `crates/embedder`, `crates/impasto-api`, `packages/`.
+> Status: Active architecture baseline (`impasto/motion` native module).
+> Scope: `crates/engine/src/motion`, `crates/engine/src/scene`, `crates/engine/src/host/multi_window`, `crates/javascript`, `crates/embedder`, `crates/impasto`, `packages/`.
 
 ## 1. Motivation & Design Principles
 
-Impasto already has a strong rendering and scheduling foundation—Rust-backed Solid2 reactivity, Taffy layout, Skia/SkSL rendering, and an off-thread Raster `CompositorMode` formally verified with TLA+ (`just vsync-check`). However, UI animations written in JS previously had to fall back to per-frame `onFrame` / `requestAnimationFrame` loops mutating stringified CSS `transform` styles on the UI thread, which caused:
+Impasto builds on a Rust-backed fine-grained reactive graph, Taffy layout, Skia/SkSL rendering, and an off-thread Raster `CompositorMode` formally verified with TLA+ (`just vsync-check`, 10 covered files; TLC baseline `53,051,119` states / `4,796,328` distinct / depth `43`). UI animations written in JS previously had to fall back to per-frame `onFrame` / `requestAnimationFrame` loops mutating stringified CSS `transform` styles on the UI thread, which caused:
 
 1. Passive `onFrame` confusion (forgetting `requestFrame()` froze animations; active `onFrame` subscriptions triggered `CompositorBlockReason::GlobalFrameHook`, disabling off-thread compositor scrolling).
 2. `requestAnimationFrame` lacking a standard frame-synchronized timestamp argument aligned with `performance.now()`.
@@ -23,7 +23,7 @@ This architecture centers on **three clear abstractions** backed by one shared p
                           │  drives leaf scalar simulations (Spring / Tween / Decay + RestThreshold)
                           ▼
   MotionGraph      MotionValue / DerivedValue (Interpolate / Arithmetic / DiffClamp)
-                   static topological evaluation + dirty propagation (zero Solid2 / zero JS)
+                   static topological evaluation + dirty propagation (zero reactive signals / zero JS)
                           │
                           ▼
   MotionBinding    View (2D/Opacity/Color/Radius) │ Shader (32×f32 uniform) │ Scroll/Gesture │ Canvas
@@ -36,7 +36,7 @@ This architecture centers on **three clear abstractions** backed by one shared p
 ```
 
 **Core invariants:**
-- **No Solid2 reactive nodes for per-frame animation values.** `MotionGraph` stays purely native and thread-agnostic so it never pulls in UI-thread effects or JS cross-thread dependencies.
+- **No reactive graph nodes for per-frame animation values.** `MotionGraph` stays purely native and thread-agnostic so it never pulls in UI-thread effects or JS cross-thread dependencies.
 - **One evaluation kernel shared by UI and Raster.** `MotionGraph` and `MotionTimeline` have zero dependency on `Tree` or QuickJS; Raster evaluates an `Arc<CompiledProgram>` using the exact same Rust `eval(t_ms)` code as UI—zero drift between UI and Raster sampling.
 - **Construction is separated from execution.** `timing()`, `spring()`, `decay()`, `keyframes()`, `sequence()`, `parallel()`, `stagger()`, `delay()`, `loop()` return immutable `AnimationSpec` data. Only `play(spec)` (and sugar `animate(node, targets, opts)`) starts a run and returns an `AnimationHandle`.
 - **Every termination path settles once.** All completions, cancellations, replacements, node removals, `reduceMotion` snaps, and runtime disposals funnel through a single `MotionEndReason` pipeline.
@@ -63,11 +63,12 @@ Unifying clocks and units upfront prevents cross-layer drift:
 ## 3. Core Subsystem Specifications
 
 ### 3.1 `MotionGraph` (Native Value & Derived Graph)
+- **Module surface (`"impasto/motion"`)**: All motion primitives are imported from `"impasto/motion"` (separate from core `"impasto"`, `"impasto/canvas"`, `"impasto/debug"`, and `"impasto:rt"`): `animate`, `motionValue`, `add`, `sub`, `mul`, `div`, `mod`, `interpolate`, `diffClamp`, `bindMotion`, `bindScroll`, `timing`, `spring`, `decay`, `keyframes`, `delay`, `sequence`, `parallel`, `stagger`, `loop`, `play`, and `createMotion`.
 - **Primitives**:
   - `MotionValue`: mutable native scalar slot (`motionValue(initial)`), readable asynchronously (`getValue()`) and settable (`set`, `setOffset`, `flattenOffset`, `extractOffset`).
-  - `DerivedValue`: pure native nodes (`add`, `subtract`, `multiply`, `divide`, `modulo`, `interpolate` with number/color/angle output & clamp/extend/identity extrapolation, `diffClamp(min, max, { snap })`).
+  - `DerivedValue`: pure native nodes (`add`, `sub`, `mul`, `div`, `mod`, `interpolate` with number/color/angle output & clamp/extend/identity extrapolation, `diffClamp(min, max, { snap })`).
 - **Evaluation**: Static topological order with dirty bit propagation. Supports shared multi-spring physics (e.g., Sakuga's `useSquashy` `sx`/`sy` expressions) natively without per-frame JS execution.
-- **Anonymous values**: `animate(node, targets, opts)` creates anonymous `MotionValue`s bound to `(node, prop)` and reclaims them automatically when the handle terminates, so `animate()` and `MotionValue` share one engine path from day one.
+- **Anonymous values**: `animate(node, targets, opts)` creates anonymous `MotionValue`s bound to `(node, prop)` and reclaims them automatically when the handle terminates, so `animate()` and `MotionValue` share one engine path from day one (use `handle.stop()` / `handle.finish()` to cancel or settle an animation).
 
 ### 3.2 `MotionTimeline` & `AnimationSpec` vs `AnimationHandle`
 - **Pure data specs**:
@@ -126,7 +127,7 @@ Distinguish four host states explicitly:
 All changes to `WakeTimer` / `CompositorMode` / `advance_motion_deadline` must extend [VsyncOwnership.tla](../../tools/vsync-ownership/VsyncOwnership.tla) and pass `just vsync-check`.
 
 ### 3.5 Shared `FrameClock` for JS-Driven Loops (Canvas / Particles / Custom Physics)
-- For animations that inherently require per-frame JS work (e.g., Sakuga's dynamic particle VFX, custom charts), provide a shared `FrameClock` + `createAnimationLoop` built on the standardized `requestAnimationFrame(nowMs)`:
+- For animations that inherently require per-frame JS work (e.g., Sakuga's dynamic particle VFX, custom charts), `"impasto"` exports `createFrameClock` and `createAnimationLoop` built on the standardized `requestAnimationFrame(nowMs)`, paired with `invalidateCanvas` from `"impasto/canvas"`:
   - Multiple loops share one rAF registration (no per-spring rAF explosion).
   - Supports deterministic manual stepping (`pause` / `advance`) for GPU frame-sheet tests.
   - Automatically acquires/releases `requestFrameRate("high")` and sleeps at 0 FPS when idle.
@@ -134,25 +135,16 @@ All changes to `WakeTimer` / `CompositorMode` / `advance_motion_deadline` must e
 
 ---
 
-## 4. Six-Phase Implementation Roadmap
+## 4. Implementation Status & Subsystem Map
 
-Estimated total effort: **25–44 engineering days** across six independently verifiable phases.
-
-| Phase | Scope | Est. Effort | Primary Targets |
-|---|---|---:|---|
-| **Phase 1** | Standard `rAF(performance_now)`, truthful `onFrame` elapsed `dt`, shared `FrameClock` + `createAnimationLoop`, `declarations.rs` globals, clock tests | 1–2 d | `crates/runtime-js`, `crates/javascript`, `crates/impasto-api`, `packages/sakuga`, `packages/glisse` |
-| **Phase 2** | `RestThreshold` & unified UI/Raster `Spring` + `mass`/velocity unit normalization, `MotionEndReason` unification, `AnimationSpec` vs `play() -> AnimationHandle`, velocity-preserving retarget, `Opacity` 0..1 fix, minimal `MotionValue` slot foundation | 3–5 d | `crates/engine/src/motion`, `crates/engine/src/tree`, `crates/runtime-js` |
-| **Phase 3** | Full `MotionGraph` (`DerivedValue`, `Interpolate`, `Arithmetic`, `DiffClamp`), `bindMotion` for View + 32-slot `ShaderUniform` (`uniformIndex`) + exposed `ScrollBinding` | 4–7 d | `crates/engine/src/motion`, `crates/engine/src/scene`, `crates/runtime-js` |
-| **Phase 4** | `MotionTimeline` (`Sequence`, `Parallel`, `Stagger`, `Delay`, `Loop`, `Keyframes`), `StartPolicy` (`FirstDisplayFrame` / `first_frame_stall`), `createMotion` + presets + `reduceMotion` + per-animation `frameRate` | 5–8 d | `crates/engine/src/motion`, `crates/runtime-js`, `packages/` |
-| **Phase 5** | `CompositorProgram` autonomous Raster execution, `advance_motion_deadline` (occluded grace timer vs paused lifecycle), TLA+ model extension (`just vsync-check`) | 5–10 d | `crates/engine/src/scene`, `crates/engine/src/host`, `tools/vsync-ownership` |
-| **Phase 6** | `canvas.invalidate()`, staged Canvas native bindings (layer transform/opacity → draw group → path trim/geometry with bounds/damage/`PictureCache`), progressive migration of `glisse` & `sakuga` | 7–12 d | `crates/engine/src/canvas`, `crates/engine/src/raster`, `packages/glisse`, `packages/sakuga` |
-
-### MVP v1 Convergence Scope
-First milestone focuses on four closed-loop validation scenarios before migrating complex 3D/particle widgets:
-1. Glisse `Spinner` (`Loop` + `Rotate`)
-2. Standard spring button (`Spring` + retarget velocity inheritance + `RestThreshold`)
-3. `Toast` enter/hold/exit (`Sequence` + `Delay` + single-fire `finished` Promise)
-4. `ShaderEffect` progress ripple (`uniformIndex` + `ShaderUniform` off-thread)
+| Layer | Scope | Primary Crates / Modules |
+|---|---|---|
+| **Clocks & Loops** | Standard `rAF(performance_now)`, truthful `onFrame` elapsed `dt`, `createFrameClock`, `createAnimationLoop` | `crates/javascript/src/session/player/vm/dom/frame_clock.js`, `crates/javascript/src/session/declarations.rs` |
+| **Core Motion & Handles** | `RestThreshold`, unified UI/Raster `Spring` + `mass`/velocity units, `MotionEndReason`, `AnimationSpec`, `play() -> AnimationHandle`, `animate(node, targets, opts)`, `Opacity` 0..1 | `crates/engine/src/motion`, `crates/engine/src/tree`, `crates/javascript/src/session/player/vm/dom/motion.rs` |
+| **MotionGraph & Bindings** | `motionValue`, `add`/`sub`/`mul`/`div`/`mod`, `interpolate`, `diffClamp`, `bindMotion` (View + 32-slot `ShaderUniform`), `bindScroll` | `crates/engine/src/motion`, `crates/engine/src/scene`, `crates/javascript/src/api.rs` (`impasto/motion`) |
+| **MotionTimeline** | `timing`, `spring`, `decay`, `keyframes`, `delay`, `sequence`, `parallel`, `stagger`, `loop`, `StartPolicy`, `createMotion`, `reduceMotion`, per-animation `frameRate` | `crates/engine/src/motion`, `crates/javascript/src/session/player/vm/dom/motion.js` |
+| **Off-Thread Compositor** | `CompositorProgram` autonomous Raster execution in `crates/engine/src/host/multi_window/compositor.rs`, deadline settlement, TLA+ verification (`just vsync-check`) | `crates/engine/src/scene`, `crates/engine/src/host/multi_window`, `tools/vsync-ownership` |
+| **Canvas Invalidation & UI Kits** | `invalidateCanvas` (`"impasto/canvas"`), progressive native motion adoption in `@impasto/glisse` and `@impasto/sakuga` | `crates/engine/src/canvas`, `crates/engine/src/raster`, `packages/glisse`, `packages/sakuga` |
 
 ---
 

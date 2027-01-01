@@ -1,15 +1,18 @@
 # Getting Started
 
-This guide covers setting up the Impasto toolchain, creating an application, running live development sessions, and writing headless tests.
+This guide covers setting up the Impasto toolchain, creating an application, managing independent plugin packages, running live development sessions, and writing headless tests.
+
+> **v0.1.0 Scope:** Android (API 26+), iOS (`ImpastoViewController` on iOS 15+), and macOS (single-window default template on macOS 13+) are the supported initial release targets. HarmonyOS / OpenHarmony 6.1.1 (`ohos`), cross-window script migration, standalone embedded views, and unverified GPU/plugin paths are **experimental**.
 
 ## Prerequisites
 
-- **Rust**: stable toolchain pinned by [`rust-toolchain.toml`](../../rust-toolchain.toml)
+- **Rust**: stable toolchain **1.97+** (`rust-version = "1.97"`, pinned by [`rust-toolchain.toml`](../../rust-toolchain.toml))
 - **[just](https://github.com/casey/just)**: task runner used by workspace scripts
 - **Python 3**: required for dependency-boundary and package validation scripts
 - **Linux**: `libfontconfig-dev` for font discovery and `mesa-vulkan-drivers` for headless GPU tests
-- **macOS / iOS**: Xcode and the corresponding Apple Rust targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`)
-- **Android**: JDK 17, Android SDK 35, NDK `28.2.13676358`, and targets `aarch64-linux-android` and `x86_64-linux-android`
+- **macOS / iOS**: Xcode and Apple Rust targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`)
+- **Android**: JDK 17, Android SDK 35, NDK `28.2.13676358`, and targets `aarch64-linux-android`, `x86_64-linux-android`
+- **HarmonyOS / OpenHarmony (experimental)**: OpenHarmony 6.1.1-LTS SDK / DevEco Studio and target `aarch64-unknown-linux-ohos` (see [Platform Targets](platforms.md#harmonyos-next--openharmony-ohos--experimental))
 
 Verify your local toolchain inside an application directory with:
 
@@ -18,7 +21,7 @@ impasto doctor
 impasto devices
 ```
 
-## Installing the CLI
+## Installing the CLI & Framework SDK
 
 Install both `impasto` and the `cargo impasto` Cargo subcommand:
 
@@ -33,7 +36,9 @@ cargo install impasto-cli
 cargo install --path crates/cli --locked
 ```
 
-On first use outside a repository checkout, `cargo impasto` downloads and verifies the matching Framework SDK into `~/.impasto/sdk/v<version>/`. Manage it with `cargo impasto sdk path`, `cargo impasto sdk install [--archive <path>]`, or point `IMPASTO_SDK` to a local checkout.
+On first use outside a repository checkout, `cargo impasto` downloads and verifies the matching Framework SDK into `~/.impasto/sdk/v<version>/`. The Framework SDK contains **only the 6 core crates** (`embedder`, `engine`, `impasto-macros`, `impasto`, `javascript`, `cli`) plus the native compiler tools. Official packages under `packages/*` and `Impasto DevTools.app` are independent distributions and are **not** bundled inside the Framework SDK.
+
+Manage the local SDK with `cargo impasto sdk path`, `cargo impasto sdk install [--archive <path>]`, or point `IMPASTO_SDK` to a local checkout.
 
 ## Creating an Application
 
@@ -45,9 +50,9 @@ cargo impasto create my-app --org com.example --platforms android,ios,macos
 cd my-app
 ```
 
-Pass `--with-rust` to scaffold an application-local Rust crate under `rust/`, or add one later with `impasto init-rust`. Use `--org` to set the reverse-domain Android application ID / Kotlin package and Apple bundle identifier, and `--platforms` to choose a subset of `macos`, `android`, and `ios`.
+Pass `--with-rust` to scaffold an application-local Rust crate under `rust/`, or add one later with `impasto init-rust`. Use `--org` to set the reverse-domain Android application ID / Kotlin package and Apple bundle identifier, and `--platforms` to choose a subset of `macos`, `android`, `ios` (and experimental `ohos`).
 
-The starter imports `mount`, `View`, and `Text` from `impasto`. Edit `src/App.tsx` to change the first screen. Import `signal` for local state and update it with `state.set(value)` or `state.update(fn)`. Use the built-in JSX tags `<If when={…}>` and `<Each of={…}>` for conditional content and collections. Each row receives an item accessor and an index accessor.
+The starter imports `mount`, `View`, and `Text` from `"impasto"`. Edit `src/App.tsx` to change the first screen. Import `signal` for local state and update it with `state.set(value)` or `state.update(fn)`. Use `<If when={…}>` and `<Each of={…}>` for conditional content and collections. Native APIs are split across five modules: `"impasto"`, `"impasto/motion"`, `"impasto/canvas"`, `"impasto/debug"`, and internal `"impasto:rt"`.
 
 ### Project Layout
 
@@ -60,10 +65,11 @@ The starter imports `mount`, `View`, and `Text` from `impasto`. Edit `src/App.ts
 | `rust/` | Optional application-local Rust crate exposing `@app/*` modules |
 | `android/` | Editable Android Studio Gradle project |
 | `ios/`, `macos/` | Editable Xcode `Runner.xcodeproj` shells |
-| `.impasto/` | CLI-generated Cargo workspace, platform manifests, TypeScript declarations, Gradle/SwiftPM glue (gitignored) |
+| `ohos/` | Optional editable HarmonyOS / OpenHarmony Hvigor shell (experimental) |
+| `.impasto/` | CLI-generated Cargo workspace, platform manifests, TypeScript declarations, Gradle/SwiftPM/OHOS glue (gitignored) |
 | `build/` | Compiled bundles, bytecode, symbols, and platform artifacts (gitignored) |
 
-Keep `src/`, `assets/`, `rust/`, `app.toml`, and the platform shells (`android/`, `ios/`, `macos/`) in version control. Commit `impasto.lock` when dependency resolution creates it. Ignore `.impasto/`, `build/`, and generated `.cargo/config.toml`.
+Keep `src/`, `assets/`, `rust/`, `app.toml`, and the platform shells (`android/`, `ios/`, `macos/`, optional `ohos/`) in version control. Commit `impasto.lock` when dependency resolution creates it. Ignore `.impasto/`, `build/`, and generated `.cargo/config.toml`.
 
 ## Development Workflow
 
@@ -76,7 +82,7 @@ impasto run -d android
 impasto run -d ios
 impasto run -d ios:<UDID>
 
-# Launch with the standalone DevTools workbench attached
+# Launch with the standalone Impasto DevTools.app workbench attached
 impasto run --devtools
 
 # Single launch without file watching, or release bytecode mode
@@ -91,12 +97,21 @@ During a watched `impasto run` session, compatible component and module edits ar
 
 ## Dependencies, Sync, and Type Checking
 
-Declare built-in packages, local paths, or Git tags in `app.toml` under `[dependencies]`, or manage them via the CLI:
+Official capability packages (`packages/*`) and third-party plugins are standalone packages—**not** shipped in the Framework SDK. Declare every package explicitly in `app.toml` under `[dependencies]` using `{ path = "..." }` or `{ git = "...", tag = "..." }` (the legacy `"builtin"` shorthand and implicit `framework/packages/*` fallback have been removed):
+
+```toml
+[dependencies]
+"@impasto/http" = { git = "https://github.com/peterich-rs/Impasto.git", tag = "v0.1.0", subdir = "packages/http" }
+# Or against a local checkout:
+"@impasto/storage" = { path = "../Impasto/packages/storage" }
+```
+
+Or manage dependencies via the CLI:
 
 ```sh
-impasto add @impasto/http          # Add a built-in package
-impasto add @impasto/http --rust   # Also wire its Rust crate into rust/Cargo.toml
-impasto remove <package>           # Remove a dependency and refresh generated glue
+impasto add @impasto/http --path ../Impasto/packages/http
+impasto add @impasto/http --git https://github.com/peterich-rs/Impasto.git --tag v0.1.0 --rust
+impasto remove @impasto/http       # Remove a dependency and refresh generated glue
 impasto update [package] [--tag v] # Refresh Git revisions in impasto.lock
 impasto packages get               # Resolve dependencies and sync platforms
 ```
@@ -111,7 +126,7 @@ impasto analyze --all-targets --deny-warnings
 
 `impasto analyze` uses a pinned native TypeScript 7 compiler (downloaded and SHA-512 verified on first use, or specified via `--tsc` / `IMPASTO_TSC`).
 
-Declare each directly imported `@impasto/*` package in `[dependencies]`, including imports in tests. The native `impasto` module is built in. Sync generates its TypeScript declarations under `.impasto/types/impasto/`.
+Declare each directly imported `@impasto/*` package in `[dependencies]`, including imports in tests. The five native modules (`"impasto"`, `"impasto/motion"`, `"impasto/canvas"`, `"impasto/debug"`, `"impasto:rt"`) are provided by the runtime, and `impasto sync` generates their TypeScript declarations under `.impasto/types/impasto/`.
 
 ## Building Artifacts
 

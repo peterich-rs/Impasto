@@ -1,6 +1,6 @@
 # DevTools and Profiling
 
-Impasto ships a standalone macOS DevTools workbench (`examples/devtools-desktop`), backed by a bounded telemetry ring, Perfetto trace export, and headless raster microbenchmarks.
+Impasto ships a standalone macOS DevTools workbench (`examples/devtools-desktop`, installed independently as `/Applications/Impasto DevTools.app` or built from source—not bundled inside the Framework SDK), backed by a bounded telemetry ring, multi-window DevTools v2 routing (`DevtoolsUiDispatcher`), Perfetto trace export, and headless raster microbenchmarks.
 
 ## Launching DevTools
 
@@ -13,25 +13,24 @@ impasto run --devtools
 Or launch the client separately and attach to a running macOS, Android, or iOS debug session:
 
 ```sh
-# Launch the macOS desktop workbench (auto-discovers local and USB sessions)
+# Launch the standalone macOS desktop workbench (auto-discovers local and USB sessions)
 impasto devtools
 impasto devtools --attach <PID|android:<serial>|ios:<UDID>>
 ```
 
-You can also pass `IMPASTO_DEVTOOLS_PORT` and a 32–128 char hex `IMPASTO_DEVTOOLS_TOKEN` manually when launching a debug build (release builds omit the DevTools listener unless built with the `embedder/devtools-server` feature).
+You can also pass `IMPASTO_DEVTOOLS_PORT` and a 32–128 char hex `IMPASTO_DEVTOOLS_TOKEN` manually when launching a debug build (release builds omit the DevTools listener unless built with the `impasto-engine/devtools-server` feature).
 
 ## In-app inspector
 
-Add `@impasto/devtools` as a built-in dependency in `app.toml`. Call `installDevtools()` from your app's `mount` callback on hosts with DevTools enabled. The launcher opens the console, network and performance pages, view inspector, and layout diagnostics. The Gallery uses `launcher: false` and opens the inspector from Settings. Run `just test-ts` for the in-app tests and `just devtools-desktop` for the macOS workbench checks.
+Declare `@impasto/devtools` in `app.toml` via `{ path = "..." }` or `{ git = "...", tag = "..." }` (independent package, not bundled in the SDK). Call `installDevtools()` from your app's `mount` callback on hosts with DevTools enabled; low-level diagnostic hooks live in `"impasto/debug"`. The launcher opens the console, network and performance pages, view inspector, and layout diagnostics. The Gallery uses `launcher: false` and opens the inspector from Settings. Run `just test-ts` for the in-app tests and `just devtools-desktop` for the macOS workbench checks.
 
 ## Telemetry Architecture
 
 ```mermaid
 flowchart LR
-    JS["JavaScript · Resources & Queues"] --> UI["Engine · UI Phases & Workload"]
-    UI --> H["DiagnosticsStore · Frame & Span Rings"]
-    R["Raster · Resources & Async GPU Timestamps"] --> H
-    P["Embedder · Vsync, Present & IO"] --> H
+    JS["impasto-javascript · Resources & Queues"] --> UI["impasto-engine · UI Phases & Raster GPU Timestamps"]
+    UI --> H["DiagnosticsStore · Frame & Span Rings (Multi-Window Routing)"]
+    P["impasto-embedder · Vsync, Present & IO"] --> H
     UI --> S["OS Profiler"]
     P --> S
     H --> T["Perfetto Trace (.pftrace)"]
@@ -40,7 +39,7 @@ flowchart LR
     H --> W["Out-of-Process DevTools"]
 ```
 
-- **Ownership**: `javascript` reports runtime counters, `engine` reports UI phases and scene counts, `raster` reports encoding/resource counts and async GPU timestamp samples, and `embedder/common` correlates them under a monotonic host nanosecond clock and process-local frame ID + GPU device generation.
+- **Ownership**: `impasto-javascript` reports runtime counters, `impasto-engine` reports UI phases, scene counts, raster encoding/resource counts, and async GPU timestamp samples while correlating them across windows (`RuntimeCore` / `DevtoolsUiDispatcher`) under a monotonic host nanosecond clock and process-local frame ID + GPU device generation, and `impasto-embedder` reports OS Vsync, present, and I/O timings.
 - **Bounded storage**: frame summaries (up to 1,024 per capture) and timeline spans across 5 lanes (`Platform`, `UI`, `Raster`, `IO`, `GPU`) live in bounded rings. GPU samples start as `Pending` and backfill asynchronously when timestamp readback completes.
 
 ### Telemetry Levels (`IMPASTO_TELEMETRY`)
@@ -77,7 +76,7 @@ Impasto separates performance measurement into three tiers:
 
 | Tier | What It Measures | How to Run |
 |---|---|---|
-| **L1 Structural** | Deterministic draw calls, render passes, buffer/bind-group creations, upload bytes, layout & shaping counts | Automated assertions in `cargo test -p impasto-raster` and `just test-ts` |
+| **L1 Structural** | Deterministic draw calls, render passes, buffer/bind-group creations, upload bytes, layout & shaping counts | Automated assertions in `cargo test --locked -p impasto-engine --features raster` and `just test-ts` |
 | **L2 Paired A/B** | Headless CPU encode p50/p95 and draw counts for matched full and partial redraw | `python3 tools/bench-compare.py --rounds 5 --out /tmp/ab.json` |
 | **L3 Device Traces** | Cold start, 120 Hz scroll cadence, input-to-present latency, and mobile thermals | `tools/android-frame-trace.sh` (Perfetto) on Android; Xcode Instruments on macOS/iOS |
 
