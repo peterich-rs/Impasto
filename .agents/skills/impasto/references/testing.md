@@ -1,9 +1,9 @@
 # Testing Impasto Apps (`impasto:test`)
 
 Canonical sources:
-- Test API declarations: [`crates/testing/src/test.d.ts`](../../../../crates/testing/src/test.d.ts)
-- JS test harness: [`crates/testing/src/test.js`](../../../../crates/testing/src/test.js)
-- Rust runner & GPU snapshots: [`crates/testing/src/lib.rs`](../../../../crates/testing/src/lib.rs), [`crates/testing/src/snapshots.rs`](../../../../crates/testing/src/snapshots.rs), [`crates/testing/src/gallery_gpu.rs`](../../../../crates/testing/src/gallery_gpu.rs)
+- Test API declarations: [`crates/cli/src/testing/test.d.ts`](../../../../crates/cli/src/testing/test.d.ts)
+- JS test harness: [`crates/cli/src/testing/test.js`](../../../../crates/cli/src/testing/test.js)
+- Rust runner & GPU snapshots: [`crates/cli/src/testing/mod.rs`](../../../../crates/cli/src/testing/mod.rs), [`crates/cli/src/testing/snapshots.rs`](../../../../crates/cli/src/testing/snapshots.rs), [`crates/cli/src/testing/gallery_gpu.rs`](../../../../crates/cli/src/testing/gallery_gpu.rs)
 - Example suites: [`examples/gallery/tests/quotes.interactions.test.ts`](../../../../examples/gallery/tests/quotes.interactions.test.ts), [`examples/gallery/tests/quotes.engine.test.ts`](../../../../examples/gallery/tests/quotes.engine.test.ts)
 
 ---

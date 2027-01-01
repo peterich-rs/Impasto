@@ -1,7 +1,7 @@
 # App Manifest, Routing, Built-in Packages & CLI
 
 Canonical sources:
-- Manifest schema & validation: [`crates/cli/src/app.rs`](../../../../crates/cli/src/app.rs)
+- Manifest schema & validation: [`crates/cli/src/project/app.rs`](../../../../crates/cli/src/project/app.rs)
 - CLI commands: [`crates/cli/src/main.rs`](../../../../crates/cli/src/main.rs), [`docs/guides/getting-started.md`](../../../../docs/guides/getting-started.md)
 - Reference router & deep-link patterns: [`examples/gallery/src/ui/router.tsx`](../../../../examples/gallery/src/ui/router.tsx), [`examples/gallery/src/app.tsx`](../../../../examples/gallery/src/app.tsx), [`examples/showcase/src/app.tsx`](../../../../examples/showcase/src/app.tsx)
 

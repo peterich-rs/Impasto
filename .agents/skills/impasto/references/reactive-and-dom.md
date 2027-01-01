@@ -1,11 +1,11 @@
 # Reactive Runtime, JSX Compiler & Native DOM
 
 Canonical sources:
-- Public export list: [`crates/impasto-api/src/lib.rs`](../../../../crates/impasto-api/src/lib.rs)
-- Generated TS declarations: [`crates/runtime-js/src/declarations.rs`](../../../../crates/runtime-js/src/declarations.rs)
-- Rust reactive graph: [`crates/reactive/src/lib.rs`](../../../../crates/reactive/src/lib.rs)
-- QuickJS bindings: [`crates/javascript/src/runtime/quickjs/reactive.rs`](../../../../crates/javascript/src/runtime/quickjs/reactive.rs), [`store.rs`](../../../../crates/javascript/src/runtime/quickjs/store.rs), [`selector.rs`](../../../../crates/javascript/src/runtime/quickjs/selector.rs), [`resource.rs`](../../../../crates/javascript/src/runtime/quickjs/resource.rs), [`loading.rs`](../../../../crates/javascript/src/runtime/quickjs/loading.rs)
-- JSX compiler & control flow: [`crates/bundler/src/jsx.rs`](../../../../crates/bundler/src/jsx.rs), [`crates/runtime-js/src/player/vm/dom/flow.rs`](../../../../crates/runtime-js/src/player/vm/dom/flow.rs)
+- Public export list: [`crates/javascript/src/api.rs`](../../../../crates/javascript/src/api.rs)
+- Generated TS declarations: [`crates/javascript/src/session/declarations.rs`](../../../../crates/javascript/src/session/declarations.rs)
+- Rust reactive graph: [`crates/javascript/src/reactive/mod.rs`](../../../../crates/javascript/src/reactive/mod.rs)
+- QuickJS bindings: [`crates/javascript/src/runtime/quickjs/reactive/mod.rs`](../../../../crates/javascript/src/runtime/quickjs/reactive/mod.rs), [`store.rs`](../../../../crates/javascript/src/runtime/quickjs/store/mod.rs), [`selector.rs`](../../../../crates/javascript/src/runtime/quickjs/selector.rs), [`resource.rs`](../../../../crates/javascript/src/runtime/quickjs/resource.rs), [`loading.rs`](../../../../crates/javascript/src/runtime/quickjs/loading.rs)
+- JSX compiler & control flow: [`crates/javascript/src/bundler/jsx.rs`](../../../../crates/javascript/src/bundler/jsx.rs), [`crates/javascript/src/session/player/vm/dom/flow.rs`](../../../../crates/javascript/src/session/player/vm/dom/flow.rs)
 
 ---
 

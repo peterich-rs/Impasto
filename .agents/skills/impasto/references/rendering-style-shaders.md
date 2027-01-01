@@ -1,10 +1,10 @@
 # Skia Rendering, SkSL Shaders, Canvas 2D, Styles & `@impasto/glisse`
 
 Canonical sources:
-- Style properties & exclusions: [`crates/style/src/ts_types.rs`](../../../../crates/style/src/ts_types.rs), [`docs/guides/styling-and-theming.md`](../../../../docs/guides/styling-and-theming.md)
-- SkSL contract & validation: [`crates/shader/src/lib.rs`](../../../../crates/shader/src/lib.rs), [`crates/bundler/src/sksl.rs`](../../../../crates/bundler/src/sksl.rs), [`crates/raster/src/runtime_effect.rs`](../../../../crates/raster/src/runtime_effect.rs)
-- Static asset declarations: [`crates/bundler/assets.d.ts`](../../../../crates/bundler/assets.d.ts)
-- Skia playback & Canvas 2D: [`crates/raster/src/playback.rs`](../../../../crates/raster/src/playback.rs), [`crates/raster/src/canvas2d.rs`](../../../../crates/raster/src/canvas2d.rs)
+- Style properties & exclusions: [`crates/engine/src/style/ts_types.rs`](../../../../crates/engine/src/style/ts_types.rs), [`docs/guides/styling-and-theming.md`](../../../../docs/guides/styling-and-theming.md)
+- SkSL contract & validation: [`crates/engine/src/shader.rs`](../../../../crates/engine/src/shader.rs), [`crates/javascript/src/bundler/sksl.rs`](../../../../crates/javascript/src/bundler/sksl.rs), [`crates/engine/src/raster/runtime_effect.rs`](../../../../crates/engine/src/raster/runtime_effect.rs)
+- Static asset declarations: [`crates/javascript/assets.d.ts`](../../../../crates/javascript/assets.d.ts)
+- Skia playback & Canvas 2D: [`crates/engine/src/raster/playback/mod.rs`](../../../../crates/engine/src/raster/playback/mod.rs), [`crates/engine/src/raster/canvas2d.rs`](../../../../crates/engine/src/raster/canvas2d.rs)
 - Liquid Glass UI library: [`packages/glisse/src/index.ts`](../../../../packages/glisse/src/index.ts), [`examples/glisse/src/app.tsx`](../../../../examples/glisse/src/app.tsx)
 - Live shader examples: [`examples/showcase/src/demos/shaders.tsx`](../../../../examples/showcase/src/demos/shaders.tsx), [`examples/gallery/src/shaders/index.tsx`](../../../../examples/gallery/src/shaders/index.tsx)
 
