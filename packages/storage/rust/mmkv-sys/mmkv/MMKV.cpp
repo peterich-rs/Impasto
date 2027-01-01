@@ -1670,45 +1670,45 @@ static string md5(const basic_string<T> &value) {
     return {buf};
 }
 
-static MMKVPath_t encodeFilePath(const string &mmapID) {
+static bool hasSpecialCharacter(const string &mmapID) {
     const char *specialCharacters = "\\/:*?\"<>|";
-    string encodedID;
-    bool hasSpecialCharacter = false;
     for (auto ch : mmapID) {
         if (strchr(specialCharacters, ch) != nullptr) {
-            encodedID = md5(mmapID);
-            hasSpecialCharacter = true;
-            break;
+            return true;
         }
     }
-    if (hasSpecialCharacter) {
+    return false;
+}
+
+static MMKVPath_t encodeFilePathReadOnly(const string &mmapID, bool *outEncoded = nullptr) {
+    const bool encoded = hasSpecialCharacter(mmapID);
+    if (outEncoded) {
+        *outEncoded = encoded;
+    }
+    if (encoded) {
+        return MMKVPath_t(SPECIAL_CHARACTER_DIRECTORY_NAME) + MMKV_PATH_SLASH + string2MMKVPath_t(md5(mmapID));
+    }
+    return string2MMKVPath_t(mmapID);
+}
+
+static MMKVPath_t encodeFilePath(const string &mmapID) {
+    bool encoded = false;
+    auto relative = encodeFilePathReadOnly(mmapID, &encoded);
+    if (encoded) {
         static ThreadOnceToken_t once = ThreadOnceUninitialized;
         ThreadLock::ThreadOnce(&once, mkSpecialCharacterFileDirectory);
-        return MMKVPath_t(SPECIAL_CHARACTER_DIRECTORY_NAME) + MMKV_PATH_SLASH + string2MMKVPath_t(encodedID);
-    } else {
-        return string2MMKVPath_t(mmapID);
     }
+    return relative;
 }
 
 static MMKVPath_t encodeFilePath(const string &mmapID, const MMKVPath_t &rootDir) {
-    const char *specialCharacters = "\\/:*?\"<>|";
-    string encodedID;
-    bool hasSpecialCharacter = false;
-    for (auto ch : mmapID) {
-        if (strchr(specialCharacters, ch) != nullptr) {
-            encodedID = md5(mmapID);
-            hasSpecialCharacter = true;
-            break;
-        }
-    }
-    if (hasSpecialCharacter) {
+    bool encoded = false;
+    auto relative = encodeFilePathReadOnly(mmapID, &encoded);
+    if (encoded) {
         MMKVPath_t path = rootDir + MMKV_PATH_SLASH + SPECIAL_CHARACTER_DIRECTORY_NAME;
         mkPath(path);
-
-        return MMKVPath_t(SPECIAL_CHARACTER_DIRECTORY_NAME) + MMKV_PATH_SLASH + string2MMKVPath_t(encodedID);
-    } else {
-        return string2MMKVPath_t(mmapID);
     }
+    return relative;
 }
 
 string mmapedKVKey(const string &mmapID, const MMKVPath_t *rootPath, bool alreadyAbsolute) {
@@ -1763,6 +1763,18 @@ MMKVPath_t mappedKVPathWithID(const string &mmapID, const MMKVPath_t *rootPath, 
     return path;
 }
 #endif
+
+MMKVPath_t mappedKVPathReadOnly(const string &mmapID, const MMKVPath_t *rootPath, bool alreadyAbsolute, bool *outEncoded) {
+    auto relative = encodeFilePathReadOnly(mmapID, outEncoded);
+    if (rootPath && (rootPath != &g_realRootDir)) {
+        auto path = *rootPath + MMKV_PATH_SLASH + relative;
+        if (alreadyAbsolute) {
+            return path;
+        }
+        return absolutePath(path);
+    }
+    return g_realRootDir + MMKV_PATH_SLASH + relative;
+}
 
 MMKVPath_t crcPathWithPath(const MMKVPath_t &kvPath) {
     return kvPath + CRC_SUFFIX;

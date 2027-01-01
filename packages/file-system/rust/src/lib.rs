@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 
 mod files;
 mod image;
-pub use files::{FileWriter, MAX_READ_BYTES};
+pub use files::{
+    FilePathLease, FileWriter, MAX_READ_BYTES, PathAccess, acquire_exclusive,
+    acquire_exclusive_subtree, acquire_paths, acquire_shared,
+};
 
 /// Directories that can be used by a relative file path.
 #[derive(Clone, Copy, Debug, Default, ImpastoType, Deserialize, Eq, PartialEq)]
@@ -263,7 +266,8 @@ impl FileSystemPlugin {
         append: bool,
         atomic: bool,
     ) -> Result<(), FileError> {
-        let writer = FileWriter::open(self.resolve(scope, path)?, append, atomic)?;
+        let base = root(&self.paths, scope.unwrap_or_default())?;
+        let writer = FileWriter::open_in(Some(base), files::resolve(base, path)?, append, atomic)?;
         writer.write_bytes(data)?;
         writer.commit()
     }
@@ -287,12 +291,18 @@ impl FileSystemPlugin {
 
     #[impasto::method(blocking)]
     pub fn exists(&self, path: String, scope: Option<Scope>) -> Result<bool, FileError> {
-        Ok(self.resolve(scope, &path)?.try_exists()?)
+        let base = root(&self.paths, scope.unwrap_or_default())?;
+        let resolved = files::resolve(base, &path)?;
+        let _lease = files::acquire_shared_in(base, &resolved)?;
+        Ok(resolved.try_exists()?)
     }
 
     #[impasto::method(blocking)]
     pub fn stat(&self, path: String, scope: Option<Scope>) -> Result<FileStat, FileError> {
-        files::stat(&self.resolve(scope, &path)?)
+        let base = root(&self.paths, scope.unwrap_or_default())?;
+        let resolved = files::resolve(base, &path)?;
+        let _lease = files::acquire_shared_in(base, &resolved)?;
+        files::stat(&resolved)
     }
 
     #[impasto::method(blocking)]
@@ -301,16 +311,23 @@ impl FileSystemPlugin {
         path: Option<String>,
         scope: Option<Scope>,
     ) -> Result<Vec<DirEntry>, FileError> {
-        files::list(
-            root(&self.paths, scope.unwrap_or_default())?,
-            path.as_deref().unwrap_or_default(),
-        )
+        let base = root(&self.paths, scope.unwrap_or_default())?;
+        let rel = path.as_deref().unwrap_or_default();
+        let target = if rel.is_empty() {
+            fs::canonicalize(base)?
+        } else {
+            files::resolve(base, rel)?
+        };
+        let _lease = files::acquire_shared_in(base, &target)?;
+        files::list(base, rel)
     }
 
     #[impasto::method(blocking)]
     pub fn mkdir(&self, path: String, options: Option<DirectoryOptions>) -> Result<(), FileError> {
         let options = options.unwrap_or_default();
-        let path = self.resolve(options.scope, &path)?;
+        let base = root(&self.paths, options.scope.unwrap_or_default())?;
+        let path = files::resolve(base, &path)?;
+        let _lease = files::acquire_exclusive_in(base, &path)?;
         if options.recursive == Some(true) {
             fs::create_dir_all(path)?;
         } else {
@@ -321,13 +338,19 @@ impl FileSystemPlugin {
 
     #[impasto::method(blocking)]
     pub fn read(&self, path: String, scope: Option<Scope>) -> Result<Bytes, FileError> {
-        let bytes = files::read_file_bounded(&self.resolve(scope, &path)?, MAX_READ_BYTES)?;
+        let base = root(&self.paths, scope.unwrap_or_default())?;
+        let resolved = files::resolve(base, &path)?;
+        let _lease = files::acquire_shared_in(base, &resolved)?;
+        let bytes = files::read_file_bounded(&resolved, MAX_READ_BYTES)?;
         Ok(Bytes(bytes))
     }
 
     #[impasto::method(blocking)]
     pub fn read_text(&self, path: String, scope: Option<Scope>) -> Result<String, FileError> {
-        let bytes = files::read_file_bounded(&self.resolve(scope, &path)?, MAX_READ_BYTES)?;
+        let base = root(&self.paths, scope.unwrap_or_default())?;
+        let resolved = files::resolve(base, &path)?;
+        let _lease = files::acquire_shared_in(base, &resolved)?;
+        let bytes = files::read_file_bounded(&resolved, MAX_READ_BYTES)?;
         String::from_utf8(bytes).map_err(|err| FileError::io(err.utf8_error()))
     }
 
@@ -393,9 +416,13 @@ impl FileSystemPlugin {
         options: Option<TransferOptions>,
     ) -> Result<(), FileError> {
         let options = options.unwrap_or_default();
-        files::copy(
-            &self.resolve(options.from_scope, &from)?,
-            &self.resolve(options.to_scope, &to)?,
+        let from_root = root(&self.paths, options.from_scope.unwrap_or_default())?;
+        let to_root = root(&self.paths, options.to_scope.unwrap_or_default())?;
+        files::copy_in(
+            Some(from_root),
+            &files::resolve(from_root, &from)?,
+            Some(to_root),
+            &files::resolve(to_root, &to)?,
             options.overwrite.unwrap_or(false),
         )
     }
@@ -408,9 +435,13 @@ impl FileSystemPlugin {
         options: Option<TransferOptions>,
     ) -> Result<(), FileError> {
         let options = options.unwrap_or_default();
-        files::move_entry(
-            &self.resolve(options.from_scope, &from)?,
-            &self.resolve(options.to_scope, &to)?,
+        let from_root = root(&self.paths, options.from_scope.unwrap_or_default())?;
+        let to_root = root(&self.paths, options.to_scope.unwrap_or_default())?;
+        files::move_entry_in(
+            Some(from_root),
+            &files::resolve(from_root, &from)?,
+            Some(to_root),
+            &files::resolve(to_root, &to)?,
             options.overwrite.unwrap_or(false),
         )
     }
@@ -418,16 +449,21 @@ impl FileSystemPlugin {
     #[impasto::method(blocking)]
     pub fn delete(&self, path: String, options: Option<DirectoryOptions>) -> Result<(), FileError> {
         let options = options.unwrap_or_default();
-        let path = self.resolve(options.scope, &path)?;
+        let base = root(&self.paths, options.scope.unwrap_or_default())?;
+        let path = files::resolve(base, &path)?;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {
+                let _lease = files::acquire_exclusive_subtree_in(base, &path)?;
                 if options.recursive == Some(true) {
                     fs::remove_dir_all(path)?;
                 } else {
                     fs::remove_dir(path)?;
                 }
             }
-            Ok(_) => fs::remove_file(path)?,
+            Ok(_) => {
+                let _lease = files::acquire_exclusive_in(base, &path)?;
+                fs::remove_file(path)?;
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -453,6 +489,7 @@ impl FileSystemPlugin {
         self.runtime
             .spawn_blocking_linked(cancel, move |task_cancel| -> Result<(), FileError> {
                 let resolved = files::resolve(&scope, &path)?;
+                let _lease = files::acquire_shared_in(&scope, &resolved)?;
                 let (mut file, _) = files::open_regular_file(&resolved)?;
                 let mut buffer = vec![0u8; chunk_size];
                 while !task_cancel.is_cancelled() && !sink_cancel.is_cancelled() {
@@ -491,7 +528,8 @@ impl FileSystemPlugin {
         let options = options.unwrap_or_default();
         let base = root(&self.paths, options.scope.unwrap_or_default())?.to_owned();
         self.io(move || {
-            FileWriter::open(
+            FileWriter::open_in(
+                Some(&base),
                 files::resolve(&base, &path)?,
                 options.append.unwrap_or(false),
                 options.atomic.unwrap_or(false),
@@ -572,8 +610,9 @@ impl FileSystemPlugin {
                 if let Some(bytes) = options.bytes {
                     file.write_all(&bytes.0)?;
                 } else if let Some(path) = options.source_path {
-                    let source =
-                        files::resolve(root(&paths, options.scope.unwrap_or_default())?, &path)?;
+                    let source_root = root(&paths, options.scope.unwrap_or_default())?;
+                    let source = files::resolve(source_root, &path)?;
+                    let _lease = files::acquire_shared_in(source_root, &source)?;
                     io::copy(&mut files::open_file(&source)?, &mut file)?;
                 }
                 Ok(staging)
@@ -623,6 +662,7 @@ where
     if fs::canonicalize(&path).map_err(FileError::from)? != path {
         return Err(FileError::outside(relative_path).into());
     }
+    let _lease = files::acquire_exclusive_in(&base, &path)?;
     let cleanup = ImportCleanup(&path);
     let file = files::open_file(&path)?;
     let result = read(&path, file);
@@ -684,6 +724,112 @@ mod import_tests {
         assert_eq!(files::read_file_bounded(&file_path, 128)?.len(), 128);
         let cap_err = files::read_file_bounded(&file_path, 127).unwrap_err();
         assert_eq!(cap_err.code(), "too-large");
+        Ok(())
+    }
+
+    #[test]
+    fn path_leases_coordinate_shared_readers_exclusive_writers_and_subtrees()
+    -> Result<(), FileError> {
+        let root = tempfile::tempdir()?;
+        let nested = root.path().join("dir");
+        fs::create_dir_all(&nested)?;
+        let file = nested.join("data.bin");
+        let dest = nested.join("copy.bin");
+        fs::write(&file, b"abc")?;
+
+        let shared_a = acquire_shared(&file)?;
+        let shared_b = acquire_shared(&file)?;
+        assert_eq!(
+            acquire_exclusive(&file).err().map(|e| e.code()),
+            Some("busy")
+        );
+        assert_eq!(
+            acquire_exclusive_subtree(&nested).err().map(|e| e.code()),
+            Some("busy")
+        );
+        assert_eq!(
+            FileWriter::open(file.clone(), false, false)
+                .err()
+                .map(|e| e.code()),
+            Some("busy")
+        );
+        // Copy takes shared on source and exclusive on destination, so it succeeds alongside readers.
+        files::copy(&file, &dest, true)?;
+        assert_eq!(fs::read(&dest)?, b"abc");
+        // Move requires exclusive on source, so it fails while shared leases are active.
+        assert_eq!(
+            files::move_entry(&file, &nested.join("moved.bin"), true)
+                .err()
+                .map(|e| e.code()),
+            Some("busy")
+        );
+        drop(shared_a);
+        drop(shared_b);
+
+        let writer = FileWriter::open(file.clone(), true, true)?;
+        assert_eq!(acquire_shared(&file).err().map(|e| e.code()), Some("busy"));
+        writer.write_bytes(b"def")?;
+        writer.commit()?;
+        assert_eq!(fs::read(&file)?, b"abcdef");
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_reads_acquire_shared_leases_and_conflict_with_exclusive_writers()
+    -> Result<(), FileError> {
+        let root = tempfile::tempdir()?;
+        let sub = root.path().join("docs");
+        fs::create_dir(&sub)?;
+        let file = sub.join("note.txt");
+        fs::write(&file, b"hello")?;
+
+        let ctx = PluginContext::new_unhosted(
+            Runtime::default(),
+            AppPaths::new(Some(root.path().to_owned()), None, None),
+            |_| false,
+        );
+        let plugin = FileSystemPlugin::init(&ctx).expect("init file system plugin");
+
+        assert!(plugin.exists("docs/note.txt".into(), None)?);
+        assert_eq!(plugin.stat("docs/note.txt".into(), None)?.size, 5.0);
+        assert_eq!(plugin.list_dir(Some("docs".into()), None)?.len(), 1);
+
+        let writer = FileWriter::open(file, false, true)?;
+        assert_eq!(
+            plugin
+                .exists("docs/note.txt".into(), None)
+                .unwrap_err()
+                .code(),
+            "busy"
+        );
+        assert_eq!(
+            plugin
+                .stat("docs/note.txt".into(), None)
+                .unwrap_err()
+                .code(),
+            "busy"
+        );
+        drop(writer);
+
+        let dir_lock = acquire_exclusive_subtree(&sub)?;
+        assert_eq!(
+            plugin
+                .list_dir(Some("docs".into()), None)
+                .unwrap_err()
+                .code(),
+            "busy"
+        );
+        assert_eq!(
+            plugin
+                .exists("docs/note.txt".into(), None)
+                .unwrap_err()
+                .code(),
+            "busy"
+        );
+        drop(dir_lock);
+
+        assert!(plugin.exists("docs/note.txt".into(), None)?);
+        assert_eq!(plugin.list_dir(Some("docs".into()), None)?.len(), 1);
         Ok(())
     }
 }

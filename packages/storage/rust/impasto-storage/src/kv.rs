@@ -70,12 +70,22 @@ pub struct OpenStorageOptions {
     pub aes256: Option<bool>,
 }
 
+use crate::coordinator::SecureScopeLease;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyPolicy {
+    Unmanaged,
+    Managed,
+}
+
 /// Resource handle backed by an MMKV instance.
 #[impasto::object]
 pub struct StorageHandle {
     closed: AtomicBool,
-    // Drop the MMKV handle before removing any test TempDir.
+    key_policy: KeyPolicy,
+    // Drop the MMKV handle before releasing its scope lease or removing any test TempDir.
     store: Mutex<Option<MmkvStore>>,
+    _scope_lease: Option<SecureScopeLease>,
     _temp_dir: Option<TempDir>,
 }
 
@@ -92,7 +102,34 @@ impl StorageHandle {
         let store = MmkvStore::open(root, config)?;
         Ok(Self {
             closed: AtomicBool::new(false),
+            key_policy: KeyPolicy::Unmanaged,
             store: Mutex::new(Some(store)),
+            _scope_lease: None,
+            _temp_dir: None,
+        })
+    }
+
+    pub(crate) fn open_secure_with_config(
+        root: &Path,
+        config: StoreConfig,
+        scope_lease: SecureScopeLease,
+    ) -> Result<Self, StorageError> {
+        if config
+            .encryption_key
+            .as_ref()
+            .is_none_or(|bytes| bytes.is_empty())
+        {
+            return Err(StorageError::new(
+                "crypt",
+                "managed secure storage requires a non-empty encryption key",
+            ));
+        }
+        let store = MmkvStore::open(root, config)?;
+        Ok(Self {
+            closed: AtomicBool::new(false),
+            key_policy: KeyPolicy::Managed,
+            store: Mutex::new(Some(store)),
+            _scope_lease: Some(scope_lease),
             _temp_dir: None,
         })
     }
@@ -112,7 +149,9 @@ impl StorageHandle {
         let store = MmkvStore::open(temp_dir.path(), config)?;
         Ok(Self {
             closed: AtomicBool::new(false),
+            key_policy: KeyPolicy::Unmanaged,
             store: Mutex::new(Some(store)),
+            _scope_lease: None,
             _temp_dir: Some(temp_dir),
         })
     }
@@ -222,6 +261,11 @@ impl StorageHandle {
         encryption_key: Option<Bytes>,
         aes256: Option<bool>,
     ) -> Result<bool, StorageError> {
+        if self.key_policy == KeyPolicy::Managed {
+            return Err(StorageError::invalid(
+                "managed secure storage handles do not allow re-keying or plaintext rewrite",
+            ));
+        }
         let key_bytes = encryption_key.map(|bytes| Zeroizing::new(bytes.0));
         Ok(self.store()?.re_key(
             key_bytes.as_deref().map(Vec::as_slice),

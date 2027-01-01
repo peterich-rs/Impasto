@@ -78,13 +78,38 @@ public final class ImpastoWebViewPlugin: ImpastoPlugin {
             _ = host?.emitPluginEvent(topic: "\(namespace)/events-\(id)", payload: payload)
           }
         }
+        var initialURL: URL?
+        if let rawInitial = input["initialUrl"] {
+          guard let text = rawInitial as? String,
+            let trimmed = Optional(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+            !trimmed.isEmpty,
+            let url = URL(string: trimmed)
+          else {
+            session.close()
+            throw InputError.invalid("Invalid initialUrl")
+          }
+          do {
+            try WebViewPolicy.validateLoadURL(url, rules: session.rules)
+          } catch {
+            session.close()
+            throw error
+          }
+          initialURL = url
+        }
         guard host.registerPlatformView(session.kind, factory: { _ in session.view }) else {
           session.close()
           throw InputError.invalid("Could not register WebView")
         }
-        sessions[next] = session
-        if let text = input["initialUrl"] as? String, let url = URL(string: text) {
-          session.load(url, headers: [])
+        sessions[id] = session
+        if let url = initialURL {
+          do {
+            try session.load(url, headers: [])
+          } catch {
+            sessions.removeValue(forKey: id)
+            host.unregisterPlatformView(session.kind)
+            session.close()
+            throw error
+          }
         }
         if !request.resolve(try json(["id": id, "bridgeAvailable": session.bridgeAvailable])) {
           sessions.removeValue(forKey: id)
@@ -112,14 +137,31 @@ public final class ImpastoWebViewPlugin: ImpastoPlugin {
           session.view.setAllMediaPlaybackSuspended(
             args["paused"] as? Bool == true, completionHandler: nil)
         case "loadUrl":
-          guard let value = args["url"] as? String, let url = URL(string: value) else {
+          guard let value = args["url"] as? String,
+            let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines))
+          else {
             throw InputError.invalid("Invalid URL")
           }
-          session.load(url, headers: args["headers"] as? [Object] ?? [])
+          try session.load(url, headers: args["headers"] as? [Object] ?? [])
         case "loadHtml":
-          session.loadHTML(
-            args["html"] as? String ?? "",
-            baseURL: (args["baseUrl"] as? String).flatMap(URL.init(string:)))
+          let baseURL: URL?
+          if let rawBase = args["baseUrl"], !(rawBase is NSNull) {
+            guard let baseText = rawBase as? String else {
+              throw InputError.invalid("Invalid baseUrl")
+            }
+            let trimmed = baseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+              baseURL = nil
+            } else {
+              guard let parsed = URL(string: trimmed) else {
+                throw InputError.invalid("Invalid baseUrl")
+              }
+              baseURL = parsed
+            }
+          } else {
+            baseURL = nil
+          }
+          try session.loadHTML(args["html"] as? String ?? "", baseURL: baseURL)
         case "goBack":
           session.decide(nil, false)
           session.view.goBack()

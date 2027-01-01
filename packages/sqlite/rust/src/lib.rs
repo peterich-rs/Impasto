@@ -3,6 +3,7 @@
 mod wire;
 mod worker;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, Weak,
@@ -223,16 +224,72 @@ fn query(
     })
 }
 
+fn has_reserved_sidecar_suffix_bytes(bytes: &[u8]) -> bool {
+    [b"-wal".as_slice(), b"-shm", b"-journal"]
+        .iter()
+        .any(|suffix| {
+            bytes.len() >= suffix.len()
+                && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        })
+}
+
+fn has_reserved_sidecar_suffix(name: &str) -> bool {
+    has_reserved_sidecar_suffix_bytes(name.as_bytes())
+}
+
+fn reserved_sidecar_error() -> SqlError {
+    SqlError(
+        "mismatch",
+        "Database name cannot end with reserved sidecar suffix -wal, -shm, or -journal",
+    )
+}
+
+fn reject_file_symlink(file: &Path) -> Result<(), SqlError> {
+    match file.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(SqlError::scope()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(SqlError::io()),
+    }
+}
+
+fn ensure_target_name_not_reserved(resolved: &Path) -> Result<(), SqlError> {
+    if resolved
+        .file_name()
+        .is_some_and(|part| has_reserved_sidecar_suffix_bytes(part.as_encoded_bytes()))
+    {
+        return Err(reserved_sidecar_error());
+    }
+    Ok(())
+}
+
+fn validate_target_path(raw: &Path) -> Result<PathBuf, SqlError> {
+    reject_file_symlink(raw)?;
+    let resolved = canonicalize_target(raw).map_err(|_| SqlError::io())?;
+    ensure_target_name_not_reserved(&resolved)?;
+    Ok(resolved)
+}
+
 fn path(ctx: &PluginContext, name: &str, scope: Option<Scope>) -> Result<PathBuf, SqlError> {
     if name.is_empty() || name == ":memory:" {
         return Err(SqlError::mismatch());
     }
-    resolve_path(
+    if has_reserved_sidecar_suffix(name) {
+        return Err(reserved_sidecar_error());
+    }
+    let resolved = resolve_path(
         ctx,
         scope.unwrap_or(Scope::ApplicationSupport),
         &format!("databases/{name}"),
     )
-    .map_err(|_| SqlError::scope())
+    .map_err(|_| SqlError::scope())?;
+    if resolved
+        .file_name()
+        .is_some_and(|part| has_reserved_sidecar_suffix_bytes(part.as_encoded_bytes()))
+    {
+        return Err(reserved_sidecar_error());
+    }
+    Ok(resolved)
 }
 
 fn configure(conn: &Connection, options: &OpenOptions) -> Result<(), SqlError> {
@@ -306,13 +363,18 @@ fn key_digest(key: &Cell) -> Option<[u8; 32]> {
 }
 
 enum Entry {
-    Opening,
+    Opening {
+        primary: PathBuf,
+    },
     Open {
+        primary: PathBuf,
         worker: Weak<Worker>,
         lease: Weak<()>,
         options: OpenProfile,
     },
-    Deleting,
+    Deleting {
+        primary: PathBuf,
+    },
 }
 
 struct DatabaseRegistry {
@@ -329,9 +391,29 @@ fn database_registry() -> &'static DatabaseRegistry {
     })
 }
 
+fn remove_matching_keys(
+    entries: &mut std::collections::BTreeMap<PathBuf, Entry>,
+    keys: &[PathBuf],
+    predicate: impl Fn(&Entry) -> bool,
+) {
+    for key in keys {
+        if entries.get(key).is_some_and(&predicate) {
+            entries.remove(key);
+        }
+    }
+}
+
+fn prune_expired_entries(entries: &mut std::collections::BTreeMap<PathBuf, Entry>) {
+    entries.retain(|_, entry| match entry {
+        Entry::Open { lease, .. } => lease.strong_count() > 0,
+        Entry::Opening { .. } | Entry::Deleting { .. } => true,
+    });
+}
+
 pub(crate) struct PathLease {
     token: Option<Arc<()>>,
-    path: PathBuf,
+    primary: PathBuf,
+    keys: [PathBuf; 4],
 }
 
 impl Drop for PathLease {
@@ -340,19 +422,21 @@ impl Drop for PathLease {
         if let Some(registry) = OPEN_DATABASES.get()
             && let Ok(mut entries) = registry.entries.lock()
         {
-            if matches!(
-                entries.get(&self.path),
-                Some(Entry::Open { lease, .. }) if lease.strong_count() == 0
-            ) {
-                entries.remove(&self.path);
-            }
+            remove_matching_keys(&mut entries, &self.keys, |entry| {
+                matches!(
+                    entry,
+                    Entry::Open { primary, lease, .. }
+                        if primary == &self.primary && lease.strong_count() == 0
+                )
+            });
             registry.changed.notify_all();
         }
     }
 }
 
 struct OpenGuard<'a> {
-    path: PathBuf,
+    primary: PathBuf,
+    keys: [PathBuf; 4],
     registry: &'a DatabaseRegistry,
     active: bool,
 }
@@ -363,36 +447,62 @@ impl Drop for OpenGuard<'_> {
             return;
         }
         if let Ok(mut entries) = self.registry.entries.lock() {
-            if matches!(entries.get(&self.path), Some(Entry::Opening)) {
-                entries.remove(&self.path);
-            }
+            remove_matching_keys(
+                &mut entries,
+                &self.keys,
+                |entry| matches!(entry, Entry::Opening { primary } if primary == &self.primary),
+            );
             self.registry.changed.notify_all();
         }
     }
 }
 
 struct DeleteGuard<'a> {
-    path: PathBuf,
+    primary: PathBuf,
+    keys: [PathBuf; 4],
     registry: &'a DatabaseRegistry,
 }
 
 impl Drop for DeleteGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut entries) = self.registry.entries.lock() {
-            if matches!(entries.get(&self.path), Some(Entry::Deleting)) {
-                entries.remove(&self.path);
-            }
+            remove_matching_keys(
+                &mut entries,
+                &self.keys,
+                |entry| matches!(entry, Entry::Deleting { primary } if primary == &self.primary),
+            );
             self.registry.changed.notify_all();
         }
     }
 }
 
-fn sidecars(file: &Path) -> Result<[PathBuf; 3], SqlError> {
-    let result = ["-wal", "-shm", "-journal"].map(|suffix| {
+fn raw_sidecars(file: &Path) -> [PathBuf; 3] {
+    ["-wal", "-shm", "-journal"].map(|suffix| {
         let mut name = file.as_os_str().to_owned();
         name.push(suffix);
         PathBuf::from(name)
-    });
+    })
+}
+
+fn canonical_group(file: &Path) -> Result<[PathBuf; 4], SqlError> {
+    let sidecar_paths = raw_sidecars(file);
+    let keys = [
+        canonicalize_target(file).map_err(|_| SqlError::io())?,
+        canonicalize_target(&sidecar_paths[0]).map_err(|_| SqlError::io())?,
+        canonicalize_target(&sidecar_paths[1]).map_err(|_| SqlError::io())?,
+        canonicalize_target(&sidecar_paths[2]).map_err(|_| SqlError::io())?,
+    ];
+    let mut seen = BTreeSet::new();
+    for key in &keys {
+        if !seen.insert(key) {
+            return Err(SqlError::scope());
+        }
+    }
+    Ok(keys)
+}
+
+fn sidecars(file: &Path) -> Result<[PathBuf; 3], SqlError> {
+    let result = raw_sidecars(file);
     for sidecar in &result {
         match sidecar.symlink_metadata() {
             Ok(metadata) if !metadata.is_file() => return Err(SqlError::scope()),
@@ -404,25 +514,75 @@ fn sidecars(file: &Path) -> Result<[PathBuf; 3], SqlError> {
     Ok(result)
 }
 
-fn acquire_open_slot(path: &Path, profile: &OpenProfile) -> Result<Option<Arc<Worker>>, SqlError> {
+fn ensure_sidecars_not_sqlite_databases(sidecars: &[PathBuf; 3]) -> Result<(), SqlError> {
+    use std::io::Read as _;
+
+    const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+    for sidecar in sidecars {
+        let mut file = match std::fs::File::open(sidecar) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(SqlError::io()),
+        };
+        let mut header = [0u8; 16];
+        let mut read = 0usize;
+        while read < header.len() {
+            match file.read(&mut header[read..]) {
+                Ok(0) => break,
+                Ok(count) => read += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(SqlError::io()),
+            }
+        }
+        if read == header.len() && &header == SQLITE_HEADER {
+            return Err(SqlError(
+                "mismatch",
+                "Refusing to open or delete when a companion path contains a SQLite database header",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn acquire_open_slot(
+    keys: &[PathBuf; 4],
+    profile: &OpenProfile,
+) -> Result<Option<Arc<Worker>>, SqlError> {
+    acquire_open_slot_with_hook(keys, profile, || {})
+}
+
+fn acquire_open_slot_with_hook(
+    keys: &[PathBuf; 4],
+    profile: &OpenProfile,
+    on_profile_mismatch: impl FnOnce(),
+) -> Result<Option<Arc<Worker>>, SqlError> {
     let registry = database_registry();
     let mut entries = registry.entries.lock().map_err(|_| SqlError::closed())?;
+    let primary = &keys[0];
     loop {
-        match entries.get(path) {
-            Some(Entry::Opening) => {
+        prune_expired_entries(&mut entries);
+        match entries.get(primary) {
+            Some(Entry::Opening { primary: owner }) if owner == primary => {
                 entries = registry
                     .changed
                     .wait(entries)
                     .map_err(|_| SqlError::closed())?;
+                continue;
             }
-            Some(Entry::Deleting) => return Err(SqlError::busy()),
             Some(Entry::Open {
+                primary: owner,
                 worker,
                 lease,
                 options,
-            }) => {
+            }) if owner == primary => {
                 if let Some(shared) = worker.upgrade() {
                     if options != profile {
+                        on_profile_mismatch();
+                        // Drop the registry guard before `shared` so that if this is the
+                        // last strong reference, Worker::drop -> PathLease::drop does not
+                        // re-enter `registry.entries` and self-deadlock.
+                        drop(entries);
+                        drop(shared);
                         return Err(SqlError::mismatch());
                     }
                     return Ok(Some(shared));
@@ -433,15 +593,24 @@ fn acquire_open_slot(path: &Path, profile: &OpenProfile) -> Result<Option<Arc<Wo
                         .changed
                         .wait(entries)
                         .map_err(|_| SqlError::closed())?;
-                } else {
-                    entries.remove(path);
+                    continue;
                 }
             }
-            None => {
-                entries.insert(path.to_owned(), Entry::Opening);
-                return Ok(None);
-            }
+            Some(_) => return Err(SqlError::busy()),
+            None => {}
         }
+        if keys.iter().any(|key| entries.contains_key(key)) {
+            return Err(SqlError::busy());
+        }
+        for key in keys {
+            entries.insert(
+                key.clone(),
+                Entry::Opening {
+                    primary: primary.clone(),
+                },
+            );
+        }
+        return Ok(None);
     }
 }
 
@@ -465,10 +634,10 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
             runtime: ctx.runtime().clone(),
         });
     }
-    let path = canonicalize_target(&path(ctx, &options.name, options.scope)?)
-        .map_err(|_| SqlError::io())?;
+    let path = validate_target_path(&path(ctx, &options.name, options.scope)?)?;
+    let keys = canonical_group(&path)?;
     let profile = OpenProfile::from_options(&options);
-    if let Some(shared) = acquire_open_slot(&path, &profile)? {
+    if let Some(shared) = acquire_open_slot(&keys, &profile)? {
         return Ok(Database {
             worker: Mutex::new(Some(shared)),
             mode,
@@ -477,11 +646,15 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
     }
     let registry = database_registry();
     let mut guard = OpenGuard {
-        path: path.clone(),
+        primary: keys[0].clone(),
+        keys: keys.clone(),
         registry,
         active: true,
     };
-    sidecars(&path)?;
+    let companion_paths = sidecars(&path)?;
+    // Unconditionally guard all companion paths: SQLite can also open or unlink a standalone
+    // SQLite file at -wal/-shm/-journal when opening an existing non-empty main database.
+    ensure_sidecars_not_sqlite_databases(&companion_paths)?;
     let writable = !profile.read_only;
     if writable {
         std::fs::create_dir_all(path.parent().ok_or_else(SqlError::scope)?)
@@ -528,18 +701,22 @@ fn open(ctx: &PluginContext, options: OpenOptions) -> Result<Database, SqlError>
     let lease_weak = Arc::downgrade(&token);
     let lease = PathLease {
         token: Some(token),
-        path: path.clone(),
+        primary: keys[0].clone(),
+        keys: keys.clone(),
     };
     let worker = Worker::new(writer, readers, Some(lease))?;
     let mut entries = registry.entries.lock().map_err(|_| SqlError::closed())?;
-    entries.insert(
-        path,
-        Entry::Open {
-            worker: Arc::downgrade(&worker),
-            lease: lease_weak,
-            options: profile,
-        },
-    );
+    for key in &keys {
+        entries.insert(
+            key.clone(),
+            Entry::Open {
+                primary: keys[0].clone(),
+                worker: Arc::downgrade(&worker),
+                lease: Weak::clone(&lease_weak),
+                options: profile.clone(),
+            },
+        );
+    }
     guard.active = false;
     registry.changed.notify_all();
     drop(entries);
@@ -864,25 +1041,31 @@ impl Sqlite {
     }
     #[impasto::method(blocking)]
     pub fn delete_database(&self, name: String, scope: Option<Scope>) -> Result<(), SqlError> {
-        let file =
-            canonicalize_target(&path(&self.0, &name, scope)?).map_err(|_| SqlError::io())?;
+        let file = validate_target_path(&path(&self.0, &name, scope)?)?;
+        let keys = canonical_group(&file)?;
         let registry = database_registry();
         {
             let mut entries = registry.entries.lock().map_err(|_| SqlError::closed())?;
-            entries.retain(|_, entry| match entry {
-                Entry::Open { lease, .. } => lease.strong_count() > 0,
-                Entry::Opening | Entry::Deleting => true,
-            });
-            if entries.contains_key(&file) {
+            prune_expired_entries(&mut entries);
+            if keys.iter().any(|key| entries.contains_key(key)) {
                 return Err(SqlError::busy());
             }
-            entries.insert(file.clone(), Entry::Deleting);
+            for key in &keys {
+                entries.insert(
+                    key.clone(),
+                    Entry::Deleting {
+                        primary: keys[0].clone(),
+                    },
+                );
+            }
         }
         let _guard = DeleteGuard {
-            path: file.clone(),
+            primary: keys[0].clone(),
+            keys,
             registry,
         };
         let sidecars = sidecars(&file)?;
+        ensure_sidecars_not_sqlite_databases(&sidecars)?;
         remove(&file)?;
         for sidecar in sidecars {
             remove(&sidecar)?;
@@ -1127,6 +1310,472 @@ mod tests {
             32,
         );
         assert_eq!(too_many_bytes.err().map(|e| e.code()), Some("too-large"));
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_sidecar_suffixes_are_rejected_and_independent_dbs_survive_reopen()
+    -> Result<(), SqlError> {
+        let dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+        let make_ctx = || -> Result<PluginContext, SqlError> {
+            Ok(PluginContext::new_unhosted(
+                impasto::Runtime::default(),
+                impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+                |_| false,
+            ))
+        };
+        let ctx_a = make_ctx()?;
+        let ctx_b = make_ctx()?;
+        let sqlite_b = Sqlite::init(&ctx_b).map_err(|_| SqlError::io())?;
+        let opts = |name: &str| OpenOptions {
+            name: name.into(),
+            scope: None,
+            read_only: None,
+            wal: Some(true),
+            foreign_keys: None,
+            busy_timeout_ms: None,
+            read_pool_size: Some(1),
+            int64_mode: None,
+            encryption_key: None,
+        };
+
+        for reserved in [
+            "alpha-wal",
+            "alpha-WAL",
+            "alpha-shm",
+            "alpha-SHM",
+            "alpha-journal",
+            "alpha-Journal",
+            "sub/beta-wal",
+        ] {
+            assert_eq!(
+                path(&ctx_a, reserved, None).err().map(|e| e.code()),
+                Some("mismatch"),
+                "path() must reject {reserved}"
+            );
+            assert_eq!(
+                open(&ctx_a, opts(reserved)).err().map(|e| e.code()),
+                Some("mismatch"),
+                "open() must reject {reserved}"
+            );
+            assert_eq!(
+                sqlite_b
+                    .delete_database(reserved.into(), None)
+                    .err()
+                    .map(|e| e.code()),
+                Some("mismatch"),
+                "delete_database() must reject {reserved}"
+            );
+        }
+
+        // Independent databases alpha and beta survive close, reopen, and fresh context reads.
+        let db_alpha = open(&ctx_a, opts("alpha"))?;
+        db_alpha.execute("CREATE TABLE items (value TEXT NOT NULL)".into(), None)?;
+        db_alpha.execute("INSERT INTO items VALUES ('alpha-row')".into(), None)?;
+        db_alpha.dispose()?;
+        drop(db_alpha);
+
+        let db_beta = open(&ctx_a, opts("beta"))?;
+        db_beta.execute("CREATE TABLE items (value TEXT NOT NULL)".into(), None)?;
+        db_beta.execute("INSERT INTO items VALUES ('beta-row')".into(), None)?;
+        db_beta.dispose()?;
+        drop(db_beta);
+
+        sqlite_b.delete_database("alpha".into(), None)?;
+        let ctx_reopen = make_ctx()?;
+        let reopened_beta = open(&ctx_reopen, opts("beta"))?;
+        let rows = reopened_beta.query("SELECT value FROM items".into(), None)?;
+        assert_eq!(rows.len(), 1);
+        reopened_beta.dispose()?;
+        drop(reopened_beta);
+
+        // Fresh direct connection confirms on-disk persistence after all handles close.
+        let beta_file = path(&ctx_reopen, "beta", None)?;
+        let conn = Connection::open_with_flags(&beta_file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let value: String = conn.query_row("SELECT value FROM items", [], |row| row.get(0))?;
+        assert_eq!(value, "beta-row");
+        drop(conn);
+
+        // Legacy SQLite database sitting at a companion path blocks delete_database before removal.
+        let legacy_file = path(&ctx_reopen, "legacy", None)?;
+        let legacy_conn = Connection::open(&legacy_file)?;
+        legacy_conn.execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);")?;
+        drop(legacy_conn);
+        let legacy_wal = PathBuf::from(format!("{}-wal", legacy_file.display()));
+        let legacy_wal_conn = Connection::open(&legacy_wal)?;
+        legacy_wal_conn
+            .execute_batch("CREATE TABLE keep (id INTEGER); INSERT INTO keep VALUES (99);")?;
+        drop(legacy_wal_conn);
+
+        assert_eq!(
+            sqlite_b
+                .delete_database("legacy".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("mismatch")
+        );
+        assert!(legacy_file.exists());
+        assert!(legacy_wal.exists());
+        let check_wal = Connection::open_with_flags(&legacy_wal, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(
+            check_wal.query_row("SELECT id FROM keep", [], |row| row.get::<_, i64>(0))?,
+            99
+        );
+        drop(check_wal);
+        sqlite_b.delete_database("beta".into(), None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn last_handle_dispose_concurrent_with_profile_mismatch_does_not_deadlock()
+    -> Result<(), SqlError> {
+        use std::sync::{Barrier, mpsc};
+
+        for (reopen_read_only, reopen_wal) in [(true, true), (false, false)] {
+            let dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+            let ctx_a = PluginContext::new_unhosted(
+                impasto::Runtime::default(),
+                impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+                |_| false,
+            );
+            let ctx_b = PluginContext::new_unhosted(
+                impasto::Runtime::default(),
+                impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+                |_| false,
+            );
+            let opts_a = OpenOptions {
+                name: "dispose-race.sqlite".into(),
+                scope: None,
+                read_only: Some(false),
+                wal: Some(true),
+                foreign_keys: None,
+                busy_timeout_ms: None,
+                read_pool_size: Some(1),
+                int64_mode: None,
+                encryption_key: None,
+            };
+            let opts_b = OpenOptions {
+                name: "dispose-race.sqlite".into(),
+                scope: None,
+                read_only: Some(reopen_read_only),
+                wal: Some(reopen_wal),
+                foreign_keys: None,
+                busy_timeout_ms: None,
+                read_pool_size: Some(1),
+                int64_mode: None,
+                encryption_key: None,
+            };
+
+            let db_a = open(&ctx_a, opts_a)?;
+            let target = canonicalize_target(&path(&ctx_b, "dispose-race.sqlite", None)?)
+                .map_err(|_| SqlError::io())?;
+            let keys = canonical_group(&target)?;
+            let profile_b = OpenProfile::from_options(&opts_b);
+
+            let barrier = Arc::new(Barrier::new(2));
+            let (upgraded_tx, upgraded_rx) = mpsc::channel();
+            let (disposed_tx, disposed_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+
+            let b_barrier = Arc::clone(&barrier);
+            let reopen_thread = std::thread::spawn(move || {
+                b_barrier.wait();
+                let res = acquire_open_slot_with_hook(&keys, &profile_b, || {
+                    upgraded_tx.send(()).expect("signal upgraded");
+                    disposed_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("wait for window A dispose");
+                });
+                let _ = result_tx.send(res.err().map(|e| e.code()));
+            });
+
+            barrier.wait();
+            upgraded_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("wait for window B upgrade");
+            // Drop Window A's handle so Window B holds the final Arc<Worker>.
+            db_a.dispose()?;
+            drop(db_a);
+            disposed_tx.send(()).expect("signal disposed");
+
+            let code = result_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("concurrent dispose + profile mismatch must not deadlock");
+            reopen_thread.join().expect("join reopen thread");
+            assert_eq!(code, Some("mismatch"));
+
+            // Database must now be cleanly reopenable with the new profile and deletable afterwards.
+            let reopened = open(&ctx_b, opts_b)?;
+            reopened.dispose()?;
+            drop(reopened);
+            Sqlite::init(&ctx_b)
+                .map_err(|_| SqlError::io())?
+                .delete_database("dispose-race.sqlite".into(), None)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn four_path_group_lease_blocks_symlink_alias_conflicts() -> Result<(), SqlError> {
+        let dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+        let ctx_a = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+        let ctx_b = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+        let sqlite_b = Sqlite::init(&ctx_b).map_err(|_| SqlError::io())?;
+        let opts = |name: &str| OpenOptions {
+            name: name.into(),
+            scope: None,
+            read_only: None,
+            wal: Some(true),
+            foreign_keys: None,
+            busy_timeout_ms: None,
+            read_pool_size: Some(1),
+            int64_mode: None,
+            encryption_key: None,
+        };
+
+        let real_root = path(&ctx_a, "real/gamma", None)?
+            .parent()
+            .ok_or_else(SqlError::scope)?
+            .to_path_buf();
+        std::fs::create_dir_all(&real_root).map_err(|_| SqlError::io())?;
+        let link_root = real_root
+            .parent()
+            .ok_or_else(SqlError::scope)?
+            .join("alias");
+        std::os::unix::fs::symlink(&real_root, &link_root).map_err(|_| SqlError::io())?;
+
+        // Open via real path; symlink alias shares gamma and cannot delete it while open.
+        let db_real = open(&ctx_a, opts("real/gamma"))?;
+        let db_alias = open(&ctx_b, opts("alias/gamma"))?;
+        assert!(Arc::ptr_eq(
+            &db_real.active_worker()?,
+            &db_alias.active_worker()?
+        ));
+        assert_eq!(
+            sqlite_b
+                .delete_database("alias/gamma".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("busy")
+        );
+        assert_eq!(
+            sqlite_b
+                .delete_database("alias/gamma-wal".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("mismatch")
+        );
+        db_real.dispose()?;
+        drop(db_real);
+        // Still busy while the second handle sharing the worker remains open.
+        assert_eq!(
+            sqlite_b
+                .delete_database("real/gamma".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("busy")
+        );
+        db_alias.dispose()?;
+        drop(db_alias);
+        sqlite_b.delete_database("alias/gamma".into(), None)?;
+
+        // Intra-group symlink alias (delta-wal -> delta) must be rejected before touching files.
+        let delta_path = real_root.join("delta");
+        std::fs::write(&delta_path, b"keep").map_err(|_| SqlError::io())?;
+        std::os::unix::fs::symlink(&delta_path, real_root.join("delta-wal"))
+            .map_err(|_| SqlError::io())?;
+        assert_eq!(
+            sqlite_b
+                .delete_database("real/delta".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("outside-scope")
+        );
+        assert_eq!(
+            std::fs::read(&delta_path).map_err(|_| SqlError::io())?,
+            b"keep"
+        );
+
+        // File-level symlink (without a reserved suffix name) pointing to a closed *-wal target
+        // must be rejected on open & delete; canonical target suffix guard also rejects *-wal.
+        let other_wal = real_root.join("other-wal");
+        let other_wal_conn = Connection::open(&other_wal)?;
+        other_wal_conn.execute_batch(
+            "CREATE TABLE keep (v TEXT NOT NULL); INSERT INTO keep VALUES ('intact');",
+        )?;
+        drop(other_wal_conn);
+        let wal_alias = real_root.join("wal-alias");
+        std::os::unix::fs::symlink(&other_wal, &wal_alias).map_err(|_| SqlError::io())?;
+        assert_eq!(
+            ensure_target_name_not_reserved(&other_wal)
+                .err()
+                .map(|e| e.code()),
+            Some("mismatch")
+        );
+        assert_eq!(
+            open(&ctx_a, opts("real/wal-alias")).err().map(|e| e.code()),
+            Some("outside-scope")
+        );
+        assert_eq!(
+            sqlite_b
+                .delete_database("real/wal-alias".into(), None)
+                .err()
+                .map(|e| e.code()),
+            Some("outside-scope")
+        );
+        let verify_other_wal =
+            Connection::open_with_flags(&other_wal, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(
+            verify_other_wal.query_row("SELECT v FROM keep", [], |row| row.get::<_, String>(0))?,
+            "intact"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opening_missing_or_empty_db_protects_legacy_standalone_wal_across_restarts()
+    -> Result<(), SqlError> {
+        let dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+        let make_ctx = || -> Result<PluginContext, SqlError> {
+            Ok(PluginContext::new_unhosted(
+                impasto::Runtime::default(),
+                impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+                |_| false,
+            ))
+        };
+        let opts = |name: &str| OpenOptions {
+            name: name.into(),
+            scope: None,
+            read_only: None,
+            wal: Some(true),
+            foreign_keys: None,
+            busy_timeout_ms: None,
+            read_pool_size: Some(1),
+            int64_mode: None,
+            encryption_key: None,
+        };
+
+        let ctx_a = make_ctx()?;
+        let legacy_file = path(&ctx_a, "legacy", None)?;
+        std::fs::create_dir_all(legacy_file.parent().ok_or_else(SqlError::scope)?)
+            .map_err(|_| SqlError::io())?;
+        let legacy_wal = PathBuf::from(format!("{}-wal", legacy_file.display()));
+        let conn = Connection::open(&legacy_wal)?;
+        conn.execute_batch(
+            "CREATE TABLE notes (body TEXT NOT NULL); INSERT INTO notes VALUES ('keep-me');",
+        )?;
+        drop(conn);
+
+        // Case 1: main file does not exist yet.
+        assert_eq!(
+            open(&ctx_a, opts("legacy")).err().map(|e| e.code()),
+            Some("mismatch")
+        );
+        assert!(!legacy_file.exists());
+        assert!(legacy_wal.exists());
+
+        // Case 2: main file exists but is zero bytes (simulating truncated/newly created file).
+        std::fs::write(&legacy_file, b"").map_err(|_| SqlError::io())?;
+        let ctx_restarted = make_ctx()?;
+        assert_eq!(
+            open(&ctx_restarted, opts("legacy")).err().map(|e| e.code()),
+            Some("mismatch")
+        );
+        assert!(legacy_wal.exists());
+
+        let verify = Connection::open_with_flags(&legacy_wal, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(
+            verify.query_row("SELECT body FROM notes", [], |row| row.get::<_, String>(0))?,
+            "keep-me"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opening_non_empty_db_protects_legacy_standalone_sidecars() -> Result<(), SqlError> {
+        let dir = tempfile::tempdir().map_err(|_| SqlError::io())?;
+        let ctx = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).map_err(|_| SqlError::io())?,
+            |_| false,
+        );
+        let opts = |name: &str| OpenOptions {
+            name: name.into(),
+            scope: None,
+            read_only: None,
+            wal: Some(true),
+            foreign_keys: None,
+            busy_timeout_ms: None,
+            read_pool_size: Some(1),
+            int64_mode: None,
+            encryption_key: None,
+        };
+
+        let legacy_file = path(&ctx, "legacy", None)?;
+        std::fs::create_dir_all(legacy_file.parent().ok_or_else(SqlError::scope)?)
+            .map_err(|_| SqlError::io())?;
+        let main_conn = Connection::open(&legacy_file)?;
+        main_conn.execute_batch(
+            "CREATE TABLE main_notes (body TEXT NOT NULL); INSERT INTO main_notes VALUES ('main-intact');",
+        )?;
+        drop(main_conn);
+        assert!(
+            std::fs::metadata(&legacy_file)
+                .map_err(|_| SqlError::io())?
+                .len()
+                > 0
+        );
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar_path = PathBuf::from(format!("{}{suffix}", legacy_file.display()));
+            let sidecar_conn = Connection::open(&sidecar_path)?;
+            sidecar_conn.execute_batch(&format!(
+                "CREATE TABLE sidecar_notes (body TEXT NOT NULL); INSERT INTO sidecar_notes VALUES ('keep{suffix}');"
+            ))?;
+            drop(sidecar_conn);
+
+            assert_eq!(
+                open(&ctx, opts("legacy")).err().map(|e| e.code()),
+                Some("mismatch"),
+                "non-empty main DB must refuse to open beside standalone {suffix}"
+            );
+
+            // Verify the standalone sidecar DB first while it is still at its original path.
+            let verify_sidecar =
+                Connection::open_with_flags(&sidecar_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            assert_eq!(
+                verify_sidecar.query_row("SELECT body FROM sidecar_notes", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+                format!("keep{suffix}")
+            );
+            drop(verify_sidecar);
+
+            // Temporarily move the standalone sidecar aside so SQLite does not try to treat
+            // an independent -journal/-wal/-shm DB as a recovery file when verifying main.
+            let parked_sidecar = PathBuf::from(format!("{}.parked", sidecar_path.display()));
+            std::fs::rename(&sidecar_path, &parked_sidecar).map_err(|_| SqlError::io())?;
+            let verify_main =
+                Connection::open_with_flags(&legacy_file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            assert_eq!(
+                verify_main.query_row("SELECT body FROM main_notes", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+                "main-intact"
+            );
+            drop(verify_main);
+
+            std::fs::remove_file(&parked_sidecar).map_err(|_| SqlError::io())?;
+        }
         Ok(())
     }
 }

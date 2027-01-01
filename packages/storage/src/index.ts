@@ -130,7 +130,7 @@ export const asyncStorage: AsyncStorage = {
 
 /**
  * Opens an AES-256 encrypted MMKV instance whose master key is stored in the
- * OS Keychain (Apple) or Android Keystore.
+ * OS Keychain (Apple) or Android Keystore. Managed handles reject `reKey()` in Rust.
  */
 export async function openSecureStorage(options?: OpenSecureStorageOptions): Promise<Storage> {
   const id = options?.id ?? DEFAULT_SECURE_STORE_ID;
@@ -140,7 +140,7 @@ export async function openSecureStorage(options?: OpenSecureStorageOptions): Pro
 
 /**
  * Opens an async-friendly AES-256 encrypted MMKV instance backed by a
- * platform Keychain/Keystore master key.
+ * platform Keychain/Keystore master key. Managed handles reject `reKey()` in Rust.
  */
 export async function openSecureAsyncStorage(options?: OpenSecureStorageOptions): Promise<AsyncStorage> {
   const id = options?.id ?? DEFAULT_SECURE_STORE_ID;
@@ -150,7 +150,8 @@ export async function openSecureAsyncStorage(options?: OpenSecureStorageOptions)
 
 /**
  * Deletes an encrypted MMKV store created by `openSecureStorage` / `openSecureAsyncStorage`
- * and removes its platform master key. Rejects with `[storage:busy]` while handles remain open.
+ * and removes its platform master key only after files are removed.
+ * Rejects with `[storage:busy]` while handles remain open, and checks `service`/`accessGroup` consistency.
  */
 export function deleteSecureStorage(id: string, options?: SecureOptions): Promise<boolean> {
   return native.deleteSecureStorage(id, options);

@@ -20,7 +20,8 @@ package struct WebCookies {
       return NSNull()
     }
     guard let text = args["url"] as? String, let url = URL(string: text),
-      let host = url.host?.lowercased(), ["http", "https"].contains(url.scheme)
+      let host = url.host?.lowercased(), let scheme = url.scheme?.lowercased(),
+      ["http", "https"].contains(scheme)
     else {
       throw InputError.invalid("Invalid cookie URL")
     }

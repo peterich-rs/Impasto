@@ -26,7 +26,7 @@ private func origin(_ url: URL?) -> String? {
   return "\(scheme)://\(host)\(port)"
 }
 
-private struct Rule {
+package struct Rule {
   let scheme: String?
   let host: String?
   let action: String
@@ -44,9 +44,48 @@ private struct Rule {
 
   func matches(_ url: URL) -> Bool {
     if let scheme, scheme != url.scheme?.lowercased() { return false }
-    guard let host else { return true }
-    guard let actual = url.host?.lowercased() else { return false }
-    return host.hasPrefix("*.") ? actual.hasSuffix(String(host.dropFirst())) : actual == host
+    return WebViewPolicy.matchesHostPattern(host, actualHost: url.host?.lowercased())
+  }
+}
+
+package enum WebViewPolicy {
+  package static let defaultAllowedSchemes: Set<String> = ["http", "https"]
+  package static let forbiddenLoadSchemes: Set<String> = ["javascript", "file", "content"]
+
+  package static func matchesHostPattern(_ hostPattern: String?, actualHost: String?) -> Bool {
+    guard let pattern = hostPattern?.lowercased() else { return true }
+    guard let actual = actualHost?.lowercased() else { return false }
+    return pattern.hasPrefix("*.") ? actual.hasSuffix(String(pattern.dropFirst())) : actual == pattern
+  }
+
+  package static func validateLoadURL(_ url: URL, rules: [Rule]) throws {
+    guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+      throw InputError.invalid("URL must include a scheme")
+    }
+    if forbiddenLoadSchemes.contains(scheme) {
+      throw InputError.invalid("URL scheme '\(scheme)' is not allowed")
+    }
+    if defaultAllowedSchemes.contains(scheme) {
+      return
+    }
+    let host = url.host?.lowercased()
+    let explicitlyAllowed = rules.contains { rule in
+      rule.action == "allow"
+        && rule.scheme == scheme
+        && matchesHostPattern(rule.host, actualHost: host)
+    }
+    guard explicitlyAllowed else {
+      throw InputError.invalid("URL scheme '\(scheme)' is not permitted by navigationRules")
+    }
+  }
+
+  package static func validateBaseURL(_ baseURL: URL?) throws {
+    guard let baseURL else { return }
+    guard let scheme = baseURL.scheme?.lowercased(),
+      defaultAllowedSchemes.contains(scheme)
+    else {
+      throw InputError.invalid("baseUrl scheme '\(baseURL.scheme ?? "")' is not allowed")
+    }
   }
 }
 
@@ -60,7 +99,7 @@ package final class WebViewSession: NSObject, WKNavigationDelegate, WKScriptMess
   }
   package var kind: String { "impasto.webview.\(id)" }
   private var deliver: ((Object) -> Void)?
-  private let rules: [Rule]
+  package let rules: [Rule]
   private let mainOnly: Bool
   private var decisions: Bool
   private let timeout: TimeInterval
@@ -70,6 +109,7 @@ package final class WebViewSession: NSObject, WKNavigationDelegate, WKScriptMess
   private var timer: Task<Void, Never>?
   private var progress: NSKeyValueObservation?
   private var appLoads: [URL] = []
+  private var allowBlankAppLoad = false
   private var listening = false
   private var queued: [Object] = []
 
@@ -151,8 +191,17 @@ package final class WebViewSession: NSObject, WKNavigationDelegate, WKScriptMess
     reply(allow ? .allow : .cancel)
   }
 
-  package func load(_ url: URL, headers: [Object]) {
+  private func accept(_ url: URL) -> Bool {
+    guard let rule = rules.first(where: { $0.matches(url) }) else { return true }
+    if rule.action == "intercept" { emit(["kind": "intercept", "url": url.absoluteString]) }
+    return rule.action == "allow"
+  }
+
+  package func load(_ url: URL, headers: [Object]) throws {
+    try WebViewPolicy.validateLoadURL(url, rules: rules)
     decide(nil, false)
+    guard accept(url) else { return }
+    allowBlankAppLoad = false
     appLoads = [url]
     var request = URLRequest(url: url)
     for header in headers {
@@ -163,9 +212,11 @@ package final class WebViewSession: NSObject, WKNavigationDelegate, WKScriptMess
     view.load(request)
   }
 
-  package func loadHTML(_ html: String, baseURL: URL?) {
+  package func loadHTML(_ html: String, baseURL: URL?) throws {
+    try WebViewPolicy.validateBaseURL(baseURL)
     decide(nil, false)
-    appLoads = [baseURL, URL(string: "about:blank")].compactMap { $0 }
+    allowBlankAppLoad = (baseURL == nil)
+    appLoads = [baseURL].compactMap { $0 }
     view.loadHTMLString(html, baseURL: baseURL)
   }
 
@@ -173,24 +224,38 @@ package final class WebViewSession: NSObject, WKNavigationDelegate, WKScriptMess
     _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
-    guard let url = action.request.url else {
+    guard let url = action.request.url, let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
       decisionHandler(.cancel)
       return
     }
-    let appLoad = appLoads.contains(url) && action.targetFrame?.isMainFrame == true
+    let isMainFrame = action.targetFrame?.isMainFrame == true
+    if isMainFrame { decide(nil, false) }
+    if WebViewPolicy.forbiddenLoadSchemes.contains(scheme) {
+      decisionHandler(.cancel)
+      return
+    }
+    if allowBlankAppLoad && isMainFrame && url.absoluteString == "about:blank" {
+      allowBlankAppLoad = false
+      decisionHandler(.allow)
+      return
+    }
+    let appLoad = appLoads.contains(url) && isMainFrame
     if appLoad { appLoads.removeAll() }
     if let rule = rules.first(where: { $0.matches(url) }) {
       if rule.action == "intercept" { emit(["kind": "intercept", "url": url.absoluteString]) }
       decisionHandler(rule.action == "allow" ? .allow : .cancel)
       return
     }
-    guard decisions, !appLoad, action.targetFrame?.isMainFrame == true,
+    if !WebViewPolicy.defaultAllowedSchemes.contains(scheme) {
+      decisionHandler(.cancel)
+      return
+    }
+    guard decisions, !appLoad, isMainFrame,
       action.request.httpMethod == "GET"
     else {
       decisionHandler(.allow)
       return
     }
-    decide(nil, false)
     nextDecision += 1
     let number = nextDecision
     pending = (number, decisionHandler)

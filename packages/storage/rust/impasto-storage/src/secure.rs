@@ -8,6 +8,10 @@ use serde::Serialize;
 use crate::kv::StorageError;
 
 pub const DEFAULT_SECURE_STORE_ID: &str = "mmkv.secure.default";
+pub(crate) const SCOPE_METADATA_DIR: &str = ".impasto-keyscopes";
+pub(crate) const SPECIAL_CHARACTER_DIR: &str = "specialCharacter";
+pub(crate) const RESERVED_MASTER_KEY_SERVICE_SUFFIX: &str = ".mmkv-keys";
+pub(crate) const RESERVED_MASTER_KEY_SERVICE_PREFIX: &str = "impasto.mmkv-keys.";
 const MASTER_KEY_BYTES: usize = 32;
 
 /// Accessibility policy for items stored in [`crate::StoragePlugin`]'s secure store.
@@ -93,6 +97,11 @@ struct DeleteMasterKeyRequest<'a> {
     access_group: Option<&'a str>,
 }
 
+pub(crate) fn has_reserved_crc_suffix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".crc")
+}
+
 pub(crate) fn normalize_store_id(id: Option<&str>) -> Result<String, StorageError> {
     let raw = id.unwrap_or(DEFAULT_SECURE_STORE_ID);
     if raw.is_empty()
@@ -100,6 +109,9 @@ pub(crate) fn normalize_store_id(id: Option<&str>) -> Result<String, StorageErro
         || raw == ".."
         || raw.contains(['/', '\\', '\0'])
         || raw.contains("..")
+        || raw.eq_ignore_ascii_case(SCOPE_METADATA_DIR)
+        || raw.eq_ignore_ascii_case(SPECIAL_CHARACTER_DIR)
+        || has_reserved_crc_suffix(raw)
     {
         return Err(StorageError::invalid(format!(
             "invalid secure storage id {raw:?}"
@@ -146,6 +158,25 @@ fn hex_nibble(byte: u8) -> Result<u8, StorageError> {
     }
 }
 
+/// Canonicalized platform Keychain / Keystore scoping tuple for a managed store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyScope {
+    pub(crate) service: Option<String>,
+    pub(crate) access_group: Option<String>,
+}
+
+impl KeyScope {
+    pub(crate) fn from_options(
+        service: Option<&str>,
+        access_group: Option<&str>,
+    ) -> Result<Self, StorageError> {
+        Ok(Self {
+            service: normalize_optional(service, "service")?.map(str::to_owned),
+            access_group: normalize_optional(access_group, "accessGroup")?.map(str::to_owned),
+        })
+    }
+}
+
 fn validate_key(key: &str) -> Result<(), StorageError> {
     if key.is_empty() {
         return Err(StorageError::invalid("secure storage key cannot be empty"));
@@ -163,6 +194,27 @@ fn normalize_optional<'a>(
         ))),
         other => Ok(other),
     }
+}
+
+pub(crate) fn is_reserved_master_key_service(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let lower = raw.to_ascii_lowercase();
+    [trimmed.as_str(), lower.as_str()].into_iter().any(|s| {
+        s.ends_with(RESERVED_MASTER_KEY_SERVICE_SUFFIX)
+            || s.starts_with(RESERVED_MASTER_KEY_SERVICE_PREFIX)
+    })
+}
+
+fn validate_direct_service(service: Option<&str>) -> Result<Option<&str>, StorageError> {
+    let normalized = normalize_optional(service, "service")?;
+    if let Some(raw) = normalized
+        && is_reserved_master_key_service(raw)
+    {
+        return Err(StorageError::invalid(
+            "secure storage service cannot use reserved master-key namespace (.mmkv-keys or impasto.mmkv-keys.*)",
+        ));
+    }
+    Ok(normalized)
 }
 
 pub(crate) async fn get_or_create_master_key(
@@ -220,7 +272,7 @@ pub(crate) async fn get(
 ) -> Result<Option<String>, StorageError> {
     validate_key(&key)?;
     let options = options.unwrap_or_default();
-    let service = normalize_optional(options.service.as_deref(), "service")?;
+    let service = validate_direct_service(options.service.as_deref())?;
     let access_group = normalize_optional(options.access_group.as_deref(), "accessGroup")?;
     Ok(platform
         .request(
@@ -242,7 +294,7 @@ pub(crate) async fn set(
 ) -> Result<(), StorageError> {
     validate_key(&key)?;
     let options = options.unwrap_or_default();
-    let service = normalize_optional(options.service.as_deref(), "service")?;
+    let service = validate_direct_service(options.service.as_deref())?;
     let access_group = normalize_optional(options.access_group.as_deref(), "accessGroup")?;
     let _: () = platform
         .request(
@@ -266,7 +318,7 @@ pub(crate) async fn remove(
 ) -> Result<(), StorageError> {
     validate_key(&key)?;
     let options = options.unwrap_or_default();
-    let service = normalize_optional(options.service.as_deref(), "service")?;
+    let service = validate_direct_service(options.service.as_deref())?;
     let access_group = normalize_optional(options.access_group.as_deref(), "accessGroup")?;
     let _: () = platform
         .request(
@@ -288,7 +340,7 @@ pub(crate) async fn contains(
 ) -> Result<bool, StorageError> {
     validate_key(&key)?;
     let options = options.unwrap_or_default();
-    let service = normalize_optional(options.service.as_deref(), "service")?;
+    let service = validate_direct_service(options.service.as_deref())?;
     let access_group = normalize_optional(options.access_group.as_deref(), "accessGroup")?;
     Ok(platform
         .request(
@@ -307,7 +359,7 @@ pub(crate) async fn clear(
     options: Option<SecureOptions>,
 ) -> Result<(), StorageError> {
     let options = options.unwrap_or_default();
-    let service = normalize_optional(options.service.as_deref(), "service")?;
+    let service = validate_direct_service(options.service.as_deref())?;
     let access_group = normalize_optional(options.access_group.as_deref(), "accessGroup")?;
     let _: () = platform
         .request(

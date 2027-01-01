@@ -178,41 +178,10 @@ impl OpenWireClient {
                 hop_headers.push(("cookie".into(), value));
             }
             let upload_body = if let Some(path) = upload {
-                let file = tokio::fs::File::open(path)
-                    .await
-                    .map_err(|_| HttpError::new(HttpFailure::Io, "Upload file is unavailable"))?;
-                let total = file
-                    .metadata()
-                    .await
-                    .map_err(|_| HttpError::new(HttpFailure::Io, "Upload file is unavailable"))?
-                    .len();
-                let report = request.extra.upload_reporter.clone();
-                let mut loaded = 0u64;
-                let mut previous = 0u64;
-                let mut prior = Instant::now();
-                let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024).map(
-                    move |piece| {
-                        let bytes = piece.map_err(|failure| {
-                            WireError::body("Upload file read failed", failure)
-                        })?;
-                        loaded += bytes.len() as u64;
-                        if let Some(report) = &report
-                            && (loaded >= total
-                                || loaded.saturating_sub(previous) >= 64 * 1024
-                                || prior.elapsed() >= Duration::from_millis(50))
-                        {
-                            report(loaded, total);
-                            prior = Instant::now();
-                            previous = loaded;
-                        }
-                        Ok(http_body::Frame::data(bytes))
-                    },
-                );
+                let (body, total) = build_upload_body(path, &request.extra).await?;
                 hop_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
                 hop_headers.push(("content-length".into(), total.to_string()));
-                Some(RequestBody::from_body(http_body_util::StreamBody::new(
-                    stream,
-                )))
+                Some(body)
             } else {
                 None
             };
@@ -431,6 +400,44 @@ fn remaining_until(deadline: Option<Instant>) -> Result<Option<Duration>, HttpEr
         return Err(HttpError::new(HttpFailure::Timeout, "TimeoutError"));
     }
     Ok(Some(deadline.saturating_duration_since(now)))
+}
+
+async fn build_upload_body(
+    path: &std::path::Path,
+    extra: &crate::wire::RequestExtras,
+) -> Result<(RequestBody, u64), HttpError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| HttpError::new(HttpFailure::Io, "Upload file is unavailable"))?;
+    let total = file
+        .metadata()
+        .await
+        .map_err(|_| HttpError::new(HttpFailure::Io, "Upload file is unavailable"))?
+        .len();
+    let report = extra.upload_reporter.clone();
+    let upload_lease = extra.upload_lease.clone();
+    let mut loaded = 0u64;
+    let mut previous = 0u64;
+    let mut prior = Instant::now();
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024).map(move |piece| {
+        let _keep_lease = &upload_lease;
+        let bytes = piece.map_err(|failure| WireError::body("Upload file read failed", failure))?;
+        loaded += bytes.len() as u64;
+        if let Some(report) = &report
+            && (loaded >= total
+                || loaded.saturating_sub(previous) >= 64 * 1024
+                || prior.elapsed() >= Duration::from_millis(50))
+        {
+            report(loaded, total);
+            prior = Instant::now();
+            previous = loaded;
+        }
+        Ok(http_body::Frame::data(bytes))
+    });
+    Ok((
+        RequestBody::from_body(http_body_util::StreamBody::new(stream)),
+        total,
+    ))
 }
 
 fn validate_http_uri(raw: &str) -> Result<Uri, HttpError> {

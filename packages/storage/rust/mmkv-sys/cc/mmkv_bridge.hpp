@@ -14,6 +14,7 @@ struct StringResult;
 struct DoubleResult;
 struct BoolResult;
 struct BytesResult;
+struct StoragePaths;
 
 class MmkvInstance final {
 public:
@@ -62,6 +63,8 @@ std::unique_ptr<MmkvInstance> open_handle(
     rust::Slice<const uint8_t> crypt_key,
     bool aes256
 );
+
+StoragePaths resolve_storage_paths(rust::Str root_dir, rust::Str id);
 
 bool remove_storage(rust::Str root_dir, rust::Str id);
 

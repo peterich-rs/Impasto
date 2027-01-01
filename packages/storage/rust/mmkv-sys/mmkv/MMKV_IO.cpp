@@ -37,6 +37,7 @@
 #include "crc32/Checksum.h"
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -1754,7 +1755,16 @@ size_t MMKV::importFrom(MMKV *src) {
     return count;
 }
 
-static std::pair<MMKVPath_t, MMKVPath_t> getStorage(const std::string &mmapID, const MMKVPath_t *relatePath, std::string& realID, std::string& mmapKey) {
+static std::pair<MMKVPath_t, MMKVPath_t> getStorage(
+    const std::string &mmapID,
+    const MMKVPath_t *relatePath,
+    std::string& realID,
+    std::string& mmapKey,
+    int *outErr = nullptr
+) {
+    if (outErr) {
+        *outErr = 0;
+    }
     relatePath = relatePath ? relatePath : &g_realRootDir;
     auto ns = MMKV::nameSpace(*relatePath);
     relatePath = &ns.getRootDir();
@@ -1771,18 +1781,32 @@ static std::pair<MMKVPath_t, MMKVPath_t> getStorage(const std::string &mmapID, c
     MMKVPath_t kvPath = mappedKVPathWithID(realID, relatePath, MMKV_MULTI_PROCESS, true);
 #else
     realID = mmapID;
-    MMKVPath_t kvPath = mappedKVPathWithID(realID, relatePath, true);
+    MMKVPath_t kvPath = mappedKVPathReadOnly(realID, relatePath, true);
 #endif
     mmapKey = mmapedKVKey(realID, relatePath, true);
     MMKVDebug("mmapKey %s, real ID %s", mmapKey.c_str(), realID.c_str());
 
     MMKVPath_t crcPath = crcPathWithPath(kvPath);
-    if (!isFileExist(kvPath)) {
+    int kvState = checkFileExist(kvPath);
+    if (kvState < 0) {
+        if (outErr) {
+            *outErr = errno == 0 ? EIO : errno;
+        }
+        return {};
+    }
+    if (kvState == 0) {
         const auto &kvPathUTF8 = MMKVPath_t2String(kvPath);
         MMKVInfo("file not exist %s", kvPathUTF8.c_str());
         kvPath.resize(0);
     }
-    if (!isFileExist(crcPath)) {
+    int crcState = checkFileExist(crcPath);
+    if (crcState < 0) {
+        if (outErr) {
+            *outErr = errno == 0 ? EIO : errno;
+        }
+        return {};
+    }
+    if (crcState == 0) {
         const auto &crcPathUTF8 = MMKVPath_t2String(crcPath);
         MMKVInfo("crc file not exist %s", crcPathUTF8.c_str());
         crcPath.resize(0);
@@ -1837,45 +1861,79 @@ bool MMKV::isFileValid(const string &mmapID, const MMKVPath_t *relatePath) {
     return metaInfo.m_crcDigest == crcDigest;
 }
 
+static bool deleteStorageFileOrMissing(const MMKVPath_t &path, bool &deletedAny, int &firstErr) {
+    if (path.empty()) {
+        return true;
+    }
+    if (deleteFile(path)) {
+        deletedAny = true;
+        return true;
+    }
+    int err = errno;
+    if (err == ENOENT) {
+        return true;
+    }
+    if (firstErr == 0) {
+        firstErr = err == 0 ? EIO : err;
+    }
+    return false;
+}
+
 bool MMKV::removeStorage(const std::string &mmapID, const MMKVPath_t *relatePath) {
     if (!g_instanceLock) {
+        errno = EIO;
         return false;
     }
     SCOPED_LOCK(g_instanceLock);
 
     std::string realID, mmapKey;
-    auto [kvPath, crcPath] = getStorage(mmapID, relatePath, realID, mmapKey);
+    int queryErr = 0;
+    auto [kvPath, crcPath] = getStorage(mmapID, relatePath, realID, mmapKey, &queryErr);
+    if (queryErr != 0) {
+        errno = queryErr;
+        return false;
+    }
     if (kvPath.empty() && crcPath.empty()) {
+        errno = 0;
         return false;
     }
     MMKVInfo("remove storage [%s]", realID.c_str());
 
+    bool deletedAny = false;
+    int firstErr = 0;
+    bool okKv = true;
+    bool okCrc = true;
+
     if (crcPath.empty()) {
-        deleteFile(kvPath);
-        return true;
+        okKv = deleteStorageFileOrMissing(kvPath, deletedAny, firstErr);
+    } else {
+        File crcFile(crcPath, OpenFlag::ReadOnly);
+        auto itr = g_instanceDic->find(mmapKey);
+        if (itr != g_instanceDic->end()) {
+            itr->second->close();
+            // itr is not valid after this
+        }
+        if (crcFile.isFileValid()) {
+            // Close before taking the deletion lock: writers hold the instance mutex
+            // while acquiring the file lock. crcFile owns a separate fd that survives close().
+            FileLock fileLock(crcFile.getFd());
+            InterProcessLock lock(&fileLock, ExclusiveLockType);
+            SCOPED_LOCK(&lock);
+
+            okKv = deleteStorageFileOrMissing(kvPath, deletedAny, firstErr);
+            okCrc = deleteStorageFileOrMissing(crcPath, deletedAny, firstErr);
+        } else {
+            okKv = deleteStorageFileOrMissing(kvPath, deletedAny, firstErr);
+            okCrc = deleteStorageFileOrMissing(crcPath, deletedAny, firstErr);
+        }
     }
 
-    File crcFile(crcPath, OpenFlag::ReadOnly);
-    if (!crcFile.isFileValid()) {
-        deleteFile(kvPath);
-        return true;
+    if (!okKv || !okCrc) {
+        errno = firstErr;
+        return false;
     }
-    // Close before taking the deletion lock: writers hold the instance mutex
-    // while acquiring the file lock. crcFile owns a separate fd that survives close().
-    auto itr = g_instanceDic->find(mmapKey);
-    if (itr != g_instanceDic->end()) {
-        itr->second->close();
-        // itr is not valid after this
-    }
-
-    FileLock fileLock(crcFile.getFd());
-    InterProcessLock lock(&fileLock, ExclusiveLockType);
-    SCOPED_LOCK(&lock);
-
-    deleteFile(kvPath);
-    deleteFile(crcPath);
-
-    return true;
+    errno = 0;
+    return deletedAny;
 }
 
 bool MMKV::checkExist(const std::string &mmapID, const MMKVPath_t *relatePath) {

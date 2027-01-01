@@ -188,6 +188,8 @@ class MMBuffer;
 
 extern bool mkPath(const MMKVPath_t &path);
 extern bool isFileExist(const MMKVPath_t &nsFilePath);
+// Returns 1 if the path exists, 0 if missing (ENOENT or empty), or -1 on query error (errno preserved).
+extern int checkFileExist(const MMKVPath_t &nsFilePath);
 extern MMBuffer *readWholeFile(const MMKVPath_t &path);
 extern bool zeroFillFile(MMKVFileHandle_t fd, size_t startPos, size_t size);
 extern size_t getPageSize();

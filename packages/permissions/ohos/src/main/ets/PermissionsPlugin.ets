@@ -12,6 +12,25 @@ const OHOS_PERMISSION_MAP: Record<string, Permissions> = {
   'bluetooth': 'ohos.permission.ACCESS_BLUETOOTH',
 };
 
+function lookupOhosPermission(name: string): Permissions | undefined {
+  if (!Object.prototype.hasOwnProperty.call(OHOS_PERMISSION_MAP, name)) {
+    return undefined;
+  }
+  return OHOS_PERMISSION_MAP[name];
+}
+
+function parseRequestNames(payload: string): string[] {
+  const parsed: unknown = JSON.parse(payload);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('invalid permissions request payload: expected object with names array');
+  }
+  const names = (parsed as Record<string, unknown>)['names'];
+  if (!Array.isArray(names) || !names.every((item): item is string => typeof item === 'string')) {
+    throw new Error('invalid permissions request payload: names must be a string array');
+  }
+  return names;
+}
+
 export class PermissionsPlugin implements ImpastoOhosPlugin {
   readonly prefix: string = '@impasto/permissions';
 
@@ -27,49 +46,48 @@ export class PermissionsPlugin implements ImpastoOhosPlugin {
     );
     const tokenId = bundleInfo.appInfo.accessTokenId;
 
-    if (action === 'check' || action === 'status') {
-      const perms = JSON.parse(payload) as string[];
-      const out: Record<string, string> = {};
-      for (const name of perms) {
-        const mapped = OHOS_PERMISSION_MAP[name];
-        if (mapped === undefined) {
-          out[name] = 'granted';
-          continue;
-        }
-        const status = atManager.checkAccessTokenSync(tokenId, mapped);
-        out[name] = status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED ? 'granted' : 'denied';
+    if (action === 'status' || action === 'check') {
+      if (payload.length === 0) {
+        throw new Error('invalid permission status payload: expected non-empty permission name');
       }
-      return JSON.stringify(out);
+      const mapped = lookupOhosPermission(payload);
+      if (mapped === undefined) {
+        return 'denied';
+      }
+      const status = atManager.checkAccessTokenSync(tokenId, mapped);
+      return status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED ? 'granted' : 'denied';
     }
 
     if (action === 'request') {
-      const perms = JSON.parse(payload) as string[];
+      const names = parseRequestNames(payload);
+      const statuses: string[] = names.map(() => 'denied');
       const ohosPerms: Permissions[] = [];
-      for (const name of perms) {
-        const mapped = OHOS_PERMISSION_MAP[name];
-        if (mapped !== undefined) {
+      for (const name of names) {
+        const mapped = lookupOhosPermission(name);
+        if (mapped !== undefined && !ohosPerms.includes(mapped)) {
           ohosPerms.push(mapped);
         }
       }
-      const out: Record<string, string> = {};
       if (ohosPerms.length > 0) {
         const result = await atManager.requestPermissionsFromUser(context.abilityContext, ohosPerms);
-        for (let i = 0; i < perms.length; i++) {
-          const name = perms[i];
-          const mapped = OHOS_PERMISSION_MAP[name];
+        for (let i = 0; i < names.length; i++) {
+          const mapped = lookupOhosPermission(names[i]);
           if (mapped === undefined) {
-            out[name] = 'granted';
+            statuses[i] = 'denied';
             continue;
           }
           const idx = ohosPerms.indexOf(mapped);
-          const granted = idx >= 0 && result.authResults[idx] === 0;
-          out[name] = granted ? 'granted' : 'denied';
+          const granted =
+            idx >= 0 &&
+            idx < result.authResults.length &&
+            result.authResults[idx] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+          statuses[i] = granted ? 'granted' : 'denied';
         }
       }
-      return JSON.stringify(out);
+      return JSON.stringify(statuses);
     }
 
-    if (action === 'openSettings') {
+    if (action === 'settings' || action === 'openSettings') {
       await context.abilityContext.startAbility({
         bundleName: 'com.huawei.hmos.settings',
         abilityName: 'com.huawei.hmos.settings.MainAbility',
