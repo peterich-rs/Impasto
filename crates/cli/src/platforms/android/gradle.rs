@@ -331,12 +331,45 @@ fn is_plan_stale_output(text: &str) -> bool {
 }
 
 fn locate_gradle(project_dir: &Path) -> Result<PathBuf> {
-    if let Some(home) = env::var_os("GRADLE_HOME") {
-        let executable = PathBuf::from(home).join("bin/gradle");
-        if !executable.is_file() {
-            bail!("Missing {} in GRADLE_HOME", executable.display());
+    locate_gradle_in(
+        project_dir,
+        env::var_os("GRADLE_HOME").as_deref().map(Path::new),
+        cfg!(windows),
+    )
+}
+
+fn locate_gradle_in(
+    project_dir: &Path,
+    gradle_home: Option<&Path>,
+    is_windows: bool,
+) -> Result<PathBuf> {
+    if let Some(home) = gradle_home {
+        let candidates: &[&str] = if is_windows {
+            &["bin/gradle.bat", "bin/gradle.cmd", "bin/gradle"]
+        } else {
+            &["bin/gradle"]
+        };
+        for rel in candidates {
+            let executable = home.join(rel);
+            if executable.is_file() {
+                return Ok(executable);
+            }
         }
-        return Ok(executable);
+        bail!(
+            "Missing {} in GRADLE_HOME",
+            home.join(candidates[0]).display()
+        );
+    }
+    if is_windows {
+        let bat = project_dir.join("gradlew.bat");
+        if bat.is_file() {
+            return Ok(bat);
+        }
+        let cmd = project_dir.join("gradlew.cmd");
+        if cmd.is_file() {
+            return Ok(cmd);
+        }
+        return Ok(bat);
     }
     Ok(project_dir.join("gradlew"))
 }
@@ -527,6 +560,36 @@ fn script_mode_cli_value(mode: ScriptMode) -> &'static str {
 mod tests {
     use super::*;
     use crate::workflow::request::{ArtifactSpec, ProducedFile};
+
+    #[test]
+    fn locates_gradle_with_windows_bat_and_cmd_wrappers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("android");
+        let gradle_home = dir.path().join("gradle-home");
+        fs::create_dir_all(&project)?;
+        fs::create_dir_all(gradle_home.join("bin"))?;
+
+        assert_eq!(
+            locate_gradle_in(&project, None, false)?,
+            project.join("gradlew")
+        );
+        assert_eq!(
+            locate_gradle_in(&project, None, true)?,
+            project.join("gradlew.bat")
+        );
+        fs::write(project.join("gradlew.cmd"), "")?;
+        assert_eq!(
+            locate_gradle_in(&project, None, true)?,
+            project.join("gradlew.cmd")
+        );
+        fs::write(gradle_home.join("bin/gradle.bat"), "")?;
+        assert_eq!(
+            locate_gradle_in(&project, Some(&gradle_home), true)?,
+            gradle_home.join("bin/gradle.bat")
+        );
+        assert!(locate_gradle_in(&project, Some(&gradle_home), false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn detects_plan_stale_error_from_gradle_output() {

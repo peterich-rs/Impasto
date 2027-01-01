@@ -1,4 +1,5 @@
-import { debug, mount, signal } from "impasto";
+import { mount, signal } from "impasto";
+import { debug } from "impasto/debug";
 import { command, filter, report } from "impasto:test/driver";
 
 const cases = [];

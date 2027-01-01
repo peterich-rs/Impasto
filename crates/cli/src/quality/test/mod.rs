@@ -31,7 +31,9 @@ pub fn test(
             bail!("`impasto test --framework` requires the workspace `impasto-dev` runner");
         }
         let root = toolchain::framework()?;
-        return run_project(&root, &root, None, &options, None, None);
+        let descriptions = module_descriptions()?;
+        let manifest = framework_plugin_manifest(&root, &descriptions)?;
+        return run_project(&root, &root, None, Some(&manifest), &options, None, None);
     }
     let bundle = bundle.map(|path| project_root.join(path));
     let app =
@@ -88,6 +90,7 @@ pub fn test(
         &app.root,
         &framework,
         Some((&app, &native)),
+        None,
         &options,
         snapshots.as_ref(),
         bundle,
@@ -124,6 +127,7 @@ fn run_project(
     root: &Path,
     framework: &Path,
     native: Option<(&App, &plugins::NativeBuild)>,
+    framework_plugins: Option<&javascript::bundler::PluginManifest>,
     options: &Options,
     snapshots: Option<&crate::testing::SnapshotOptions>,
     single: Option<PathBuf>,
@@ -170,6 +174,7 @@ fn run_project(
                 framework,
                 app,
                 native,
+                framework_plugins,
                 runner: runner.as_deref(),
                 options,
                 snapshots,
@@ -232,6 +237,7 @@ struct TestBatch<'a> {
     root: &'a Path,
     framework: &'a Path,
     native: Option<&'a plugins::NativeBuild>,
+    framework_plugins: Option<&'a javascript::bundler::PluginManifest>,
     app: Option<&'a App>,
     runner: Option<&'a Path>,
     options: &'a Options,
@@ -247,6 +253,7 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
         framework,
         app,
         native,
+        framework_plugins,
         runner,
         options,
         snapshots,
@@ -273,11 +280,12 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                         let mut test = || {
                             let sandbox = tempfile::tempdir()?;
                             let entry = root.join(entry);
-                            let external_specifiers = if runner.is_some() {
-                                Default::default()
-                            } else {
-                                module_specifiers()?
-                            };
+                            let external_specifiers =
+                                if runner.is_some() || framework_plugins.is_some() {
+                                    Default::default()
+                                } else {
+                                    module_specifiers()?
+                                };
                             let mut link_options = javascript::bundler::BundleOptions {
                                 root: root.to_path_buf(),
                                 assets_dir: app.map(|app| app.assets().to_path_buf()),
@@ -289,7 +297,9 @@ fn run_sources(batch: &TestBatch<'_>, entries: &[PathBuf], inputs: &mut Inputs) 
                                     .map(|app| app.dependencies.clone()),
                                 entry: entry.clone(),
                                 framework: framework.to_path_buf(),
-                                plugins: native.map(plugins::NativeBuild::linker_manifest),
+                                plugins: native
+                                    .map(plugins::NativeBuild::linker_manifest)
+                                    .or_else(|| framework_plugins.cloned()),
                                 externals: external_specifiers,
                                 ..Default::default()
                             };
@@ -428,13 +438,99 @@ fn register_bundled_plugins(registrar: &mut impasto::PluginRegistrar) {
     }
 }
 
-fn module_specifiers() -> Result<BTreeSet<String>> {
+#[derive(serde::Deserialize)]
+struct PackageExports {
+    name: String,
+    exports: BTreeMap<String, String>,
+}
+
+fn module_descriptions() -> Result<Vec<impasto::ModuleDescriptor>> {
     let mut registrar = impasto::PluginRegistrar::default();
     register_bundled_plugins(&mut registrar);
-    let descriptions = registrar
+    registrar
         .describe()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    Ok(descriptions
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn framework_plugin_manifest(
+    framework: &Path,
+    descriptions: &[impasto::ModuleDescriptor],
+) -> Result<javascript::bundler::PluginManifest> {
+    let packages_dir = framework.join("packages").canonicalize()?;
+    let native_specifiers: BTreeSet<&str> = descriptions.iter().map(|d| d.specifier).collect();
+    let mut package_dirs = Vec::new();
+    for entry in fs::read_dir(&packages_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() && path.join("plugin.toml").is_file() {
+            package_dirs.push(path);
+        }
+    }
+    package_dirs.sort();
+    let mut entries = BTreeMap::new();
+    for pkg_dir in package_dirs {
+        let pkg_dir = pkg_dir.canonicalize()?;
+        anyhow::ensure!(
+            pkg_dir.starts_with(&packages_dir),
+            "framework package resolved outside {}: {}",
+            packages_dir.display(),
+            pkg_dir.display()
+        );
+        let manifest_path = pkg_dir.join("package.json");
+        let manifest: PackageExports = serde_json::from_slice(
+            &fs::read(&manifest_path)
+                .with_context(|| format!("read {}", manifest_path.display()))?,
+        )
+        .with_context(|| format!("parse {}", manifest_path.display()))?;
+        for (subpath, target_rel) in manifest.exports {
+            let specifier = if subpath == "." {
+                manifest.name.clone()
+            } else if let Some(rest) = subpath.strip_prefix("./") {
+                format!("{}/{rest}", manifest.name)
+            } else {
+                bail!(
+                    "unexpected export key {subpath:?} in {}",
+                    manifest_path.display()
+                );
+            };
+            // Keep native stub specifiers out of `entries` so `manifest.modules` resolves them as externals.
+            if native_specifiers.contains(specifier.as_str()) {
+                continue;
+            }
+            let target = pkg_dir.join(&target_rel).canonicalize().with_context(|| {
+                format!(
+                    "resolve export {specifier} at {}",
+                    pkg_dir.join(&target_rel).display()
+                )
+            })?;
+            anyhow::ensure!(
+                target.starts_with(&pkg_dir) && target.is_file(),
+                "framework export {specifier} resolved outside {}: {}",
+                pkg_dir.display(),
+                target.display()
+            );
+            anyhow::ensure!(
+                entries.insert(specifier.clone(), target).is_none(),
+                "duplicate framework export {specifier}"
+            );
+        }
+    }
+    let native_modules = descriptions.iter().map(|desc| {
+        (
+            desc.specifier.to_owned(),
+            desc.exports.iter().map(|name| (*name).to_owned()).collect(),
+        )
+    });
+    Ok(javascript::bundler::PluginManifest::new(
+        "framework-test".to_owned(),
+        entries,
+        BTreeSet::new(),
+        native_modules,
+    ))
+}
+
+fn module_specifiers() -> Result<BTreeSet<String>> {
+    Ok(module_descriptions()?
         .into_iter()
         .map(|entry| entry.specifier.to_owned())
         .collect())
@@ -530,3 +626,111 @@ fn run_bytecode(bundle: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod hot_gallery;
+
+#[cfg(test)]
+mod framework_manifest_tests {
+    use super::*;
+
+    fn stub_descriptor(
+        name: &'static str,
+        specifier: &'static str,
+        exports: Vec<&'static str>,
+    ) -> impasto::ModuleDescriptor {
+        impasto::ModuleDescriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
+            name,
+            specifier,
+            typescript: String::new(),
+            exports,
+            export_signatures: BTreeMap::new(),
+            selectable_exports: false,
+        }
+    }
+
+    #[test]
+    fn framework_manifest_resolves_cross_package_js_and_native_specifiers() -> Result<()> {
+        let framework = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        let descriptions = vec![
+            stub_descriptor(
+                "FileSystem",
+                "@impasto/file-system/native",
+                vec!["isFileSystemHostAvailable", "exists", "openWriter"],
+            ),
+            stub_descriptor("Http", "@impasto/http/native", vec!["isHttpHostAvailable"]),
+        ];
+        let manifest = framework_plugin_manifest(&framework, &descriptions)?;
+
+        let sandbox = tempfile::tempdir()?;
+        let entry = sandbox.path().join("entry.ts");
+        fs::write(
+            &entry,
+            concat!(
+                "import { exists } from \"@impasto/file-system\";\n",
+                "import { mockHttp } from \"@impasto/http/testing\";\n",
+                "export { exists, mockHttp };\n",
+            ),
+        )?;
+
+        let without_manifest = javascript::bundler::bundle(javascript::bundler::BundleOptions {
+            root: sandbox.path().to_owned(),
+            entry: entry.clone(),
+            framework: framework.clone(),
+            ..Default::default()
+        });
+        assert!(
+            without_manifest.is_err_and(|err| err.to_string().contains("PluginManifest")),
+            "production bundling without a manifest must stay rejected"
+        );
+
+        let with_manifest = javascript::bundler::bundle(javascript::bundler::BundleOptions {
+            root: sandbox.path().to_owned(),
+            entry,
+            framework,
+            plugins: Some(manifest),
+            ..Default::default()
+        })?;
+        assert!(
+            with_manifest
+                .native_use
+                .contains_key("@impasto/file-system/native")
+        );
+        assert!(
+            with_manifest
+                .native_use
+                .contains_key("@impasto/http/native")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn framework_manifest_rejects_exports_outside_package_and_duplicates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let escape_dir = root.path().join("packages/escape");
+        fs::create_dir_all(escape_dir.join("src"))?;
+        fs::write(root.path().join("outside.ts"), "export {};\n")?;
+        fs::write(escape_dir.join("plugin.toml"), "[plugin]\nplatforms = []\n")?;
+        fs::write(
+            escape_dir.join("package.json"),
+            r#"{"name":"@impasto/escape","exports":{".":"../../outside.ts"}}"#,
+        )?;
+        let err = framework_plugin_manifest(root.path(), &[]);
+        assert!(err.is_err_and(|error| error.to_string().contains("resolved outside")));
+
+        fs::remove_dir_all(root.path().join("packages/escape"))?;
+        for dir in ["packages/a", "packages/b"] {
+            let pkg = root.path().join(dir);
+            fs::create_dir_all(pkg.join("src"))?;
+            fs::write(pkg.join("src/index.ts"), "export {};\n")?;
+            fs::write(pkg.join("plugin.toml"), "[plugin]\nplatforms = []\n")?;
+            fs::write(
+                pkg.join("package.json"),
+                r#"{"name":"@impasto/dup","exports":{".":"./src/index.ts"}}"#,
+            )?;
+        }
+        let err = framework_plugin_manifest(root.path(), &[]);
+        assert!(err.is_err_and(|error| error.to_string().contains("duplicate framework export")));
+        Ok(())
+    }
+}

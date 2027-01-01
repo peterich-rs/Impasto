@@ -152,68 +152,14 @@ pub fn add_source_in(root: &Path, package: &str, source: Source<'_>) -> Result<(
     Ok(())
 }
 
-/// Adds a bundled Impasto dependency and optionally exposes its Rust crate.
-pub fn add_in(root: &Path, package: &str, rust: bool) -> Result<()> {
+/// Rejects implicit builtin package additions since official packages ship separately from the SDK.
+pub fn add_in(_root: &Path, package: &str, _rust: bool) -> Result<()> {
     use anyhow::bail;
-    use toml_edit::{DocumentMut, InlineTable, Item, Value};
 
     if !crate::plugins::valid_package_name(package) {
         bail!("Invalid Impasto package name {package:?}");
     }
-    let mut tx = Transaction::new(root)?;
-    let plugin = root.join("plugin.toml").is_file() && !root.join("app.toml").is_file();
-    let app = if plugin {
-        crate::project::app::App::for_plugin(root.to_path_buf())?
-    } else {
-        crate::project::app::App::in_dir(root)?
-    };
-    let framework = crate::project::toolchain::framework()?;
-    let bundled = crate::plugins::dependencies::builtin(&framework, package)?;
-    if rust && !bundled.join("plugin.toml").is_file() {
-        bail!("{package} does not provide an Impasto Rust plugin");
-    }
-    let manifest = app
-        .root
-        .join(if plugin { "plugin.toml" } else { "app.toml" });
-    let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
-    tx.track_file(&manifest)?;
-    document["dependencies"][package] = toml_edit::value("builtin");
-    crate::plugins::write(&manifest, &document.to_string())?;
-    if rust {
-        let dependencies = crate::plugins::discover(&app.root, None)?.plugins;
-        let dependency = dependencies
-            .get(package)
-            .with_context(|| format!("{package} does not provide an Impasto Rust plugin"))?;
-        let (local, _) = crate::plugins::plugin_crate(&dependency.path)?;
-        let root = dependency.path.join(local.path);
-        let (_, name) = crate::plugins::cargo_package(&root)?;
-        let version = crate::plugins::local_registry::package_version(&root)?;
-        if app.native.is_none() {
-            let root = app.root.join("rust");
-            if !root.exists() {
-                tx.track_created_dir(&root);
-            }
-            crate::project::create::rust_crate(&app)?;
-        }
-        let local_rust = app.native.as_ref().map_or_else(
-            || app.root.join("rust"),
-            |native| app.root.join(&native.path),
-        );
-        let manifest = local_rust.join("Cargo.toml");
-        tx.track_file(&manifest)?;
-        let mut document = fs::read_to_string(&manifest)?.parse::<DocumentMut>()?;
-        let mut spec = InlineTable::new();
-        spec.insert("version", Value::from(version));
-        spec.insert("registry", Value::from("impasto"));
-        document["dependencies"][&name] = Item::Value(Value::InlineTable(spec));
-        crate::plugins::write(&manifest, &document.to_string())?;
-    }
-    let app = if plugin {
-        crate::project::app::App::for_plugin(app.root)?
-    } else {
-        crate::project::app::App::load(&app.root)?
-    };
-    crate::project::sync::sync(&app, None)?;
-    tx.commit();
-    Ok(())
+    bail!(
+        "Official packages are no longer bundled with the SDK, so `{package}` cannot be added as a builtin dependency. Pass `--path <dir>` or `--git <url> --tag <tag>` instead."
+    )
 }

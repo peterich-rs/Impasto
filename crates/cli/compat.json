@@ -3,7 +3,7 @@
   "cliVersion": "0.1.0",
   "planSchemaVersion": 1,
   "templateVersion": 1,
-  "rustMsrv": "1.85.0",
+  "rustMsrv": "1.97",
   "java": {
     "min": 17,
     "recommended": 17

@@ -243,6 +243,11 @@ fn build_cargo_command(
         .env(linker_env, &clang);
     if skia_dir.is_dir() && env::var_os("SKIA_BINARIES_URL").is_none() {
         command.env("SKIA_BINARIES_URL", skia_url);
+    } else if target == "aarch64-unknown-linux-ohos" && env::var_os("SKIA_BINARIES_URL").is_none() {
+        bail!(
+            "HarmonyOS NEXT (ohos) is experimental and tools/ohos-skia is not bundled in this SDK. \
+             Build from a full source checkout containing tools/ohos-skia or set SKIA_BINARIES_URL."
+        );
     }
     toolchain::apply_offline_flag(&mut command);
     Ok(command)

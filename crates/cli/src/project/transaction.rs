@@ -52,6 +52,10 @@ impl ProjectEditTransaction {
     }
 
     /// Register a newly created directory to remove on rollback.
+    #[allow(
+        dead_code,
+        reason = "retained for transactional directory rollback in package commands"
+    )]
     pub fn track_created_dir(&mut self, path: &Path) {
         self.created_dirs.push(path.to_owned());
     }

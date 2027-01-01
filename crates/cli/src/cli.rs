@@ -197,7 +197,7 @@ enum Command {
         #[arg(long)]
         deny_warnings: bool,
     },
-    /// Add an Impasto package and optionally its corresponding Rust dependency.
+    /// Add an Impasto package via `--path` or `--git` and `--tag`.
     Add {
         package: String,
         #[arg(long)]

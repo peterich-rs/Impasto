@@ -25,7 +25,7 @@ use javascript::session::JsSession;
 mod snapshots;
 
 #[cfg(all(test, feature = "cli"))]
-mod gallery_gpu;
+pub(crate) mod gallery_gpu;
 
 /// Where a test may compare rendered output with checked-in PNGs.
 #[derive(Debug, Clone)]
@@ -1114,6 +1114,19 @@ fn role_name(role: SemanticsRole) -> &'static str {
         SemanticsRole::Menu => "menu",
         SemanticsRole::MenuItem => "menuitem",
         SemanticsRole::Separator => "separator",
+        SemanticsRole::Dialog => "dialog",
+        SemanticsRole::AlertDialog => "alertdialog",
+        SemanticsRole::Alert => "alert",
+        SemanticsRole::Status => "status",
+        SemanticsRole::ProgressBar => "progressbar",
+        SemanticsRole::List => "list",
+        SemanticsRole::ListItem => "listitem",
+        SemanticsRole::Group => "group",
+        SemanticsRole::SpinButton => "spinbutton",
+        SemanticsRole::Complementary => "complementary",
+        SemanticsRole::Toolbar => "toolbar",
+        SemanticsRole::Heading => "heading",
+        SemanticsRole::Link => "link",
     }
 }
 
@@ -1220,5 +1233,26 @@ mod runtime_tests {
                 .is_some_and(impasto::CancelToken::is_cancelled),
             "teardown must call runtime.close() and cancel linked tokens"
         );
+    }
+
+    #[test]
+    fn role_name_maps_expanded_semantics_roles() {
+        for (role, expected) in [
+            (SemanticsRole::Dialog, "dialog"),
+            (SemanticsRole::AlertDialog, "alertdialog"),
+            (SemanticsRole::Alert, "alert"),
+            (SemanticsRole::Status, "status"),
+            (SemanticsRole::ProgressBar, "progressbar"),
+            (SemanticsRole::List, "list"),
+            (SemanticsRole::ListItem, "listitem"),
+            (SemanticsRole::Group, "group"),
+            (SemanticsRole::SpinButton, "spinbutton"),
+            (SemanticsRole::Complementary, "complementary"),
+            (SemanticsRole::Toolbar, "toolbar"),
+            (SemanticsRole::Heading, "heading"),
+            (SemanticsRole::Link, "link"),
+        ] {
+            assert_eq!(role_name(role), expected);
+        }
     }
 }

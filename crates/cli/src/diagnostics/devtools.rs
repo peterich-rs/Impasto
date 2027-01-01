@@ -214,7 +214,14 @@ pub(crate) fn launch_native(attach: Option<&str>) -> Result<()> {
     let application = match bundled {
         Some(path) => path,
         None => {
-            let root = crate::project::toolchain::framework()?.join("examples/devtools-desktop");
+            let checkout = crate::project::sdk::locate_existing()
+                .map(|sdk| sdk.framework.join("examples/devtools-desktop"))
+                .filter(|path| path.join("app.toml").is_file());
+            let Some(root) = checkout else {
+                bail!(
+                    "Impasto DevTools.app is not installed (expected /Applications/Impasto DevTools.app or alongside the portable CLI). Install the standalone Impasto DevTools release package, or run from an Impasto source checkout."
+                );
+            };
             let app = crate::project::app::App::load(&root)
                 .context("Load the local DevTools desktop app")?;
             crate::workflow::build::macos(

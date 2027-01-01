@@ -1,7 +1,7 @@
 //! Synchronizes generated platform imports and TypeScript contracts for an app.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -184,60 +184,7 @@ pub(crate) fn typescript(
     entries: &BTreeMap<String, PathBuf>,
     types: &[PathBuf],
 ) -> Result<()> {
-    let packages = framework.join("packages");
-    let mut package_manifests = BTreeMap::<String, (PathBuf, Value)>::new();
-    for directory in fs::read_dir(&packages)? {
-        let root = directory?.path();
-        let manifest = root.join("package.json");
-        if !manifest.is_file() || root.join("plugin.toml").is_file() {
-            continue;
-        }
-        let value: Value = serde_json::from_slice(&fs::read(manifest)?)?;
-        if let Some(name) = value["name"].as_str() {
-            package_manifests.insert(name.to_owned(), (root, value));
-        }
-    }
-    let allowed = if app.enforce_dependencies {
-        let mut closure = BTreeSet::new();
-        let mut stack: Vec<String> = app.dependencies.iter().cloned().collect();
-        while let Some(name) = stack.pop() {
-            if !closure.insert(name.clone()) {
-                continue;
-            }
-            if let Some((_, value)) = package_manifests.get(&name)
-                && let Some(deps) = value["dependencies"].as_object()
-            {
-                for dep in deps.keys() {
-                    if dep.starts_with("@impasto/") && !closure.contains(dep) {
-                        stack.push(dep.clone());
-                    }
-                }
-            }
-        }
-        Some(closure)
-    } else {
-        None
-    };
     let mut paths = Map::new();
-    for (name, (root, value)) in &package_manifests {
-        if let Some(allowed) = &allowed
-            && !allowed.contains(name)
-        {
-            continue;
-        }
-        if let Some(exports) = value["exports"].as_object() {
-            for (key, entry) in exports {
-                if let Some(entry) = entry.as_str() {
-                    let suffix = if key == "." {
-                        ""
-                    } else {
-                        key.trim_start_matches('.')
-                    };
-                    paths.insert(format!("{name}{suffix}"), json!([root.join(entry)]));
-                }
-            }
-        }
-    }
     let generated = app.generated_dir();
     let type_root = generated.join("types");
     paths.extend(write_builtin_types(&type_root)?);
@@ -295,16 +242,49 @@ pub(crate) fn typescript(
 }
 
 pub(crate) fn write_builtin_types(types: &Path) -> Result<Map<String, Value>> {
-    fs::create_dir_all(types.join("impasto"))?;
+    use std::collections::BTreeSet;
+
+    let impasto_dir = types.join("impasto");
+    fs::create_dir_all(&impasto_dir)?;
+    let mut written = BTreeSet::new();
     for (file, content) in javascript::session::type_definitions() {
-        write(&types.join(file), &content)?;
+        let dest = types.join(file);
+        write(&dest, &content)?;
+        if let Ok(canon) = dest.canonicalize() {
+            written.insert(canon);
+        }
+    }
+    for entry in fs::read_dir(&impasto_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("ts") {
+            continue;
+        }
+        let is_current = path
+            .canonicalize()
+            .is_ok_and(|canon| written.contains(&canon));
+        if !is_current {
+            fs::remove_file(&path)?;
+        }
     }
     Ok(Map::from_iter([
         (
             "impasto".to_owned(),
-            json!([types.join("impasto/index.d.ts")]),
+            json!([impasto_dir.join("index.d.ts")]),
         ),
-        ("impasto/*".to_owned(), json!([types.join("impasto/*")])),
+        (
+            "impasto/motion".to_owned(),
+            json!([impasto_dir.join("motion.d.ts")]),
+        ),
+        (
+            "impasto/canvas".to_owned(),
+            json!([impasto_dir.join("canvas.d.ts")]),
+        ),
+        (
+            "impasto/debug".to_owned(),
+            json!([impasto_dir.join("debug.d.ts")]),
+        ),
+        ("impasto/*".to_owned(), json!([impasto_dir.join("*")])),
     ]))
 }
 
@@ -407,9 +387,21 @@ pub(crate) fn platform(app: &App, target: &str, framework: &Path, inputs: &Platf
     }
 }
 
-fn ohos(app: &App, _framework: &Path, inputs: &Platform) -> Result<()> {
+fn ohos(app: &App, framework: &Path, inputs: &Platform) -> Result<()> {
     let generated = app.generated_dir().join("ohos");
     fs::create_dir_all(&generated)?;
+    let host_src = framework.join("crates/embedder/ohos/host");
+    let host_link = generated.join("host");
+    if host_src.is_dir() {
+        let _ = fs::remove_file(&host_link);
+        if host_link.is_dir() {
+            let _ = fs::remove_dir_all(&host_link);
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(host_src.canonicalize().unwrap_or(host_src), &host_link)?;
+        #[cfg(not(unix))]
+        crate::workflow::build::copy_tree(&host_src, &host_link, &[])?;
+    }
     let mut imports = String::new();
     let mut calls = String::new();
     let mut manifest = Vec::new();
@@ -833,7 +825,6 @@ pub(crate) fn write_darwin_into(
             linker_flags: Vec::new(),
             copy_plugin_sources: false,
             package_at_root: false,
-            framework_root: Some(framework.to_path_buf()),
         },
     )?;
     let entitlements = if platform == crate::platforms::darwin::DarwinPlatform::Ios {
@@ -964,6 +955,41 @@ targets = ["ios", "android"]
             app.generated_dir().join("types/ios/tsconfig.target.json"),
         )?)?;
         assert_eq!(ios_cfg_after, ios_cfg);
+        Ok(())
+    }
+
+    #[test]
+    fn write_builtin_types_emits_split_modules_and_prunes_stale_dts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let types = dir.path().join("types");
+        let stale = types.join("impasto/legacy.d.ts");
+        fs::create_dir_all(stale.parent().context("impasto dir")?)?;
+        fs::write(&stale, "export {};\n")?;
+
+        let paths = write_builtin_types(&types)?;
+        assert!(!stale.exists(), "stale declaration must be removed");
+        for (module, file) in [
+            ("impasto", "index.d.ts"),
+            ("impasto/motion", "motion.d.ts"),
+            ("impasto/canvas", "canvas.d.ts"),
+            ("impasto/debug", "debug.d.ts"),
+        ] {
+            assert!(
+                paths.contains_key(module),
+                "missing paths entry for {module}"
+            );
+            assert!(
+                types.join("impasto").join(file).is_file(),
+                "missing emitted declaration {file}"
+            );
+        }
+        assert!(paths.contains_key("impasto/*"));
+        for extra in ["types.d.ts", "jsx-runtime.d.ts", "globals.d.ts"] {
+            assert!(
+                types.join("impasto").join(extra).is_file(),
+                "missing emitted declaration {extra}"
+            );
+        }
         Ok(())
     }
 }

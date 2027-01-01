@@ -5,6 +5,6 @@
   "main": "Index.ets",
   "license": "Apache-2.0",
   "dependencies": {
-    "@impasto/host": "file:../../../../embedder/ohos/host"
+    "@impasto/host": "file:../.impasto/ohos/host"
   }
 }

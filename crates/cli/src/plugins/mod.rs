@@ -433,11 +433,13 @@ impl NativeBuild {
     }
 
     pub(crate) fn test_runner(&self, framework: &Path, gpu: bool) -> Result<Option<PathBuf>> {
-        let packages = framework.join("packages");
-        if self
-            .crates
-            .iter()
-            .all(|(path, _)| path.starts_with(&packages))
+        if self.crates.is_empty()
+            || bundled_plugins_cover(
+                framework,
+                &self.crates,
+                &self.data.modules,
+                crate::bundled_plugins(),
+            )?
         {
             return Ok(None);
         }
@@ -523,6 +525,76 @@ impl NativeBuild {
     ) -> Result<()> {
         self.data.validate_update(installed, linked)
     }
+}
+
+fn bundled_plugins_cover(
+    framework: &Path,
+    crates: &[(PathBuf, String)],
+    modules: &[Descriptor],
+    bundled: Option<impasto::Register>,
+) -> Result<bool> {
+    let Some(register) = bundled else {
+        return Ok(false);
+    };
+    let Ok(packages) = framework.join("packages").canonicalize() else {
+        return Ok(false);
+    };
+    for (path, crate_name) in crates {
+        let Ok(canonical) = path.canonicalize() else {
+            return Ok(false);
+        };
+        if !canonical.starts_with(&packages) {
+            return Ok(false);
+        }
+        if !modules.iter().any(|module| module.owner == *crate_name) {
+            return Ok(false);
+        }
+    }
+    let mut registrar = impasto::PluginRegistrar::default();
+    register(&mut registrar);
+    let descriptions = registrar
+        .describe()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let by_specifier: BTreeMap<&str, &impasto::ModuleDescriptor> = descriptions
+        .iter()
+        .map(|desc| (desc.specifier, desc))
+        .collect();
+    for module in modules {
+        let Some(desc) = by_specifier.get(module.specifier.as_str()) else {
+            return Ok(false);
+        };
+        if desc.abi_version != module.abi_version || desc.name != module.name {
+            return Ok(false);
+        }
+        let expected_exports: BTreeSet<&str> = module.exports.iter().map(String::as_str).collect();
+        let actual_exports: BTreeSet<&str> = desc.exports.iter().copied().collect();
+        if expected_exports != actual_exports {
+            return Ok(false);
+        }
+        let actual_export_abi = generated::compute_export_abi(&desc.export_signatures);
+        let raw_export_abi = (!module.export_signatures.is_empty())
+            .then(|| generated::compute_export_abi(&module.export_signatures));
+        let expected_export_abi = match (module.export_abi.is_empty(), raw_export_abi.as_ref()) {
+            (false, None) => &module.export_abi,
+            (true, Some(computed)) => computed,
+            (false, Some(computed)) => {
+                if *computed != module.export_abi {
+                    return Ok(false);
+                }
+                &module.export_abi
+            }
+            (true, None) => {
+                if !expected_exports.is_empty() {
+                    return Ok(false);
+                }
+                &module.export_abi
+            }
+        };
+        if *expected_export_abi != actual_export_abi {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub fn configured(app: &App) -> bool {
@@ -695,6 +767,8 @@ mod permission_tests {
 
     fn permissions_app(config: &str) -> Result<tempfile::TempDir> {
         let root = tempfile::tempdir()?;
+        let permissions_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/permissions");
         fs::create_dir(root.path().join("src"))?;
         fs::write(root.path().join("src/main.tsx"), "")?;
         fs::write(
@@ -706,34 +780,241 @@ version = "1.0.0"
 targets = ["ios", "android"]
 
 [dependencies]
-"@impasto/permissions" = "builtin"
+"@impasto/permissions" = {{ path = {:?} }}
 
 {config}
-"#
+"#,
+                permissions_path.display(),
             ),
         )?;
         Ok(root)
     }
 
+    fn write_fixture_plugin(
+        dir: &Path,
+        pkg_name: &str,
+        crate_name: &str,
+        plugin_toml: &str,
+    ) -> Result<()> {
+        fs::create_dir_all(dir.join("rust/src"))?;
+        fs::create_dir_all(dir.join("src"))?;
+        fs::write(dir.join("src/index.ts"), "export {};\n")?;
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string(&serde_json::json!({
+                "name": pkg_name,
+                "version": "0.1.0",
+                "exports": { ".": "./src/index.ts" }
+            }))?,
+        )?;
+        fs::write(
+            dir.join("rust/Cargo.toml"),
+            format!(
+                "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
+            ),
+        )?;
+        fs::write(dir.join("rust/src/lib.rs"), "")?;
+        fs::write(dir.join("plugin.toml"), plugin_toml)?;
+        Ok(())
+    }
+
     #[test]
     fn phase_three_features_enable_the_required_native_inputs() -> Result<()> {
-        let project = permissions_app(
+        let fixtures = tempfile::tempdir()?;
+        let perms = fixtures.path().join("permissions");
+        let fs_pkg = fixtures.path().join("file-system");
+        let crypto = fixtures.path().join("crypto");
+        let biometrics = fixtures.path().join("biometrics");
+        let geolocator = fixtures.path().join("geolocator");
+        let notifications = fixtures.path().join("notifications");
+        let sqlite = fixtures.path().join("sqlite");
+        write_fixture_plugin(
+            &perms,
+            "@fixture/permissions",
+            "fixture-permissions",
             r#"
-"@impasto/biometrics" = "builtin"
-"@impasto/geolocator" = "builtin"
-"@impasto/notifications" = "builtin"
-"@impasto/sqlite" = "builtin"
+[plugin]
+platforms = ["ios", "android"]
+[rust]
+path = "rust"
+[ios.features.locationWhenInUse]
+product = "FixturePermissionsLocation"
+registrar = "LocationWhenInUseRegistrar"
+[ios.features.locationAlways]
+product = "FixturePermissionsLocationAlways"
+registrar = "LocationAlwaysRegistrar"
+[ios.features.notification]
+product = "FixturePermissionsNotification"
+registrar = "NotificationRegistrar"
+[android.features.locationWhenInUse]
+infer_permissions = ["android.permission.ACCESS_FINE_LOCATION"]
+[android.features.locationAlways]
+infer_permissions = ["android.permission.ACCESS_BACKGROUND_LOCATION"]
+[android.features.notification]
+infer_permissions = ["android.permission.POST_NOTIFICATIONS"]
+[android.features.scheduleExactAlarm]
+infer_permissions = ["android.permission.SCHEDULE_EXACT_ALARM"]
+[android.permissions]
+"android.permission.ACCESS_FINE_LOCATION" = []
+"android.permission.ACCESS_BACKGROUND_LOCATION" = []
+"android.permission.POST_NOTIFICATIONS" = []
+"android.permission.SCHEDULE_EXACT_ALARM" = []
+[android.permission_rules."android.permission.ACCESS_FINE_LOCATION"]
+feature = "locationWhenInUse"
+[android.permission_rules."android.permission.ACCESS_BACKGROUND_LOCATION"]
+feature = "locationAlways"
+[android.permission_rules."android.permission.POST_NOTIFICATIONS"]
+feature = "notification"
+[android.permission_rules."android.permission.SCHEDULE_EXACT_ALARM"]
+feature = "scheduleExactAlarm"
+"#,
+        )?;
+        write_fixture_plugin(
+            &fs_pkg,
+            "@fixture/file-system",
+            "fixture-file-system",
+            "[plugin]\nplatforms = [\"ios\", \"android\"]\n[rust]\npath = \"rust\"\n",
+        )?;
+        write_fixture_plugin(
+            &crypto,
+            "@fixture/crypto",
+            "fixture-crypto",
+            "[plugin]\nplatforms = [\"ios\", \"android\"]\n[rust]\npath = \"rust\"\n",
+        )?;
+        write_fixture_plugin(
+            &biometrics,
+            "@fixture/biometrics",
+            "fixture-biometrics",
+            r#"
+[plugin]
+platforms = ["ios", "android"]
+[rust]
+path = "rust"
+[ios]
+usage_description_keys = ["NSFaceIDUsageDescription"]
+"#,
+        )?;
+        write_fixture_plugin(
+            &geolocator,
+            "@fixture/geolocator",
+            "fixture-geolocator",
+            &format!(
+                r#"
+[plugin]
+platforms = ["ios", "android"]
+[rust]
+path = "rust"
+[dependencies]
+"@fixture/permissions" = {{ path = {:?} }}
+[ios]
+path = "apple/ios"
+package = "FixtureGeolocator"
+plugin_class = "FixtureGeolocatorPlugin"
+usage_description_keys = ["NSLocationWhenInUseUsageDescription"]
+dependency_features = {{ "@fixture/permissions" = ["locationWhenInUse"] }}
+[ios.features.background]
+product = "FixtureGeolocatorBackground"
+registrar = "BackgroundFeature"
+background_modes = ["location"]
+usage_description_keys = ["NSLocationAlwaysAndWhenInUseUsageDescription"]
+dependency_features = {{ "@fixture/permissions" = ["locationAlways"] }}
+[android]
+dependency_features = {{ "@fixture/permissions" = ["locationWhenInUse"] }}
+[android.features.background]
+dependency_features = {{ "@fixture/permissions" = ["locationAlways"] }}
+[android.permissions]
+"android.permission.ACCESS_FINE_LOCATION" = []
+[android.permission_rules."android.permission.ACCESS_BACKGROUND_LOCATION"]
+feature = "background"
+"#,
+                perms.display(),
+            ),
+        )?;
+        fs::create_dir_all(geolocator.join("apple/ios"))?;
+        fs::write(geolocator.join("apple/ios/Package.swift"), "")?;
+        write_fixture_plugin(
+            &notifications,
+            "@fixture/notifications",
+            "fixture-notifications",
+            &format!(
+                r#"
+[plugin]
+platforms = ["ios", "android"]
+[rust]
+path = "rust"
+[dependencies]
+"@fixture/permissions" = {{ path = {:?} }}
+"@fixture/file-system" = {{ path = {:?} }}
+[ios]
+path = "apple/ios"
+package = "FixtureNotifications"
+plugin_class = "FixtureNotificationsPlugin"
+prepare = "prepareLaunch"
+dependency_features = {{ "@fixture/permissions" = ["notification"] }}
+[android]
+dependency_features = {{ "@fixture/permissions" = ["notification"] }}
+[android.features.exactAlarm]
+dependency_features = {{ "@fixture/permissions" = ["scheduleExactAlarm"] }}
+[android.permissions]
+"android.permission.POST_NOTIFICATIONS" = []
+[android.permission_rules."android.permission.SCHEDULE_EXACT_ALARM"]
+feature = "exactAlarm"
+"#,
+                perms.display(),
+                fs_pkg.display(),
+            ),
+        )?;
+        fs::create_dir_all(notifications.join("apple/ios"))?;
+        fs::write(notifications.join("apple/ios/Package.swift"), "")?;
+        write_fixture_plugin(
+            &sqlite,
+            "@fixture/sqlite",
+            "fixture-sqlite",
+            &format!(
+                r#"
+[plugin]
+platforms = ["ios", "android"]
+[rust]
+path = "rust"
+[rust.optional_features]
+sqlcipher = ["sqlcipher"]
+[dependencies]
+"@fixture/file-system" = {{ path = {:?} }}
+"@fixture/crypto" = {{ path = {:?} }}
+"#,
+                fs_pkg.display(),
+                crypto.display(),
+            ),
+        )?;
 
-[plugins."@impasto/permissions"]
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("src"))?;
+        fs::write(root.path().join("src/main.tsx"), "")?;
+        fs::write(
+            root.path().join("app.toml"),
+            format!(
+                r#"
+name = "permission-fixture"
+version = "1.0.0"
+targets = ["ios", "android"]
+
+[dependencies]
+"@fixture/permissions" = {{ path = {:?} }}
+"@fixture/biometrics" = {{ path = {:?} }}
+"@fixture/geolocator" = {{ path = {:?} }}
+"@fixture/notifications" = {{ path = {:?} }}
+"@fixture/sqlite" = {{ path = {:?} }}
+
+[plugins."@fixture/permissions"]
 enabled = []
 
-[plugins."@impasto/geolocator"]
+[plugins."@fixture/geolocator"]
 enabled = ["background"]
 
-[plugins."@impasto/notifications"]
+[plugins."@fixture/notifications"]
 enabled = ["exactAlarm"]
 
-[plugins."@impasto/sqlite"]
+[plugins."@fixture/sqlite"]
 enabled = ["sqlcipher"]
 
 [ios.usage_descriptions]
@@ -741,11 +1022,17 @@ NSFaceIDUsageDescription = "Use Face ID to unlock the app."
 NSLocationWhenInUseUsageDescription = "Show your position while moving."
 NSLocationAlwaysAndWhenInUseUsageDescription = "Record your trip in the background."
 "#,
+                perms.display(),
+                biometrics.display(),
+                geolocator.display(),
+                notifications.display(),
+                sqlite.display(),
+            ),
         )?;
-        let app = App::load(project.path())?;
+        let app = App::load(root.path())?;
         let ios = resolution::resolve(&app, "ios")?;
         assert_eq!(
-            ios.rust_features["impasto-sqlite"],
+            ios.rust_features["fixture-sqlite"],
             BTreeSet::from(["sqlcipher".to_owned()])
         );
         assert!(
@@ -982,6 +1269,271 @@ permissions = ["android.permission.ACCESS_COARSE_LOCATION"]
         })?;
         let abi_err = manifest.validate_update(&mismatched_abi, &bundle(Some("ping")));
         assert!(abi_err.is_err_and(|error| error.to_string().contains("plugin ABI version")));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test_runner_tests {
+    use super::*;
+
+    struct FixturePlugin {
+        abi_version: u32,
+        name: &'static str,
+        specifier: &'static str,
+        export_name: &'static str,
+        signature: &'static str,
+    }
+
+    impl impasto::ImpastoPlugin for FixturePlugin {
+        fn describe(&self) -> Result<impasto::ModuleDescriptor, impasto::PluginInitError> {
+            Ok(impasto::ModuleDescriptor {
+                abi_version: self.abi_version,
+                name: self.name,
+                specifier: self.specifier,
+                typescript: String::new(),
+                exports: vec![self.export_name],
+                export_signatures: BTreeMap::from([(self.export_name, self.signature.to_owned())]),
+                selectable_exports: false,
+            })
+        }
+
+        fn build_module(
+            &self,
+            _ctx: &impasto::PluginContext,
+        ) -> Result<impasto::abi::Module, impasto::PluginInitError> {
+            Err(impasto::PluginInitError::new("unused in descriptor test"))
+        }
+    }
+
+    fn register_alpha(registrar: &mut impasto::PluginRegistrar) {
+        registrar.add(FixturePlugin {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
+            name: "Alpha",
+            specifier: "@impasto/alpha/native",
+            export_name: "ping",
+            signature: "sync()->null",
+        });
+    }
+
+    fn register_alpha_wrong_abi(registrar: &mut impasto::PluginRegistrar) {
+        registrar.add(FixturePlugin {
+            abi_version: impasto::PLUGIN_ABI_VERSION + 1,
+            name: "Alpha",
+            specifier: "@impasto/alpha/native",
+            export_name: "ping",
+            signature: "sync()->null",
+        });
+    }
+
+    fn register_alpha_wrong_export(registrar: &mut impasto::PluginRegistrar) {
+        registrar.add(FixturePlugin {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
+            name: "Alpha",
+            specifier: "@impasto/alpha/native",
+            export_name: "other",
+            signature: "sync()->null",
+        });
+    }
+
+    fn register_alpha_wrong_sig(registrar: &mut impasto::PluginRegistrar) {
+        registrar.add(FixturePlugin {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
+            name: "Alpha",
+            specifier: "@impasto/alpha/native",
+            export_name: "ping",
+            signature: "sync(string)->null",
+        });
+    }
+
+    fn alpha_descriptor(owner: &str) -> Descriptor {
+        Descriptor {
+            abi_version: impasto::PLUGIN_ABI_VERSION,
+            name: "Alpha".to_owned(),
+            specifier: "@impasto/alpha/native".to_owned(),
+            typescript: String::new(),
+            exports: vec!["ping".to_owned()],
+            owner: owner.to_owned(),
+            export_abi: BTreeMap::new(),
+            export_signatures: BTreeMap::from([("ping".to_owned(), "sync()->null".to_owned())]),
+            selectable_exports: false,
+        }
+    }
+
+    #[test]
+    fn bundled_plugins_cover_requires_registrar_location_owner_and_matching_descriptor()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let alpha_crate = root.path().join("packages/alpha/rust");
+        let outside_crate = root.path().join("external/alpha/rust");
+        fs::create_dir_all(&alpha_crate)?;
+        fs::create_dir_all(&outside_crate)?;
+        let crates = vec![(alpha_crate, "impasto-alpha".to_owned())];
+        let modules = vec![alpha_descriptor("impasto-alpha")];
+
+        // Plain CLI (`bundled == None`) must never skip generating a runner.
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &modules,
+            None
+        )?);
+        // Matching bundled registrar covers framework package crates and specifiers.
+        assert!(bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &modules,
+            Some(register_alpha),
+        )?);
+        // Crates outside `framework/packages/` always need a generated runner.
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &[(outside_crate, "impasto-alpha".to_owned())],
+            &modules,
+            Some(register_alpha),
+        )?);
+        // Missing owner mapping, missing specifier, ABI drift, or export drift must generate a runner.
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &[],
+            Some(register_alpha),
+        )?);
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &[alpha_descriptor("other-crate")],
+            Some(register_alpha),
+        )?);
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &modules,
+            Some(register_alpha_wrong_abi),
+        )?);
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &modules,
+            Some(register_alpha_wrong_export),
+        )?);
+        let mut wrong_sig = alpha_descriptor("impasto-alpha");
+        wrong_sig
+            .export_signatures
+            .insert("ping".to_owned(), "async()->null".to_owned());
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &[wrong_sig],
+            Some(register_alpha),
+        )?);
+        // Missing both `export_abi` and `export_signatures` while `exports` is non-empty must fail closed.
+        let mut missing_both = alpha_descriptor("impasto-alpha");
+        missing_both.export_signatures.clear();
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &[missing_both],
+            Some(register_alpha),
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_plugins_cover_verifies_export_abi_after_validate_and_cache_round_trip() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let alpha_crate = root.path().join("packages/alpha/rust");
+        fs::create_dir_all(&alpha_crate)?;
+        let crates = vec![(alpha_crate, "impasto-alpha".to_owned())];
+
+        // 1. After `validate_descriptors`, raw `export_signatures` are cleared and only `export_abi` remains.
+        let mut validated = vec![alpha_descriptor("impasto-alpha")];
+        generated::validate_descriptors(&mut validated, &BTreeMap::new())?;
+        assert!(validated[0].export_signatures.is_empty());
+        assert!(!validated[0].export_abi.is_empty());
+
+        assert!(bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &validated,
+            Some(register_alpha),
+        )?);
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &validated,
+            Some(register_alpha_wrong_sig),
+        )?);
+
+        let mut missing_abi = vec![alpha_descriptor("impasto-alpha")];
+        generated::validate_descriptors(&mut missing_abi, &BTreeMap::new())?;
+        missing_abi[0].export_abi.clear();
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &missing_abi,
+            Some(register_alpha),
+        )?);
+
+        let mut extra_abi_key = vec![alpha_descriptor("impasto-alpha")];
+        generated::validate_descriptors(&mut extra_abi_key, &BTreeMap::new())?;
+        extra_abi_key[0]
+            .export_abi
+            .insert("extra".to_owned(), "deadbeef".to_owned());
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &extra_abi_key,
+            Some(register_alpha),
+        )?);
+
+        let mut conflicting_raw = vec![alpha_descriptor("impasto-alpha")];
+        generated::validate_descriptors(&mut conflicting_raw, &BTreeMap::new())?;
+        conflicting_raw[0]
+            .export_signatures
+            .insert("ping".to_owned(), "async()->null".to_owned());
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &conflicting_raw,
+            Some(register_alpha),
+        )?);
+
+        // 2. Round-trip through `BuildDescriptor` JSON cache (`export_signatures` always empty on reload).
+        let build_desc = descriptors::BuildDescriptor::from_descriptor(
+            &validated[0],
+            graph::PackageId("@impasto/alpha".to_owned()),
+        );
+        let cached_json = serde_json::to_string(&build_desc)?;
+        let decoded: descriptors::BuildDescriptor = serde_json::from_str(&cached_json)?;
+        let reloaded = vec![decoded.to_descriptor()];
+        assert!(reloaded[0].export_signatures.is_empty());
+        assert!(bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &reloaded,
+            Some(register_alpha),
+        )?);
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &reloaded,
+            Some(register_alpha_wrong_sig),
+        )?);
+
+        let mut cached_value: serde_json::Value = serde_json::from_str(&cached_json)?;
+        cached_value
+            .as_object_mut()
+            .expect("BuildDescriptor JSON object")
+            .remove("exportAbi");
+        let missing_decoded: descriptors::BuildDescriptor = serde_json::from_value(cached_value)?;
+        assert!(!bundled_plugins_cover(
+            root.path(),
+            &crates,
+            &[missing_decoded.to_descriptor()],
+            Some(register_alpha),
+        )?);
         Ok(())
     }
 }

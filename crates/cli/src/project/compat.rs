@@ -119,7 +119,8 @@ mod tests {
         assert_eq!(manifest.cli_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(manifest.plan_schema_version, 1);
         assert_eq!(manifest.template_version, 1);
-        assert_eq!(manifest.rust_msrv, "1.85.0");
+        assert_eq!(manifest.rust_msrv, env!("CARGO_PKG_RUST_VERSION"));
+        assert_eq!(manifest.rust_msrv, "1.97");
         assert_eq!(manifest.java.min, 17);
         assert_eq!(manifest.gradle.min, "8.11.1");
         assert_eq!(manifest.agp.min, "8.7.0");

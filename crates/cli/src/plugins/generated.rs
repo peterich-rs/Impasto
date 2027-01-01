@@ -152,6 +152,45 @@ pub(crate) fn compute_registry_inputs_digest(
     Ok(hex)
 }
 
+/// Target-independent SHA-256 shared across all platform registries in `.impasto/cargo/`.
+pub(crate) fn compute_workspace_inputs_digest(
+    app: &App,
+    framework: &Path,
+    profiles: &str,
+    patches: &str,
+    sources: &BTreeMap<String, PathBuf>,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    feed_str(&mut hasher, impasto::VERSION);
+    hasher.update(SCRIPT_ABI.to_le_bytes());
+    feed_opt_str(&mut hasher, app.flavor.as_deref());
+    feed_path(&mut hasher, framework);
+    feed_str(&mut hasher, profiles);
+    feed_str(&mut hasher, patches);
+    hasher.update((sources.len() as u64).to_le_bytes());
+    for (name, path) in sources {
+        feed_str(&mut hasher, name);
+        feed_path(&mut hasher, path);
+    }
+    hasher.update((app.plugins.len() as u64).to_le_bytes());
+    for (name, dependency) in &app.plugins {
+        feed_str(&mut hasher, name);
+        feed_path(&mut hasher, &dependency.path);
+        hasher.update((dependency.dependencies.len() as u64).to_le_bytes());
+        for sub in &dependency.dependencies {
+            feed_str(&mut hasher, sub);
+        }
+    }
+    match app.native.as_ref() {
+        Some(native) => {
+            hasher.update([1u8]);
+            feed_path(&mut hasher, &native.path);
+        }
+        None => hasher.update([0u8]),
+    }
+    Ok(sha256_hex(&hasher.finalize()))
+}
+
 pub fn prepare(app: &App, target: &str, verbose: bool) -> Result<NativeBuild> {
     prepare_with_active_target(app, target, target, verbose)
 }
@@ -218,6 +257,8 @@ pub fn prepare_with_active_target(
         crate::plugins::local_registry::check_registry_dependencies(path, &sources)?;
     }
     let patches = crate::plugins::local_registry::configure(app, &workspace, &sources, &framework)?;
+    let workspace_signature =
+        compute_workspace_inputs_digest(app, &framework, &profiles, &patches, &sources)?;
     let signature = compute_registry_inputs_digest(
         app,
         target,
@@ -230,6 +271,7 @@ pub fn prepare_with_active_target(
         intl_locales_opt.as_deref(),
     )?;
     write(&registry.join("inputs.hash"), &signature)?;
+    write(&registry.join("workspace.hash"), &workspace_signature)?;
     let sdk_version = impasto::VERSION;
     let mut package_toml = format!(
         "[package]\nname = \"{registry_name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\nautobins = false\n\n[[bin]]\nname = \"{descriptor_bin}\"\npath = \"src/bin/descriptors.rs\"\n\n[dependencies]\nimpasto = {{ version = {sdk_version:?}, registry = \"impasto\" }}\nserde_json = \"1\"\n"
@@ -295,10 +337,13 @@ pub fn prepare_with_active_target(
         let registry = format!("registry-{platform}");
         let entry = format!("entry-{platform}");
         let manifest = workspace.join(&registry).join("Cargo.toml");
+        let is_current = platform == target;
+        let matches_workspace = is_current
+            || fs::read_to_string(workspace.join(&registry).join("workspace.hash"))
+                .is_ok_and(|hash| hash == workspace_signature);
         if manifest.is_file()
             && workspace.join(&entry).join("Cargo.toml").is_file()
-            && fs::read_to_string(workspace.join(&registry).join("inputs.hash"))
-                .is_ok_and(|hash| hash == signature)
+            && matches_workspace
             && registry_sources_exist(&manifest)?
         {
             members.extend([registry, entry]);
@@ -472,7 +517,19 @@ fn export_descriptors(
     serde_json::from_slice(&output.stdout).context("Parse native module descriptions")
 }
 
-fn validate_descriptors(
+pub(crate) fn compute_export_abi<K: AsRef<str>>(
+    signatures: &BTreeMap<K, String>,
+) -> BTreeMap<String, String> {
+    signatures
+        .iter()
+        .map(|(name, signature)| {
+            let hash = Sha256::digest(signature.as_bytes());
+            (name.as_ref().to_owned(), URL_SAFE_NO_PAD.encode(hash))
+        })
+        .collect()
+}
+
+pub(crate) fn validate_descriptors(
     modules: &mut [Descriptor],
     entries: &BTreeMap<String, PathBuf>,
 ) -> Result<()> {
@@ -497,13 +554,8 @@ fn validate_descriptors(
         if !names.insert(&module.name) {
             bail!("Duplicate native module name {}", module.name);
         }
-        module.export_abi = std::mem::take(&mut module.export_signatures)
-            .into_iter()
-            .map(|(name, signature)| {
-                let hash = Sha256::digest(signature.as_bytes());
-                (name, URL_SAFE_NO_PAD.encode(hash))
-            })
-            .collect();
+        let signatures = std::mem::take(&mut module.export_signatures);
+        module.export_abi = compute_export_abi(&signatures);
     }
     Ok(())
 }

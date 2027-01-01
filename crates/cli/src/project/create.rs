@@ -240,7 +240,7 @@ pub(crate) fn scaffold(app: &App) -> Result<()> {
         darwin(app, "macos", &framework, &assets)?;
     }
     if needs_ohos {
-        ohos(app, &framework, &assets)?;
+        ohos(app, &assets)?;
     }
     Ok(())
 }
@@ -259,7 +259,7 @@ fn load_scaffold_assets(app: &App) -> Result<NativeAssetsSpec> {
     NativeAssetsSpec::from_png_bytes(template_file(APP_TEMPLATE, "assets/logo.png")?.bytes)
 }
 
-fn ohos(app: &App, framework: &Path, assets: &NativeAssetsSpec) -> Result<()> {
+fn ohos(app: &App, assets: &NativeAssetsSpec) -> Result<()> {
     let root = app.root.join("ohos");
     if root.is_dir() {
         return Ok(());
@@ -273,10 +273,6 @@ fn ohos(app: &App, framework: &Path, assets: &NativeAssetsSpec) -> Result<()> {
     let compatible_sdk = crate::platforms::ohos::format_compatible_sdk_version(min_api)?;
     let display_name = app.display_name.as_deref().unwrap_or(&app.name);
     let display_name_json = serde_json::to_string(display_name)?;
-    let host_path = framework
-        .join("crates/embedder/ohos/host")
-        .to_string_lossy()
-        .replace('\\', "/");
 
     render_subtree(
         APP_TEMPLATE,
@@ -286,7 +282,6 @@ fn ohos(app: &App, framework: &Path, assets: &NativeAssetsSpec) -> Result<()> {
         |rel, bytes| match rel {
             "build-profile.json5" => rewrite_utf8(rel, bytes, |text| {
                 text.replace("\"5.0.0(12)\"", &format!("{compatible_sdk:?}"))
-                    .replace("../../../../embedder/ohos/host", &host_path)
             }),
             "oh-package.json5" => rewrite_utf8(rel, bytes, |text| {
                 text.replace(
@@ -308,7 +303,6 @@ fn ohos(app: &App, framework: &Path, assets: &NativeAssetsSpec) -> Result<()> {
                         "Impasto entry module.",
                         &format!("{display_name} entry module."),
                     )
-                    .replace("../../../../../embedder/ohos/host", &host_path)
             }),
             "entry/src/main/resources/base/element/string.json" => {
                 let module_desc = serde_json::to_string(&format!("{display_name} entry module"))?;
@@ -499,7 +493,6 @@ fn write_new(path: &Path, content: &str) -> Result<()> {
 pub(crate) fn plugin(parent: &Path, name: &str, platforms: &[String]) -> Result<()> {
     validate_name(name)?;
     let platforms = normalize_platforms(platforms)?;
-    let framework = toolchain::framework()?;
     let root = parent.join(name);
     let root = root.as_path();
     if root.exists() {
@@ -545,7 +538,7 @@ pub(crate) fn plugin(parent: &Path, name: &str, platforms: &[String]) -> Result<
                     manifest,
                     "\n[ohos]\npath = \"ohos\"\npackage = \"{package}-ohos\"\nplugin_class = \"Plugin\""
                 )?;
-                plugin_ohos(root, &framework, &package)?;
+                plugin_ohos(root, &package)?;
             }
             other => bail!("Unsupported plugin platform {other:?}"),
         }
@@ -721,11 +714,7 @@ fn plugin_android(root: &Path, package: &str) -> Result<()> {
     )
 }
 
-fn plugin_ohos(root: &Path, framework: &Path, package: &str) -> Result<()> {
-    let host_path = framework
-        .join("crates/embedder/ohos/host")
-        .to_string_lossy()
-        .replace('\\', "/");
+fn plugin_ohos(root: &Path, package: &str) -> Result<()> {
     let module_name = format!(
         "impasto_{}_ohos",
         package
@@ -741,7 +730,6 @@ fn plugin_ohos(root: &Path, framework: &Path, package: &str) -> Result<()> {
         |rel, bytes| match rel {
             "oh-package.json5" => rewrite_utf8(rel, bytes, |text| {
                 text.replace(DEFAULT_PLUGIN_PACKAGE, package)
-                    .replace("../../../../embedder/ohos/host", &host_path)
             }),
             "src/main/module.json5" => rewrite_utf8(rel, bytes, |text| {
                 text.replace("impasto_plugin_template", &module_name)
