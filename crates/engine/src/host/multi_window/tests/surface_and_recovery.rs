@@ -92,6 +92,7 @@ fn present_acquire_miss_retries_static_frame_and_device_lost_stops() {
         .expect("attach");
 
     // 1st frame hits AcquireMiss -> static page must auto-rearm vsync for retry!
+    wait_until(|| vsync.is_armed());
     assert!(vsync.tick(16.0));
     wait_until(|| attempts.load(Ordering::Acquire) >= 1 && vsync.is_armed());
     // 2nd frame retries and succeeds -> no further auto-retry armed.
