@@ -1,9 +1,7 @@
 import {
-  animate,
   cleanup,
   computed,
   platformSettings,
-  registerShaderProgram,
   ShaderEffect,
   signal,
   Text,
@@ -11,6 +9,8 @@ import {
   type AnimationHandle,
   type Node,
 } from "impasto";
+import { animate } from "impasto/motion";
+import { registerShaderProgram } from "impasto/canvas";
 import { ActionButton, Card, Chip, PageHeader, Section, usePalette } from "../components/chrome";
 
 const PLASMA_SKSL = `

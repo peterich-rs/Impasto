@@ -77,7 +77,7 @@ export function ListsDemo() {
       <Section title="Horizontal Virtualized Strip">
         <View style={{ height: 78 }}>
           <List
-            horizontal
+            axis="horizontal"
             items={HORIZONTAL_CARDS}
             key={(card) => card.id}
             estimatedItemHeight={120}

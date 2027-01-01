@@ -30,7 +30,7 @@ function QuoteColumn(props: { value: string; height?: number; size?: number; col
 }
 
 /**
- * Pure Solid2 fine-grained order book row: reactive `computed` values bind directly
+ * Fine-grained order book row: reactive `computed` values bind directly
  * via `<Text value={...} />` (`Op::SetText`) with zero imperative `Node.setText` hacks.
  */
 function OrderBookRow(props: {

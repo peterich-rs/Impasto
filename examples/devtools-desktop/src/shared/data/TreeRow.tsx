@@ -20,8 +20,8 @@ export function TreeRow(props: {
   onClick?: () => void;
   onExpand?: () => void;
   expanded?: boolean;
-  onHover?: () => void;
-  onLeave?: () => void;
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
   kindTone?: Tone;
   showGuides?: boolean;
   children?: Child;
@@ -41,8 +41,8 @@ export function TreeRow(props: {
       role={props.onClick ? "button" : undefined}
       onSecondaryClick={props.actions ? () => ws.showMenu(props.actions?.() ?? []) : undefined}
       onClick={props.onClick}
-      onHover={props.onHover}
-      onLeave={props.onLeave}
+      onPointerEnter={props.onPointerEnter}
+      onPointerLeave={props.onPointerLeave}
       class="relative w-full min-w-0 flex-row items-center gap-2 pr-3 bg-transparent hover:bg-accent/60 selected:bg-accent/90 focus-visible:ring-1 focus-visible:ring-ring"
       classList={{ "cursor-pointer": !!props.onClick }}
       style={{

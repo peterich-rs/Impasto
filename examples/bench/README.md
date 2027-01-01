@@ -36,7 +36,7 @@ just bench-test
 Drives the unified Release app end-to-end with real host `Command::Pointer` / `Command::Input` events (`IMPASTO_INPUT_STDIN=1`), preserving every presented frame from startup to the final overview checkpoint without discarding warmup windows:
 
 ```sh
-cargo build --release -p impasto-cli -p impasto-embedder-macos
+cargo build --release -p impasto-cli -p impasto-dev-host
 just bench-jank --runs 3 --write
 just bench-jank --runs 3
 just bench-jank --stress heavy

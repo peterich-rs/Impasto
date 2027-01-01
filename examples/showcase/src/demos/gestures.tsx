@@ -1,18 +1,5 @@
-import {
-  bindMotion,
-  cleanup,
-  decay,
-  effect,
-  motionValue,
-  parallel,
-  play,
-  signal,
-  spring,
-  Text,
-  View,
-  type AnimationHandle,
-  type Node,
-} from "impasto";
+import { cleanup, effect, signal, Text, View, type AnimationHandle, type Node } from "impasto";
+import { bindMotion, decay, motionValue, parallel, play, spring } from "impasto/motion";
 import { ActionButton, Card, MonoLabel, PageHeader, Section, usePalette } from "../components/chrome";
 
 export function GesturesDemo() {
@@ -207,8 +194,8 @@ export function GesturesDemo() {
             {Math.round(wheelOffset().x)}, {Math.round(wheelOffset().y)})
           </Text>
           <View
-            onHover={() => hovered.set(true)}
-            onLeave={() => hovered.set(false)}
+            onPointerEnter={() => hovered.set(true)}
+            onPointerLeave={() => hovered.set(false)}
             onWheel={(dx, dy, e) => {
               e.stopPropagation();
               if ("ctrlKey" in e && e.ctrlKey) {

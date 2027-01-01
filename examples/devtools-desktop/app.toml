@@ -14,5 +14,5 @@ min_height = 600
 autosave_name = "impasto.devtools.main"
 
 [dependencies]
-"@impasto/file-system" = "builtin"
-"@impasto/clipboard" = "builtin"
+"@impasto/file-system" = { path = "../../packages/file-system" }
+"@impasto/clipboard" = { path = "../../packages/clipboard" }

@@ -1,7 +1,16 @@
 import {
-  cleanup, computed, createAnimationLoop, platformSettings, registerShaderProgram, untracked,
-  ShaderEffect, signal, Text, View, windowMetrics,
+  cleanup,
+  computed,
+  createAnimationLoop,
+  platformSettings,
+  untracked,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  windowMetrics,
 } from "impasto";
+import { registerShaderProgram } from "impasto/canvas";
 import material, { packUniforms } from "./material.sksl";
 
 const pigments = [

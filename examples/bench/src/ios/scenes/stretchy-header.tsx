@@ -1,19 +1,14 @@
 import {
-  bindMotion,
-  bindScroll,
   cleanup,
   createScrollController,
   effect,
-  interpolate,
   List,
-  motionValue,
-  play,
-  spring,
   Text,
   View,
   type Child,
   type Node,
 } from "impasto";
+import { bindMotion, bindScroll, interpolate, motionValue, play, spring } from "impasto/motion";
 import { Glass, InsetCard } from "@impasto/glisse";
 import { registerTarget } from "../gestures";
 import type { BenchStore } from "../store";

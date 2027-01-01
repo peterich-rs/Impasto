@@ -1,13 +1,5 @@
-import {
-  cleanup,
-  createMotion,
-  Overlay,
-  registerTopLayer,
-  signal,
-  Text,
-  View,
-  type Node,
-} from "impasto";
+import { cleanup, Overlay, registerTopLayer, signal, Text, View, type Node } from "impasto";
+import { createMotion } from "impasto/motion";
 import { ActionButton, Card, Chip, PageHeader, Section, usePalette } from "../components/chrome";
 
 interface ToastItem {

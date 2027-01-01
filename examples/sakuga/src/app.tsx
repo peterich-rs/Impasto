@@ -441,7 +441,7 @@ export function SakugaGalleryApp(): Child {
         }}
       >
         <Scroll
-          scrollController={scroll}
+          controller={scroll}
           style={{
             flexGrow: 1,
             width: "100%",

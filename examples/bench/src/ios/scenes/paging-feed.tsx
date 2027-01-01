@@ -1,16 +1,11 @@
 import {
-  bindMotion,
   cleanup,
   createAnimationLoop,
   createScrollController,
   effect,
-  invalidateCanvas,
   List,
-  motionValue,
-  play,
   Scroll,
   signal,
-  spring,
   Text,
   untracked,
   View,
@@ -18,6 +13,8 @@ import {
   type FrameRatePolicy,
   type Node,
 } from "impasto";
+import { bindMotion, motionValue, play, spring } from "impasto/motion";
+import { invalidateCanvas } from "impasto/canvas";
 import { Glass, InsetCard } from "@impasto/glisse";
 import { registerTarget } from "../gestures";
 import type { BenchStore } from "../store";

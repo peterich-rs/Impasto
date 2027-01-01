@@ -47,14 +47,14 @@ test("Unified BenchApp completes the full 12-layout cross-page user journey with
 
     const inp = step.input;
     if (inp.kind === "tap") {
-      const cx = rect.x + rect.w * (inp.rx ?? 0.5);
-      const cy = rect.y + rect.h * (inp.ry ?? 0.5);
+      const cx = rect.x + rect.width * (inp.rx ?? 0.5);
+      const cy = rect.y + rect.height * (inp.ry ?? 0.5);
       await fire.pointer("down", { x: cx, y: cy });
       await screen.advanceFrames(1, 16);
       await fire.pointer("up", { x: cx, y: cy });
     } else if (inp.kind === "doubleTap") {
-      const cx = rect.x + rect.w * (inp.rx ?? 0.5);
-      const cy = rect.y + rect.h * (inp.ry ?? 0.5);
+      const cx = rect.x + rect.width * (inp.rx ?? 0.5);
+      const cy = rect.y + rect.height * (inp.ry ?? 0.5);
       await fire.pointer("down", { x: cx, y: cy });
       await fire.pointer("up", { x: cx, y: cy });
       await screen.advanceFrames(2, 16);
@@ -94,8 +94,8 @@ test("Unified BenchApp completes the full 12-layout cross-page user journey with
           await screen.advanceFrames(1, dt);
         }
         prevMs = s.elapsedMs;
-        const px = rect.x + rect.w * s.rx;
-        const py = rect.y + rect.h * s.ry;
+        const px = rect.x + rect.width * s.rx;
+        const py = rect.y + rect.height * s.ry;
         await fire.pointer(s.phase, { x: px, y: py });
       }
       await screen.advanceFrames(1, 16);

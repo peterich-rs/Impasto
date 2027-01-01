@@ -112,7 +112,7 @@ export function CommandPalette() {
                 accessibilityLabel={entry().item.label}
                 state={{ selected: isSelected() }}
                 onClick={() => execute(entry().cmdIndex)}
-                onHover={() => selected.set(entry().cmdIndex)}
+                onPointerEnter={() => selected.set(entry().cmdIndex)}
                 class="h-[36px] px-3 cursor-pointer flex-row items-center gap-2.5 bg-popover hover:bg-accent/60 selected:bg-accent"
               >
                 <Badge

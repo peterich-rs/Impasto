@@ -1,20 +1,16 @@
 import {
-  bindMotion,
   cleanup,
   computed,
   createScrollController,
   effect,
   List,
-  motionValue,
-  play,
   Scroll,
-  spring,
   Text,
-  timing,
   untracked,
   View,
   type Child,
 } from "impasto";
+import { bindMotion, motionValue, play, spring, timing } from "impasto/motion";
 import { InsetCard, SearchField, TabBar, type TabBarItem } from "@impasto/glisse";
 import { registerTarget } from "../gestures";
 import type { BenchStore } from "../store";

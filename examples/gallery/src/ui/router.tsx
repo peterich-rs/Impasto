@@ -1,16 +1,12 @@
 import {
-  bindMotion,
   cleanup,
   context,
   effect,
   flush,
-  motionValue,
   onBack,
   onBackGesture,
   platformSettings,
-  play,
   signal,
-  spring,
   Stack,
   View,
   windowMetrics,
@@ -19,6 +15,7 @@ import {
   type Child,
   type Node,
 } from "impasto";
+import { bindMotion, motionValue, play, spring } from "impasto/motion";
 
 type Route = { id: number; path: string };
 export type Router = ReturnType<typeof createRouter>;

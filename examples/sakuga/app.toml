@@ -13,6 +13,6 @@ min_width = 760
 min_height = 540
 
 [dependencies]
-"@impasto/sakuga" = "builtin"
-"@impasto/clipboard" = "builtin"
-"@impasto/haptics" = "builtin"
+"@impasto/sakuga" = { path = "../../packages/sakuga" }
+"@impasto/clipboard" = { path = "../../packages/clipboard" }
+"@impasto/haptics" = { path = "../../packages/haptics" }

@@ -308,12 +308,12 @@ export function ViewsPage() {
                 label: `Copy ${label}`, run: () => void ws.copy(core.viewNodeJson(row().id, section) ?? ""),
               })),
             ]}
-            onHover={() => {
+            onPointerEnter={() => {
               if (!ws.live() || overlay().pickMode) return;
               if (hover !== undefined) clearTimeout(hover);
               hover = setTimeout(() => void ws.updateOverlay({ highlightNode: row().id }), 50);
             }}
-            onLeave={() => {
+            onPointerLeave={() => {
               if (hover !== undefined) { clearTimeout(hover); hover = undefined; }
               if (ws.live() && !overlay().pickMode && overlay().highlightNode !== (selected() || null)) {
                 void ws.updateOverlay({ highlightNode: selected() || undefined });

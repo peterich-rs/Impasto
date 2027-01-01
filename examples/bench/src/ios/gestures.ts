@@ -1,4 +1,5 @@
-import { cleanup, debug, type Node, type Rect } from "impasto";
+import { cleanup, type Node, type Rect } from "impasto";
+import { debug } from "impasto/debug";
 
 /** Converts engine DragEnd velocity (`pt/ms`) into MotionTimeline spring/decay velocity (`pt/s`). */
 export function dragVelocityToPerSec(vPtPerMs: number): number {
@@ -41,7 +42,7 @@ export function getTargetRect(id: string): Rect | null {
   try {
     const sr = node.sceneRect();
     const r = sr ?? debug.rect(node);
-    if (r && Number.isFinite(r.x) && Number.isFinite(r.y) && r.w > 0 && r.h > 0) {
+    if (r && Number.isFinite(r.x) && Number.isFinite(r.y) && r.width > 0 && r.height > 0) {
       return r;
     }
   } catch {

@@ -1,21 +1,15 @@
 import {
-  bindMotion,
-  bindScroll,
   cleanup,
   createScrollController,
   effect,
-  interpolate,
   List,
-  motionValue,
-  play,
   signal,
-  spring,
-  subtract,
   Text,
   untracked,
   View,
   type Child,
 } from "impasto";
+import { bindMotion, bindScroll, interpolate, motionValue, play, spring, sub } from "impasto/motion";
 import { Glass, InsetCard } from "@impasto/glisse";
 import { registerTarget } from "../gestures";
 import type { BenchStore } from "../store";
@@ -38,7 +32,7 @@ function CarouselCardView(props: {
   effect(() => {
     center.set(Math.max(0, props.index() * STRIDE - props.centerPad()));
   });
-  const relativeX = subtract(untracked(() => props.scrollX), center);
+  const relativeX = sub(untracked(() => props.scrollX), center);
   const scale = interpolate(relativeX, {
     inputRange: [-STRIDE, 0, STRIDE],
     outputRange: [0.91, 1.0, 0.91],
@@ -250,7 +244,7 @@ export function CarouselScene(props: { store: BenchStore }): Child {
         style={{ height: 312 }}
       >
         <List
-          horizontal
+          axis="horizontal"
           items={props.store.stories()}
           key={(s) => s.id}
           controller={controller}

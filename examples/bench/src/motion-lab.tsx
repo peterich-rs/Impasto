@@ -1,7 +1,5 @@
-import {
-  bindMotion, Canvas, cleanup, loop, motionValue, play, signal, Text, timing, View,
-  type MotionValue,
-} from "impasto";
+import { Canvas, cleanup, signal, Text, View, type MotionValue } from "impasto";
+import { bindMotion, loop, motionValue, play, timing } from "impasto/motion";
 
 const turn = Math.PI * 2;
 const period = 2000;

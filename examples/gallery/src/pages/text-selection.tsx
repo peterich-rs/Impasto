@@ -126,7 +126,7 @@ export function TextSelectionPage(props: { back: () => void }) {
       <Label size={13} color={colors.dim}>{loc("拖选或长按正文。点击内联标签可改变行宽。", "Drag or long-press a paragraph. Tap the inline badge to reflow the line.")}</Label>
     </View>
     <Rule />
-    <Scroll scrollController={scroll} style={[filling, { maxHeight: 340 }]}>
+    <Scroll controller={scroll} style={[filling, { maxHeight: 340 }]}>
       <View selectionArea class="shrink-0 gap-6 p-4">
         <Paragraph id={0}>
           {loc("报价更新后会显示 ", "Updated quotes carry a ")}

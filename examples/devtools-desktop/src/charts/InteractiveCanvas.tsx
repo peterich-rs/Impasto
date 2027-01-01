@@ -3,7 +3,6 @@ import {
   colorScheme,
   computed,
   createAnimationLoop,
-  createOffscreenCanvas,
   effect,
   platformSettings,
   pointerPosition,
@@ -20,6 +19,7 @@ import {
   type OffscreenCanvas,
   type PointerEvent,
 } from "impasto";
+import { createOffscreenCanvas } from "impasto/canvas";
 import type { HitRect, ProjectedCanvas } from "@app/devtools-core";
 import { Label } from "../components/ui";
 import { canvasPalette, type CanvasPalette } from "../theme/tokens";
@@ -518,7 +518,7 @@ export function InteractiveCanvas(props: {
       }}
       dragClaim={hasDrag() ? (props.verticalDrag ? "free" : "horizontal") : "none"}
       onKey={props.onKey}
-      onKeyUp={props.onKeyUp}
+      onKeyUp={props.onKeyUp ? event => props.onKeyUp?.(event.key) : undefined}
       onText={props.onKey ? text => { if (text.length === 1) props.onKey?.(text); } : undefined}
       onBlur={() => {
         resetGesture();
@@ -555,13 +555,13 @@ export function InteractiveCanvas(props: {
         const pt = localPoint(event);
         if (pt) props.onClick?.(pt);
       }}
-      onHover={event => emitHover(localPoint(event))}
+      onPointerEnter={event => emitHover(localPoint(event))}
       onPointerMove={event => {
         if (mode() !== "idle") return;
         const pt = localPoint(event);
         emitHover(pt, { x: event.sceneX, y: event.sceneY });
       }}
-      onLeave={() => {
+      onPointerLeave={() => {
         hoverScene.set(undefined);
         props.onLeave?.();
       }}

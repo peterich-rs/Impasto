@@ -1,4 +1,5 @@
-import { computed, platformSettings, registerShaderProgram, ShaderEffect, View, type StyleProp, type ViewStyle } from "impasto";
+import { computed, platformSettings, ShaderEffect, View, type StyleProp, type ViewStyle } from "impasto";
+import { registerShaderProgram } from "impasto/canvas";
 import liquidGlassSource, { packUniforms as packGlass } from "./liquid-glass.sksl";
 import livePulseSource, { packUniforms as packPulse } from "./live-pulse.sksl";
 import marketAuraSource, { packUniforms as packAura } from "./market-aura.sksl";

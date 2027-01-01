@@ -1,4 +1,5 @@
-import { computed, registerShaderProgram, ShaderEffect, type StyleProp, type ViewStyle } from "impasto";
+import { computed, ShaderEffect, type StyleProp, type ViewStyle } from "impasto";
+import { registerShaderProgram } from "impasto/canvas";
 
 export type WallpaperId = "studio" | "blades" | "aurora" | "ventura" | "sonoma" | "ipad" | "sky";
 
