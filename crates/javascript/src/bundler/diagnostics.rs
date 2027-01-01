@@ -20,7 +20,7 @@ pub(super) fn check_shaders(program: &Program<'_>, scoping: &Scoping) -> Result<
         let Statement::ImportDeclaration(import) = statement else {
             continue;
         };
-        if import.source.value != "impasto" {
+        if crate::api::module_of("registerShaderProgram") != Some(import.source.value.as_str()) {
             continue;
         }
         for import in import.specifiers.iter().flatten() {

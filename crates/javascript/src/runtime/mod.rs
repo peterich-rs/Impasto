@@ -1274,12 +1274,17 @@ impl BoundRuntime {
 }
 
 impl State {
-    fn enter_native<'a>(&'a self, ctx: &'a Ctx<'_>) -> Option<quickjs::Active<'a>> {
-        assert!(
-            self.vm.owns(ctx),
-            "native callback belongs to another runtime"
-        );
-        (!self.vm.is_active()).then(|| self.vm.enter(ctx))
+    fn try_enter_native<'a>(
+        &'a self,
+        ctx: &'a Ctx<'_>,
+    ) -> rquickjs::Result<Option<quickjs::Active<'a>>> {
+        if !self.vm.owns(ctx) {
+            return Err(Exception::throw_type(
+                ctx,
+                "native callback belongs to another runtime",
+            ));
+        }
+        Ok((!self.vm.is_active()).then(|| self.vm.enter(ctx)))
     }
 
     pub(crate) fn is_open(&self) -> bool {

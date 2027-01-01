@@ -47,10 +47,27 @@ fn silent_log() -> impasto_javascript::session::ConsoleLog {
 
 fn bundle_bench(entry: &str) -> String {
     let root = bench_root();
+    let framework = framework_root();
+    let packages = framework.join("packages");
+    let entries = [
+        ("@impasto/glisse", "glisse/src/index.ts"),
+        ("@impasto/linking", "linking/src/index.ts"),
+        ("@impasto/linking/native", "linking/src/native.stub.ts"),
+    ]
+    .into_iter()
+    .map(|(spec, rel)| (spec.to_owned(), packages.join(rel)))
+    .collect();
+    let plugins = impasto_javascript::bundler::PluginManifest::new(
+        "macos".to_owned(),
+        entries,
+        Default::default(),
+        Vec::new(),
+    );
     impasto_javascript::bundler::bundle(impasto_javascript::bundler::BundleOptions {
         entry: root.join(entry),
         root,
-        framework: framework_root(),
+        framework,
+        plugins: Some(plugins),
         ..Default::default()
     })
     .expect("bundle benchmark entry")

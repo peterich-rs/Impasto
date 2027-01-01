@@ -1111,50 +1111,53 @@ fn invoke_error(
     callback: GcRoot,
     error: &PendingError,
 ) -> Result<bool, String> {
-    host.with_current(ctx, || {
-        let function = match callback.restore(ctx).and_then(Function::from_value) {
-            Ok(function) => function,
-            Err(failure) => return Err(failure.to_string()),
-        };
-        let object = match Object::new(ctx.clone()) {
-            Ok(object) => object,
-            Err(failure) => return Err(failure.to_string()),
-        };
-        if object.set("name", "CanvasError").is_err()
-            || object.set("code", error.code.as_str()).is_err()
-            || object.set("message", error.message.as_str()).is_err()
-        {
-            return Err(error.message.clone());
-        }
-        if let Some(api) = &error.api {
-            let _ = object.set("api", api.as_str());
-        }
-        let result = function.call::<_, Value<'_>>((object,));
-        if host.should_abort() {
-            if ctx.has_exception() {
-                drop(ctx.catch());
+    host.runtime
+        .extension()
+        .with_current(ctx, || {
+            let function = match callback.restore(ctx).and_then(Function::from_value) {
+                Ok(function) => function,
+                Err(failure) => return Err(failure.to_string()),
+            };
+            let object = match Object::new(ctx.clone()) {
+                Ok(object) => object,
+                Err(failure) => return Err(failure.to_string()),
+            };
+            if object.set("name", "CanvasError").is_err()
+                || object.set("code", error.code.as_str()).is_err()
+                || object.set("message", error.message.as_str()).is_err()
+            {
+                return Err(error.message.clone());
             }
-            return Err("Interrupted: onDrawError exceeded its time budget".into());
-        }
-        match result {
-            Ok(value) => {
+            if let Some(api) = &error.api {
+                let _ = object.set("api", api.as_str());
+            }
+            let result = function.call::<_, Value<'_>>((object,));
+            if host.should_abort() {
                 if ctx.has_exception() {
-                    let (message, _) = exception_text(ctx, ctx.catch());
-                    Err(message)
-                } else {
-                    Ok(value.as_bool() != Some(false))
+                    drop(ctx.catch());
+                }
+                return Err("Interrupted: onDrawError exceeded its time budget".into());
+            }
+            match result {
+                Ok(value) => {
+                    if ctx.has_exception() {
+                        let (message, _) = exception_text(ctx, ctx.catch());
+                        Err(message)
+                    } else {
+                        Ok(value.as_bool() != Some(false))
+                    }
+                }
+                Err(failure) => {
+                    if failure.is_exception() {
+                        let (message, _) = exception_text(ctx, ctx.catch());
+                        Err(message)
+                    } else {
+                        Err(failure.to_string())
+                    }
                 }
             }
-            Err(failure) => {
-                if failure.is_exception() {
-                    let (message, _) = exception_text(ctx, ctx.catch());
-                    Err(message)
-                } else {
-                    Err(failure.to_string())
-                }
-            }
-        }
-    })
+        })
+        .map_err(|failure| failure.to_string())?
 }
 
 pub(super) fn side_effect(ctx: &Ctx<'_>) -> js::Result<()> {
@@ -1174,25 +1177,18 @@ pub(super) fn check_side_effect(host: &Host, ctx: &Ctx<'_>) -> js::Result<()> {
     Err(raise(ctx, &side_effect_error()))
 }
 
-pub(super) fn install_exports<'js>(ctx: &Ctx<'js>, core: &Object<'js>) -> js::Result<()> {
+fn install_exports<'js>(ctx: &Ctx<'js>) -> js::Result<(Value<'js>, Value<'js>)> {
     draw_context::install(ctx)?;
     gradient::install(ctx)?;
     pattern::install(ctx)?;
     offscreen::install(ctx)?;
     controller::install(ctx)?;
     let constructor = path::install(ctx)?;
-    core.set("Path2D", constructor)?;
     let offscreen_fn = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
         offscreen::create_offscreen_canvas(&ctx, &args.0)
     })?;
     offscreen_fn.set_name("createOffscreenCanvas")?;
-    core.set("createOffscreenCanvas", offscreen_fn)?;
-    let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-        let host = host_from_ctx(&ctx)?;
-        host.with_current(&ctx, || bind_canvas(&host, &ctx, &args.0))
-    })?;
-    function.set_name("bindCanvas")?;
-    core.set("bindCanvas", function)
+    Ok((constructor, offscreen_fn.into_value()))
 }
 
 struct OwnerGuard<'a, 'js> {
@@ -1228,11 +1224,26 @@ impl Drop for OwnerGuard<'_, '_> {
     }
 }
 
+pub(super) fn ensure_exports<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<()> {
+    if host.dom.path_constructor.borrow().is_some()
+        && host.dom.offscreen_constructor.borrow().is_some()
+    {
+        return Ok(());
+    }
+    let (path, offscreen) = install_exports(ctx)?;
+    let path_root = GcRoot::new(ctx, path)?;
+    let offscreen_root = GcRoot::new(ctx, offscreen)?;
+    *host.dom.path_constructor.borrow_mut() = Some(path_root);
+    *host.dom.offscreen_constructor.borrow_mut() = Some(offscreen_root);
+    Ok(())
+}
+
 pub(super) fn bind_canvas<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
     args: &[Value<'js>],
 ) -> js::Result<Value<'js>> {
+    ensure_exports(host, ctx)?;
     if host.inner().canvas.borrow().closed {
         return Err(raise(
             ctx,
@@ -1285,7 +1296,10 @@ pub(super) fn bind_canvas<'js>(
         ctx.clone(),
         move |ctx: Ctx<'_>, _: Rest<Value<'_>>| -> js::Result<()> {
             let host = host_from_ctx(&ctx)?;
-            host.with_current(&ctx, || paint_binding(&host, &ctx, index, generation));
+            host.with_current(&ctx, || {
+                paint_binding(&host, &ctx, index, generation);
+                Ok(())
+            })?;
             Ok(())
         },
     )?;
@@ -1308,7 +1322,10 @@ pub(super) fn bind_canvas<'js>(
     if let (Some(owner_id), Some(parent)) = (owner_guard.owner, parent) {
         let cleanup = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
             let host = host_from_ctx(&ctx)?;
-            host.with_current(&ctx, || release_binding(&host, index, generation));
+            host.with_current(&ctx, || {
+                release_binding(&host, index, generation);
+                Ok(())
+            })?;
             Ok::<_, js::Error>(())
         })?;
         reactive::with_owner(ctx, parent, || reactive::on_cleanup(ctx, &cleanup))??;

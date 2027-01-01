@@ -329,10 +329,11 @@ pub(super) fn reconcile_array_keyed(
 
                 let matched_old = match extract_item_key(cx, next_item, key_atom) {
                     Ok(Some((skey, opt_atom))) => {
+                        let matched = old_by_key.get_mut(&skey).and_then(VecDeque::pop_front);
                         if let Some(a) = opt_atom {
                             crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
                         }
-                        old_by_key.get_mut(&skey).and_then(VecDeque::pop_front)
+                        matched
                     }
                     Ok(None) => None,
                     Err(exc) => {
@@ -372,7 +373,11 @@ pub(super) fn reconcile_array_keyed(
                         if let Some(proxy) = old_entry.cached_proxy {
                             let owned_idx =
                                 crate::runtime::quickjs::ffi_counters::dup_atom(cx, idx_atom);
-                            node.borrow_mut().children.insert(owned_idx, proxy);
+                            let prev_proxy = node.borrow_mut().children.insert(owned_idx, proxy);
+                            if let Some(prev_proxy) = prev_proxy {
+                                crate::runtime::quickjs::ffi_counters::free_atom(cx, owned_idx);
+                                crate::runtime::quickjs::ffi_counters::free_value(cx, prev_proxy);
+                            }
                         }
                         bump_prop(cx, node, idx_atom);
                     } else if let Some(proxy) = old_entry.cached_proxy {

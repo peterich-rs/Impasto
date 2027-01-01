@@ -10,26 +10,8 @@ pub(in crate::session::player::vm) fn populate_public<'js>(
     ctx: &Ctx<'js>,
     api: &Object<'js>,
 ) -> js::Result<()> {
-    let host = host_from_ctx(ctx)?;
-    let path = host.dom.path_constructor.borrow().clone();
-    let offscreen = host.dom.offscreen_constructor.borrow().clone();
-    if let (Some(path), Some(offscreen)) = (path, offscreen) {
-        api.set("Path2D", path.restore(ctx)?)?;
-        api.set("createOffscreenCanvas", offscreen.restore(ctx)?)?;
-    } else {
-        canvas::install_exports(ctx, api)?;
-        api.remove("bindCanvas")?;
-        let path: Value = api.get("Path2D")?;
-        *host.dom.path_constructor.borrow_mut() = Some(GcRoot::new(ctx, path)?);
-        let offscreen: Value = api.get("createOffscreenCanvas")?;
-        *host.dom.offscreen_constructor.borrow_mut() = Some(GcRoot::new(ctx, offscreen)?);
-    }
     for &name in crate::api::IMPASTO_EXPORTS {
         if api.contains_key(name)? {
-            continue;
-        }
-        if name == "debug" {
-            api.set(name, debug(ctx)?)?;
             continue;
         }
         if name == "mount" {
@@ -84,6 +66,46 @@ pub(in crate::session::player::vm) fn populate_public<'js>(
             continue;
         }
         let direct = match name {
+            "If" => Some({
+                let f = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                    let host = host_from_ctx(&ctx)?;
+                    host.with_current(&ctx, || {
+                        let props = value(&ctx, &args.0, 0);
+                        if !props.is_object() {
+                            return Err(type_error(&ctx, "If expects a props object"));
+                        }
+                        let cond_fn =
+                            Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                                let host = host_from_ctx(&ctx)?;
+                                host.with_current(&ctx, || flow::cond(&host, &ctx, &args.0))
+                            })?;
+                        let helper = cached_function(&ctx, &host.dom.if_helper, IF_FACTORY)?;
+                        helper.call::<_, Value<'js>>((cond_fn, props))
+                    })
+                })?;
+                f.set_name("If")?;
+                f
+            }),
+            "Each" => Some({
+                let f = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                    let host = host_from_ctx(&ctx)?;
+                    host.with_current(&ctx, || {
+                        let props = value(&ctx, &args.0, 0);
+                        if !props.is_object() {
+                            return Err(type_error(&ctx, "Each expects a props object"));
+                        }
+                        let each_fn =
+                            Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                                let host = host_from_ctx(&ctx)?;
+                                host.with_current(&ctx, || flow::each(&host, &ctx, &args.0))
+                            })?;
+                        let helper = cached_function(&ctx, &host.dom.each_helper, EACH_FACTORY)?;
+                        helper.call::<_, Value<'js>>((each_fn, props))
+                    })
+                })?;
+                f.set_name("Each")?;
+                f
+            }),
             "List" => Some({
                 let f = Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
                     let host = host_from_ctx(&ctx)?;
@@ -162,6 +184,77 @@ pub(in crate::session::player::vm) fn populate_public<'js>(
     Ok(())
 }
 
+pub(in crate::session::player::vm) fn populate_motion<'js>(
+    ctx: &Ctx<'js>,
+    api: &Object<'js>,
+) -> js::Result<()> {
+    for &name in crate::api::IMPASTO_MOTION_EXPORTS {
+        let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let host = host_from_ctx(&ctx)?;
+            host.with_current(&ctx, || {
+                canvas::check_side_effect(&host, &ctx)?;
+                let motion = motion::motion_api(&host, &ctx)?;
+                let func: Function = motion.get(name)?;
+                let mut call_args = Args::new(ctx.clone(), args.0.len());
+                call_args.push_args(args.0)?;
+                func.call_arg::<Value<'js>>(call_args)
+            })
+        })?;
+        function.set_name(name)?;
+        api.set(name, function)?;
+    }
+    Ok(())
+}
+
+pub(in crate::session::player::vm) fn populate_canvas<'js>(
+    ctx: &Ctx<'js>,
+    api: &Object<'js>,
+) -> js::Result<()> {
+    let host = host_from_ctx(ctx)?;
+    canvas::ensure_exports(&host, ctx)?;
+    let path = host
+        .dom
+        .path_constructor
+        .borrow()
+        .clone()
+        .ok_or_else(|| type_error(ctx, "Path2D constructor unavailable"))?;
+    let offscreen = host
+        .dom
+        .offscreen_constructor
+        .borrow()
+        .clone()
+        .ok_or_else(|| type_error(ctx, "createOffscreenCanvas unavailable"))?;
+    api.set("Path2D", path.restore(ctx)?)?;
+    api.set("createOffscreenCanvas", offscreen.restore(ctx)?)?;
+    for &name in crate::api::IMPASTO_CANVAS_EXPORTS {
+        if api.contains_key(name)? {
+            continue;
+        }
+        let function = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let host = host_from_ctx(&ctx)?;
+            host.with_current(&ctx, || {
+                canvas::check_side_effect(&host, &ctx)?;
+                call_canvas(&host, &ctx, name, &args.0)
+            })
+        })?;
+        function.set_name(name)?;
+        api.set(name, function)?;
+    }
+    Ok(())
+}
+
+pub(in crate::session::player::vm) fn populate_debug<'js>(
+    ctx: &Ctx<'js>,
+    api: &Object<'js>,
+) -> js::Result<()> {
+    for &name in crate::api::IMPASTO_DEBUG_EXPORTS {
+        if name == "debug" {
+            api.set(name, debug(ctx)?)?;
+        }
+    }
+    Ok(())
+}
+
 const PRIMITIVES: &[(&str, Tag)] = &[
     ("View", Tag::View),
     ("Stack", Tag::Stack),
@@ -174,6 +267,28 @@ const PRIMITIVES: &[(&str, Tag)] = &[
     ("ShaderEffect", Tag::ShaderEffect),
     ("PlatformView", Tag::PlatformView),
 ];
+
+const IF_FACTORY: &str = r#"(cond, props) => {
+  const desc = Object.getOwnPropertyDescriptor(props, "children");
+  if (desc && "value" in desc && typeof desc.value === "function") {
+    const render = desc.value;
+    const readWhen = () => props.when;
+    return cond(
+      readWhen,
+      () => {
+        let last;
+        return render(() => {
+          const current = readWhen();
+          return current ? (last = current) : last;
+        });
+      },
+      () => props.else,
+    );
+  }
+  return cond(() => props.when, () => props.children, () => props.else);
+}"#;
+
+const EACH_FACTORY: &str = r#"(each, props) => each(() => props.of, props.children, props.key)"#;
 
 const SPLIT_FACTORY: &str = r#"(source, groups) => {
               const result = groups.map(() => ({}));
@@ -204,8 +319,7 @@ fn call<'js>(
     match name {
         "setTheme" => {
             let theme = Object::from_js(ctx, arg(0))?;
-            let mut tokens = impasto::style::theme_vars::tokens_of(None)
-                .map_err(|error| type_error(ctx, &error.to_string()))?;
+            let mut tokens = host.dom.tokens.borrow().clone();
             for token in theme.props::<String, Value>() {
                 let (key, value) = token?;
                 if value.is_number() {
@@ -299,59 +413,6 @@ fn call<'js>(
         | "setFrameRatePolicy"
         | "pointerPosition"
         | "compositionCapabilities" => dispatch(host, ctx, name, args),
-        "animate" => {
-            if args.len() >= 2 && args[1].is_object() {
-                let api = motion::motion_api(host, ctx)?;
-                let func: Function = api.get("animateV2")?;
-                func.call((arg(0), arg(1), arg(2)))
-            } else {
-                let mut args = args.to_vec();
-                let node = id(host, ctx, &arg(0))?;
-                args[0] = node::number(ctx, node);
-                dispatch(host, ctx, name, &args)
-            }
-        }
-        "stopAnimation" => {
-            let raw = bindings::handle(ctx, args, 0)?;
-            host.enqueue(Op::StopAnimation(impasto::ui::scene::CompositorTrackId(
-                raw,
-            )));
-            Ok(undefined())
-        }
-        "motionValue" | "add" | "subtract" | "multiply" | "divide" | "modulo" | "interpolate"
-        | "diffClamp" | "timing" | "spring" | "decay" | "keyframes" | "delay" | "sequence"
-        | "parallel" | "stagger" | "loop" | "play" | "createMotion" => {
-            let api = motion::motion_api(host, ctx)?;
-            let func: Function = api.get(name)?;
-            let mut call_args = Args::new(ctx.clone(), args.len());
-            call_args.push_args(args.iter().cloned())?;
-            func.call_arg(call_args)
-        }
-        "bindMotion" | "bindScroll" => {
-            let api = motion::motion_api(host, ctx)?;
-            let func: Function = api.get(name)?;
-            let mut call_args = Args::new(ctx.clone(), args.len());
-            call_args.push_args(args.iter().cloned())?;
-            let dispose: Value = func.call_arg(call_args)?;
-            if reactive::owner_handle(ctx)?.is_some() {
-                reactive::on_cleanup_value(ctx, &dispose)?;
-            }
-            Ok(dispose)
-        }
-        "invalidateCanvas" => {
-            let node = id(host, ctx, &arg(0))?;
-            canvas::invalidate_node(host, node.to_raw());
-            Ok(undefined())
-        }
-        "registerShaderProgram" => {
-            let label = string(ctx, args, 0)?;
-            let shader = dispatch(host, ctx, name, &[arg(1), arg(2)])?;
-            host.dom
-                .shaders
-                .borrow_mut()
-                .insert(label, GcRoot::new(ctx, shader.clone())?);
-            Ok(shader)
-        }
         "registerTopLayer" => {
             let host_root = host
                 .dom
@@ -423,6 +484,32 @@ fn call<'js>(
     }
 }
 
+fn call_canvas<'js>(
+    host: &Host,
+    ctx: &Ctx<'js>,
+    name: &'static str,
+    args: &[Value<'js>],
+) -> js::Result<Value<'js>> {
+    let arg = |i| value(ctx, args, i);
+    match name {
+        "invalidateCanvas" => {
+            let node = id(host, ctx, &arg(0))?;
+            canvas::invalidate_node(host, node.to_raw());
+            Ok(Value::new_undefined(ctx.clone()))
+        }
+        "registerShaderProgram" => {
+            let label = string(ctx, args, 0)?;
+            let shader = dispatch(host, ctx, name, &[arg(1), arg(2)])?;
+            host.dom
+                .shaders
+                .borrow_mut()
+                .insert(label, GcRoot::new(ctx, shader.clone())?);
+            Ok(shader)
+        }
+        _ => Err(type_error(ctx, "unknown canvas export")),
+    }
+}
+
 fn subscribe<'js>(
     host: &Host,
     ctx: &Ctx<'js>,
@@ -445,13 +532,27 @@ fn subscribe<'js>(
                     .cloned()
                     .unwrap_or_default();
                 let mut result = Value::new_undefined(ctx.clone());
+                let mut saw_false = false;
                 for (_, listener) in listeners {
-                    let args = if name == "onFrame" {
+                    let call_args = if name == "onFrame" {
                         args.0.get(1).cloned().into_iter().collect()
                     } else {
                         args.0.clone()
                     };
-                    result = host.call(&ctx, &listener, args)?;
+                    let next = host.call(&ctx, &listener, call_args)?;
+                    if name == "onBackGesture" {
+                        if next.as_bool() == Some(true) {
+                            return Ok::<_, js::Error>(Value::new_bool(ctx.clone(), true));
+                        }
+                        if next.as_bool() == Some(false) {
+                            saw_false = true;
+                        }
+                        continue;
+                    }
+                    result = next;
+                }
+                if name == "onBackGesture" && saw_false {
+                    return Ok::<_, js::Error>(Value::new_bool(ctx.clone(), false));
                 }
                 Ok::<_, js::Error>(result)
             })?;
@@ -490,6 +591,15 @@ fn color_hsla(color: impasto::style::Color) -> impasto::style::Hsla {
     impasto::style::color::Rgba::from(color).to_hsla()
 }
 
+fn is_rtl_locale(locale: &str) -> bool {
+    let Some(primary) = locale.split(['-', '_']).next() else {
+        return false;
+    };
+    ["ar", "fa", "he", "ur", "yi", "ps", "sd", "dv", "ug", "ckb"]
+        .iter()
+        .any(|prefix| primary.eq_ignore_ascii_case(prefix))
+}
+
 fn scheme(host: &Host) -> &'static str {
     if host.effective_dark() {
         "dark"
@@ -506,16 +616,10 @@ fn read_signal<'js>(host: &Host, ctx: &Ctx<'js>, name: &str) -> js::Result<Value
             settings.set("colorScheme", scheme(host))?;
             settings.set(
                 "direction",
-                match host
-                    .inner()
-                    .platform
-                    .borrow()
-                    .locale
-                    .split(['-', '_'])
-                    .next()
-                {
-                    Some("ar" | "fa" | "he" | "ur") => "rtl",
-                    _ => "ltr",
+                if is_rtl_locale(&host.inner().platform.borrow().locale) {
+                    "rtl"
+                } else {
+                    "ltr"
                 },
             )?;
             Ok(settings.into_value())
@@ -813,17 +917,14 @@ pub(super) fn vector<'js>(
     args: &[Value<'js>],
 ) -> js::Result<Value<'js>> {
     let factory = cached_function(ctx, &host.dom.vector_factory, include_str!("vector.js"))?;
-    let path = host.dom.path_constructor.borrow().clone();
-    let path = match path {
-        Some(path) => path.restore(ctx)?,
-        None => {
-            let exports = Object::new(ctx.clone())?;
-            canvas::install_exports(ctx, &exports)?;
-            let path: Value = exports.get("Path2D")?;
-            *host.dom.path_constructor.borrow_mut() = Some(GcRoot::new(ctx, path.clone())?);
-            path
-        }
-    };
+    canvas::ensure_exports(host, ctx)?;
+    let path = host
+        .dom
+        .path_constructor
+        .borrow()
+        .clone()
+        .ok_or_else(|| type_error(ctx, "Path2D constructor unavailable"))?
+        .restore(ctx)?;
     factory.call((path, args.to_vec()))
 }
 

@@ -103,7 +103,8 @@ fn dynamic_spread_updates_and_clears_removed_style_and_value() {
 fn unmount_detaches_subtree_when_cleanup_throws() {
     let mut app = launch(
         r#"
-        import { Text, View, cleanup, debug, mount } from "impasto";
+        import { Text, View, cleanup, mount } from "impasto";
+        import { debug } from "impasto/debug";
         let cleanups = 0;
         function Child() {
             cleanup(() => { cleanups++; throw Error("boom"); });
@@ -131,7 +132,8 @@ fn unmount_detaches_subtree_when_cleanup_throws() {
 #[test]
 fn each_rolls_back_key_and_render_failures() {
     let source = r#"
-        import { Text, View, cleanup, debug, flush, mount, signal } from "impasto";
+        import { Text, View, cleanup, flush, mount, signal } from "impasto";
+        import { debug } from "impasto/debug";
         const rows = signal([{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }]);
         const existing = new Map();
         const disposed = [];
@@ -201,9 +203,7 @@ fn sticky_list_forwards_scroll_props_and_unbinds_both_controller_names() {
             ref: node => { viewport = node; },
             onScroll: (_, y) => { offset = y; },
         };
-        const unmount = mount(() => globalThis.useAlias
-            ? <List {...props} controller={ctrl}/>
-            : <List {...props} scrollController={ctrl}/>);
+        const unmount = mount(() => <List {...props} controller={ctrl}/>);
         globalThis.scroll = y => {
             const rect = viewport?.rect();
             if (!viewport || viewport !== ctrl.node() || rect?.width !== 120 || rect?.height !== 80)
@@ -224,8 +224,8 @@ fn sticky_list_forwards_scroll_props_and_unbinds_both_controller_names() {
             if (liveRows !== 0 || ctrl.node() !== null) throw Error("List leaked rows or controller");
         };
     "#;
-    for controller in ["scrollController", "controller"] {
-        let alias = controller == "controller";
+    for controller in ["controller"] {
+        let alias = true;
         let mut app = launch(&format!("globalThis.useAlias = {alias};\n{source}"));
         pump_first(&mut app);
         let mut time = 32.0;
@@ -381,36 +381,34 @@ fn back_and_keymap_listeners_follow_their_reactive_owner() {
 }
 
 #[test]
-fn hover_and_pointer_boundary_handlers_clear_independently() {
+fn pointer_boundary_handlers_clear_cleanly_and_legacy_hover_aliases_are_ignored() {
     let mut app = launch(
         r#"
         import { View, flush, mount, signal } from "impasto";
-        const legacy = signal(true);
         const pointer = signal(true);
         const calls = [];
         mount(() => <View style={{ width: 40, height: 40 }}
-            onHover={legacy() ? () => calls.push("hover") : undefined}
-            onLeave={legacy() ? () => calls.push("leave") : undefined}
+            onHover={() => calls.push("legacy-hover")}
+            onLeave={() => calls.push("legacy-leave")}
             onPointerEnter={pointer() ? () => calls.push("enter") : undefined}
             onPointerLeave={pointer() ? () => calls.push("pointer leave") : undefined}
         />);
-        globalThis.pointerOnly = () => flush(() => legacy.set(false));
-        globalThis.legacyOnly = () => flush(() => { legacy.set(true); pointer.set(false); });
+        globalThis.disablePointer = () => flush(() => pointer.set(false));
         globalThis.checkCalls = expected => {
-            if (calls.splice(0).sort().join("|") !== expected) throw Error("wrong boundary callbacks");
+            const actual = calls.splice(0).sort().join("|");
+            if (actual !== expected) throw Error("wrong boundary callbacks: " + actual);
         };
     "#,
     );
     pump_first(&mut app);
     for (time, expected, update) in [
-        (32.0, "enter|hover|leave|pointer leave", "pointerOnly()"),
-        (40.0, "enter|pointer leave", "legacyOnly()"),
-        (48.0, "hover|leave", ""),
+        (32.0, "enter|pointer leave", "disablePointer()"),
+        (40.0, "", ""),
     ] {
         app.pointer(PointerEvent::new(Phase::Move, 10.0, 10.0, time));
         app.pointer(PointerEvent::new(Phase::Move, 80.0, 10.0, time + 1.0));
         app.test_eval(&format!("checkCalls({expected:?}); {update}"))
-            .expect("dispatch the remaining boundary listeners");
+            .expect("dispatch only onPointerEnter/onPointerLeave");
     }
 }
 
@@ -481,7 +479,8 @@ fn blurring_an_unfocused_node_leaves_the_focused_node_alone() {
 fn conditional_overlay_detaches_from_overlay_root_and_runs_cleanup() {
     let mut app = launch(
         r#"
-        import { Overlay, Text, View, cleanup, debug, flush, mount, signal } from "impasto";
+        import { Overlay, Text, View, cleanup, flush, mount, signal } from "impasto";
+        import { debug } from "impasto/debug";
         const show = signal(true);
         let ref = null;
         let cleanups = 0;
@@ -620,7 +619,8 @@ fn canvas_reports_only_faults_rejected_by_on_error() {
 fn canvas_records_path_and_image_with_transform_and_composite() {
     let mut app = launch(
         r#"
-        import { Canvas, Path2D, mount, signal } from "impasto";
+        import { Canvas, mount, signal } from "impasto";
+        import { Path2D } from "impasto/canvas";
         const path = new Path2D("M0 0H8V8H0Z");
         const draw = signal(true);
         globalThis.clearCanvas = () => draw.set(false);
@@ -752,4 +752,182 @@ fn theme_token_defaults_survive_a_partial_theme() {
     );
     app.test_eval("checkTheme()")
         .expect("merge custom color with built-in tokens");
+}
+
+#[test]
+fn set_theme_merges_incrementally_and_preserves_prior_overrides() {
+    let app = launch(
+        r##"
+        import { setTheme, token } from "impasto";
+        const primary = token("primary");
+        const brand = token("brand");
+        const accent = token("accent");
+        const defaultPrimary = primary();
+        globalThis.checkIncremental = () => {
+            setTheme({ brand: "#112233" });
+            setTheme({ accent: "#445566" });
+            if (primary() !== defaultPrimary) throw Error("lost default primary");
+            if (brand() !== "#112233ff") throw Error("second setTheme wiped first override: " + brand());
+            if (accent() !== "#445566ff") throw Error("missing second override: " + accent());
+        };
+    "##,
+    );
+    app.test_eval("checkIncremental()")
+        .expect("incremental setTheme merge");
+}
+
+#[test]
+fn on_back_gesture_short_circuits_on_true_and_preserves_false() {
+    // Case 1: first returns true, second returns false -> true wins and second is skipped.
+    let mut app1 = launch(
+        r#"
+        import { onBackGesture } from "impasto";
+        const log = [];
+        onBackGesture(() => { log.push("first"); return true; });
+        onBackGesture(() => { log.push("second"); return false; });
+        globalThis.checkLog = () => {
+            if (log.join(",") !== "first") throw Error("expected short-circuit, got " + log.join(","));
+        };
+    "#,
+    );
+    assert!(app1.back_gesture(session::BackGesture::Committed));
+    app1.test_eval("checkLog()").unwrap();
+
+    // Case 2: first returns false, second returns undefined -> false must not be overwritten.
+    let mut app2 = launch(
+        r#"
+        import { onBackGesture } from "impasto";
+        onBackGesture(() => false);
+        onBackGesture(() => undefined);
+    "#,
+    );
+    assert!(!app2.back_gesture(session::BackGesture::Committed));
+
+    // Case 3: first returns false, second returns true -> true wins.
+    let mut app3 = launch(
+        r#"
+        import { onBackGesture } from "impasto";
+        onBackGesture(() => false);
+        onBackGesture(() => true);
+    "#,
+    );
+    assert!(app3.back_gesture(session::BackGesture::Committed));
+}
+
+#[test]
+fn platform_settings_rtl_prefixes_and_removed_aliases() {
+    let mut app = launch(
+        r#"
+        import { View, mount, platformSettings, windowMetrics } from "impasto";
+        let root;
+        mount(() => <View ref={el => { root = el; }} style={{ width: 80, height: 40 }} />);
+        globalThis.checkEnv = (expectedDir) => {
+            const settings = platformSettings();
+            if (settings.direction !== expectedDir) {
+                throw Error(`expected direction=${expectedDir} for ${settings.locale}, got ${settings.direction}`);
+            }
+            if ("brightness" in settings) throw Error("legacy brightness alias survived");
+            const metrics = windowMetrics();
+            if ("scale" in metrics || "padding" in metrics) throw Error("legacy WindowMetrics aliases survived");
+            const rect = root.rect();
+            if ("w" in rect || "h" in rect) throw Error("legacy Rect w/h aliases survived");
+            if (rect.width !== 80 || rect.height !== 40) throw Error("missing Rect width/height");
+        };
+    "#,
+    );
+    pump_first(&mut app);
+    for (locale, expected) in [
+        ("ar", "rtl"),
+        ("ar-EG", "rtl"),
+        ("fa-IR", "rtl"),
+        ("he", "rtl"),
+        ("ur_PK", "rtl"),
+        ("yi", "rtl"),
+        ("ps-AF", "rtl"),
+        ("sd", "rtl"),
+        ("dv-MV", "rtl"),
+        ("UG-Arab", "rtl"),
+        ("ckb_IQ", "rtl"),
+        ("en-US", "ltr"),
+        ("zh-CN", "ltr"),
+    ] {
+        app.settings(&PlatformSettings {
+            locale: locale.to_owned(),
+            ..PlatformSettings::default()
+        });
+        app.frame(FrameTime::at(32.0));
+        app.test_eval(&format!("checkEnv({expected:?})"))
+            .unwrap_or_else(|e| panic!("{locale}: {e}"));
+    }
+}
+
+#[test]
+fn new_semantics_roles_map_to_embedder_variants() {
+    use impasto::ui::semantics::SemanticsRole;
+    let mut app = launch(
+        r#"
+        import { View, mount } from "impasto";
+        const roles = [
+            "dialog", "alertdialog", "alert", "status", "progressbar",
+            "list", "listitem", "group", "spinbutton", "complementary",
+            "toolbar", "heading", "link",
+        ];
+        mount(() => (
+            <View style={{ width: 200, height: 200 }}>
+                {roles.map(role => <View role={role} accessibilityLabel={role} style={{ width: 10, height: 10 }} />)}
+            </View>
+        ));
+    "#,
+    );
+    pump_first(&mut app);
+    let nodes = app.semantics().expect("semantics update").nodes;
+    for (label, expected) in [
+        ("dialog", SemanticsRole::Dialog),
+        ("alertdialog", SemanticsRole::AlertDialog),
+        ("alert", SemanticsRole::Alert),
+        ("status", SemanticsRole::Status),
+        ("progressbar", SemanticsRole::ProgressBar),
+        ("list", SemanticsRole::List),
+        ("listitem", SemanticsRole::ListItem),
+        ("group", SemanticsRole::Group),
+        ("spinbutton", SemanticsRole::SpinButton),
+        ("complementary", SemanticsRole::Complementary),
+        ("toolbar", SemanticsRole::Toolbar),
+        ("heading", SemanticsRole::Heading),
+        ("link", SemanticsRole::Link),
+    ] {
+        let found = nodes
+            .iter()
+            .find(|node| node.label == label)
+            .unwrap_or_else(|| panic!("missing semantics node for {label}"));
+        assert_eq!(found.role, expected, "wrong role for {label}");
+    }
+}
+
+#[test]
+fn explicit_if_and_each_runtime_calls_work_from_impasto() {
+    let mut app = launch(
+        r#"
+        import { Each, If, Text, View, flush, mount, signal } from "impasto";
+        const user = signal("Ada");
+        const items = signal(["x", "y"]);
+        mount(() => View({
+            children: [
+                If({
+                    get when() { return user(); },
+                    else: Text({ value: "none" }),
+                    children: (name) => Text({ children: () => "hi:" + name() }),
+                }),
+                Each({
+                    get of() { return items(); },
+                    children: (item) => Text({ children: () => item() }),
+                }),
+            ],
+        }));
+        globalThis.updateFlow = () => flush(() => { user.set(""); items.set(["z"]); });
+    "#,
+    );
+    assert_eq!(texts(&pump_first(&mut app)), ["hi:Ada", "x", "y"]);
+    app.test_eval("updateFlow()").unwrap();
+    assert_eq!(texts(&app.frame(FrameTime::at(32.0))), ["none", "z"]);
 }

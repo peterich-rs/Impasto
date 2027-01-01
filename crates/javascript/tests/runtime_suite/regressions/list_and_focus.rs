@@ -36,20 +36,21 @@ fn detaching_focused_subtree_commits_before_reentrant_blur() {
 }
 
 #[test]
-fn animate_retargets_committed_style_and_can_be_cancelled_in_the_same_phase() {
+fn animate_v2_retargets_committed_style_and_can_be_cancelled_in_the_same_phase() {
     let mut app = launch(
         r#"
-        import { animate, mount, stopAnimation, View } from "impasto";
+        import { mount, View } from "impasto";
+        import { animate } from "impasto/motion";
         import { prop } from "impasto:rt";
         const node = View({ style: { width: 80, height: 50 } });
         mount(() => node);
         globalThis.retarget = () => {
             prop(node, "style", { width: 80, height: 50, opacity: 0.4 });
-            const first = animate(node, "opacity", 0.4, 0.9, 250, 30, false);
-            const second = animate(node, "opacity", 0.1, 0.7, 250, 30, true);
-            if (first === second) throw Error("animation track was reused");
-            stopAnimation(first);
-            globalThis.stop = () => stopAnimation(second);
+            const first = animate(node, { opacity: [0.4, 0.9] }, { stiffness: 250, damping: 30 });
+            const second = animate(node, { opacity: [0.1, 0.7] }, { stiffness: 250, damping: 30 });
+            if (first.id === second.id) throw Error("animation track was reused");
+            first.stop();
+            globalThis.stop = () => second.stop();
         };
         "#,
     );
@@ -258,7 +259,7 @@ fn nested_scroll_controller_detaches_and_reattaches_with_list_row() {
         const ctl = createScrollController();
         let original;
         mount(() => <List items={items()} style={{ width: 100, height: 60, flexGrow: 0 }}
-            renderItem={() => <Scroll scrollController={ctl} style={{ width: 60, height: 20 }}>
+            renderItem={() => <Scroll controller={ctl} style={{ width: 60, height: 20 }}>
                 <View style={{ height: 40 }}/>
             </Scroll>}/>);
         globalThis.remove = () => {
@@ -293,7 +294,7 @@ fn canvas_draw_can_query_scroll_controller_but_cannot_scroll() {
         const ctl = createScrollController();
         const mutate = signal(false);
         let offset, node, error;
-        mount(() => <Scroll scrollController={ctl} style={{ width: 32, height: 32 }}>
+        mount(() => <Scroll controller={ctl} style={{ width: 32, height: 32 }}>
             <Canvas style={{ width: 32, height: 64 }} draw={ctx => {
                 offset = ctl.offset().y;
                 node = ctl.node();
@@ -539,7 +540,7 @@ fn list_updates_and_recycles_cells_while_js_collects() {
             renderItem={item => {
                 globalThis.collectGarbage?.();
                 const scroll = createScrollController();
-                return <Scroll axis="horizontal" scrollController={scroll} style={{height: 20}}>
+                return <Scroll axis="horizontal" controller={scroll} style={{height: 20}}>
                     <Text>{() => {
                         globalThis.collectGarbage?.();
                         return item().text;
@@ -760,5 +761,142 @@ fn nested_pointer_prop_from_fast_path_survives_style_getter() {
     app.pointer(PointerEvent::new(Phase::Up, 5.0, 5.0, 24.0));
     app.frame(FrameTime::at(32.0));
     app.test_eval("check()").unwrap();
+    assert!(app.take_faults().is_empty());
+}
+
+#[test]
+fn focus_scope_traps_tab_respects_tab_order_and_restores_on_unmount() {
+    let mut app = launch(
+        r#"
+        import { If, Overlay, View, flush, focused, mount, signal } from "impasto";
+        const showModal = signal(false);
+        const showNested = signal(false);
+        const viewTrap = signal(false);
+        const nodes = {};
+
+        const btn = (name, order) => (
+            <View
+                ref={el => { nodes[name] = el; }}
+                focusable={true}
+                tabOrder={order}
+                style={{ width: 60, height: 24 }}
+            />
+        );
+
+        mount(() => (
+            <View style={{ width: 200, height: 200 }}>
+                {btn("outerA", 1)}
+                {btn("outerB", 2)}
+                <View focusScope={viewTrap()} style={{ width: 120, height: 60 }}>
+                    {btn("vSecond", 20)}
+                    {btn("vFirst", 10)}
+                </View>
+                <If when={showModal()}>
+                    <Overlay focusScope={true} style={{ width: 140, height: 100 }}>
+                        {btn("mMid", 20)}
+                        {btn("mLast", 30)}
+                        {btn("mFirst", 10)}
+                        <If when={showNested()}>
+                            <Overlay focusScope={true} style={{ width: 100, height: 80 }}>
+                                {btn("nOnly", 1)}
+                            </Overlay>
+                        </If>
+                    </Overlay>
+                </If>
+            </View>
+        ));
+        // Detached node with focusScope={true} created after mount must never trap focus.
+        const detached = View({ focusScope: true, style: { width: 40, height: 40 } });
+        void detached;
+
+        globalThis.focusedName = () => {
+            const cur = focused();
+            for (const [name, el] of Object.entries(nodes)) {
+                if (el === cur) return name;
+            }
+            return cur === null ? "null" : "other";
+        };
+        globalThis.setModal = v => flush(() => showModal.set(v));
+        globalThis.setNested = v => flush(() => showNested.set(v));
+        globalThis.setViewTrap = v => flush(() => viewTrap.set(v));
+        globalThis.focusOuter = () => nodes.outerA.focus();
+    "#,
+    );
+    pump_first(&mut app);
+
+    let tab = |app: &mut JsSession, shift: bool| {
+        app.input(InputEvent::Key(KeyPress {
+            key: Key::Tab,
+            shift,
+            modifiers: if shift {
+                impasto::ui::input::Modifiers::from_bits(impasto::ui::input::Modifiers::SHIFT)
+            } else {
+                impasto::ui::input::Modifiers::empty()
+            },
+        }));
+        app.frame(FrameTime::at(32.0));
+    };
+    let assert_focused = |app: &mut JsSession, expected: &str| {
+        app.test_eval(&format!(
+            "(() => {{ const actual = focusedName(); if (actual !== {expected:?}) throw Error('expected focus {expected}, got ' + actual); }})()"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+    };
+
+    // 1. Detached focusScope did not trap outer nodes; focus cycles normally.
+    tab(&mut app, false);
+    assert_focused(&mut app, "outerA");
+    tab(&mut app, false);
+    assert_focused(&mut app, "outerB");
+
+    // 2. Mounting Overlay focusScope blurs outer, traps Tab in tabOrder (10 -> 20 -> 30 -> 10).
+    app.test_eval("setModal(true)").unwrap();
+    app.frame(FrameTime::at(48.0));
+    assert_focused(&mut app, "null");
+    tab(&mut app, false);
+    assert_focused(&mut app, "mFirst");
+    tab(&mut app, false);
+    assert_focused(&mut app, "mMid");
+    tab(&mut app, false);
+    assert_focused(&mut app, "mLast");
+    tab(&mut app, false);
+    assert_focused(&mut app, "mFirst");
+    tab(&mut app, true);
+    assert_focused(&mut app, "mLast");
+    // Attempting to focus outer node directly while trapped is ignored.
+    app.test_eval("focusOuter()").unwrap();
+    assert_focused(&mut app, "mLast");
+
+    // 3. Nested focusScope pushes on top; unmounting inner restores outer modal scope.
+    app.test_eval("setNested(true)").unwrap();
+    app.frame(FrameTime::at(64.0));
+    tab(&mut app, false);
+    assert_focused(&mut app, "nOnly");
+    tab(&mut app, false);
+    assert_focused(&mut app, "nOnly");
+    app.test_eval("setNested(false)").unwrap();
+    app.frame(FrameTime::at(80.0));
+    tab(&mut app, false);
+    assert_focused(&mut app, "mFirst");
+
+    // 4. Unmounting modal Overlay removes its focusScope so Tab returns to outer tree.
+    app.test_eval("setModal(false)").unwrap();
+    app.frame(FrameTime::at(96.0));
+    tab(&mut app, false);
+    assert_focused(&mut app, "outerA");
+
+    // 5. Toggling View focusScope on/off traps and releases properly in tabOrder.
+    app.test_eval("setViewTrap(true)").unwrap();
+    app.frame(FrameTime::at(112.0));
+    tab(&mut app, false);
+    assert_focused(&mut app, "vFirst");
+    tab(&mut app, false);
+    assert_focused(&mut app, "vSecond");
+    tab(&mut app, false);
+    assert_focused(&mut app, "vFirst");
+    app.test_eval("setViewTrap(false)").unwrap();
+    app.frame(FrameTime::at(128.0));
+    app.test_eval("focusOuter()").unwrap();
+    assert_focused(&mut app, "outerA");
     assert!(app.take_faults().is_empty());
 }

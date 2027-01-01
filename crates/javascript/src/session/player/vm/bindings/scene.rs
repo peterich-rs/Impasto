@@ -4,7 +4,7 @@ use super::super::js::{
     self, Array, Coerced, Ctx, Exception, FromJs, Function, IntoJs, Object, TypedArray, Value,
 };
 use super::{boolean, commit_read, decode_handle, live_node, num, read_bytes_bounded, value};
-use crate::session::player::{bridge, commit};
+use crate::session::player::commit;
 use impasto::ui::input::{
     DOUBLE_TAP_SLOP, DoubleTapConfig, DragAxis, PointerMask, RecognizerSet, SwipeConfig,
     SwipeDirection,
@@ -27,7 +27,6 @@ pub(super) const NAMES: &[&str] = &[
     "blur",
     "scrollTo",
     "fling",
-    "animate",
     "setAnchor",
     "compositionCapabilities",
     "setRecognizers",
@@ -127,36 +126,6 @@ pub(super) fn scene_call<'js>(
                 id: node,
                 velocity: [vx, vy],
             })?;
-        }
-        "animate" => {
-            let node = node()?;
-            let values = [
-                num(ctx, args, 2)?,
-                num(ctx, args, 3)?,
-                num(ctx, args, 4)?,
-                num(ctx, args, 5)?,
-            ];
-            let retarget = boolean(ctx, args, 6)?;
-            let prop = text_arg(ctx, args, 1)?;
-            let prop = bridge::anim_prop(&prop).ok_or_else(error)?;
-            if !values.into_iter().all(f64::is_finite) {
-                return Err(error());
-            }
-            let [from, to, stiffness, damping] = values.map(|value| value as f32);
-            let Reply::Motion(track) = sync(SyncOp::Animate {
-                id: node,
-                prop,
-                from,
-                to,
-                stiffness,
-                damping,
-                retarget,
-            })?
-            else {
-                return Err(error());
-            };
-            host.wants_frame.set(true);
-            return (track.0 as f64).into_js(ctx);
         }
         "setAnchor" => {
             use impasto::ui::tree::{
@@ -445,8 +414,6 @@ fn pair<'js, T: IntoJs<'js>>(
 fn set_rect(out: &Object<'_>, rect: Rect) -> js::Result<()> {
     out.set("x", rect.x)?;
     out.set("y", rect.y)?;
-    out.set("w", rect.w)?;
-    out.set("h", rect.h)?;
     out.set("width", rect.w)?;
     out.set("height", rect.h)
 }

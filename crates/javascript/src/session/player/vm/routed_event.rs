@@ -300,10 +300,10 @@ mod tests {
                             `keydown:key=${"key" in e}:${e.key}:sceneX=${"sceneX" in e}:pid=${"pointerId" in e}`
                         );
                     },
-                    onKeyUp: (k, e) => {
+                    onKeyUp: (e) => {
                         globalThis.retained.push(e);
                         console.log(
-                            `keyup:arg=${k}:key=${"key" in e}:sceneX=${"sceneX" in e}:pid=${"pointerId" in e}`
+                            `keyup:key=${"key" in e}:${e.key}:sceneX=${"sceneX" in e}:pid=${"pointerId" in e}`
                         );
                     },
                     onClick: (e) => {
@@ -369,7 +369,7 @@ mod tests {
             vec![
                 "click:nonpointer:sceneX=false:pid=false:key=false",
                 "keydown:key=true:k:sceneX=false:pid=false",
-                "keyup:arg=k:key=true:sceneX=false:pid=false",
+                "keyup:key=true:k:sceneX=false:pid=false",
                 "pdown:sceneX=true:42,84:prevented=false:key=false",
                 "click:pointer:42,84:key=false",
                 "pdown:sceneX=true:120,84:prevented=true:key=false",

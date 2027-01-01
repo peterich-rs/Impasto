@@ -224,13 +224,55 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
             return qjs::JS_EXCEPTION;
         }
 
+        // Release descriptor values first and `atom` last so `atom` remains live
+        // through `evict_child` and `bump_prop`, and every early return frees cleanly.
+        struct DefinePropGuard {
+            cx: *mut JsContext,
+            atom: qjs::JSAtom,
+            value: JsValue,
+            getter: JsValue,
+            setter: JsValue,
+            values_freed: bool,
+        }
+        impl DefinePropGuard {
+            unsafe fn release_values(&mut self) {
+                if self.values_freed {
+                    return;
+                }
+                self.values_freed = true;
+                // SAFETY: owns `value`, `getter`, and `setter` on live `self.cx`.
+                unsafe {
+                    crate::runtime::quickjs::ffi_counters::free_value(self.cx, self.value);
+                    crate::runtime::quickjs::ffi_counters::free_value(self.cx, self.getter);
+                    crate::runtime::quickjs::ffi_counters::free_value(self.cx, self.setter);
+                }
+            }
+        }
+        impl Drop for DefinePropGuard {
+            fn drop(&mut self) {
+                // SAFETY: frees values first if still held, then releases owned `atom` last.
+                unsafe {
+                    self.release_values();
+                    crate::runtime::quickjs::ffi_counters::free_atom(self.cx, self.atom);
+                }
+            }
+        }
+
         let mut flags: c_int = 0;
-        let mut value = UNDEFINED;
-        let mut getter = UNDEFINED;
-        let mut setter = UNDEFINED;
+        let mut guard = DefinePropGuard {
+            cx,
+            atom,
+            value: UNDEFINED,
+            getter: UNDEFINED,
+            setter: UNDEFINED,
+            values_freed: false,
+        };
 
         let has_prop_str = |name: &std::ffi::CStr| -> c_int {
             let key = qjs::JS_NewAtom(cx, name.as_ptr());
+            if key == qjs::JS_ATOM_NULL {
+                return -1;
+            }
             let has = qjs::JS_HasProperty(cx, desc, key);
             crate::runtime::quickjs::ffi_counters::free_atom(cx, key);
             has
@@ -256,13 +298,6 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
             Ok(Some(if b != 0 { flag as c_int } else { 0 }))
         };
 
-        let cleanup = |cx, v, g, s, a| {
-            crate::runtime::quickjs::ffi_counters::free_value(cx, v);
-            crate::runtime::quickjs::ffi_counters::free_value(cx, g);
-            crate::runtime::quickjs::ffi_counters::free_value(cx, s);
-            crate::runtime::quickjs::ffi_counters::free_atom(cx, a);
-        };
-
         for (name, has_flag, val_flag) in [
             (
                 c"configurable",
@@ -283,70 +318,68 @@ pub(super) unsafe extern "C" fn draft_trap_define_property(
             match read_bool_flag(name, val_flag) {
                 Ok(Some(bit)) => flags |= (has_flag as c_int) | bit,
                 Ok(None) => {}
-                Err(exc) => {
-                    crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
-                    return exc;
-                }
+                Err(exc) => return exc,
             }
         }
 
         let has_value = has_prop_str(c"value");
         if has_value < 0 {
-            crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
             return qjs::JS_EXCEPTION;
         }
         if has_value > 0 {
             let v = qjs::JS_GetPropertyStr(cx, desc, c"value".as_ptr());
             if qjs::JS_IsException(v) {
-                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
                 return v;
             }
-            value = unwrap_raw_owned(cx, v);
+            guard.value = unwrap_raw_owned(cx, v);
             crate::runtime::quickjs::ffi_counters::free_value(cx, v);
             flags |= qjs::JS_PROP_HAS_VALUE as c_int;
         }
 
         let has_get = has_prop_str(c"get");
         if has_get < 0 {
-            cleanup(cx, value, getter, setter, atom);
             return qjs::JS_EXCEPTION;
         }
         if has_get > 0 {
-            getter = qjs::JS_GetPropertyStr(cx, desc, c"get".as_ptr());
-            if qjs::JS_IsException(getter) {
-                crate::runtime::quickjs::ffi_counters::free_value(cx, value);
-                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
-                return getter;
+            let g = qjs::JS_GetPropertyStr(cx, desc, c"get".as_ptr());
+            if qjs::JS_IsException(g) {
+                return g;
             }
+            guard.getter = g;
             flags |= qjs::JS_PROP_HAS_GET as c_int;
         }
 
         let has_set = has_prop_str(c"set");
         if has_set < 0 {
-            cleanup(cx, value, getter, setter, atom);
             return qjs::JS_EXCEPTION;
         }
         if has_set > 0 {
-            setter = qjs::JS_GetPropertyStr(cx, desc, c"set".as_ptr());
-            if qjs::JS_IsException(setter) {
-                crate::runtime::quickjs::ffi_counters::free_value(cx, value);
-                crate::runtime::quickjs::ffi_counters::free_value(cx, getter);
-                crate::runtime::quickjs::ffi_counters::free_atom(cx, atom);
-                return setter;
+            let s = qjs::JS_GetPropertyStr(cx, desc, c"set".as_ptr());
+            if qjs::JS_IsException(s) {
+                return s;
             }
+            guard.setter = s;
             flags |= qjs::JS_PROP_HAS_SET as c_int;
         }
 
         let raw = crate::runtime::quickjs::ffi_counters::dup_value(cx, data.node.borrow().raw);
-        let rc = qjs::JS_DefineProperty(cx, raw, atom, value, getter, setter, flags);
+        let rc = qjs::JS_DefineProperty(
+            cx,
+            raw,
+            guard.atom,
+            guard.value,
+            guard.getter,
+            guard.setter,
+            flags,
+        );
         crate::runtime::quickjs::ffi_counters::free_value(cx, raw);
-        cleanup(cx, value, getter, setter, atom);
+        guard.release_values();
         if rc < 0 {
             return qjs::JS_EXCEPTION;
         }
         if rc > 0 {
-            evict_child(cx, &data.node, atom);
-            bump_prop(cx, &data.node, atom);
+            evict_child(cx, &data.node, guard.atom);
+            bump_prop(cx, &data.node, guard.atom);
             bump_own_keys(cx, &data.node);
             qjs::JS_TRUE
         } else {

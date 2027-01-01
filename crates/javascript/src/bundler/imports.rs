@@ -17,7 +17,10 @@ pub(crate) fn check_named_imports(
     let missing = |module: &str, exports: &[&str], name: &str, span, reexport: bool| {
         let error =
             OxcDiagnostic::error(format!("`{module}` has no export `{name}`")).with_label(span);
-        if let Some(near) = closest_name(name, exports) {
+        if let Some(target_module) = crate::api::module_of(name).filter(|target| *target != module)
+        {
+            error.with_help(format!("`{name}` is exported from `{target_module}`"))
+        } else if let Some(near) = closest_name(name, exports) {
             error.with_help(format!("did you mean `{near}`?"))
         } else if reexport {
             error.with_help(format!("if `{name}` is a type, write `export type`"))
@@ -155,7 +158,7 @@ pub(crate) fn elide_unused_imports(
         if !specifiers.is_empty() {
             return true;
         }
-        if is_typescript || matches!(import.source.value.as_str(), "impasto" | "impasto:rt") {
+        if is_typescript || crate::api::exports(import.source.value.as_str()).is_some() {
             return false;
         }
         import.specifiers = None;

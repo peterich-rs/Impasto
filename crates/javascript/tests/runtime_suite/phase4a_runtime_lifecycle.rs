@@ -96,7 +96,8 @@ fn t4_1_list_cell_cleanup_reentry_and_exception_propagation() {
 #[test]
 fn t4_2_play_timeline_invalid_options_and_throwing_getter_leak_zero_motion_slots() {
     let source = tsx(r#"
-        import { View, mount, play, timing } from "impasto";
+        import { View, mount } from "impasto";
+        import { play, timing } from "impasto/motion";
         let target;
         mount(() => <View ref={n => { target = n; }} style={{ width: 50, height: 50 }} />);
 
@@ -339,7 +340,8 @@ fn t4_6_list_b_on_end_reached_throw_leaves_list_a_intact() {
 #[test]
 fn t4_7_gesture_reads_current_frame_clock_and_timeline_finished_updates_same_frame() {
     let source = tsx(r#"
-        import { View, Text, signal, mount, play, timing } from "impasto";
+        import { View, Text, signal, mount } from "impasto";
+        import { play, timing } from "impasto/motion";
         const status = signal("idle");
         let box;
         let pressNow = -1;
@@ -415,7 +417,8 @@ fn t4_7_gesture_reads_current_frame_clock_and_timeline_finished_updates_same_fra
 #[test]
 fn t4_21_js_motion_spec_admission_rejects_zero_stiffness_or_damping_and_invalid_decay() {
     let source = tsx(r#"
-        import { View, mount, play, spring, decay } from "impasto";
+        import { View, mount } from "impasto";
+        import { play, spring, decay } from "impasto/motion";
         let target;
         mount(() => <View ref={n => { target = n; }} style={{ width: 50, height: 50 }} />);
         globalThis.testInvalidSpecs = () => {

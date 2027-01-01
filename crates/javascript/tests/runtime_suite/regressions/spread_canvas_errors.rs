@@ -59,7 +59,7 @@ fn multi_column_list_lays_out_columns_and_gaps_across_scroll() {
             estimatedItemHeight={20}
             overscan={1}
             style={{ width: 210, height: 90, flexGrow: 0 }}
-            scrollController={ctrl}
+            controller={ctrl}
             renderItem={item => <Text ref={node => effect(() => { nodes.set(item(), node); })} style={{ height: 20 }}>{"C" + item()}</Text>}
         />);
         globalThis.checkInitial = () => {
@@ -68,7 +68,7 @@ fn multi_column_list_lays_out_columns_and_gaps_across_scroll() {
             const r2 = nodes.get(2)?.sceneRect();
             if (!r0 || !r1 || !r2) throw Error("missing initial multi-column cells");
             if (Math.abs(r0.y - r1.y) > 0.1) throw Error("row 0 cells differ in y: " + r0.y + " vs " + r1.y);
-            if (Math.abs(r1.x - (r0.x + r0.w + 10)) > 0.5)
+            if (Math.abs(r1.x - (r0.x + r0.width + 10)) > 0.5)
                 throw Error("missing column gap: " + JSON.stringify({ r0, r1 }));
             if (Math.abs(r2.y - (r0.y + 30)) > 0.5)
                 throw Error("missing row gap: " + JSON.stringify({ r0, r2 }));
@@ -81,7 +81,7 @@ fn multi_column_list_lays_out_columns_and_gaps_across_scroll() {
             if (!r10 || !r11 || !r12) throw Error("missing scrolled multi-column cells");
             if (Math.abs(r10.y) > 0.5 || Math.abs(r11.y) > 0.5)
                 throw Error("scrolled row 5 misaligned: " + JSON.stringify({ r10, r11 }));
-            if (Math.abs(r11.x - (r10.x + r10.w + 10)) > 0.5)
+            if (Math.abs(r11.x - (r10.x + r10.width + 10)) > 0.5)
                 throw Error("missing scrolled column gap: " + JSON.stringify({ r10, r11 }));
             if (Math.abs(r12.y - 30) > 0.5)
                 throw Error("missing scrolled row gap: " + JSON.stringify({ r10, r12 }));
@@ -113,7 +113,7 @@ fn sticky_list_with_header_does_not_cover_header_at_top() {
             estimatedItemHeight={20}
             overscan={1}
             style={{ width: 140, height: 90, flexGrow: 0 }}
-            scrollController={ctrl}
+            controller={ctrl}
             renderItem={item => <Text style={{ height: 20 }}>{item() === 0 ? "Sticky" : "Row:" + item()}</Text>}
         />);
         globalThis.scrollPastHeader = () => ctrl.scrollTo(0, 60);
@@ -254,7 +254,7 @@ fn list_keeps_tall_footer_and_gap_offsets_across_idle_frames() {
             overscan={1}
             footer={<View style={{ height: 200 }}><Text>Footer</Text></View>}
             style={{ width: 120, height: 100, flexGrow: 0 }}
-            scrollController={ctrl}
+            controller={ctrl}
             renderItem={item => <Text style={{ height: 20 }}>{"Item:" + item()}</Text>}
         />);
         globalThis.scrollFooter = () => ctrl.scrollTo(0, 300);
@@ -286,7 +286,7 @@ fn list_keeps_tall_footer_and_gap_offsets_across_idle_frames() {
             estimatedItemHeight={20}
             overscan={1}
             style={{ width: 120, height: 100, flexGrow: 0 }}
-            scrollController={ctrl}
+            controller={ctrl}
             renderItem={item => <Text style={{ height: 20 }}>{"Gap:" + item()}</Text>}
         />);
         globalThis.scrollGap = () => ctrl.scrollTo(0, 25);
@@ -391,7 +391,8 @@ fn host_spread_preserves_children_static_spread_callbacks_and_getter_receivers()
 fn shader_uniforms_and_canvas_batch_follow_resized_typed_arrays() {
     let mut app = launch(
         r##"
-        import { Canvas, ShaderEffect, View, flush, mount, registerShaderProgram, signal } from "impasto";
+        import { Canvas, ShaderEffect, View, flush, mount, signal } from "impasto";
+        import { registerShaderProgram } from "impasto/canvas";
 
         const program = registerShaderProgram(
             "resizable-test",
@@ -975,7 +976,7 @@ fn native_list_each_and_range_cycles_collect_after_repeated_unmount() {
                     references.push(new WeakRef(child));
                     return child;
                 }));
-                const list = <List scrollController={controller} items={[1, 2, 3]}
+                const list = <List controller={controller} items={[1, 2, 3]}
                     style={{ height: 120, width: 100 }}
                     renderItem={item => {
                         const viewport = controller.node();

@@ -282,7 +282,9 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark_fn: qjs::J
         if ptr.is_null() {
             return;
         }
-        let state = (*ptr).borrow();
+        let Ok(state) = (*ptr).try_borrow() else {
+            std::process::abort();
+        };
         qjs::JS_MarkValue(rt, state.is_loading_sig, mark_fn);
         qjs::JS_MarkValue(rt, state.children_sig, mark_fn);
     }
@@ -292,10 +294,12 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark_fn: qjs::J
 unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: `obj` owns one strong `Rc` pointer to `LoadingState` on `rt`.
     unsafe {
-        let ptr = qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)).cast::<RefCell<LoadingState>>();
+        let class_id = qjs::JS_GetClassID(obj);
+        let ptr = qjs::JS_GetOpaque(obj, class_id).cast::<RefCell<LoadingState>>();
         if ptr.is_null() {
             return;
         }
+        qjs::JS_SetOpaque(obj, ptr::null_mut());
         let rc = Rc::from_raw(ptr);
         let (is_loading_sig, children_sig) = {
             let mut state = rc.borrow_mut();

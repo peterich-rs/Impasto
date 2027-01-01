@@ -89,8 +89,9 @@ pub(super) fn parse_span_value(ctx: &Ctx<'_>, value: &Value<'_>) -> js::Result<u
 
 pub(super) fn read_layout<'js>(ctx: &Ctx<'js>, props: &Object<'js>) -> js::Result<ListLayout> {
     let horizontal = match props.get::<_, Option<String>>("axis")?.as_deref() {
-        Some(axis) => axis == "horizontal",
-        None => props.get::<_, Option<bool>>("horizontal")?.unwrap_or(false),
+        None | Some("vertical") => false,
+        Some("horizontal") => true,
+        Some(_) => return Err(type_error(ctx, "invalid <List> axis")),
     };
     let gap = props.get::<_, Option<f32>>("gap")?.unwrap_or_default();
     let mode = match props.get::<_, Option<String>>("layoutMode")?.as_deref() {

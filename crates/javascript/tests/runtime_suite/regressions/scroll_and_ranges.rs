@@ -156,13 +156,13 @@ fn scroll_physics_prop_controls_clamping_always_and_validation() {
         let viewNode = null;
 
         mount(() => <View style={{ flexDirection: "row", flexWrap: "wrap", width: 320, height: 180 }}>
-            <Scroll scrollController={overCtrl} physics={dynamicMode()} style={{ width: 80, height: 80 }}>
+            <Scroll controller={overCtrl} physics={dynamicMode()} style={{ width: 80, height: 80 }}>
                 <View style={{ width: 80, height: 240 }} />
             </Scroll>
-            <Scroll scrollController={shortCtrl} physics={{ accept: shortAccept() }} style={{ width: 80, height: 80 }}>
+            <Scroll controller={shortCtrl} physics={{ accept: shortAccept() }} style={{ width: 80, height: 80 }}>
                 <View style={{ width: 80, height: 30 }} />
             </Scroll>
-            <Scroll scrollController={clampCtrl} physics="clamping" style={{ width: 80, height: 80 }}>
+            <Scroll controller={clampCtrl} physics="clamping" style={{ width: 80, height: 80 }}>
                 <View style={{ width: 80, height: 240 }} />
             </Scroll>
             <List
@@ -174,7 +174,7 @@ fn scroll_physics_prop_controls_clamping_always_and_validation() {
                 renderItem={item => <View style={{ width: 80, height: 30 }} />}
             />
             <Scroll
-                scrollController={customCtrl}
+                controller={customCtrl}
                 physics={{
                     decay: { rate: 0.998 },
                     band: { curve: 0.4, maxDimension: 200 },
@@ -373,7 +373,7 @@ fn scroll_controller_overscroll_threshold_and_stop_scroll() {
         let dispose = null;
 
         mount(() => <View style={{ width: 200, height: 150 }}>
-            <Scroll scrollController={ctrl} style={{ width: 200, height: 120 }}>
+            <Scroll controller={ctrl} style={{ width: 200, height: 120 }}>
                 <View style={{ width: 200, height: 300 }} />
             </Scroll>
             <Canvas
@@ -496,7 +496,7 @@ fn scroll_phase_lifecycle_controller_prop_and_compositor_eligibility() {
         mount(() => (
             <View style={{ width: 200, height: 150 }}>
                 <Scroll
-                    scrollController={ctrl}
+                    controller={ctrl}
                     physics={{ overscroll: "rubber", accept: "always" }}
                     onScrollPhaseChange={(phase, info) => {
                         propPhases.push({ phase, vx: info.vx, vy: info.vy });
@@ -638,13 +638,13 @@ fn scroll_phase_listener_dispose_owner_cleanup_reentrancy_and_rebind() {
         mount(() => (
             <View style={{ width: 200, height: 220 }}>
                 <Scroll
-                    scrollController={useSecond() ? undefined : ctrl}
+                    controller={useSecond() ? undefined : ctrl}
                     style={{ width: 200, height: 100 }}
                 >
                     <View style={{ width: 200, height: 400 }} />
                 </Scroll>
                 <Scroll
-                    scrollController={useSecond() ? ctrl : undefined}
+                    controller={useSecond() ? ctrl : undefined}
                     style={{ width: 200, height: 100 }}
                 >
                     <View style={{ width: 200, height: 400 }} />
@@ -830,7 +830,7 @@ fn cross_parent_move_keeps_old_new_parents_and_js_edges_consistent() {
             const leftRect = left.sceneRect();
             const rightRect = right.sceneRect();
             const itemRect = item.sceneRect();
-            if (itemRect.x < rightRect.x || itemRect.x < leftRect.x + leftRect.w) {
+            if (itemRect.x < rightRect.x || itemRect.x < leftRect.x + leftRect.width) {
                 throw Error("item did not move into right parent: " + JSON.stringify({ leftRect, rightRect, itemRect }));
             }
         };
@@ -975,7 +975,7 @@ fn js_scroll_to_animated_uses_250_30_spring_even_with_custom_snap() {
         const ctrl = createScrollController();
         mount(() => (
             <Scroll
-                scrollController={ctrl}
+                controller={ctrl}
                 physics={{ snap: { stiffness: 20, damping: 100 } }}
                 style={{ width: 100, height: 100 }}
             >
@@ -1071,7 +1071,7 @@ fn on_size_change_lifecycle_scroll_eligibility_coexistence_and_reentrancy() {
             });
         };
         mount(() => (
-            <Scroll scrollController={ctrl} style={{ width: 200, height: 120 }}>
+            <Scroll controller={ctrl} style={{ width: 200, height: 120 }}>
                 <View style={{ width: 200, height: 600 }}>
                     <View
                         onSizeChange={withSize() ? sizeHandler : undefined}

@@ -124,22 +124,14 @@ pub(super) fn create<'js>(
             let props = data.first().cloned().ok_or(js::Error::Unknown)?;
             let props = Object::from_js(ctx, props)?;
             let axis: Option<String> = props.get("axis")?;
-            let horizontal = match axis.as_deref() {
-                Some(axis) => axis == "horizontal",
-                None => props.get::<_, Option<bool>>("horizontal")?.unwrap_or(false),
-            };
+            let horizontal = axis.as_deref() == Some("horizontal");
             let projected = kernel::null_object(ctx)?;
-            projected.set(
-                "axis",
-                axis.as_deref()
-                    .unwrap_or(if horizontal { "horizontal" } else { "vertical" }),
-            )?;
+            projected.set("axis", axis.as_deref().unwrap_or("vertical"))?;
             for name in props.keys::<String>() {
                 let name = name?;
                 if !matches!(
                     name.as_str(),
                     "axis"
-                        | "horizontal"
                         | "items"
                         | "key"
                         | "itemType"
@@ -165,7 +157,6 @@ pub(super) fn create<'js>(
                         | "gap"
                         | "stickyIndices"
                         | "controller"
-                        | "scrollController"
                         | "physics"
                         | "header"
                         | "footer"
@@ -220,11 +211,8 @@ pub(super) fn create<'js>(
             } else if !physics.is_undefined() {
                 projected.set("physics", physics)?;
             }
-            let mut controller: Value = props.get("scrollController")?;
-            if controller.is_undefined() {
-                controller = props.get("controller")?;
-            }
-            projected.set("scrollController", controller)?;
+            let controller: Value = props.get("controller")?;
+            projected.set("controller", controller)?;
             Ok(projected.into_value())
         },
     )?;

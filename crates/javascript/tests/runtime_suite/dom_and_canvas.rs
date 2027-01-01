@@ -152,7 +152,8 @@ fn a_function_returned_by_a_component_has_its_own_render_effect() {
 #[test]
 fn scene_rect_returns_null_for_a_retired_node() {
     let source = tsx(r#"
-        import { debug, mount, Text, View } from "impasto";
+        import { mount, Text, View } from "impasto";
+        import { debug } from "impasto/debug";
         globalThis.unmount = mount(() => <View>
             <Text ref={node => { globalThis.savedChild = node; }}>child</Text>
         </View>);
@@ -326,7 +327,8 @@ fn lazy_iqjs_archive_loads_another_compiled_view() {
 #[test]
 fn native_canvas_blocks_mutation_and_records_path() {
     let source = tsx(r#"
-        import { Canvas, View, Path2D, mount, signal } from "impasto";
+        import { Canvas, View, mount, signal } from "impasto";
+        import { Path2D } from "impasto/canvas";
         const count = signal(0);
         const path = new Path2D("M0 0H16V16H0Z");
         mount(() => <View><Canvas style={{width: 32, height: 32}} draw={(ctx) => {
@@ -550,7 +552,8 @@ fn input_edits_publish_value_selection_and_ime() {
 #[test]
 fn rich_paragraph_overlay_native_slot_and_external_image_share_a_frame() {
     let source = tsx(r#"
-        import { View, Text, Overlay, PlatformView, Image, debug, signal, mount } from "impasto";
+        import { View, Text, Overlay, PlatformView, Image, signal, mount } from "impasto";
+        import { debug } from "impasto/debug";
         const anchor = signal(null);
         const overlay = signal(null);
         mount(() => <View>
@@ -717,7 +720,8 @@ fn store_reconcile_selector_and_async_loading_work_in_tsx() {
 #[test]
 fn collection_retires_a_detached_node_with_a_self_referencing_handler() {
     let source = tsx(r#"
-        import { View, Text, flush, signal, mount, debug } from "impasto";
+        import { View, Text, flush, signal, mount } from "impasto";
+        import { debug } from "impasto/debug";
         const show = signal(true);
         function Cycle() {
             let self;
@@ -766,7 +770,8 @@ fn descriptor_merge_only_reads_getters_when_used() {
 #[test]
 fn canvas_reads_signals_during_post_layout_paint() {
     let source = tsx(r#"
-        import { Canvas, Path2D, mount, signal } from "impasto";
+        import { Canvas, mount, signal } from "impasto";
+        import { Path2D } from "impasto/canvas";
         const offset = signal(0);
         const path = new Path2D("M0 0H5V5H0Z");
         let draws = 0;
@@ -803,7 +808,8 @@ fn canvas_reads_signals_during_post_layout_paint() {
 #[test]
 fn canvas_reads_color_scheme_and_token_signals_during_paint() {
     let source = tsx(r##"
-        import { Canvas, Path2D, colorScheme, mount, setColorScheme, setTheme, token } from "impasto";
+        import { Canvas, colorScheme, mount, setColorScheme, setTheme, token } from "impasto";
+        import { Path2D } from "impasto/canvas";
         setTheme({ accent: { light: "#112233", dark: "#445566" } });
         const accent = token("accent");
         const path = new Path2D("M0 0H5V5H0Z");
@@ -844,7 +850,8 @@ fn canvas_reads_color_scheme_and_token_signals_during_paint() {
 #[test]
 fn path2d_pattern_and_offscreen_canvas_apis_work_in_js() {
     let source = tsx(r##"
-        import { Canvas, Path2D, createOffscreenCanvas, mount } from "impasto";
+        import { Canvas, mount } from "impasto";
+        import { Path2D, createOffscreenCanvas } from "impasto/canvas";
         const p = new Path2D();
         p.moveTo(0, 0);
         p.lineTo(100, 0);
@@ -935,7 +942,8 @@ fn path2d_pattern_and_offscreen_canvas_apis_work_in_js() {
 #[test]
 fn offscreen_commit_during_canvas_draw_does_not_request_extra_frame() {
     let source = tsx(r##"
-        import { Canvas, createOffscreenCanvas, signal, mount } from "impasto";
+        import { Canvas, signal, mount } from "impasto";
+        import { createOffscreenCanvas } from "impasto/canvas";
         const tick = signal(0);
         let off = null;
         mount(() => <Canvas style={{ width: 64, height: 64 }} draw={(ctx) => {
@@ -1326,7 +1334,7 @@ fn mount_root_fills_viewport_for_percentage_children() {
         ));
         globalThis.checkRect = () => {
             const r = boxEl.rect();
-            if (!r || r.w !== 400 || r.h !== 800) {
+            if (!r || r.width !== 400 || r.height !== 800 || "w" in r || "h" in r) {
                 throw Error("unexpected rect: " + JSON.stringify(r));
             }
         };
@@ -1457,7 +1465,8 @@ fn idle_gc_needed_tracks_structural_mutations_not_text_updates() {
 #[test]
 fn motion_clamp_and_diff_clamp_reject_invalid_bounds_in_js() {
     let source = tsx(r#"
-        import { motionValue, diffClamp, mount, View } from "impasto";
+        import { mount, View } from "impasto";
+        import { motionValue, diffClamp } from "impasto/motion";
         const mv = motionValue(10);
         const checkRangeError = (fn) => {
             try { fn(); return false; } catch (e) { return e instanceof RangeError; }
@@ -1536,4 +1545,194 @@ fn each_publishes_new_children_even_when_removed_row_cleanup_throws() {
         faults.iter().any(|f| f.message.contains("cleanup boom")),
         "expected cleanup error to be recorded as a fault: {faults:?}"
     );
+}
+
+#[test]
+fn vector_draws_in_canvas_without_importing_canvas_module() {
+    let source = tsx(r##"
+        import { Canvas, mount } from "impasto";
+        import { vector } from "impasto:rt";
+        const icon = vector(24, 24, [
+            ["M0 0L12 0L12 12Z", [["#0197e3"], 1, 0], null, [1, 0, 0, 1, 2, 3], false],
+        ]);
+        const stroke = vector(24, 24, ["M2 2L9 9", "M18 6L21 9"], [["currentColor"], 1, 1.5, 1, 0, 4, null, 0], true);
+        let draws = 0;
+        mount(() => <Canvas style={{ width: 24, height: 24 }} draw={(ctx) => {
+            icon.draw(ctx, { color: [255, 0, 0, 255] });
+            stroke.draw(ctx, { color: "red", opacity: 0.5 });
+            draws++;
+        }}/>);
+        globalThis.drawCount = () => draws;
+    "##);
+    let mut app = impasto_javascript::session::JsSession::open(
+        &source,
+        "vector-no-canvas-import.js",
+        impasto::ui::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount vector canvas");
+    app.metrics(&metrics());
+    let first = pump_first(&mut app);
+    let faults = app.take_faults();
+    assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+    let mut saw_icon_fill = false;
+    let mut saw_stroke_op = false;
+    visit_commands(&first, &mut |command, _, _| {
+        if let Command::Canvas { list, .. } = command {
+            for op in list.ops() {
+                if let impasto::ui::scene::CanvasOp::Fill { paint, .. }
+                | impasto::ui::scene::CanvasOp::Vector { paint, .. } = op
+                    && paint.brush == impasto::ui::scene::CanvasBrush::Color([255, 0, 0, 255])
+                {
+                    if paint.alpha == 255 {
+                        saw_icon_fill = true;
+                    } else if paint.alpha > 0 {
+                        saw_stroke_op = true;
+                    }
+                }
+            }
+        }
+    });
+    assert!(
+        saw_icon_fill && saw_stroke_op,
+        "expected fill and translucent stroke ops from VectorAsset.draw (fill={saw_icon_fill}, stroke={saw_stroke_op})"
+    );
+    app.test_eval("if (drawCount() <= 0) throw new Error('expected drawCount > 0');")
+        .expect("verify drawCount > 0");
+}
+
+#[test]
+fn vector_created_before_canvas_import_shares_path_and_offscreen_interop() {
+    let source = tsx(r##"
+        import { Canvas, mount } from "impasto";
+        import { vector } from "impasto:rt";
+        const icon = vector(24, 24, [
+            ["M0 0L12 0L12 12Z", [["#0197e3"], 1, 0], null, null, false],
+        ]);
+        const stroke = vector(24, 24, ["M2 2L9 9"], [["currentColor"], 1, 1, 0, 0, 4, null, 0], true);
+        let canvasNode = null;
+        let draws = 0;
+        let canvasApi = null;
+        let off = null;
+        mount(() => <Canvas ref={(node) => { canvasNode = node; }} style={{ width: 24, height: 24 }} draw={(ctx) => {
+            icon.draw(ctx, { color: [0, 128, 255, 255] });
+            stroke.draw(ctx, { color: "#ff0000" });
+            if (canvasApi) {
+                const { Path2D, createOffscreenCanvas } = canvasApi;
+                const extra = new Path2D("M1 1L5 1L5 5Z");
+                if (!(extra instanceof Path2D)) throw new Error("Path2D identity mismatch");
+                ctx.fill(extra);
+                off = createOffscreenCanvas(16, 16);
+                const octx = off.getContext("2d");
+                icon.draw(octx, { color: [0, 255, 0, 255] });
+                octx.stroke(extra);
+                off.commit();
+                ctx.drawImage(off, 0, 0, 24, 24);
+            }
+            draws++;
+        }}/>);
+        globalThis.drawCount = () => draws;
+        globalThis.loadAndRedraw = async () => {
+            canvasApi = await import("impasto/canvas");
+            canvasApi.invalidateCanvas(canvasNode);
+        };
+    "##);
+    let mut app = impasto_javascript::session::JsSession::open(
+        &source,
+        "vector-canvas-interop.js",
+        impasto::ui::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount vector interop");
+    app.metrics(&metrics());
+    pump_first(&mut app);
+    assert!(app.take_faults().is_empty());
+
+    // Keep a second independent session alive simultaneously to verify per-context isolation.
+    let mut peer = impasto_javascript::session::JsSession::open(
+        &source,
+        "vector-canvas-interop-peer.js",
+        impasto::ui::text::MonoShaper::default(),
+        no_log(),
+    )
+    .expect("mount peer vector interop");
+    peer.metrics(&metrics());
+    pump_first(&mut peer);
+    assert!(peer.take_faults().is_empty());
+    drop(peer);
+
+    app.test_eval("loadAndRedraw()")
+        .expect("load impasto/canvas and invalidate");
+    let after = app.frame(session::FrameTime::at(16.0));
+    let faults = app.take_faults();
+    assert!(
+        faults.is_empty(),
+        "unexpected faults after dynamic import: {faults:?}"
+    );
+    let mut saw_icon = false;
+    let mut saw_stroke = false;
+    let mut saw_extra = false;
+    let mut saw_image = false;
+    visit_commands(&after, &mut |command, _, _| {
+        if let Command::Canvas { list, .. } = command {
+            for op in list.ops() {
+                match op {
+                    impasto::ui::scene::CanvasOp::Fill { paint, .. }
+                    | impasto::ui::scene::CanvasOp::Vector { paint, .. } => match paint.brush {
+                        impasto::ui::scene::CanvasBrush::Color([0, 128, 255, 255]) => {
+                            saw_icon = true;
+                        }
+                        impasto::ui::scene::CanvasBrush::Color([255, 0, 0, 255]) => {
+                            saw_stroke = true;
+                        }
+                        impasto::ui::scene::CanvasBrush::Color([0, 0, 0, 255]) => {
+                            saw_extra = true;
+                        }
+                        _ => {}
+                    },
+                    impasto::ui::scene::CanvasOp::Image(img)
+                        if img
+                            .source
+                            .starts_with(impasto::ui::scene::image::OFFSCREEN_TEXTURE_PREFIX) =>
+                    {
+                        saw_image = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    assert!(
+        saw_icon,
+        "expected icon fill/vector op after dynamic import"
+    );
+    assert!(saw_stroke, "expected vector stroke op after dynamic import");
+    assert!(saw_extra, "expected Path2D fill op after dynamic import");
+    assert!(
+        saw_image,
+        "expected offscreen CanvasOp::Image after dynamic import"
+    );
+    let offscreens = &after.layers.as_ref().expect("layers").offscreen_canvases;
+    assert_eq!(offscreens.len(), 1);
+    let mut off_icon = false;
+    let mut off_stroke = false;
+    for op in &offscreens[0].body.ops {
+        if let impasto::ui::scene::CanvasOp::Fill { paint, .. }
+        | impasto::ui::scene::CanvasOp::Vector { paint, .. } = op
+        {
+            match paint.brush {
+                impasto::ui::scene::CanvasBrush::Color([0, 255, 0, 255]) => off_icon = true,
+                impasto::ui::scene::CanvasBrush::Color([0, 0, 0, 255]) => off_stroke = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        off_icon && off_stroke,
+        "expected icon and Path2D ops on offscreen context (icon={off_icon}, stroke={off_stroke})"
+    );
+    app.test_eval(
+        "if (drawCount() !== 2) throw new Error('expected drawCount === 2, got ' + drawCount());",
+    )
+    .expect("verify drawCount === 2");
 }

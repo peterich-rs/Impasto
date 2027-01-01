@@ -300,11 +300,13 @@ unsafe extern "C" fn mark_managed<S: 'static>(
     // SAFETY: the object is alive during GC mark and `raw` points to a valid `Rc<ManagedSlot<S>>`.
     let slot = unsafe { &**raw };
     // EdgeStore is only micro-borrowed during individual EdgeView/EdgeMut operations (never across JS/GC).
-    if let Ok(edges) = slot.edges.try_borrow() {
-        for edge in edges.slots.iter().flatten() {
-            // SAFETY: each stored edge is a live `JSValue` owned by this runtime.
-            unsafe { qjs::JS_MarkValue(rt, *edge, mark) };
-        }
+    // Never silently skip live edges on borrow conflict: abort rather than allow premature collection.
+    let Ok(edges) = slot.edges.try_borrow() else {
+        std::process::abort();
+    };
+    for edge in edges.slots.iter().flatten() {
+        // SAFETY: each stored edge is a live `JSValue` owned by this runtime.
+        unsafe { qjs::JS_MarkValue(rt, *edge, mark) };
     }
 }
 

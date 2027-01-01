@@ -1,30 +1,9 @@
-//! Focus events, animations, IME state and font registration for the JS adapter.
+//! Focus events, IME state and font registration for the JS adapter.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::Inner;
-
-pub(super) fn anim_prop(name: &str) -> Option<impasto::ui::motion::AnimProp> {
-    Some(match name {
-        "scrollX" => impasto::ui::motion::AnimProp::ScrollX,
-        "scrollY" => impasto::ui::motion::AnimProp::ScrollY,
-        "opacity" => impasto::ui::motion::AnimProp::Opacity,
-        "translateX" => impasto::ui::motion::AnimProp::TranslateX,
-        "translateY" => impasto::ui::motion::AnimProp::TranslateY,
-        "rotate" => impasto::ui::motion::AnimProp::Rotate,
-        "scale" => impasto::ui::motion::AnimProp::Scale,
-        "scaleX" => impasto::ui::motion::AnimProp::ScaleX,
-        "scaleY" => impasto::ui::motion::AnimProp::ScaleY,
-        "borderRadius" => impasto::ui::motion::AnimProp::BorderRadius,
-        "backgroundColor" => impasto::ui::motion::AnimProp::BackgroundColor,
-        "borderColor" => impasto::ui::motion::AnimProp::BorderColor,
-        "color" => impasto::ui::motion::AnimProp::Color,
-        "overscrollX" => impasto::ui::motion::AnimProp::OverscrollX,
-        "overscrollY" => impasto::ui::motion::AnimProp::OverscrollY,
-        _ => return None,
-    })
-}
 
 const FONT_LIMIT: usize = 8;
 

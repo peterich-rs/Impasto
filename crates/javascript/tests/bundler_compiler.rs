@@ -201,7 +201,7 @@ fn warns_about_owner_dependent_calls_after_await() {
 #[test]
 fn validates_static_sksl_template_literals() {
     let path = Path::new("shader.ts");
-    let import = r#"import { registerShaderProgram as register } from "impasto";"#;
+    let import = r#"import { registerShaderProgram as register } from "impasto/canvas";"#;
     let sksl = r"half4 main(float2 coord) {\nreturn half4(1.0); }";
     compile_module(path, &format!("{import} register('valid', `{sksl}`);"))
         .expect("cooked SkSL template compiles");
@@ -505,7 +505,7 @@ mod linker {
             r#"
             import effect, { packUniforms } from "../assets/effect.sksl";
             import font from "../assets/font.ttf";
-            import { registerShaderProgram } from "impasto";
+            import { registerShaderProgram } from "impasto/canvas";
             export { font };
             export const shader = registerShaderProgram("gradient", effect);
             export const uniforms = packUniforms({ intensity: 0.5 });
@@ -780,4 +780,263 @@ mod linker {
             discovered.warnings
         );
     }
+
+    #[test]
+    fn standalone_sdk_without_packages_dir_bundles_empty_and_manifest_apps() {
+        let app = App::new();
+        let sdk = App::new();
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { mount, Text } from "impasto";
+            mount(() => <Text>empty</Text>);
+            "#,
+        );
+        // No `packages/` directory exists under `sdk.0`.
+        assert!(!sdk.0.join("packages").exists());
+
+        let empty_none = bundle(BundleOptions {
+            root: app.0.clone(),
+            framework: sdk.0.clone(),
+            entry: app.0.join("src/main.tsx"),
+            ..BundleOptions::default()
+        })
+        .expect("empty app without packages dir or manifest");
+        assert!(empty_none.code.contains("impasto"), "{}", empty_none.code);
+
+        let empty_manifest = bundle(BundleOptions {
+            root: app.0.clone(),
+            framework: sdk.0.clone(),
+            entry: app.0.join("src/main.tsx"),
+            plugins: Some(PluginManifest::new(
+                "macos".into(),
+                Default::default(),
+                Default::default(),
+                Vec::<(String, Vec<String>)>::new(),
+            )),
+            ..BundleOptions::default()
+        })
+        .expect("empty app with explicit empty manifest and no packages dir");
+        assert!(
+            empty_manifest.code.contains("impasto"),
+            "{}",
+            empty_manifest.code
+        );
+
+        let wrapper = app.write("ext-plugin/index.ts", "export const extValue = 42;");
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { mount, Text } from "impasto";
+            import { extValue } from "@impasto/ext";
+            mount(() => <Text>{extValue}</Text>);
+            "#,
+        );
+        let with_entry = bundle(BundleOptions {
+            root: app.0.clone(),
+            framework: sdk.0.clone(),
+            entry: app.0.join("src/main.tsx"),
+            plugins: Some(PluginManifest::new(
+                "macos".into(),
+                [("@impasto/ext".into(), wrapper)].into(),
+                Default::default(),
+                Vec::<(String, Vec<String>)>::new(),
+            )),
+            ..BundleOptions::default()
+        })
+        .expect("manifest entry app without packages dir");
+        assert!(with_entry.code.contains("42"), "{}", with_entry.code);
+    }
+
+    #[test]
+    fn rejects_implicit_packages_fallback_and_requires_explicit_manifest() {
+        let app = App::new();
+        let sdk_with_packages = App::new();
+        sdk_with_packages.write(
+            "packages/demo/package.json",
+            r#"{"name":"@impasto/demo","exports":{".":"./index.ts","./native":"./native.ts"}}"#,
+        );
+        sdk_with_packages.write("packages/demo/plugin.toml", "name = \"demo\"\n");
+        let demo_entry =
+            sdk_with_packages.write("packages/demo/index.ts", "export const fromManifest = 99;");
+        app.write(
+            "src/main.tsx",
+            r#"
+            import { fromManifest } from "@impasto/demo";
+            export const out = fromManifest;
+            "#,
+        );
+
+        // (a) `framework/packages/demo/package.json` exists, `plugins: None` -> must fail.
+        let err_with_dir = bundle(BundleOptions {
+            root: app.0.clone(),
+            framework: sdk_with_packages.0.clone(),
+            entry: app.0.join("src/main.tsx"),
+            plugins: None,
+            ..BundleOptions::default()
+        })
+        .expect_err("plugins=None must not fall back to existing framework/packages/");
+        let msg_with_dir = err_with_dir.to_string();
+        assert!(
+            msg_with_dir.contains("[dependencies]")
+                && msg_with_dir.contains("PluginManifest")
+                && msg_with_dir.contains("@impasto/demo"),
+            "unexpected error (packages dir present): {msg_with_dir}"
+        );
+
+        // Empty manifest must also reject `@impasto/demo` even when `framework/packages/` exists.
+        let err_empty_manifest = bundle(BundleOptions {
+            root: app.0.clone(),
+            framework: sdk_with_packages.0.clone(),
+            entry: app.0.join("src/main.tsx"),
+            plugins: Some(PluginManifest::new(
+                "macos".into(),
+                Default::default(),
+                Default::default(),
+                Vec::<(String, Vec<String>)>::new(),
+            )),
+            ..BundleOptions::default()
+        })
+        .expect_err("empty manifest must not fall back to framework/packages/");
+        let msg_empty_manifest = err_empty_manifest.to_string();
+        assert!(
+            msg_empty_manifest.contains("[dependencies]")
+                && msg_empty_manifest.contains("@impasto/demo"),
+            "unexpected error (empty manifest): {msg_empty_manifest}"
+        );
+
+        // (b) `framework/packages/` does not exist, `plugins: None` -> must fail.
+        let sdk_without_packages = App::new();
+        assert!(!sdk_without_packages.0.join("packages").exists());
+        let err_without_dir = bundle(BundleOptions {
+            root: app.0.clone(),
+            framework: sdk_without_packages.0.clone(),
+            entry: app.0.join("src/main.tsx"),
+            plugins: None,
+            ..BundleOptions::default()
+        })
+        .expect_err("plugins=None without framework/packages/ must fail");
+        let msg_without_dir = err_without_dir.to_string();
+        assert!(
+            msg_without_dir.contains("[dependencies]")
+                && msg_without_dir.contains("PluginManifest")
+                && msg_without_dir.contains("@impasto/demo"),
+            "unexpected error (packages dir absent): {msg_without_dir}"
+        );
+
+        // (c) Explicit `PluginManifest` resolves and bundles successfully.
+        let bundled = bundle(BundleOptions {
+            root: app.0.clone(),
+            framework: sdk_without_packages.0.clone(),
+            entry: app.0.join("src/main.tsx"),
+            plugins: Some(PluginManifest::new(
+                "macos".into(),
+                [("@impasto/demo".into(), demo_entry)].into(),
+                Default::default(),
+                Vec::<(String, Vec<String>)>::new(),
+            )),
+            ..BundleOptions::default()
+        })
+        .expect("explicit PluginManifest must resolve and bundle");
+        assert!(bundled.code.contains("99"), "{}", bundled.code);
+    }
+}
+
+#[test]
+fn split_modules_reject_moved_and_deleted_aliases_and_reexports() {
+    let path = Path::new("split.tsx");
+    for (symbol, target_module) in [
+        ("animate", "impasto/motion"),
+        ("motionValue", "impasto/motion"),
+        ("bindMotion", "impasto/motion"),
+        ("Path2D", "impasto/canvas"),
+        ("createOffscreenCanvas", "impasto/canvas"),
+        ("invalidateCanvas", "impasto/canvas"),
+        ("registerShaderProgram", "impasto/canvas"),
+        ("debug", "impasto/debug"),
+    ] {
+        let import_err = compile_module(
+            path,
+            &format!(r#"import {{ {symbol} }} from "impasto"; void {symbol};"#),
+        )
+        .expect_err("moved export must fail from impasto");
+        assert!(
+            import_err.contains("has no export") && import_err.contains(target_module),
+            "{symbol}: {import_err}"
+        );
+
+        let reexport_err =
+            compile_module(path, &format!(r#"export {{ {symbol} }} from "impasto";"#))
+                .expect_err("moved re-export must fail from impasto");
+        assert!(
+            reexport_err.contains("has no export") && reexport_err.contains(target_module),
+            "{symbol}: {reexport_err}"
+        );
+    }
+
+    for (module, alias) in [
+        ("impasto", "stopAnimation"),
+        ("impasto/motion", "stopAnimation"),
+        ("impasto", "subtract"),
+        ("impasto/motion", "subtract"),
+        ("impasto/motion", "multiply"),
+        ("impasto/motion", "divide"),
+        ("impasto/motion", "modulo"),
+    ] {
+        let err = compile_module(
+            path,
+            &format!(r#"import {{ {alias} }} from "{module}"; void {alias};"#),
+        )
+        .expect_err("deleted alias must fail");
+        assert!(err.contains("has no export"), "{module}.{alias}: {err}");
+    }
+}
+
+#[test]
+fn explicit_if_and_each_imports_compile_and_subpath_unused_imports_elide() {
+    let source = r#"
+        import { If, Each, If as Show, Each as For, View, Text, signal } from "impasto";
+        import { motionValue, sub, mul, div, mod } from "impasto/motion";
+        import { Path2D } from "impasto/canvas";
+        import { debug } from "impasto/debug";
+        export const App = () => {
+            const ok = signal(true);
+            const items = signal([1, 2]);
+            return (
+                <View>
+                    <If when={ok()}>
+                        <Each of={items()}>{(item) => <Text>{item()}</Text>}</Each>
+                    </If>
+                    <Show when={ok()}>
+                        <For of={items()}>{(item) => <Text>{item()}</Text>}</For>
+                    </Show>
+                </View>
+            );
+        };
+        export type Unused = typeof motionValue | typeof sub | typeof mul | typeof div | typeof mod | typeof Path2D | typeof debug;
+    "#;
+    let compiled = compile_module(Path::new("flow.tsx"), source).expect("compile explicit flow");
+    assert!(compiled.code.contains("_$cond"), "{}", compiled.code);
+    assert!(compiled.code.contains("_$each"), "{}", compiled.code);
+    assert!(
+        !compiled.code.contains("impasto/motion")
+            && !compiled.code.contains("impasto/canvas")
+            && !compiled.code.contains("impasto/debug"),
+        "unused subpath imports must elide: {}",
+        compiled.code
+    );
+    assert!(
+        compiled
+            .code
+            .contains(r#"import { signal } from "impasto";"#),
+        "only signal should remain imported from impasto: {}",
+        compiled.code
+    );
+
+    let reexport = compile_module(
+        Path::new("reexport.ts"),
+        r#"export { If, Each } from "impasto"; export { sub, mul, div, mod } from "impasto/motion";"#,
+    )
+    .expect("valid re-exports from split modules");
+    assert!(reexport.code.contains("If") && reexport.code.contains("Each"));
 }

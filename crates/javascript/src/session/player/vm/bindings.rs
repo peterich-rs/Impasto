@@ -12,8 +12,6 @@ use impasto::ui::tree::{DragClaim, NodeId};
 pub(in crate::session::player::vm) enum RouteVariant {
     Bubble,
     Capture,
-    /// `onPointerEnter` / `onPointerLeave` alias sharing `Hover` / `Leave` in the engine.
-    PointerAlias,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,17 +35,10 @@ impl EventRoute {
         }
     }
 
-    pub(in crate::session::player::vm) const fn pointer_alias(kind: EventKind) -> Self {
-        Self {
-            kind,
-            variant: RouteVariant::PointerAlias,
-        }
-    }
-
     pub(in crate::session::player::vm) const fn engine_phase(self) -> EventPhase {
         match self.variant {
             RouteVariant::Capture => EventPhase::Capture,
-            RouteVariant::Bubble | RouteVariant::PointerAlias => EventPhase::Bubble,
+            RouteVariant::Bubble => EventPhase::Bubble,
         }
     }
 
@@ -55,28 +46,8 @@ impl EventRoute {
         let offset = match self.variant {
             RouteVariant::Bubble => 0,
             RouteVariant::Capture => 32,
-            RouteVariant::PointerAlias => 64,
         };
         1_u128 << (offset + self.kind as u32)
-    }
-
-    pub(in crate::session::player::vm) const fn alternate_pointer_route(self) -> Option<Self> {
-        match (self.kind, self.variant) {
-            (EventKind::Hover | EventKind::Leave, RouteVariant::Bubble) => {
-                Some(Self::pointer_alias(self.kind))
-            }
-            (EventKind::Hover | EventKind::Leave, RouteVariant::PointerAlias) => {
-                Some(Self::bubble(self.kind))
-            }
-            _ => None,
-        }
-    }
-}
-
-pub(super) const fn pointer_alias(kind: EventKind) -> Option<EventRoute> {
-    match kind {
-        EventKind::Hover | EventKind::Leave => Some(EventRoute::pointer_alias(kind)),
-        _ => None,
     }
 }
 
@@ -92,15 +63,8 @@ pub(super) const GESTURES: &[(&str, EventRoute)] = &[
     ("onKey", EventRoute::bubble(EventKind::Key)),
     ("onText", EventRoute::bubble(EventKind::Text)),
     ("onComposing", EventRoute::bubble(EventKind::Composing)),
-    ("onHover", EventRoute::bubble(EventKind::Hover)),
-    (
-        "onPointerEnter",
-        EventRoute::pointer_alias(EventKind::Hover),
-    ),
-    (
-        "onPointerLeave",
-        EventRoute::pointer_alias(EventKind::Leave),
-    ),
+    ("onPointerEnter", EventRoute::bubble(EventKind::Hover)),
+    ("onPointerLeave", EventRoute::bubble(EventKind::Leave)),
     ("onPointerDown", EventRoute::bubble(EventKind::PointerDown)),
     ("onPointerMove", EventRoute::bubble(EventKind::PointerMove)),
     ("onPointerUp", EventRoute::bubble(EventKind::PointerUp)),
@@ -141,7 +105,6 @@ pub(super) const GESTURES: &[(&str, EventRoute)] = &[
     ),
     ("onKeyDownCapture", EventRoute::capture(EventKind::KeyDown)),
     ("onKeyUpCapture", EventRoute::capture(EventKind::KeyUp)),
-    ("onLeave", EventRoute::bubble(EventKind::Leave)),
     ("onWheel", EventRoute::bubble(EventKind::Wheel)),
     (
         "onSecondaryClick",
@@ -349,11 +312,7 @@ pub(super) fn set_route<'js>(
     if route == EventRoute::bubble(EventKind::Zoom) {
         host.enqueue(Op::ZoomTarget { id, enabled });
     }
-    let alternate_enabled = route
-        .alternate_pointer_route()
-        .is_some_and(|alternate| has_route(host, id.to_raw(), alternate));
     if !matches!(route.kind, EventKind::Zoom | EventKind::ScrollOffset)
-        && (enabled || !alternate_enabled)
         && dom::node::lookup_tag(host, id).is_some()
     {
         host.enqueue(Op::EventListener(
@@ -724,8 +683,6 @@ fn window_rect<'js>(ctx: &Ctx<'js>, rect: impasto::ui::Rect) -> js::Result<Objec
     value.set("y", rect.y)?;
     value.set("width", rect.w)?;
     value.set("height", rect.h)?;
-    value.set("w", rect.w)?;
-    value.set("h", rect.h)?;
     Ok(value)
 }
 
@@ -746,7 +703,6 @@ pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Val
         (metrics.height * metrics.device_pixel_ratio).round(),
     )?;
     snapshot.set("devicePixelRatio", metrics.device_pixel_ratio)?;
-    snapshot.set("scale", metrics.device_pixel_ratio)?;
     snapshot.set("safeAreaInsets", window_insets(ctx, metrics.padding)?)?;
     if let Some(animation) = metrics.keyboard_animation {
         let value = Object::new(ctx.clone())?;
@@ -798,7 +754,6 @@ pub(super) fn window_metrics<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Val
         snapshot.set("keyboardOcclusion", window_rect(ctx, rect)?)?;
     }
     for (name, value) in [
-        ("padding", metrics.padding),
         ("viewInsets", metrics.view_insets),
         ("systemGestureInsets", metrics.system_gesture_insets),
     ] {
@@ -812,14 +767,6 @@ pub(super) fn settings<'js>(host: &Host, ctx: &Ctx<'js>) -> js::Result<Value<'js
     let object = Object::new(ctx.clone())?;
     object.set("locale", settings.locale.as_str())?;
     object.set("textScale", settings.text_scale)?;
-    object.set(
-        "brightness",
-        if settings.brightness == impasto::session::Brightness::Dark {
-            "dark"
-        } else {
-            "light"
-        },
-    )?;
     object.set("reduceMotion", settings.reduce_motion)?;
     object.set("reduceTransparency", settings.reduce_transparency)?;
     object.set("boldText", settings.bold_text)?;
