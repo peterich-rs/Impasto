@@ -1,12 +1,12 @@
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
 
-pub(super) fn read_pasteboard_html() -> Option<String> {
+pub(crate) fn read_pasteboard_html() -> Option<String> {
     let text = pasteboard_string("public.html");
     if text.is_empty() { None } else { Some(text) }
 }
 
-pub(super) fn read_pasteboard() -> String {
+pub(crate) fn read_pasteboard() -> String {
     pasteboard_string("public.utf8-plain-text")
 }
 

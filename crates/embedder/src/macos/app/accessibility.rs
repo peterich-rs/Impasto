@@ -22,20 +22,20 @@ struct AccessibilityDemand {
 }
 
 #[derive(Clone)]
-pub(super) struct AccessibilitySubscription {
+pub(crate) struct AccessibilitySubscription {
     poster: Poster,
     demand: Arc<Mutex<AccessibilityDemand>>,
 }
 
 impl AccessibilitySubscription {
-    pub(super) fn new(poster: Poster) -> Self {
+    pub(crate) fn new(poster: Poster) -> Self {
         Self {
             poster,
             demand: Arc::default(),
         }
     }
 
-    pub(super) fn refresh(&self) {
+    pub(crate) fn refresh(&self) {
         let workspace = NSWorkspace::sharedWorkspace();
         let system = workspace.isVoiceOverEnabled() || workspace.isSwitchControlEnabled();
         let mut demand = self
@@ -49,7 +49,7 @@ impl AccessibilitySubscription {
         }
     }
 
-    pub(super) fn queried(&self) {
+    pub(crate) fn queried(&self) {
         let start_timer = self
             .demand
             .lock()
@@ -98,7 +98,7 @@ const AX_WORKSPACE_KEYS: [&str; 2] = ["voiceOverEnabled", "switchControlEnabled"
 define_class!(
     #[unsafe(super(NSObject))]
     #[ivars = AccessibilitySubscription]
-    pub(super) struct AccessibilityObserver;
+    pub(crate) struct AccessibilityObserver;
 
     // SAFETY: NSObject provides the required protocol methods.
     unsafe impl NSObjectProtocol for AccessibilityObserver {}
@@ -119,7 +119,7 @@ define_class!(
 );
 
 impl AccessibilityObserver {
-    pub(super) fn watch(subscription: AccessibilitySubscription) -> Retained<Self> {
+    pub(crate) fn watch(subscription: AccessibilitySubscription) -> Retained<Self> {
         let observer = Self::alloc().set_ivars(subscription);
         // SAFETY: The observer inherits NSObject's designated initializer.
         let observer: Retained<Self> = unsafe { msg_send![super(observer), init] };
@@ -139,7 +139,7 @@ impl AccessibilityObserver {
         observer
     }
 
-    pub(super) fn unwatch(&self) {
+    pub(crate) fn unwatch(&self) {
         let workspace = NSWorkspace::sharedWorkspace();
         for key in AX_WORKSPACE_KEYS {
             // SAFETY: These are exactly the two registrations installed by watch.

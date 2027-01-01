@@ -671,7 +671,7 @@ fn selector_name(selector: Sel) -> String {
 }
 
 /// Trimmed launch URL. Empty is not a URL.
-fn command_key(selector: &str) -> Option<crate::types::KeyPress> {
+pub(crate) fn command_key(selector: &str) -> Option<crate::types::KeyPress> {
     let (key, shift) = match selector {
         "insertNewline:" => (Key::Enter, false),
         "insertTab:" => (Key::Tab, false),

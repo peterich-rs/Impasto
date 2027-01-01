@@ -290,14 +290,44 @@ public final class ImpastoSurface {
         syncMetalLayer(view: view, metrics: metrics, handle: h)
     }
 
-    func inspectEmbeddedView(_ view: MetalView) {
+    func inspectEmbeddedView(
+        _ view: MetalView,
+        lifecycle: Lifecycle? = nil,
+        focused: Bool? = nil,
+        traits: UITraitCollection? = nil
+    ) {
         guard let h = handle else { return }
+        if controller != nil && controller?.isVisible == true { return }
         boundView = view
-        guard let scene = view.window?.windowScene, let metrics = ViewMetrics(view) else {
+        let resolvedLifecycle: Lifecycle = if let lifecycle {
+            lifecycle
+        } else if let scene = view.window?.windowScene, !view.isHidden, view.window?.isHidden != true {
+            switch scene.activationState {
+            case .foregroundActive: .resumed
+            case .foregroundInactive: .inactive
+            case .background: .paused
+            case .unattached: .detached
+            @unknown default: .hidden
+            }
+        } else if view.window?.windowScene != nil {
+            .hidden
+        } else {
+            .detached
+        }
+        let resolvedFocus = focused ?? (resolvedLifecycle == .resumed && view.window?.isKeyWindow == true)
+        window?.setLifecycle(resolvedLifecycle, focused: resolvedFocus)
+        guard resolvedLifecycle == .resumed || resolvedLifecycle == .inactive,
+              let scene = view.window?.windowScene,
+              let metrics = ViewMetrics(view)
+        else {
+            view.cancelPointers()
             retireLayer()
             return
         }
         window?.bindScene(scene)
+        if let traits {
+            window?.updateSettings(for: traits)
+        }
         syncMetalLayer(view: view, metrics: metrics, handle: h)
     }
 
@@ -390,8 +420,15 @@ public final class ImpastoSurface {
         return true
     }
 
-    func key(_ candidate: ImpastoViewController, name: String, modifiers: UInt32, released: Bool = false) -> Bool {
-        guard controller === candidate, candidate.hasWindowFocus,
+    func key(
+        _ candidate: ImpastoViewController?,
+        name: String,
+        modifiers: UInt32,
+        released: Bool = false,
+        embeddedFocused: Bool = false
+    ) -> Bool {
+        guard (candidate == nil || controller === candidate),
+              (candidate?.hasWindowFocus ?? embeddedFocused),
               let h = handle, let activeLayer
         else { return false }
         withEventDispatch {
@@ -498,6 +535,8 @@ public final class ImpastoSurface {
             self.retiring = nil
             if let controller {
                 inspect(controller)
+            } else if let embedded = boundView?.owner as? ImpastoView {
+                embedded.refreshEmbeddedSurface()
             } else if let boundView {
                 inspectEmbeddedView(boundView)
             }

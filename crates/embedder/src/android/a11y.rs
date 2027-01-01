@@ -66,6 +66,19 @@ pub fn role_ordinal(role: SemanticsRole) -> i32 {
         SemanticsRole::Menu => 22,
         SemanticsRole::MenuItem => 23,
         SemanticsRole::Separator => 24,
+        SemanticsRole::Dialog => 25,
+        SemanticsRole::AlertDialog => 26,
+        SemanticsRole::Alert => 27,
+        SemanticsRole::Status => 28,
+        SemanticsRole::ProgressBar => 29,
+        SemanticsRole::List => 30,
+        SemanticsRole::ListItem => 31,
+        SemanticsRole::Group => 32,
+        SemanticsRole::SpinButton => 33,
+        SemanticsRole::Complementary => 34,
+        SemanticsRole::Toolbar => 35,
+        SemanticsRole::Heading => 36,
+        SemanticsRole::Link => 37,
     }
 }
 
@@ -168,5 +181,53 @@ mod tests {
         let mut button = node(3, Some(1), SemanticsRole::Button, "Minus");
         button.actions = SemanticsActions(SemanticsActions::ACTIVATE);
         assert!(is_clickable(button.actions.0));
+    }
+
+    #[test]
+    fn all_38_roles_have_unique_contiguous_ordinals() {
+        let roles = [
+            SemanticsRole::Generic,
+            SemanticsRole::Button,
+            SemanticsRole::Text,
+            SemanticsRole::Image,
+            SemanticsRole::Scroll,
+            SemanticsRole::Switch,
+            SemanticsRole::TextField,
+            SemanticsRole::SearchField,
+            SemanticsRole::TextArea,
+            SemanticsRole::TabList,
+            SemanticsRole::Tab,
+            SemanticsRole::TabPanel,
+            SemanticsRole::CheckBox,
+            SemanticsRole::Radio,
+            SemanticsRole::RadioGroup,
+            SemanticsRole::Slider,
+            SemanticsRole::ListBox,
+            SemanticsRole::Option,
+            SemanticsRole::Tree,
+            SemanticsRole::TreeItem,
+            SemanticsRole::Table,
+            SemanticsRole::ComboBox,
+            SemanticsRole::Menu,
+            SemanticsRole::MenuItem,
+            SemanticsRole::Separator,
+            SemanticsRole::Dialog,
+            SemanticsRole::AlertDialog,
+            SemanticsRole::Alert,
+            SemanticsRole::Status,
+            SemanticsRole::ProgressBar,
+            SemanticsRole::List,
+            SemanticsRole::ListItem,
+            SemanticsRole::Group,
+            SemanticsRole::SpinButton,
+            SemanticsRole::Complementary,
+            SemanticsRole::Toolbar,
+            SemanticsRole::Heading,
+            SemanticsRole::Link,
+        ];
+        assert_eq!(roles.len(), 38);
+        for (expected, role) in roles.into_iter().enumerate() {
+            assert_eq!(role_ordinal(role), i32::try_from(expected).unwrap());
+        }
     }
 }

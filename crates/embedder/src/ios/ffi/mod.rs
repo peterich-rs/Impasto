@@ -142,6 +142,9 @@ pub unsafe extern "C" fn impasto_ios_runtime_open_url(
         let (Some(rt), Some(url)) = (unsafe { (arc_clone_raw(runtime), string(url)) }) else {
             return false;
         };
+        let Some(url) = crate::ios::validated_inbound_url(Some(&url), None) else {
+            return false;
+        };
         rt.runtime.open_url(&url)
     })
 }
@@ -476,7 +479,9 @@ pub unsafe extern "C" fn impasto_ios_window_open_url(
             return;
         }
         // SAFETY: `window` and `url` are valid for this call.
-        if let (Some(win), Some(url)) = unsafe { (arc_clone_raw(window), string(url)) } {
+        if let (Some(win), Some(url)) = unsafe { (arc_clone_raw(window), string(url)) }
+            && let Some(url) = crate::ios::validated_inbound_url(Some(&url), None)
+        {
             win.window.open_url(&url);
         }
     });
@@ -605,7 +610,8 @@ pub unsafe extern "C" fn impasto_ios_script_create(
         // SAFETY: optional `entry_path` is null or a valid C string for this call.
         let entry = unsafe { string(entry_path) };
         // SAFETY: optional `initial_url` is null or a valid C string for this call.
-        let url = unsafe { string(initial_url) }.filter(|s| !s.is_empty());
+        let url =
+            crate::ios::validated_inbound_url(unsafe { string(initial_url) }.as_deref(), None);
         // SAFETY: optional `group` is null or a live handle for this call.
         let shared_group = unsafe { arc_clone_raw(group) }.map(|g| g.group.clone());
         let program = match bundle::load_script_program(&rt.bundle_root, entry.as_deref()) {

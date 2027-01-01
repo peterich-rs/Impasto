@@ -144,7 +144,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeRuntimeOpenUrl<'
         let Some(rt) = runtime_handle(runtime) else {
             return Ok(false);
         };
-        let Some(url) = crate::android::nonempty_url(java_string(env, &url)?.as_deref()) else {
+        let Some(url) = crate::android::validated_deep_link_url(java_string(env, &url)?.as_deref())
+        else {
             return Ok(false);
         };
         Ok(rt.runtime.open_url(&url))
@@ -437,7 +438,9 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeWindowOpenUrl<'l
         let Some(win) = window_handle(window) else {
             return Ok(());
         };
-        if let Some(url) = crate::android::nonempty_url(java_string(env, &url)?.as_deref()) {
+        if let Some(url) =
+            crate::android::validated_deep_link_url(java_string(env, &url)?.as_deref())
+        {
             win.window.open_url(&url);
         }
         Ok(())
@@ -784,7 +787,8 @@ pub extern "system" fn Java_dev_impasto_host_NativeBridge_nativeCreateScriptCont
             return Ok(0);
         };
         let script = java_string(env, &script)?;
-        let launch_url = crate::android::nonempty_url(java_string(env, &launch_url)?.as_deref());
+        let launch_url =
+            crate::android::validated_deep_link_url(java_string(env, &launch_url)?.as_deref());
         let shared_state = state_group_handle(shared_state_group).map(|g| g.group.clone());
         let callback = env.new_global_ref(&callback)?;
         let req = ScriptRequest {

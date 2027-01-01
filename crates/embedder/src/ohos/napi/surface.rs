@@ -595,7 +595,8 @@ pub(super) unsafe extern "C" fn napi_create_script_context(
             return 0;
         };
         let script = prop_str(env, cfg_obj, c"script");
-        let launch_url = nonempty_url(prop_str(env, cfg_obj, c"launchUrl").as_deref());
+        let launch_url =
+            validated_inbound_url(prop_str(env, cfg_obj, c"launchUrl").as_deref(), None);
         let group_id = prop_i64(env, cfg_obj, c"sharedStateGroup");
         let shared_state = state_group_handle(group_id).map(|g| g.group.clone());
         match create_script_context(env, &rt, callbacks_obj, script, launch_url, shared_state) {

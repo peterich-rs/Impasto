@@ -33,6 +33,7 @@ public final class ImpastoWindowController: NSWindowController {
             defer: false
         )
         nsWindow.title = title
+        nsWindow.acceptsMouseMovedEvents = true
         nsWindow.center()
 
         guard let impastoWindow = runtime.createWindow(for: nsWindow),
@@ -57,6 +58,7 @@ public final class ImpastoWindowController: NSWindowController {
         super.init(window: nsWindow)
 
         nsWindow.contentView = impastoView
+        impastoWindow.syncWindowState()
         surface.onRequestExit = { [weak nsWindow] in nsWindow?.close() }
         scriptContext.prepare { [weak self, weak surface, weak scriptContext] result in
             guard let self, let surface, let scriptContext,

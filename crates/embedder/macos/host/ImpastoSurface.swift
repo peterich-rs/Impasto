@@ -8,6 +8,35 @@ private final class SurfaceCallbackBox {
     init(_ surface: ImpastoSurface) { self.surface = surface }
 }
 
+public struct ImpastoDragRegion: Equatable, Sendable {
+    public let bounds: CGRect
+    public let isDrag: Bool
+
+    public init(bounds: CGRect, isDrag: Bool) {
+        self.bounds = bounds
+        self.isDrag = isDrag
+    }
+
+    static func decodeArray(json: String) -> [ImpastoDragRegion] {
+        struct WireRegion: Decodable {
+            let x: CGFloat
+            let y: CGFloat
+            let w: CGFloat
+            let h: CGFloat
+            let kind: String
+        }
+        guard let decoded = try? JSONDecoder().decode([WireRegion].self, from: Data(json.utf8)) else {
+            return []
+        }
+        return decoded.map {
+            ImpastoDragRegion(
+                bounds: CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h),
+                isDrag: $0.kind == "drag"
+            )
+        }
+    }
+}
+
 /// Embeddable visual surface (`ImpastoSurface`) strongly owned by one `ImpastoWindow`.
 @MainActor
 public final class ImpastoSurface {
@@ -16,10 +45,12 @@ public final class ImpastoSurface {
     private var attachedLayerId: UInt64 = 0
     private var attachedScript: ImpastoScriptContext?
     private weak var drawableLayer: CAMetalLayer?
+    weak var attachedView: ImpastoView?
     let platformViews = ImpastoPlatformViews()
     private lazy var externalTextures = ExternalTextureRegistry { [weak self] in self?.handle }
 
     public var onImeUpdate: ((String) -> Void)?
+    public var onDragRegions: (([ImpastoDragRegion]) -> Void)?
     public var onRequestExit: (() -> Void)?
 
     init?(
@@ -41,7 +72,18 @@ public final class ImpastoSurface {
                 guard let context, let jsonPtr else { return }
                 let box = Unmanaged<SurfaceCallbackBox>.fromOpaque(context).takeUnretainedValue()
                 let json = String(cString: jsonPtr)
-                MainActor.assumeIsolated { box.surface?.onImeUpdate?(json) }
+                MainActor.assumeIsolated {
+                    box.surface?.attachedView?.applyImeUpdate(json: json)
+                    box.surface?.onImeUpdate?(json)
+                }
+            },
+            window_drag_regions: { context, jsonPtr in
+                guard let context, let jsonPtr else { return }
+                let box = Unmanaged<SurfaceCallbackBox>.fromOpaque(context).takeUnretainedValue()
+                let regions = ImpastoDragRegion.decodeArray(json: String(cString: jsonPtr))
+                MainActor.assumeIsolated {
+                    box.surface?.applyDragRegions(regions)
+                }
             },
             compositor_layers: { context, count in
                 guard let context else { return false }
@@ -223,6 +265,37 @@ public final class ImpastoSurface {
         externalTextures.unregister(name)
     }
 
+    func applyDragRegions(_ regions: [ImpastoDragRegion]) {
+        attachedView?.applyDragRegions(regions)
+        onDragRegions?(regions)
+    }
+
+    func setDefaultTitlebarRect(_ rect: CGRect) {
+        attachedView?.setDefaultTitlebarRect(rect)
+    }
+
+    func attachAccessibilityView(_ view: NSView) {
+        guard let h = handle else { return }
+        impasto_macos_surface_attach_view(h, Unmanaged.passUnretained(view).toOpaque())
+    }
+
+    func detachAccessibilityView() {
+        guard let h = handle else { return }
+        impasto_macos_surface_detach_view(h)
+    }
+
+    func accessibilityQueried() {
+        guard let h = handle else { return }
+        impasto_macos_surface_accessibility_queried(h)
+    }
+
+    func accessibilityChildren() -> [Any] {
+        guard let h = handle, let raw = impasto_macos_surface_accessibility_children(h) else {
+            return []
+        }
+        return Unmanaged<NSArray>.fromOpaque(raw).takeRetainedValue() as? [Any] ?? []
+    }
+
     public func sendPointer(
         pointerId: UInt32 = 0,
         phase: UInt32,
@@ -242,7 +315,94 @@ public final class ImpastoSurface {
         )
     }
 
+    public func sendPointerExit(x: Float, y: Float, timeMs: Double, modifiers: UInt32) {
+        guard let h = handle else { return }
+        impasto_macos_surface_pointer_exit(h, x, y, timeMs, modifiers)
+    }
+
+    public func sendScroll(
+        x: Float,
+        y: Float,
+        timeMs: Double,
+        modifiers: UInt32,
+        deltaX: Float,
+        deltaY: Float,
+        scrollPhase: UInt32,
+        trackpad: Bool
+    ) {
+        guard let h = handle else { return }
+        impasto_macos_surface_scroll(h, x, y, timeMs, modifiers, deltaX, deltaY, scrollPhase, trackpad)
+    }
+
+    @discardableResult
+    public func sendKeyDown(_ key: String, modifiers: UInt32, shift: Bool) -> Bool {
+        guard let h = handle else { return false }
+        return key.withCString { impasto_macos_surface_key_down(h, $0, modifiers, shift) }
+    }
+
+    @discardableResult
+    public func sendKeyUp(_ key: String, modifiers: UInt32, shift: Bool) -> Bool {
+        guard let h = handle else { return false }
+        return key.withCString { impasto_macos_surface_key_up(h, $0, modifiers, shift) }
+    }
+
+    public func sendFlagsChanged(modifiers: UInt32) {
+        guard let h = handle else { return }
+        impasto_macos_surface_flags_changed(h, modifiers)
+    }
+
+    @discardableResult
+    func performCommand(selector: Selector) -> Bool {
+        guard let h = handle else { return false }
+        return NSStringFromSelector(selector).withCString {
+            impasto_macos_surface_command_by_selector(h, $0)
+        }
+    }
+
+    func sendEditAction(_ action: UInt32) {
+        guard let h = handle else { return }
+        impasto_macos_surface_edit_action(h, action)
+    }
+
+    func imeInsert(_ text: String) {
+        guard let h = handle else { return }
+        text.withCString { impasto_macos_surface_ime_insert(h, $0) }
+    }
+
+    func imeSetMarked(_ text: String) {
+        guard let h = handle else { return }
+        text.withCString { impasto_macos_surface_ime_set_marked(h, $0) }
+    }
+
+    func imeUnmark() {
+        guard let h = handle else { return }
+        impasto_macos_surface_ime_unmark(h)
+    }
+
+    func imeRanges() -> (selection: NSRange, marked: NSRange?) {
+        guard let h = handle else { return (NSRange(location: 0, length: 0), nil) }
+        var selLoc = 0
+        var selLen = 0
+        var markLoc = 0
+        var markLen = 0
+        let hasMarked = impasto_macos_surface_ime_ranges(h, &selLoc, &selLen, &markLoc, &markLen)
+        let selection = NSRange(location: selLoc, length: selLen)
+        return (selection, hasMarked ? NSRange(location: markLoc, length: markLen) : nil)
+    }
+
+    func imeCaretRect() -> CGRect? {
+        guard let h = handle else { return nil }
+        var x: Float = 0
+        var y: Float = 0
+        var w: Float = 0
+        var hRect: Float = 0
+        guard impasto_macos_surface_ime_caret_rect(h, &x, &y, &w, &hRect) else { return nil }
+        return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(hRect))
+    }
+
     public func close() {
+        detachAccessibilityView()
+        attachedView = nil
         externalTextures.close()
         detachLayer()
         attachedScript = nil

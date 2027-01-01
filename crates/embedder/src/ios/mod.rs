@@ -49,3 +49,45 @@ pub fn install_plugins(bundle: PluginBundle) -> bool {
 pub(crate) fn installed_plugins() -> Option<PluginBundle> {
     APP_PLUGINS.get().copied()
 }
+
+/// Validates an inbound iOS URL by delegating to
+/// [`crate::host_helpers::validate_inbound_url_with_schemes`].
+pub(crate) fn validated_inbound_url(
+    text: Option<&str>,
+    allowed_schemes: Option<&[&str]>,
+) -> Option<String> {
+    crate::host_helpers::validate_inbound_url_with_schemes(text?, allowed_schemes)
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validated_inbound_url;
+
+    #[test]
+    fn validates_shared_inbound_url_vectors() {
+        for valid in [
+            "https://[::1]:8443/detail",
+            "https://例子.测试/路径?q=%E4%B8%AD%E6%96%87",
+            "myapp://open/detail?ref=a%20b",
+        ] {
+            assert_eq!(
+                validated_inbound_url(Some(valid), None).as_deref(),
+                Some(valid)
+            );
+        }
+        for invalid in [
+            "https://example.org:bad/",
+            "https://example.org:99999/",
+            "https://[not-ipv6]/",
+            "https://[::1::2]/",
+            "https://\\example.com/path",
+            "https://[]/path",
+            "https://exa mple.com/",
+            "javascript:alert(1)",
+            "android-app://com.example/http/example.com",
+        ] {
+            assert_eq!(validated_inbound_url(Some(invalid), None), None);
+        }
+    }
+}

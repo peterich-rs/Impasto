@@ -174,8 +174,9 @@ class ImpastoWindow internal constructor(
     }
 
     fun openUrl(url: String?) {
+        val safeUrl = LaunchIntentPolicy.sanitizeDeepLink(url) ?: return
         val h = handle
-        if (h != 0L) NativeBridge.nativeWindowOpenUrl(h, url)
+        if (h != 0L) NativeBridge.nativeWindowOpenUrl(h, safeUrl)
     }
 
     fun back(): Boolean {

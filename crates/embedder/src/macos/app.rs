@@ -42,9 +42,11 @@ mod power;
 mod settings;
 mod window_surface;
 
-use accessibility::{AccessibilityObserver, AccessibilitySubscription};
+pub(crate) use accessibility::{AccessibilityObserver, AccessibilitySubscription};
 use clipboard::write_pasteboard;
+pub(crate) use clipboard::{read_pasteboard, read_pasteboard_html};
 use content_view::ContentView;
+pub(crate) use content_view::command_key;
 use main_thread::{AppExit, LoopState, stop_main, wake_main};
 pub(crate) use main_thread::{dispatch_main, dispatch_main_after_cancellable, on_main};
 use settings::current_settings;
