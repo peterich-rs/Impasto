@@ -367,6 +367,37 @@ FLAVOR_VALUE = "'production'"
     }
 
     #[test]
+    fn pack_js_resolves_declared_package_dependency() {
+        let sandbox = Sandbox::new();
+        let pkg = sandbox.0.join("fixtures/ui-kit");
+        fs::create_dir_all(pkg.join("src")).expect("package src");
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@impasto/ui-kit","version":"0.1.0","type":"module","exports":{".":"./src/index.ts"}}"#,
+        )
+        .expect("package.json");
+        fs::write(
+            pkg.join("src/index.ts"),
+            "export const badge = 'declared-js-pkg-ok';\n",
+        )
+        .expect("package entry");
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'pack-dep-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n[dependencies]\n\"@impasto/ui-kit\" = { path = \"fixtures/ui-kit\" }\n",
+        )
+        .expect("app.toml");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "import { badge } from '@impasto/ui-kit';\nexport const out = badge;\n",
+        )
+        .expect("entry");
+        success(sandbox.cli(&["pack", "src/main.tsx", "out.js"]));
+        let packed = fs::read_to_string(sandbox.0.join("out.js")).expect("packed output");
+        assert!(packed.contains("declared-js-pkg-ok"), "{packed}");
+    }
+
+    #[test]
     fn standalone_pack_resolves_an_explicit_project_and_validates_defines() {
         let sandbox = Sandbox::new();
         let project = sandbox.0.join("external");

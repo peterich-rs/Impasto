@@ -167,66 +167,102 @@ fn wait_for_text(
     panic!("missing {expected} in {seen:?}");
 }
 
+fn gallery_native_modules() -> Vec<Module> {
+    vec![
+        Module {
+            name: "Storage",
+            exports: session::ModuleExports::default(),
+            specifier: "@impasto/storage/native",
+            methods: vec![
+                Method::sync("openStorage", |_| Err("unlinked scene".into())),
+                Method::sync("openSecureStorage", |_| Err("unlinked scene".into())),
+                Method::sync("openTestStorage", |_| Err("unlinked scene".into())),
+                Method::sync("deleteStorage", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("deleteSecureStorage", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("isSecureHostAvailable", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("secureGet", |_| Err("unlinked scene".into())),
+                Method::sync("secureSet", |_| Err("unlinked scene".into())),
+                Method::sync("secureRemove", |_| Err("unlinked scene".into())),
+                Method::sync("secureContains", |_| Err("unlinked scene".into())),
+                Method::sync("secureClear", |_| Err("unlinked scene".into())),
+            ],
+        },
+        Module {
+            name: "Linking",
+            exports: session::ModuleExports {
+                object: true,
+                events: LINKING_EVENTS,
+                ..Default::default()
+            },
+            specifier: "@impasto/linking/native",
+            methods: vec![
+                Method::sync("getInitialURL", |_| Ok(PluginValue::Null)),
+                Method::sync("openURL", |_| Ok(PluginValue::Null)),
+                Method::sync("canOpenURL", |_| Ok(PluginValue::Bool(false))),
+            ],
+        },
+        Module {
+            name: "Clipboard",
+            exports: session::ModuleExports {
+                object: true,
+                ..Default::default()
+            },
+            specifier: "@impasto/clipboard/native",
+            methods: vec![
+                Method::sync("getString", |_| Ok(PluginValue::Str(String::new()))),
+                Method::sync("setString", |_| Ok(PluginValue::Null)),
+            ],
+        },
+        Module {
+            name: "Devtools",
+            exports: Default::default(),
+            specifier: "@impasto/devtools/native",
+            methods: vec![
+                Method::sync("enabled", |_| Ok(PluginValue::Bool(false))),
+                Method::sync("openSource", |_| Ok(PluginValue::Bool(false))),
+            ],
+        },
+    ]
+}
+
+fn gallery_plugin_manifest(
+    framework: &std::path::Path,
+    modules: &[Module],
+) -> crate::bundler::PluginManifest {
+    let packages = framework.join("packages");
+    let entries = [
+        ("@impasto/storage", "storage/src/index.ts"),
+        ("@impasto/clipboard", "clipboard/src/index.ts"),
+        ("@impasto/devtools", "devtools/src/index.ts"),
+        ("@impasto/linking", "linking/src/index.ts"),
+    ]
+    .into_iter()
+    .map(|(spec, rel)| (spec.to_owned(), packages.join(rel)))
+    .collect();
+    let native_modules = modules.iter().map(|module| {
+        (
+            module.specifier.to_owned(),
+            module
+                .methods
+                .iter()
+                .map(|method| method.name.to_owned())
+                .collect(),
+        )
+    });
+    crate::bundler::PluginManifest::new(
+        "headless".to_owned(),
+        entries,
+        Default::default(),
+        native_modules,
+    )
+}
+
 /// Host modules the gallery bundle imports. Devtools stays off so the
 /// panel does not change the page the assertions read.
 fn gallery_host() -> ModuleConfig {
     ModuleConfig {
         asset_reader: None,
-        registry: std::sync::Arc::new(ModuleRegistry::new(vec![
-            Module {
-                name: "Storage",
-                exports: session::ModuleExports::default(),
-                specifier: "@impasto/storage/native",
-                methods: vec![
-                    Method::sync("openStorage", |_| Err("unlinked scene".into())),
-                    Method::sync("openSecureStorage", |_| Err("unlinked scene".into())),
-                    Method::sync("openTestStorage", |_| Err("unlinked scene".into())),
-                    Method::sync("deleteStorage", |_| Ok(PluginValue::Bool(false))),
-                    Method::sync("deleteSecureStorage", |_| Ok(PluginValue::Bool(false))),
-                    Method::sync("isSecureHostAvailable", |_| Ok(PluginValue::Bool(false))),
-                    Method::sync("secureGet", |_| Err("unlinked scene".into())),
-                    Method::sync("secureSet", |_| Err("unlinked scene".into())),
-                    Method::sync("secureRemove", |_| Err("unlinked scene".into())),
-                    Method::sync("secureContains", |_| Err("unlinked scene".into())),
-                    Method::sync("secureClear", |_| Err("unlinked scene".into())),
-                ],
-            },
-            Module {
-                name: "Linking",
-                exports: session::ModuleExports {
-                    object: true,
-                    events: LINKING_EVENTS,
-                    ..Default::default()
-                },
-                specifier: "@impasto/linking/native",
-                methods: vec![
-                    Method::sync("getInitialURL", |_| Ok(PluginValue::Null)),
-                    Method::sync("openURL", |_| Ok(PluginValue::Null)),
-                    Method::sync("canOpenURL", |_| Ok(PluginValue::Bool(false))),
-                ],
-            },
-            Module {
-                name: "Clipboard",
-                exports: session::ModuleExports {
-                    object: true,
-                    ..Default::default()
-                },
-                specifier: "@impasto/clipboard/native",
-                methods: vec![
-                    Method::sync("getString", |_| Ok(PluginValue::Str(String::new()))),
-                    Method::sync("setString", |_| Ok(PluginValue::Null)),
-                ],
-            },
-            Module {
-                name: "Devtools",
-                exports: Default::default(),
-                specifier: "@impasto/devtools/native",
-                methods: vec![
-                    Method::sync("enabled", |_| Ok(PluginValue::Bool(false))),
-                    Method::sync("openSource", |_| Ok(PluginValue::Bool(false))),
-                ],
-            },
-        ])),
+        registry: std::sync::Arc::new(ModuleRegistry::new(gallery_native_modules())),
         exec: std::sync::Arc::new(ImmediateExec),
         settle: std::sync::Arc::new(|_token| session::Settle::new(|_result| {})),
         post_delivery: None,
@@ -960,10 +996,12 @@ fn stocks_phone_reopens_during_exit_without_leaving_a_detail() {
 #[test]
 fn repeated_stock_navigation_releases_reactive_nodes_and_quickjs_heap() {
     let framework = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let plugins = gallery_plugin_manifest(&framework, &gallery_native_modules());
     let source = crate::bundler::bundle(crate::bundler::BundleOptions {
         entry: framework.join("examples/gallery/tools/fixtures/paused-quotes.ts"),
         root: framework.clone(),
         framework,
+        plugins: Some(plugins),
         ..Default::default()
     })
     .expect("bundle paused market fixture")
