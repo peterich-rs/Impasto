@@ -18,7 +18,7 @@ export interface ScrollAreaProps extends ViewProps {
   bar?: number | string;
   /** Depth of an overlying bottom bar/footer in px (`14pt` edge fade when present). */
   foot?: number | string;
-  scrollController?: ScrollController;
+  controller?: ScrollController;
   children?: Child;
   ref?: Ref;
   style?: StyleProp<ViewStyle>;
@@ -37,7 +37,7 @@ function parseLengthPx(value: number | string | undefined): number {
 const SCROLL_AREA_KEYS = [
   "bar",
   "foot",
-  "scrollController",
+  "controller",
   "children",
   "style",
   "ref",
@@ -71,7 +71,7 @@ export function ScrollArea(props: ScrollAreaProps) {
     <View style={[{ position: "relative", overflow: "hidden" }, own.style]}>
       <Scroll
         axis="vertical"
-        scrollController={own.scrollController}
+        controller={own.controller}
         {...rest}
         ref={(node) => forwardNodeRef(own.ref, node)}
         observeScrollOffset={(x, y) => {

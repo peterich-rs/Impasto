@@ -1,4 +1,5 @@
-import { View, selector, signal, Text, debug } from "impasto";
+import { View, selector, signal, Text } from "impasto";
+import { debug } from "impasto/debug";
 import { useTheme } from "../ui.tsx";
 /** Layout page: overflow list with parent/child highlight. */
 
@@ -53,12 +54,12 @@ export function LayoutPage() {
           boxes.push({
             x: rect.x,
             y: rect.y,
-            w: rect.w,
-            h: rect.h,
+            w: rect.width,
+            h: rect.height,
             color,
           });
           notes.push(
-            `${label} (${rect.x.toFixed(0)}, ${rect.y.toFixed(0)}, ${rect.w.toFixed(0)}×${rect.h.toFixed(0)})`,
+            `${label} (${rect.x.toFixed(0)}, ${rect.y.toFixed(0)}, ${rect.width.toFixed(0)}×${rect.height.toFixed(0)})`,
           );
         }
       } catch {

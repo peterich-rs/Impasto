@@ -1,9 +1,7 @@
 import {
-  bindMotion,
   cleanup,
   computed,
   effect,
-  multiply,
   ShaderEffect,
   signal,
   split,
@@ -18,6 +16,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, mul } from "impasto/motion";
 import { createPressController } from "./internal/press";
 import { updateSizeSignal } from "./internal/size";
 import {
@@ -147,8 +146,8 @@ const GLASS_KEYS = [
   "ref",
   "onLayout",
   "onSizeChange",
-  "onHover",
-  "onLeave",
+  "onPointerEnter",
+  "onPointerLeave",
   "onPointerDown",
   "onPointerMove",
   "onPointerUp",
@@ -229,7 +228,7 @@ export function Glass(props: GlassProps) {
     const source = own.glowMotion ?? (own.interactive ? press.glow : undefined);
     if (!node || !source) return;
     const gain = scheme() === "dark" ? 0.30 : 0.22;
-    const scaled: DerivedMotionValue = multiply(source, gain);
+    const scaled: DerivedMotionValue = mul(source, gain);
     const unbind: Dispose = bindMotion(node, { "uniform:22": scaled });
     cleanup(() => {
       unbind();
@@ -448,13 +447,13 @@ export function Glass(props: GlassProps) {
           updateSizeSignal(layoutSize, size);
           own.onSizeChange?.(size);
         }}
-        onHover={(e) => {
+        onPointerEnter={(e) => {
           press.onHover();
-          own.onHover?.(e);
+          own.onPointerEnter?.(e);
         }}
-        onLeave={(e) => {
+        onPointerLeave={(e) => {
           press.onLeave();
-          own.onLeave?.(e);
+          own.onPointerLeave?.(e);
         }}
         onPointerDown={(e: PointerEvent) => {
           press.onPointerDown(e);

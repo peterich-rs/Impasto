@@ -1,7 +1,7 @@
-//! Release microbenchmarks for `impasto-raster` (CPU `HeadlessTarget` and Metal GPU).
+//! Release microbenchmarks for `impasto-engine::raster` (CPU `HeadlessTarget` and Metal GPU).
 //!
 //! Run via:
-//! `IMPASTO_TEST_GPU=1 cargo test --release --locked -p impasto-raster --test bench -- --ignored --nocapture --test-threads=1`
+//! `IMPASTO_TEST_GPU=1 cargo test --release --locked -p impasto-engine --features raster --test raster_bench -- --ignored --nocapture --test-threads=1`
 
 use std::sync::Arc;
 use std::time::Instant;

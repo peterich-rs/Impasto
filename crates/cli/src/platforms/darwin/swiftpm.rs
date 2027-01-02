@@ -31,8 +31,6 @@ pub(crate) struct PluginsPackageOptions {
     /// Write `Package.swift` directly in `out_dir` (XCFramework mode) instead of
     /// `out_dir/ImpastoGeneratedPlugins` (Runner mode).
     pub(crate) package_at_root: bool,
-    /// Optional explicit framework root for resolving sibling builtin packages like `ImpastoMediaSession`.
-    pub(crate) framework_root: Option<PathBuf>,
 }
 
 /// Summary returned after generating the SwiftPM plugins package.
@@ -92,32 +90,20 @@ pub(crate) fn generate_plugins_package(
     let mut background_modes = BTreeSet::new();
     let mut active_entries = BTreeSet::from(["ImpastoHost".to_owned()]);
 
-    let framework_root = opts
-        .framework_root
-        .clone()
-        .or_else(|| match &opts.host_mode {
-            SwiftHostMode::SourceMirror { sdk_host_dir } => sdk_host_dir
-                .parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .map(Path::to_path_buf),
-            SwiftHostMode::BinaryXcframework { .. } => None,
-        });
+    let resolved_packages: BTreeSet<String> = projects.iter().map(|p| p.package.clone()).collect();
 
     for plugin in projects {
         background_modes.extend(plugin.background_modes.iter().cloned());
         let pkg_dir = packages_dir.join(&plugin.package);
         active_entries.insert(plugin.package.clone());
 
-        let extra_deps = materialize_plugin_package(
+        materialize_plugin_package(
             platform,
             plugin,
             &pkg_dir,
-            &packages_dir,
-            framework_root.as_deref(),
+            &resolved_packages,
             opts.copy_plugin_sources,
         )?;
-        active_entries.extend(extra_deps);
 
         let dep_rel = if opts.package_at_root {
             format!("packages/{}", plugin.package)
@@ -392,17 +378,15 @@ let package = Package(
 }
 
 /// Materialize a synced wrapper package under `pkg_dir` referencing the plugin's original
-/// `Sources` (and `Resources` / `Tests` if present) while resolving `ImpastoHost` to `../ImpastoHost`.
-///
-/// Returns any extra sibling package names materialized as transitive dependencies (e.g. `ImpastoMediaSession`).
+/// `Sources` (and `Resources` / `Tests` if present) while resolving `ImpastoHost` to `../ImpastoHost`
+/// and sibling dependencies (e.g. `ImpastoMediaSession`) from the resolved plugin graph.
 fn materialize_plugin_package(
     platform: DarwinPlatform,
     plugin: &NativeProject,
     pkg_dir: &Path,
-    packages_dir: &Path,
-    framework_root: Option<&Path>,
+    resolved_packages: &BTreeSet<String>,
     copy_sources: bool,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     let source_root = plugin
         .path
         .canonicalize()
@@ -421,7 +405,7 @@ fn materialize_plugin_package(
         } else {
             symlink(&source_root, pkg_dir)?;
         }
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     // Ensure `pkg_dir` is a real directory, not a stale symlink from an older sync.
@@ -432,26 +416,14 @@ fn materialize_plugin_package(
 
     mirror_package_children(&source_root, pkg_dir, copy_sources)?;
 
-    let mut extra_packages = Vec::new();
     let uses_media_session =
         manifest_raw.contains("ImpastoMediaSession") && plugin.package != "ImpastoMediaSession";
-    if uses_media_session && let Some(framework) = framework_root {
-        let media_src = framework
-            .join("packages/media-session/apple")
-            .join(platform.as_str())
-            .join("ImpastoMediaSession");
-        if media_src.is_dir() {
-            let media_dir = packages_dir.join("ImpastoMediaSession");
-            if fs::symlink_metadata(&media_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                fs::remove_file(&media_dir)?;
-            }
-            fs::create_dir_all(&media_dir)?;
-            mirror_package_children(&media_src.canonicalize()?, &media_dir, copy_sources)?;
-            let media_manifest = fs::read_to_string(media_src.join("Package.swift"))?;
-            let wrapped_media = rewrite_manifest_for_wrapper(platform, &media_manifest, false);
-            write(&media_dir.join("Package.swift"), &wrapped_media)?;
-            extra_packages.push("ImpastoMediaSession".to_owned());
-        }
+    if uses_media_session && !resolved_packages.contains("ImpastoMediaSession") {
+        bail!(
+            "Swift plugin {} depends on ImpastoMediaSession, which is missing from the resolved dependency graph. \
+             Declare @impasto/media-session with an explicit path or git source.",
+            plugin.package
+        );
     }
 
     let wrapper_manifest = if is_complex_manifest(&manifest_raw, &plugin.module) {
@@ -460,7 +432,7 @@ fn materialize_plugin_package(
         generate_simple_wrapper_manifest(platform, plugin, &source_root)
     };
     write(&pkg_dir.join("Package.swift"), &wrapper_manifest)?;
-    Ok(extra_packages)
+    Ok(())
 }
 
 fn manifest_uses_impasto_host_path(manifest: &str) -> bool {
@@ -767,7 +739,6 @@ let package = Package(
                 linker_flags: Vec::new(),
                 copy_plugin_sources: false,
                 package_at_root: false,
-                framework_root: None,
             },
         )?;
 
@@ -840,7 +811,6 @@ let package = Package(
                 ],
                 copy_plugin_sources: true,
                 package_at_root: true,
-                framework_root: None,
             },
         )?;
 

@@ -1,42 +1,65 @@
-import { effect, PlatformView, signal, untracked } from "impasto";
+import { effect, PlatformView, signal, split, untracked } from "impasto";
 import { createWebViewController } from "./controller";
 import type { WebViewController, WebViewProps } from "./types";
 export { createWebViewController } from "./controller";
 export { clearData, getCookies, setCookie } from "@impasto/webview/native";
 export type * from "./types";
 
+const WEBVIEW_KEYS = [
+  "allowedOrigins",
+  "mainFrameOnlyBridge",
+  "navigationRules",
+  "navigationTimeoutMs",
+  "navigationTimeoutPolicy",
+  "javaScriptEnabled",
+  "userAgent",
+  "incognito",
+  "androidComposition",
+  "onShouldStartLoad",
+  "controller",
+  "source",
+  "onLoadStart",
+  "onLoadEnd",
+  "onError",
+  "onProgress",
+  "onMessage",
+  "onNavigationStateChange",
+  "onIntercept",
+] as const;
+
 export function WebView(props: WebViewProps) {
+  const [own, viewProps] = split(props, WEBVIEW_KEYS);
   const kind = signal("");
   const active = signal<WebViewController | undefined>(undefined);
   effect(() => {
-    const supplied = props.controller;
-    const controller = supplied ?? untracked(() => createWebViewController(props));
+    const supplied = own.controller;
+    const controller = supplied ?? untracked(() => createWebViewController(own));
     let alive = true;
     const error = (value: unknown) => {
-      if (alive) props.onError?.({ message: String(value) });
+      if (alive) own.onError?.({ message: String(value) });
     };
     const stop = controller.listen((e) => {
       switch (e.kind) {
         case "loadStart":
-          props.onLoadStart?.({ url: e.url ?? "" });
+          own.onLoadStart?.({ url: e.url ?? "" });
           break;
         case "loadEnd":
-          props.onLoadEnd?.({ url: e.url ?? "" });
+          own.onLoadEnd?.({ url: e.url ?? "" });
           break;
         case "intercept":
-          props.onIntercept?.({ url: e.url ?? "" });
+          own.onIntercept?.({ url: e.url ?? "" });
           break;
         case "error":
           error(e.message);
           break;
         case "progress":
-          props.onProgress?.(e.progress ?? 0);
+          own.onProgress?.(e.progress ?? 0);
           break;
         case "message":
-          props.onMessage?.({ data: e.data ?? "", origin: e.origin ?? "" });
+          own.onMessage?.({ data: e.data ?? "", origin: e.origin ?? "" });
           break;
         case "navigationStateChange":
-          props.onNavigationStateChange?.({
+          own.onNavigationStateChange?.({
             url: e.url ?? "",
             canGoBack: !!e.canGoBack,
             canGoForward: !!e.canGoForward,
@@ -57,24 +80,24 @@ export function WebView(props: WebViewProps) {
   });
   effect(() => {
     const controller = active();
-    const handler = props.onShouldStartLoad;
+    const handler = own.onShouldStartLoad;
     if (!controller || !handler) return;
     void controller
       .setNavigationHandler(handler)
-      .catch((error) => props.onError?.({ message: String(error) }));
+      .catch((error) => own.onError?.({ message: String(error) }));
     return () => {
       void controller.setNavigationHandler(undefined).catch(() => {});
     };
   });
   effect(() => {
     const controller = active();
-    const source = props.source;
+    const source = own.source;
     if (controller && source)
       void (
         "url" in source
           ? controller.loadUrl(source.url, source.headers)
           : controller.loadHtml(source.html, source.baseUrl)
-      ).catch((error) => props.onError?.({ message: String(error) }));
+      ).catch((error) => own.onError?.({ message: String(error) }));
   });
-  return <PlatformView {...props} kind={kind()} />;
+  return <PlatformView {...viewProps} kind={kind()} />;
 }

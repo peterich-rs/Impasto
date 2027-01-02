@@ -1,9 +1,11 @@
 //! When the next vsync is armed, and what a frame should do with its list.
 
 use crate::host::command::FrameToken;
+#[cfg(test)]
 use crate::host::present::AfterPresent;
 
 /// Whether this frame may touch the GPU.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gpu {
     /// Context is usable. Present may acquire.
@@ -14,6 +16,7 @@ pub(crate) enum Gpu {
     Dead,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FrameView {
     pub surface_open: bool,
@@ -24,6 +27,7 @@ pub(crate) struct FrameView {
     pub gpu: Gpu,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameStep {
     Cancel,
@@ -32,6 +36,7 @@ pub(crate) enum FrameStep {
     PresentCached,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresentFollowup {
     pub needs_present: bool,
@@ -39,6 +44,7 @@ pub(crate) struct PresentFollowup {
     pub vsync: VsyncOp,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VsyncOp {
     Request,
@@ -46,6 +52,7 @@ pub(crate) enum VsyncOp {
     Stop,
 }
 
+#[cfg(test)]
 pub(crate) fn frame_step(view: &FrameView) -> FrameStep {
     if !view.surface_open || view.paused || view.gpu == Gpu::Dead {
         return FrameStep::Cancel;
@@ -64,6 +71,7 @@ pub(crate) fn frame_step(view: &FrameView) -> FrameStep {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn present_followup(after: AfterPresent) -> PresentFollowup {
     match after {
         AfterPresent::Shown { again } => PresentFollowup {
@@ -99,6 +107,7 @@ pub(crate) fn present_followup(after: AfterPresent) -> PresentFollowup {
 }
 
 /// Surface destruction clears the last list. Present failures do not.
+#[cfg(test)]
 pub(crate) fn surface_lost() -> PresentFollowup {
     PresentFollowup {
         needs_present: false,
@@ -146,6 +155,7 @@ impl FrameScheduler {
 
     /// Posts the next callback while present is in progress. The render thread
     /// accepts the token after the current frame has ended.
+    #[cfg(test)]
     pub(crate) fn prepare_next(&mut self) -> Option<FrameToken> {
         if self.in_flight && self.armed.is_none() {
             return Some(self.arm());
@@ -185,17 +195,10 @@ impl FrameScheduler {
         self.armed.take()
     }
 
-    pub(crate) fn busy(&self) -> bool {
-        self.in_flight
-    }
-
     /// A platform vsync is already carrying a token. Wake must not steal it.
+    #[cfg(test)]
     pub(crate) fn token_armed(&self) -> bool {
         self.armed.is_some()
-    }
-
-    pub(crate) fn armed(&self) -> Option<FrameToken> {
-        self.armed
     }
 }
 

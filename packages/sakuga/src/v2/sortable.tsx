@@ -4,17 +4,14 @@ import {
   type Node,
   Text,
   View,
-  add,
-  bindMotion,
   cleanup,
   effect,
-  multiply,
   signal,
-  subtract,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { add, bindMotion, mul, sub } from "impasto/motion";
 import {
   P,
   SakugaIcon,
@@ -96,12 +93,12 @@ export function SakugaSortable(props: SakugaSortableProps): Child {
       const rot = createSakugaSpring(0, 360, 17);
       const sy = createSakugaSpring(1, 500, 16);
       const liftScale = createSakugaSpring(1, 500, 24);
-      const rotRad = multiply(rot.value, DEG_TO_RAD);
-      const delta = subtract(1, sy.value);
-      const spread = multiply(delta, 0.16);
+      const rotRad = mul(rot.value, DEG_TO_RAD);
+      const delta = sub(1, sy.value);
+      const spread = mul(delta, 0.16);
       const sxBase = add(1, spread);
-      const scaleX = multiply(sxBase, liftScale.value);
-      const scaleY = multiply(sy.value, liftScale.value);
+      const scaleX = mul(sxBase, liftScale.value);
+      const scaleY = mul(sy.value, liftScale.value);
       cleanup(() => {
         scaleY.dispose();
         scaleX.dispose();

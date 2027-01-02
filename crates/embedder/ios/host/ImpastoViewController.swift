@@ -5,9 +5,27 @@ import Metal
 import QuartzCore
 import UIKit
 
+@MainActor
+protocol MetalViewOwner: AnyObject {
+    var surface: ImpastoSurface { get }
+    var hasActiveTextInput: Bool { get }
+    var hasWindowFocus: Bool { get }
+    func surfaceWindowChanged()
+    func surfaceGeometryChanged()
+    func refreshKeyboardGeometry()
+    func focusDefaultInput()
+    func pointer(_ sample: PointerSample, history: [ImpastoIOSPointerPoint]) -> Bool
+    func key(name: String, modifiers: UInt32, released: Bool) -> Bool
+    func performAccessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool
+}
+
+extension MetalViewOwner {
+    func pointer(_ sample: PointerSample) -> Bool { pointer(sample, history: []) }
+}
+
 /// Embeds one Impasto session in a window, navigation stack, or parent controller.
 @MainActor
-public final class ImpastoViewController: UIViewController {
+public final class ImpastoViewController: UIViewController, MetalViewOwner {
     private var keyboardDurationMs: UInt32 = 0
     private var keyboardCurve: Int32 = -1
     let surface: ImpastoSurface
@@ -306,8 +324,18 @@ public final class ImpastoViewController: UIViewController {
         }
     }
 
+    var hasActiveTextInput: Bool { textInput.hasClient }
+
     var hasWindowFocus: Bool {
         presentation == .resumed && drawableView.window?.isKeyWindow == true
+    }
+
+    func key(name: String, modifiers: UInt32, released: Bool) -> Bool {
+        surface.key(self, name: name, modifiers: modifiers, released: released)
+    }
+
+    func performAccessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        accessibilityBridge.scroll(direction)
     }
 
     func surfaceWindowChanged() {
@@ -351,6 +379,10 @@ public final class ImpastoViewController: UIViewController {
         }
         drawableView.setNeedsLayout()
         updateKeyboardGeometry(overrideFrame: overrideFrame)
+    }
+
+    func refreshKeyboardGeometry() {
+        updateKeyboardGeometry()
     }
 
     func updateKeyboardGeometry(overrideFrame: CGRect? = nil) {
@@ -599,7 +631,7 @@ private final class AccessibilityContainerView: UIView {
 
 @MainActor
 final class MetalView: UIView {
-    weak var owner: ImpastoViewController?
+    weak var owner: (any MetalViewOwner)?
     weak var embeddedSurface: ImpastoSurface?
     private var pointers: [ObjectIdentifier: PointerSample] = [:]
     private var nextPointerID: UInt64 = 0
@@ -648,7 +680,7 @@ final class MetalView: UIView {
         keyboardProbe.translatesAutoresizingMaskIntoConstraints = false
         keyboardProbe.isUserInteractionEnabled = false
         keyboardProbe.accessibilityElementsHidden = true
-        keyboardProbe.onGeometryChanged = { [weak self] in self?.owner?.updateKeyboardGeometry() }
+        keyboardProbe.onGeometryChanged = { [weak self] in self?.owner?.refreshKeyboardGeometry() }
         addSubview(keyboardProbe)
         NSLayoutConstraint.activate([
             keyboardProbe.leadingAnchor.constraint(equalTo: keyboardLayoutGuide.leadingAnchor),
@@ -712,7 +744,7 @@ final class MetalView: UIView {
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
-        if owner?.accessibilityBridge.scroll(direction) == true { return true }
+        if owner?.performAccessibilityScroll(direction) == true { return true }
         return super.accessibilityScroll(direction)
     }
 
@@ -720,9 +752,9 @@ final class MetalView: UIView {
         let forwarded: Set<UIPress> = if let owner {
             owner.surface.withEventDispatch {
                 presses.filter { press in
-                    guard !owner.textInput.hasClient, let key = press.key,
+                    guard !owner.hasActiveTextInput, let key = press.key,
                           let routed = ImpastoHardwareKey(key, editing: false),
-                          owner.surface.key(owner, name: routed.name, modifiers: routed.modifiers)
+                          owner.key(name: routed.name, modifiers: routed.modifiers, released: false)
                     else { return true }
                     routedPresses.insert(ObjectIdentifier(press))
                     return false
@@ -743,7 +775,7 @@ final class MetalView: UIView {
         let forwarded = presses.filter { press in
             guard routedPresses.remove(ObjectIdentifier(press)) != nil else { return true }
             if let owner, let key = press.key, let routed = ImpastoHardwareKey(key, editing: false) {
-                _ = owner.surface.key(owner, name: routed.name, modifiers: routed.modifiers, released: true)
+                _ = owner.key(name: routed.name, modifiers: routed.modifiers, released: true)
             }
             return false
         }

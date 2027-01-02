@@ -271,6 +271,7 @@ impl SharedImageService {
         pool: &WorkerPool,
         raster: &Arc<SharedRasterEngine>,
         decoder: Option<Arc<dyn ImageDecoder>>,
+        diagnostics: Option<Arc<crate::host::DiagnosticsStore>>,
         cache_dir: Option<&Path>,
     ) -> Result<Arc<Self>, BootError> {
         let raster_for_scheme = Arc::downgrade(raster);
@@ -298,7 +299,7 @@ impl SharedImageService {
             routing_decoder,
             Arc::clone(&sink) as Arc<dyn ImageSink>,
             Arc::clone(&upload),
-            None,
+            diagnostics,
             cache_dir,
         )?;
         Ok(Arc::new(Self {

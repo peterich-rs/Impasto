@@ -1,15 +1,5 @@
-import {
-  bindMotion,
-  cleanup,
-  effect,
-  motionValue,
-  play,
-  spring,
-  Text,
-  untracked,
-  View,
-  type Child,
-} from "impasto";
+import { cleanup, effect, Text, untracked, View, type Child } from "impasto";
+import { bindMotion, motionValue, play, spring } from "impasto/motion";
 import { registerTarget } from "./gestures";
 import type { BenchPalette } from "./theme";
 import type { IosSceneMeta } from "./types";

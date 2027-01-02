@@ -27,9 +27,9 @@ pub(crate) struct PictureCacheBudget {
 
 impl Default for PictureCacheBudget {
     fn default() -> Self {
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
         let max_bytes = 24 * 1024 * 1024;
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
         let max_bytes = 48 * 1024 * 1024;
 
         Self {

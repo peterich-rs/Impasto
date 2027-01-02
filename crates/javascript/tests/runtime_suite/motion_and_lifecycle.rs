@@ -301,20 +301,18 @@ fn motion_graph_squashy_derived_expression_shader_uniform_and_zero_opacity_track
     let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let record = std::rc::Rc::clone(&logs);
     let source = tsx(r#"
+        import { ShaderEffect, View, mount } from "impasto";
+        import { registerShaderProgram } from "impasto/canvas";
         import {
-            ShaderEffect,
-            View,
             add,
             animate,
             bindMotion,
-            mount,
             motionValue,
-            multiply,
+            mul,
             play,
-            registerShaderProgram,
             spring,
-            subtract,
-        } from "impasto";
+            sub,
+        } from "impasto/motion";
         const shaderId = registerShaderProgram(
             "ripple",
             "uniform float progress; half4 main(float2 p) { return half4(progress, 0.0, 0.0, 1.0); }"
@@ -324,8 +322,8 @@ fn motion_graph_squashy_derived_expression_shader_uniform_and_zero_opacity_track
         let shaderNode;
         const squash = motionValue(1);
         const pop = motionValue(1);
-        const sx = multiply(add(1, multiply(subtract(1, squash), 0.55)), pop);
-        const sy = multiply(squash, pop);
+        const sx = mul(add(1, mul(sub(1, squash), 0.55)), pop);
+        const sy = mul(squash, pop);
         mount(() => (
             <View style={{ width: 200, height: 200 }}>
                 <View ref={(n) => { boxNode = n; }} style={{ width: 60, height: 60 }} />
@@ -397,22 +395,19 @@ fn motion_timeline_single_fire_promises_all_reasons_reduce_motion_deadline_and_z
     let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let record = std::rc::Rc::clone(&logs);
     let source = tsx(r#"
+        import { Canvas, View, mount, signal } from "impasto";
+        import { invalidateCanvas } from "impasto/canvas";
         import {
-            Canvas,
-            View,
             createMotion,
             delay,
-            invalidateCanvas,
             loop,
-            mount,
             motionValue,
             parallel,
             play,
             sequence,
-            signal,
             stagger,
             timing,
-        } from "impasto";
+        } from "impasto/motion";
         const show = signal(true);
         let drawCount = 0;
         let toastNode;
@@ -590,7 +585,8 @@ fn motion_timeline_single_fire_promises_all_reasons_reduce_motion_deadline_and_z
 #[test]
 fn lifecycle_pause_and_resume_between_frames_controls_timers_raf_and_canvas() {
     let source = tsx(r#"
-        import { Canvas, Path2D, invalidateCanvas, mount } from "impasto";
+        import { Canvas, mount } from "impasto";
+        import { Path2D, invalidateCanvas } from "impasto/canvas";
         const path = new Path2D("M0 0H8V8H0Z");
         let canvasNode = null;
         let draws = 0;
@@ -708,7 +704,8 @@ fn reload_while_paused_keeps_timers_raf_and_canvas_paused_until_resume() {
         mount(() => <View style={{ width: 64, height: 40 }} />);
     "#);
     let reloaded = tsx(r#"
-        import { Canvas, Path2D, invalidateCanvas, mount } from "impasto";
+        import { Canvas, mount } from "impasto";
+        import { Path2D, invalidateCanvas } from "impasto/canvas";
         const path = new Path2D("M0 0H8V8H0Z");
         let canvasNode = null;
         let draws = 0;
@@ -946,8 +943,9 @@ fn settle_pass_cap_preserves_pending_interaction_gestures() {
 fn motion_derived_chain_disposal_and_bind_motion_auto_cleanup() {
     let source = tsx(r#"
         import {
-            View, bindMotion, createFrameClock, motionValue, mount, signal,
+            View, createFrameClock, mount, signal,
         } from "impasto";
+        import { bindMotion, motionValue } from "impasto/motion";
 
         const show = signal(true);
         let targetNode;
@@ -1058,7 +1056,8 @@ fn motion_derived_chain_disposal_and_bind_motion_auto_cleanup() {
 #[test]
 fn motion_bind_scroll_six_channels_validation_and_painted_canvas_compositor_eligibility() {
     let source = tsx(r##"
-        import { bindMotion, bindScroll, Canvas, interpolate, motionValue, mount, Scroll, View } from "impasto";
+        import { Canvas, mount, Scroll, View } from "impasto";
+        import { bindMotion, bindScroll, interpolate, motionValue } from "impasto/motion";
         const paintY = motionValue(0);
         const heroScale = interpolate(paintY, { inputRange: [-120, 0], outputRange: [1.6, 1], extrapolate: "clamp" });
         let scrollNode;

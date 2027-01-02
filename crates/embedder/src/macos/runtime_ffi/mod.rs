@@ -7,34 +7,42 @@
 //! process-global `HOSTS` tables.
 
 use std::ffi::{CString, c_char, c_void};
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::AtomicI32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use objc2::MainThreadMarker;
+use objc2::rc::{Retained, Weak as ObjCWeak};
+use objc2_app_kit::{NSView, NSWindow};
 
 use crate::ffi_handles::{arc_clone_raw, arc_into_raw, arc_take_raw};
-use crate::macos::app::{PngDecoder, dispatch_main, dispatch_main_after_cancellable, sandbox_dirs};
+use crate::macos::a11y::A11yElementCache;
+use crate::macos::app::{
+    AccessibilityObserver, AccessibilitySubscription, PngDecoder, command_key, dispatch_main,
+    dispatch_main_after_cancellable, on_main, read_pasteboard, read_pasteboard_html, sandbox_dirs,
+};
 use crate::macos::compositor::Compositor;
 use crate::macos::surface::MetalSurface;
-use crate::macos::vsync::DisplayLink;
+use crate::macos::text_client::Marked;
+use crate::macos::vsync::{DisplayLink, enter_event_dispatch};
 use crate::plugin::os::{ChannelError, NativeChannel, NativeEventChannel};
 use crate::plugin::{FrameGeometry, PluginBundle, PluginServices, SurfaceTransform};
 use crate::types::{
-    AutoCapitalize, Brightness, Button, Buttons, Cursor, ImeUpdate, Insets, KeyboardType, Metrics,
-    Modifiers, Phase, PlatformSettings, PointerEvent, PointerId, PointerKind, Rect, ScrollPhase,
-    WindowDisplay,
+    AutoCapitalize, Brightness, Button, Buttons, Cursor, DragRegionKind, ImeUpdate, InputEvent,
+    Insets, Key, KeyPress, KeyboardType, Metrics, Modifiers, Phase, PlatformSettings, PointerEvent,
+    PointerId, PointerKind, Rect, ScrollPhase, WindowDisplay, WindowDragRegion,
 };
 use crate::{
     AttachScriptOptions, HostConfig, MemoryPressureLevel, NativeMetalFrame, NativePtr,
-    PlatformCommand, PlatformTaskRunner, PowerSource, ProgramRequest, RuntimeHandle, RuntimeSpec,
-    ScriptEvictionPolicy, ScriptExecutionPolicy, ScriptHandle, ScriptSpec, ScriptState, Services,
-    SharedStateGroup, SnapshotTierKind, SurfaceHandle, SurfaceId, SurfaceSpec, SurfaceTarget,
-    Vsync, WindowCallbacks, WindowHandle, WindowLifecycle, WindowSpaceInsets, WindowSpec,
-    c_str_to_string, external_texture_source, ffi_guard, ffi_guard_with, installed_backend_factory,
-    pixel_size,
+    PlatformCommand, PlatformCommandSink, PlatformTaskRunner, Poster, PowerSource, ProgramRequest,
+    RuntimeHandle, RuntimeSpec, ScriptEvictionPolicy, ScriptExecutionPolicy, ScriptHandle,
+    ScriptSpec, ScriptState, Services, SharedStateGroup, SnapshotTierKind, SurfaceHandle,
+    SurfaceId, SurfaceSpec, SurfaceTarget, Vsync, WindowCallbacks, WindowHandle, WindowLifecycle,
+    WindowSpaceInsets, WindowSpec, c_str_to_string, external_texture_source, ffi_guard,
+    ffi_guard_with, installed_backend_factory, pixel_size,
 };
 
 static APP_PLUGINS: OnceLock<PluginBundle> = OnceLock::new();
@@ -59,10 +67,168 @@ pub struct MacWindowObj {
     events: NativeEventChannel,
 }
 
+struct SurfacePosterSink(Weak<dyn SurfaceHandle>);
+
+impl PlatformCommandSink for SurfacePosterSink {
+    fn post(&self, command: PlatformCommand) {
+        if let Some(surface) = self.0.upgrade() {
+            surface.post_command(command);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn post_development(&self, command: PlatformCommand) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|surface| surface.post_development(command))
+    }
+}
+
+struct A11yHostState {
+    view: ObjCWeak<NSView>,
+    cache: A11yElementCache,
+    subscription: AccessibilitySubscription,
+    observer: Retained<AccessibilityObserver>,
+}
+
+impl Drop for A11yHostState {
+    fn drop(&mut self) {
+        self.observer.unwatch();
+    }
+}
+
+struct MainThreadDrop<T: 'static>(T);
+
+// SAFETY: `MainThreadDrop` is constructed only inside `drop_on_main` to move `T`
+// into a main-queue task for destruction on the main thread. It exposes no
+// `&T` or `&mut T` accessors, so `T` is never read or mutated off-main.
+unsafe impl<T: 'static> Send for MainThreadDrop<T> {}
+
+fn drop_on_main<T: 'static>(value: T, is_main: bool, dispatch: impl FnOnce(crate::Task)) {
+    if is_main {
+        drop(value);
+    } else {
+        let pending = MainThreadDrop(value);
+        dispatch(Box::new(move || drop(pending)));
+    }
+}
+
+struct MainBound<T: 'static> {
+    value: ManuallyDrop<T>,
+}
+
+impl<T: 'static> MainBound<T> {
+    fn new(_mtm: MainThreadMarker, value: T) -> Self {
+        Self {
+            value: ManuallyDrop::new(value),
+        }
+    }
+
+    fn get(&self, _mtm: MainThreadMarker) -> &T {
+        &self.value
+    }
+}
+
+// SAFETY: `&T` is exposed only to callers holding `MainThreadMarker`, and `Drop`
+// runs on the main thread directly or transfers ownership exclusively to `dispatch_main`.
+unsafe impl<T: 'static> Send for MainBound<T> {}
+// SAFETY: Shared references to `T` are gated by `MainThreadMarker`, so `T` is
+// never accessed concurrently or from a non-main thread.
+unsafe impl<T: 'static> Sync for MainBound<T> {}
+
+impl<T: 'static> Drop for MainBound<T> {
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs once after all `&MainBound<T>` borrows have ended.
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        drop_on_main(value, MainThreadMarker::new().is_some(), dispatch_main);
+    }
+}
+
+struct SlotInner<T> {
+    generation: u64,
+    value: Option<Arc<T>>,
+}
+
+struct Slot<T> {
+    state: Mutex<SlotInner<T>>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(SlotInner {
+                generation: 0,
+                value: None,
+            }),
+        }
+    }
+}
+
+impl<T> Slot<T> {
+    fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    fn replace(&self, value: T) -> u64 {
+        let next = Arc::new(value);
+        let (generation, previous) = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            inner.generation = inner.generation.wrapping_add(1);
+            (inner.generation, inner.value.replace(next))
+        };
+        // Drop outside the mutex so re-entrant teardown or AppKit queries cannot deadlock.
+        drop(previous);
+        generation
+    }
+
+    fn detach(&self) -> u64 {
+        let (generation, previous) = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            inner.generation = inner.generation.wrapping_add(1);
+            (inner.generation, inner.value.take())
+        };
+        drop(previous);
+        generation
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let current = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .value
+            .as_ref()
+            .map(Arc::clone);
+        // Hold no lock while invoking `f`; the cloned `Arc` keeps the entry alive
+        // even if `f` or another thread calls `detach` or `replace` re-entrantly.
+        current.map(|state| f(&state))
+    }
+
+    fn with_generation<R>(&self, expected: u64, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let current = {
+            let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.generation != expected {
+                return None;
+            }
+            inner.value.as_ref().map(Arc::clone)
+        };
+        current.map(|state| f(&state))
+    }
+}
+
+type A11yHostSlot = Slot<MainBound<A11yHostState>>;
+
 pub struct MacSurfaceObj {
     surface: Arc<dyn SurfaceHandle>,
     compositor: Option<Arc<Compositor>>,
     active_layer: Mutex<Option<SurfaceId>>,
+    marked: Arc<Mutex<Marked>>,
+    modifiers: AtomicU8,
+    a11y: Arc<A11yHostSlot>,
+    poster: Arc<OnceLock<Poster>>,
 }
 
 pub struct MacScriptObj {
@@ -79,6 +245,7 @@ pub struct ImpastoMacOSWindowCallbacks {
     pub context: *mut c_void,
     pub back_enabled_changed: Option<extern "C" fn(*mut c_void, bool)>,
     pub unhandled_back: Option<extern "C" fn(*mut c_void)>,
+    pub window_drag_regions: Option<extern "C" fn(*mut c_void, *const c_char)>,
     pub open_url: Option<extern "C" fn(*mut c_void, *const c_char)>,
     pub service_request: Option<extern "C" fn(*mut c_void, u64, *const c_char, *const c_char)>,
     pub release: Option<extern "C" fn(*mut c_void)>,
@@ -89,6 +256,7 @@ pub struct ImpastoMacOSWindowCallbacks {
 pub struct ImpastoMacOSSurfaceCallbacks {
     pub context: *mut c_void,
     pub ime_update: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    pub window_drag_regions: Option<extern "C" fn(*mut c_void, *const c_char)>,
     pub compositor_layers: Option<extern "C" fn(*mut c_void, usize) -> bool>,
     pub composed_frame: Option<extern "C" fn(*mut c_void, *const c_char) -> bool>,
     pub request_exit: Option<extern "C" fn(*mut c_void)>,
@@ -99,6 +267,7 @@ struct WindowCallbackBridge {
     context: usize,
     back_enabled_changed: Option<extern "C" fn(*mut c_void, bool)>,
     unhandled_back: Option<extern "C" fn(*mut c_void)>,
+    window_drag_regions: Option<extern "C" fn(*mut c_void, *const c_char)>,
     open_url: Option<extern "C" fn(*mut c_void, *const c_char)>,
     release: Option<extern "C" fn(*mut c_void)>,
 }
@@ -118,6 +287,17 @@ impl WindowCallbacks for WindowCallbackBridge {
             let ctx = self.context;
             dispatch_main(Box::new(move || {
                 cb(ptr::with_exposed_provenance_mut(ctx));
+            }));
+        }
+    }
+
+    fn window_drag_regions(&self, regions: &[WindowDragRegion]) {
+        if let Some(cb) = self.window_drag_regions
+            && let Ok(c_json) = CString::new(encode_drag_regions(regions))
+        {
+            let ctx = self.context;
+            dispatch_main(Box::new(move || {
+                cb(ptr::with_exposed_provenance_mut(ctx), c_json.as_ptr());
             }));
         }
     }
@@ -148,14 +328,19 @@ impl Drop for WindowCallbackBridge {
 struct SurfaceServicesBridge {
     context: usize,
     ime_update: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    window_drag_regions: Option<extern "C" fn(*mut c_void, *const c_char)>,
     request_exit: Option<extern "C" fn(*mut c_void)>,
     release: Option<extern "C" fn(*mut c_void)>,
     platform_views: bool,
     font: Arc<[u8]>,
+    marked: Arc<Mutex<Marked>>,
+    a11y: Arc<A11yHostSlot>,
+    poster: Arc<OnceLock<Poster>>,
 }
 
 impl Drop for SurfaceServicesBridge {
     fn drop(&mut self) {
+        self.a11y.detach();
         if let Some(release) = self.release {
             let ctx = self.context;
             dispatch_main(Box::new(move || {
@@ -174,12 +359,41 @@ impl Services for SurfaceServicesBridge {
         (family == "Sans").then(|| Arc::clone(&self.font))
     }
 
+    fn semantics(&self, nodes: &[crate::ProjectedNode]) {
+        let a11y = Arc::clone(&self.a11y);
+        let generation = a11y.generation();
+        let poster = Arc::clone(&self.poster);
+        let nodes = nodes.to_vec();
+        on_main(Box::new(move || {
+            let (Some(mtm), Some(poster)) = (MainThreadMarker::new(), poster.get()) else {
+                return;
+            };
+            a11y.with_generation(generation, |bound| {
+                let state = bound.get(mtm);
+                if let Some(view) = state.view.load() {
+                    state.cache.apply(mtm, poster, &view, &nodes);
+                }
+            });
+        }));
+    }
+
     fn semantics_include_platform_views(&self) -> bool {
         self.platform_views
     }
 
     fn supports_window_drag_regions(&self) -> bool {
         true
+    }
+
+    fn window_drag_regions(&self, _surface: SurfaceId, regions: &[WindowDragRegion]) {
+        if let Some(cb) = self.window_drag_regions
+            && let Ok(c_json) = CString::new(encode_drag_regions(regions))
+        {
+            let ctx = self.context;
+            dispatch_main(Box::new(move || {
+                cb(ptr::with_exposed_provenance_mut(ctx), c_json.as_ptr());
+            }));
+        }
     }
 
     fn set_cursor(&self, cursor: Cursor) {
@@ -191,6 +405,13 @@ impl Services for SurfaceServicesBridge {
     }
 
     fn apply_ime(&self, update: &ImeUpdate) {
+        {
+            let mut marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+            match update {
+                ImeUpdate::Hide => *marked = Marked::default(),
+                ImeUpdate::Show(state) | ImeUpdate::Update(state) => marked.apply(state),
+            }
+        }
         if let Some(cb) = self.ime_update
             && let Ok(c_json) = CString::new(encode_ime_update(update))
         {
@@ -209,6 +430,25 @@ impl Services for SurfaceServicesBridge {
             }));
         }
     }
+}
+
+fn encode_drag_regions(regions: &[WindowDragRegion]) -> String {
+    let items: Vec<serde_json::Value> = regions
+        .iter()
+        .map(|region| {
+            serde_json::json!({
+                "x": region.bounds.x,
+                "y": region.bounds.y,
+                "w": region.bounds.w,
+                "h": region.bounds.h,
+                "kind": match region.kind {
+                    DragRegionKind::Drag => "drag",
+                    DragRegionKind::NoDrag => "noDrag",
+                },
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
 }
 
 fn encode_ime_update(update: &ImeUpdate) -> String {
@@ -459,8 +699,8 @@ pub unsafe extern "C" fn impasto_macos_window_create(
         };
         let ctx_addr = cb.map_or(0, |c| c.context.expose_provenance());
         let service_cb = cb.and_then(|c| c.service_request);
-        let channel = Arc::new_cyclic(|weak: &std::sync::Weak<NativeChannel>| {
-            let weak = std::sync::Weak::clone(weak);
+        let channel = Arc::new_cyclic(|weak: &Weak<NativeChannel>| {
+            let weak = Weak::clone(weak);
             NativeChannel::new(move |id, op, payload| {
                 let Some(service_fn) = service_cb else {
                     return false;
@@ -489,6 +729,7 @@ pub unsafe extern "C" fn impasto_macos_window_create(
             context: ctx_addr,
             back_enabled_changed: cb.and_then(|c| c.back_enabled_changed),
             unhandled_back: cb.and_then(|c| c.unhandled_back),
+            window_drag_regions: cb.and_then(|c| c.window_drag_regions),
             open_url: cb.and_then(|c| c.open_url),
             release: cb.and_then(|c| c.release),
         });
@@ -559,6 +800,35 @@ pub unsafe extern "C" fn impasto_macos_window_set_focus(
     });
 }
 
+/// Attaches or updates the macOS 14+ window-scoped `CADisplayLink` for `window`.
+///
+/// # Safety
+/// `window` must be null or a live window handle; `ns_window` must be null or a live `NSWindow`
+/// pointer accessed on the main thread for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_window_attach_display_link(
+    window: *mut Arc<MacWindowObj>,
+    ns_window: *mut c_void,
+    max_rate: u32,
+) {
+    ffi_guard(|| {
+        // SAFETY: `window` is live for this call.
+        let Some(win) = (unsafe { arc_clone_raw(window) }) else {
+            return;
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        if ns_window.is_null() {
+            return;
+        }
+        // SAFETY: caller passes a live `NSWindow` pointer on the main thread for this call.
+        let window_ref = unsafe { &*ns_window.cast::<NSWindow>() };
+        win.vsync
+            .attach_or_update(window_ref, mtm, max_rate.clamp(1, 1000));
+    });
+}
+
 /// Updates window display ID and refresh rate.
 ///
 /// # Safety
@@ -579,7 +849,17 @@ pub unsafe extern "C" fn impasto_macos_window_update_display(
         } else {
             None
         };
-        let _ = &win.vsync;
+        let effective_rate = hz.map_or(60, |rate| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "refresh rate is clamped to 1.0..=1000.0"
+            )]
+            {
+                rate.round().clamp(1.0, 1000.0) as u32
+            }
+        });
+        win.vsync.update_rate(effective_rate);
         win.window.update_display(WindowDisplay {
             display_id: (display_id != 0).then_some(display_id),
             refresh_rate: hz,
@@ -964,4 +1244,184 @@ pub unsafe extern "C" fn impasto_macos_script_close(script: *mut Arc<MacScriptOb
             scr.script.close();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::marker::PhantomData;
+    use std::thread::ThreadId;
+
+    struct NonSendDropProbe {
+        drops: Arc<AtomicU8>,
+        dropped_on: Arc<Mutex<Option<ThreadId>>>,
+        _not_send_sync: PhantomData<*const ()>,
+    }
+
+    impl Drop for NonSendDropProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            *self.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn drop_on_main_runs_synchronously_without_dispatch() {
+        let drops = Arc::new(AtomicU8::new(0));
+        let dropped_on = Arc::new(Mutex::new(None));
+        let mut dispatched = false;
+        let probe = NonSendDropProbe {
+            drops: Arc::clone(&drops),
+            dropped_on: Arc::clone(&dropped_on),
+            _not_send_sync: PhantomData,
+        };
+        drop_on_main(probe, true, |_task| {
+            dispatched = true;
+        });
+        assert!(!dispatched);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *dropped_on.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(std::thread::current().id())
+        );
+    }
+
+    #[test]
+    fn drop_on_main_defers_non_send_value_to_dispatched_thread() {
+        let drops = Arc::new(AtomicU8::new(0));
+        let dropped_on = Arc::new(Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let drops_worker = Arc::clone(&drops);
+        let dropped_on_worker = Arc::clone(&dropped_on);
+
+        let worker = std::thread::spawn(move || {
+            let probe = NonSendDropProbe {
+                drops: drops_worker,
+                dropped_on: dropped_on_worker,
+                _not_send_sync: PhantomData,
+            };
+            drop_on_main(probe, false, |task| {
+                tx.send(task).expect("send deferred drop task");
+            });
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+        });
+        let task = rx.recv().expect("receive deferred drop task");
+        worker.join().expect("worker joined");
+        assert!(
+            dropped_on
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+        task();
+        assert_eq!(
+            *dropped_on.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(std::thread::current().id())
+        );
+    }
+
+    #[test]
+    fn slot_supports_replace_and_reentrant_detach_with_single_drop() {
+        struct DropCounter(Arc<AtomicU8>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let slot = Slot::<DropCounter>::default();
+        slot.detach();
+        let first = Arc::new(AtomicU8::new(0));
+        let second = Arc::new(AtomicU8::new(0));
+        slot.replace(DropCounter(Arc::clone(&first)));
+        slot.replace(DropCounter(Arc::clone(&second)));
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 0);
+
+        let called = slot.with(|_| {
+            slot.detach();
+            assert_eq!(second.load(Ordering::SeqCst), 0);
+            42
+        });
+        assert_eq!(called, Some(42));
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+        assert!(slot.with(|_| ()).is_none());
+    }
+
+    #[test]
+    fn slot_generation_discards_stale_batches_and_drains_main_queue_cleanly() {
+        struct ViewState {
+            id: u8,
+            drops: Arc<AtomicU8>,
+        }
+        impl Drop for ViewState {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let slot = Arc::new(Slot::<ViewState>::default());
+        let mut main_queue: Vec<Box<dyn FnOnce()>> = Vec::new();
+        let applied = Arc::new(Mutex::new(Vec::<(u8, u64)>::new()));
+        let enqueue = |queue: &mut Vec<Box<dyn FnOnce()>>, tag: u64| {
+            let slot = Arc::clone(&slot);
+            let generation = slot.generation();
+            let applied = Arc::clone(&applied);
+            queue.push(Box::new(move || {
+                slot.with_generation(generation, |view| {
+                    applied
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((view.id, tag));
+                });
+            }));
+        };
+
+        let drops_v1 = Arc::new(AtomicU8::new(0));
+        let drops_v2 = Arc::new(AtomicU8::new(0));
+        let drops_v3 = Arc::new(AtomicU8::new(0));
+
+        // Batch queued before first attach must be discarded after attach.
+        enqueue(&mut main_queue, 0);
+        let gen1 = slot.replace(ViewState {
+            id: 1,
+            drops: Arc::clone(&drops_v1),
+        });
+        assert_eq!(gen1, 1);
+        enqueue(&mut main_queue, 1);
+
+        // Detach then reattach view 2: gen1 batch must NOT land on view 2.
+        let gen_detach = slot.detach();
+        assert_eq!(gen_detach, 2);
+        assert_eq!(drops_v1.load(Ordering::SeqCst), 1);
+        let gen2 = slot.replace(ViewState {
+            id: 2,
+            drops: Arc::clone(&drops_v2),
+        });
+        assert_eq!(gen2, 3);
+        enqueue(&mut main_queue, 2);
+
+        // Direct reattach (replace) to view 3: gen2 batch must NOT land on view 3.
+        let gen3 = slot.replace(ViewState {
+            id: 3,
+            drops: Arc::clone(&drops_v3),
+        });
+        assert_eq!(gen3, 4);
+        assert_eq!(drops_v2.load(Ordering::SeqCst), 1);
+        enqueue(&mut main_queue, 3);
+
+        // Drain main queue: only the current generation (view 3, tag 3) applies.
+        for task in main_queue.drain(..) {
+            task();
+        }
+        assert_eq!(
+            *applied.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![(3, 3)]
+        );
+
+        slot.detach();
+        assert_eq!(drops_v3.load(Ordering::SeqCst), 1);
+        assert!(slot.with_generation(gen3, |_| ()).is_none());
+    }
 }

@@ -438,7 +438,7 @@ export function createBenchStore(initial: {
         };
       case "grid-cols-4": {
         const rect = getTargetRect("grid-tile-0");
-        const w = rect?.w ?? 0;
+        const w = rect?.width ?? 0;
         if (gridCols() === 4 && w > 0) gridTileWidth4 = w;
         return {
           ok: gridCols() === 4 && w > 0,
@@ -447,7 +447,7 @@ export function createBenchStore(initial: {
       }
       case "grid-cols-2": {
         const rect = getTargetRect("grid-tile-0");
-        const w = rect?.w ?? 0;
+        const w = rect?.width ?? 0;
         if (gridCols() === 2 && w > 0) gridTileWidth2 = w;
         return {
           ok: gridCols() === 2 && gridTileWidth4 > 0 && w > gridTileWidth4 * 1.4,
@@ -456,7 +456,7 @@ export function createBenchStore(initial: {
       }
       case "grid-cols-3": {
         const rect = getTargetRect("grid-tile-0");
-        const w = rect?.w ?? 0;
+        const w = rect?.width ?? 0;
         return {
           ok:
             gridCols() === 3 &&

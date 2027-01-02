@@ -228,12 +228,12 @@ class RepoInvariantChecksTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 boundaries.check_markdown_links(root, ["README.md"])
 
-            # Kept coding skills must also pass link checking.
-            skill = root / ".agents/skills/rust-best-practice/SKILL.md"
+            # Kept Impasto skills must also pass link checking.
+            skill = root / ".agents/skills/verify-impasto/SKILL.md"
             skill.parent.mkdir(parents=True)
             skill.write_text("[Broken](references/missing.md)\n")
             with self.assertRaises(SystemExit):
-                boundaries.check_markdown_links(root, [".agents/skills/rust-best-practice/SKILL.md"])
+                boundaries.check_markdown_links(root, [".agents/skills/verify-impasto/SKILL.md"])
 
     def test_vsync_tla_spec_integrity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,17 +277,10 @@ class RepoInvariantChecksTest(unittest.TestCase):
         real_check_sh = TOOLS_DIR / "vsync-ownership/check.sh"
         covered_files = [
             "crates/engine/src/host/scheduler.rs",
-            "crates/engine/src/host/runtime/compositor_animation.rs",
-            "crates/engine/src/host/runtime.rs",
-            "crates/engine/src/host/runtime/boot.rs",
-            "crates/engine/src/host/runtime/raster_engine.rs",
-            "crates/engine/src/host/runtime/frame_cmds.rs",
-            "crates/engine/src/host/runtime/ui_frame.rs",
-            "crates/engine/src/host/runtime/session_cmds.rs",
-            "crates/engine/src/host/runtime/surface_cmds.rs",
-            "crates/engine/src/host/queue.rs",
+            "crates/engine/src/host/multi_window/compositor.rs",
             "crates/engine/src/host/multi_window/surface_core.rs",
             "crates/engine/src/host/multi_window/script_core.rs",
+            "crates/engine/src/host/multi_window/shared_raster.rs",
             "crates/embedder/src/display_clock.rs",
             "crates/embedder/src/android/vsync.rs",
             "crates/embedder/src/macos/vsync.rs",
@@ -313,7 +306,7 @@ class RepoInvariantChecksTest(unittest.TestCase):
 
             ok = subprocess.run([str(check_sh), "--check-drift"], capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertIn("no drift across 17 covered files", ok.stdout)
+            self.assertIn("no drift across 10 covered files", ok.stdout)
 
             scheduler = root / "crates/engine/src/host/scheduler.rs"
             scheduler.write_text("// modified\n")
@@ -397,9 +390,12 @@ class RepoInvariantChecksTest(unittest.TestCase):
             (session_dir / "mod.rs").write_text("use crate::scene::LayerTree;\n")
             (raster_dir / "shaper.rs").write_text("use crate::Rect;\n")
             (embedder_dir / "host.rs").write_text("use crate::bridge::Services;\n")
-            # Tests may still construct tree::Tree directly.
+            # Tests (both tests/ dirs and inline #[cfg(test)] modules) may still construct tree::Tree directly.
             (raster_dir / "tests").mkdir()
             (raster_dir / "tests/partial.rs").write_text("use crate::tree::Tree;\n")
+            (raster_dir / "shaper.rs").write_text(
+                "use crate::Rect;\n#[cfg(test)]\nmod tests {\n    use crate::tree::Tree;\n}\n"
+            )
             boundaries.check_engine_tree_boundaries(root)
 
             (session_dir / "mod.rs").write_text("use crate::tree::PlatformViewPlacement;\n")
@@ -444,7 +440,7 @@ class RepoInvariantChecksTest(unittest.TestCase):
             (helper_src / "lib.rs").write_text("pub fn register(_: &mut R) {}\n")
 
             bundled_manifest.write_text(
-                '[package]\nname = "impasto-bundled-plugins"\n[dependencies]\nimpasto-camera.workspace = true\n'
+                '[package]\nname = "impasto-dev-host"\n[dependencies]\nimpasto-camera.workspace = true\n'
             )
             bundled_lib.write_text(
                 "pub fn register(registrar: &mut R) { impasto_camera::register(registrar); }\n"
@@ -458,7 +454,7 @@ class RepoInvariantChecksTest(unittest.TestCase):
             self.assertIn("impasto-camera", str(ctx.exception))
 
             # Missing Cargo.toml dep fails.
-            bundled_manifest.write_text('[package]\nname = "impasto-bundled-plugins"\n[dependencies]\n')
+            bundled_manifest.write_text('[package]\nname = "impasto-dev-host"\n[dependencies]\n')
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_bundled_plugins_complete(root)
             self.assertIn("impasto-camera", str(ctx.exception))
@@ -644,7 +640,14 @@ class RepoInvariantChecksTest(unittest.TestCase):
                 ],
             )
 
-            # Grouped import crossing into crate::host::runtime must fail.
+            # Grouped import crossing into crate::host::multi_window or legacy runtime must fail.
+            (images_dir / "bad_group.rs").write_text(
+                "use crate::host::{diagnostics::DiagnosticsStore, multi_window::RuntimeCore};\n"
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_embedder_images_boundary(root)
+            self.assertIn("crate::host::multi_window::RuntimeCore", str(ctx.exception))
+
             (images_dir / "bad_group.rs").write_text(
                 "use crate::host::{diagnostics::DiagnosticsStore, runtime::UiEngine};\n"
             )
@@ -806,25 +809,196 @@ class RepoInvariantChecksTest(unittest.TestCase):
             ok_path.parent.mkdir(parents=True)
             ok_path.write_text(
                 "static PATHS: OnceLock<CanonicalPathRegistry<()>> = OnceLock::new();\n"
+                "fn registry() -> &'static Registry { &REGISTRY }\n"
+                "fn prune(entries: &mut BTreeMap<PathBuf, ()>) { entries.clear(); }\n"
+                "static CB: fn(&mut BTreeMap<PathBuf, ()>) = prune;\n"
+                "static RET_FN: fn() -> HashMap<PathBuf, u32> = make;\n"
+                'static EXTERN_FN: unsafe extern "C" fn(u32) -> HashMap<PathBuf, u32> = make;\n'
+                "static OPT_FN: Option<fn() -> (HashMap<PathBuf, u32>, BTreeMap<PathBuf, u32>)> = None;\n"
+                "static MAP_OF_FN: HashMap<String, fn() -> HashMap<PathBuf, u32>> = HashMap::new();\n"
+                "static USE_STR_MAP: u32 = 0;\n"
+                "use std::collections::HashMap as StrMap;\n"
+                "static OK_USE_MAP: StrMap<String, u32> = StrMap::new();\n"
+                "use std::path::PathBuf as OuterP;\n"
+                "mod shadow { type OuterP = u32; static OK_SHADOW: HashMap<OuterP, u32> = HashMap::new(); }\n"
+                "type SelfKey = PathBuf;\n"
+                "mod self_shadow_inner { type SelfKey = u32; static OK_SELF: HashMap<self::SelfKey, u32> = HashMap::new(); }\n"
+                "mod self_missing_inner { static OK_SELF_MISSING: HashMap<self::SelfKey, u32> = HashMap::new(); }\n"
+                "mod self_other_mod { type OtherKey = PathBuf; }\n"
+                "mod self_peer_mod { static OK_SELF_PEER: HashMap<self::OtherKey, u32> = HashMap::new(); }\n"
+                "static TUPLE_KEY_1: HashMap<(PathBuf,), u32> = HashMap::new();\n"
+                "static TUPLE_KEY_2: HashMap<(PathBuf, u32), u32> = HashMap::new();\n"
+                "static BY_NAME: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();\n"
+                "const CONST_MAP: Option<HashMap<PathBuf, ()>> = None;\n"
+                "fn uses_raw() { let r#static: HashMap<PathBuf, ()> = HashMap::new(); drop(r#static); }\n"
+                "// static COMMENTED: HashMap<PathBuf, ()> = HashMap::new();\n"
+                'static DOC: &str = "static IN_STR: HashMap<PathBuf, ()> = HashMap::new();";\n'
+                "type Loop = Loop;\n"
+                "static LOOP: Option<Loop> = None;\n"
+                "type GenericMap<K, V> = HashMap<K, V>;\n"
+                "static STR_KEY: Option<GenericMap<String, ()>> = None;\n"
+                "mod a { type M = HashMap<PathBuf, ()>; }\n"
+                "mod b { type M = u32; static OK_NUM: M = 0; }\n"
+                # Malformed declarations are left to rustc without false positives.
+                "static : HashMap<PathBuf, u32> = HashMap::new();\n"
+                "static mut : HashMap<PathBuf, u32> = HashMap::new();\n"
+                "static NO_COLON HashMap<PathBuf, u32> = HashMap::new();\n"
+                "static UNCLOSED: HashMap<PathBuf, u32 = HashMap::new();\n"
+                "static UNTERMINATED: HashMap<PathBuf, u32>\n"
                 "#[cfg(test)]\n"
                 "mod tests { static T: OnceLock<HashMap<PathBuf, ()>> = OnceLock::new(); }\n"
             )
             boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel])
 
             bad_rel = "packages/demo/rust/src/bad.rs"
-            (root / bad_rel).write_text(
-                "static REG: LazyLock<Mutex<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);\n"
-            )
-            with self.assertRaises(SystemExit) as ctx:
-                boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
-            self.assertIn("CanonicalPathRegistry", str(ctx.exception))
+            bad_path = root / bad_rel
+            bad_cases = [
+                "static REG: LazyLock<Mutex<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);\n",
+                "pub(crate) static mut REG: OnceLock<Mutex<BTreeMap<std::path::PathBuf, u32>>> = OnceLock::new();\n",
+                "static r#type: OnceLock<HashMap<PathBuf, u32>> = OnceLock::new();\n",
+                "static REG: ::std::collections::HashMap<::std::path::PathBuf, u32> = HashMap::new();\n",
+                "static REG: std :: collections :: BTreeMap < std :: path :: PathBuf , u32 > = BTreeMap::new();\n",
+                "static REG: HashMap<path::PathBuf, u32> = HashMap::new();\n",
+                "static REG: HashMap<&'static path::PathBuf, u32> = HashMap::new();\n",
+                "type MyMap = HashMap<PathBuf, u32>;\nstatic X: OnceLock<MyMap> = OnceLock::new();\n",
+                "static X: MyMap = MyMap::new();\ntype MyMap = std::collections::BTreeMap<path::PathBuf, u32>;\n",
+                "type MyMap<K, V> = HashMap<K, V>;\nstatic X: MyMap<path::PathBuf, u32> = HashMap::new();\n",
+                "type Key = ::std :: path :: PathBuf;\nstatic X: HashMap<Key, u32> = HashMap::new();\n",
+                "type r#map = HashMap<PathBuf, u32>;\nstatic r#type: r#map = HashMap::new();\n",
+                "type Outer = HashMap<PathBuf, u32>;\nmod inner { static X: Outer = HashMap::new(); }\n",
+                "static NESTED: OnceLock<HashMap<String, BTreeMap<PathBuf, u32>>> = OnceLock::new();\n",
+                "static MULTILINE: OnceLock<\n  /* comment */\n  Mutex<HashMap<path::PathBuf, u32>>,\n> = OnceLock::new();\n",
+                # `use ... as` aliases (including grouped braces and FxHashMap/IndexMap).
+                "use std::path::PathBuf as P;\nstatic X: HashMap<P, u32> = HashMap::new();\n",
+                "use std::collections::HashMap as Map;\nstatic X: Map<PathBuf, u32> = Map::new();\n",
+                "use std::collections::BTreeMap as Map;\nstatic X: Map<PathBuf, u32> = Map::new();\n",
+                "use rustc_hash::FxHashMap as Map;\nstatic X: Map<PathBuf, u32> = Map::new();\n",
+                "use indexmap::IndexMap as Map;\nstatic X: Map<PathBuf, u32> = Map::new();\n",
+                "use std::collections::{HashMap as Map};\nstatic X: Map<PathBuf, u32> = Map::new();\n",
+                "use std::path::{PathBuf as P};\nstatic X: HashMap<P, u32> = HashMap::new();\n",
+                "use std::{collections::{HashMap as Map, BTreeMap as BMap}, path::{self, PathBuf as P}};\nstatic X: Map<P, u32> = Map::new();\n",
+                "use std::collections as col;\nuse col::FxHashMap as Map;\nuse std::path::PathBuf as P;\nstatic X: Map<P, u32> = Map::new();\n",
+                # Parenthesized types.
+                "static X: HashMap<(PathBuf), u32> = HashMap::new();\n",
+                "static X: Mutex<((HashMap<(PathBuf), u32>))> = Mutex::new(HashMap::new());\n",
+                "use std::path::PathBuf as P;\nstatic X: Mutex<((HashMap<(&'static (P)), u32>))> = Mutex::new(HashMap::new());\n",
+                "type WrappedPath = (PathBuf);\nstatic X: HashMap<WrappedPath, u32> = HashMap::new();\n",
+                # Mixed tuple / map holding fn ptr must still be caught.
+                "static R: (fn() -> HashMap<PathBuf, u32>, HashMap<PathBuf, u32>) = (make, HashMap::new());\n",
+                "static R: HashMap<PathBuf, fn() -> u32> = HashMap::new();\n",
+                # Raw identifiers (`r#`).
+                "static X: HashMap<r#PathBuf, u32> = HashMap::new();\n",
+                "static X: r#HashMap<r#PathBuf, u32> = HashMap::new();\n",
+                "type r#K = r#PathBuf;\nstatic X: HashMap<K, u32> = HashMap::new();\n",
+                "use std::path::r#PathBuf as r#P;\nstatic X: HashMap<P, u32> = HashMap::new();\n",
+                "use std::collections::r#HashMap as r#Map;\nstatic X: Map<r#PathBuf, u32> = Map::new();\n",
+                # Current-scope qualified `self::` aliases.
+                "type K = PathBuf;\nstatic X: HashMap<self::K, u32> = HashMap::new();\n",
+                "mod inner {\n  type K = PathBuf;\n  static X: HashMap<self::K, u32> = HashMap::new();\n}\n",
+                "mod inner {\n  type K = PathBuf;\n  fn init() {\n    static X: HashMap<self::K, u32> = HashMap::new();\n  }\n}\n",
+                "mod inner {\n  mod sub { type K = PathBuf; }\n  static X: HashMap<self::sub::K, u32> = HashMap::new();\n}\n",
+                "mod inner {\n  type r#K = r#PathBuf;\n  static X: HashMap<self::r#K, u32> = HashMap::new();\n}\n",
+            ]
+            for idx, snippet in enumerate(bad_cases):
+                with self.subTest(case=idx, snippet=snippet):
+                    bad_path.write_text(snippet)
+                    with self.assertRaises(SystemExit) as ctx:
+                        boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
+                    self.assertIn("CanonicalPathRegistry", str(ctx.exception))
 
-            (root / bad_rel).write_text(
-                "static REG: OnceLock<Mutex<BTreeMap<std::path::PathBuf, u32>>> = OnceLock::new();\n"
-            )
+            # Deep acyclic alias chain (1100 levels) must fail cleanly without RecursionError.
+            deep_lines = ["type T0 = u32;"]
+            for i in range(1, 1100):
+                deep_lines.append(f"type T{i} = T{i - 1};")
+            deep_lines.append("static DEEP: T1099 = 0;")
+            bad_path.write_text("\n".join(deep_lines) + "\n")
             with self.assertRaises(SystemExit) as ctx:
                 boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
-            self.assertIn("CanonicalPathRegistry", str(ctx.exception))
+            deep_msg = str(ctx.exception)
+            self.assertIn(bad_rel, deep_msg)
+            self.assertIn("depth limit", deep_msg)
+            self.assertRegex(deep_msg, r"type `T\d+`")
+
+            # Deep nested generics (1100 levels of Option<...>) must fail cleanly without RecursionError.
+            nested_opt = "Option<" * 1100 + "u32" + ">" * 1100
+            bad_path.write_text(f"static DEEP_OPT: {nested_opt} = None;\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
+            opt_msg = str(ctx.exception)
+            self.assertIn(bad_rel, opt_msg)
+            self.assertIn("depth limit", opt_msg)
+            self.assertIn("type `Option`", opt_msg)
+
+            # Deep nested parentheses around PathBuf key must also hit budget cleanly.
+            nested_parens = "(" * 1100 + "PathBuf" + ")" * 1100
+            bad_path.write_text(f"static DEEP_PARENS: HashMap<{nested_parens}, u32> = HashMap::new();\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
+            paren_msg = str(ctx.exception)
+            self.assertIn(bad_rel, paren_msg)
+            self.assertIn("depth limit", paren_msg)
+
+            # Exponential diamond alias graph must hit step limit cleanly without hanging.
+            exp_lines = ["type D0 = u32;"]
+            for i in range(1, 20):
+                exp_lines.append(f"type D{i} = (D{i - 1}, D{i - 1});")
+            exp_lines.append("static EXP: D19 = todo!();")
+            bad_path.write_text("\n".join(exp_lines) + "\n")
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_ad_hoc_package_path_registries(root, [ok_rel, bad_rel])
+            exp_msg = str(ctx.exception)
+            self.assertIn(bad_rel, exp_msg)
+            self.assertIn("step limit", exp_msg)
+            self.assertRegex(exp_msg, r"type `D\d+`")
+
+    def test_no_builtin_plugin_deps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "examples/demo/app.toml"
+            plugin = root / "packages/sample/plugin.toml"
+            app.parent.mkdir(parents=True)
+            plugin.parent.mkdir(parents=True)
+            app.write_text('[dependencies]\n"@impasto/http" = { path = "../../packages/http" }\n')
+            plugin.write_text('[dependencies]\n"@impasto/file-system" = { path = "../file-system" }\n')
+            working = ["examples/demo/app.toml", "packages/sample/plugin.toml"]
+            boundaries.check_no_builtin_plugin_deps(root, working)
+
+            app.write_text('[dependencies]\n"@impasto/http" = "builtin"\n')
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_builtin_plugin_deps(root, working)
+            self.assertIn("@impasto/http", str(ctx.exception))
+
+    def test_no_legacy_root_impasto_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ok_file = root / "examples/demo/src/ok.tsx"
+            ok_file.parent.mkdir(parents=True)
+            ok_file.write_text(
+                'import { View, type Path2D } from "impasto";\n'
+                'import type { debug } from "impasto";\n'
+                '// import { animate } from "impasto";\n'
+                'import { animate } from "impasto/motion";\n'
+                'import { Path2D } from "impasto/canvas";\n'
+                'import { debug } from "impasto/debug";\n'
+            )
+            working = ["examples/demo/src/ok.tsx"]
+            boundaries.check_no_legacy_root_impasto_imports(root, working)
+
+            bad_file = root / "packages/demo/src/bad.tsx"
+            bad_file.parent.mkdir(parents=True)
+            bad_file.write_text('import { View, Path2D as P } from "impasto";\n')
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_legacy_root_impasto_imports(
+                    root, [*working, "packages/demo/src/bad.tsx"]
+                )
+            self.assertIn("impasto/canvas", str(ctx.exception))
+
+            bad_file.write_text('import { subtract } from "impasto";\n')
+            with self.assertRaises(SystemExit) as ctx:
+                boundaries.check_no_legacy_root_impasto_imports(
+                    root, [*working, "packages/demo/src/bad.tsx"]
+                )
+            self.assertIn("impasto/motion", str(ctx.exception))
 
     def test_bench_regression_indexing_percentiles_and_coverage(self):
         self.assertEqual(bench_regression._self_test(), 0)

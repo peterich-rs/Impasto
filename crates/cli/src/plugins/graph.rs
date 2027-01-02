@@ -628,22 +628,29 @@ mod tests {
     #[test]
     fn resolve_graph_keys_platform_projects_and_permissions_by_package_id() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let packages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+        let camera_path = packages.join("camera");
+        let permissions_path = packages.join("permissions");
         fs::create_dir(dir.path().join("src"))?;
         fs::write(dir.path().join("src/main.tsx"), "")?;
         fs::write(
             dir.path().join("app.toml"),
-            r#"
+            format!(
+                r#"
 name = "graph-fixture"
 version = "1.0.0"
 targets = ["android", "ios"]
 
 [dependencies]
-"@impasto/camera" = "builtin"
-"@impasto/permissions" = "builtin"
+"@impasto/camera" = {{ path = {:?} }}
+"@impasto/permissions" = {{ path = {:?} }}
 
 [plugins."@impasto/permissions"]
 enabled = ["camera"]
 "#,
+                camera_path.display(),
+                permissions_path.display(),
+            ),
         )?;
         let app = App::load(dir.path())?;
         let graph = resolve_graph(&app, "sdk-test", TargetPlatform::Android)?;

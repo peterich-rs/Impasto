@@ -179,7 +179,7 @@ function BoardHeader(props: {
           <If when={props.indices.length > 0}>
             <View style={{ height: 64 }}>
               <List
-                horizontal
+                axis="horizontal"
                 items={props.indices}
                 key={(item) => item.symbol}
                 estimatedItemHeight={118}
@@ -287,7 +287,7 @@ function Spark(props: { prices: readonly number[]; color: string; phase: number 
   const wideEnough = signal(false);
   cleanup(onLayout(() => {
     if (hostNode === null) return;
-    wideEnough.set(hostNode.rect().w >= 18);
+    wideEnough.set(hostNode.rect().width >= 18);
   }));
   const lastY = computed(() => sparkLastY(props.prices, SPARK_HEIGHT));
   const showPulse = computed(() => wideEnough() && lastY() !== null && marketRunning());
@@ -508,7 +508,7 @@ export function MarketsPage(props: BoardProps) {
   );
 }
 
-/** Watchlist board: same rows and cadence, sourced from the saved Solid2 store. */
+/** Watchlist board: same rows and cadence, sourced from the saved store. */
 export function WatchlistPage(props: BoardProps) {
   const { engine } = useQuotes();
   const bySymbol = new Map(

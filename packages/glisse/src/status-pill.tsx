@@ -1,9 +1,6 @@
 import {
-  add,
-  bindMotion,
   cleanup,
   effect,
-  multiply,
   signal,
   split,
   Text,
@@ -15,6 +12,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { add, bindMotion, mul } from "impasto/motion";
 import { forwardNodeRef, Glass } from "./glass";
 import { createMotionSpring } from "./internal/motion";
 import {
@@ -148,7 +146,7 @@ export function GlassBadge(props: GlassBadgeProps) {
   const { reduceMotion } = useGlisseTheme();
   const rootNode = signal<Node | null>(null);
   const visSpring = createMotionSpring(own.yielded ? 0 : 1, 620, 46, reduceMotion);
-  const scaleMV = add(0.86, multiply(visSpring.value, 0.14));
+  const scaleMV = add(0.86, mul(visSpring.value, 0.14));
 
   effect(() => {
     const node = rootNode();

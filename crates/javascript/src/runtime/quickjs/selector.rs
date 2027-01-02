@@ -346,17 +346,13 @@ pub(super) fn run_driver(
     let (plan, old_val_to_free, old_atom_to_free) = {
         let mut state = data.borrow_mut();
         if state.disposed {
-            // SAFETY: frees unused `next_val` because selector was disposed.
-            unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, next_val) };
-            free_atom(cx, next_atom);
-            return Some(UNDEFINED);
-        }
-        if !state.initialized {
+            (None, Some(next_val), next_atom)
+        } else if !state.initialized {
             state.initialized = true;
             state.prev_val = next_val;
             state.prev_key = next_key;
             state.prev_atom = next_atom;
-            (Plan::Noop, None, None)
+            (Some(Plan::Noop), None, None)
         } else if let Some(eq) = state.custom_equals {
             let old_val = std::mem::replace(&mut state.prev_val, next_val);
             state.prev_key = next_key;
@@ -381,11 +377,11 @@ pub(super) fn run_driver(
                 )
             };
             (
-                Plan::Custom {
+                Some(Plan::Custom {
                     eq: eq_dup,
                     next_dup,
                     entries,
-                },
+                }),
                 Some(old_val),
                 old_atom,
             )
@@ -393,10 +389,7 @@ pub(super) fn run_driver(
             // SAFETY: `JS_IsSameValue` compares live values without running JS.
             let unchanged = unsafe { qjs::JS_IsSameValue(cx, state.prev_val, next_val) };
             if unchanged {
-                // SAFETY: frees redundant `next_val` on unchanged value.
-                unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, next_val) };
-                free_atom(cx, next_atom);
-                (Plan::Noop, None, None)
+                (Some(Plan::Noop), Some(next_val), next_atom)
             } else {
                 let old_sig = state
                     .subs
@@ -407,7 +400,7 @@ pub(super) fn run_driver(
                 state.prev_key = next_key;
                 let old_atom = std::mem::replace(&mut state.prev_atom, next_atom);
                 (
-                    Plan::DefaultFlip { old_sig, new_sig },
+                    Some(Plan::DefaultFlip { old_sig, new_sig }),
                     Some(old_val),
                     old_atom,
                 )
@@ -416,10 +409,14 @@ pub(super) fn run_driver(
     };
 
     if let Some(old_val) = old_val_to_free {
-        // SAFETY: `old_val` was replaced out of `state` and is owned here.
+        // SAFETY: `old_val` (or unused `next_val`) was moved out before freeing outside `borrow_mut`.
         unsafe { crate::runtime::quickjs::ffi_counters::free_value(cx, old_val) };
     }
     free_atom(cx, old_atom_to_free);
+
+    let Some(plan) = plan else {
+        return Some(UNDEFINED);
+    };
 
     let host = JsBackend(cx);
     match plan {
@@ -602,45 +599,50 @@ unsafe extern "C" fn selector_call(
                 crate::runtime::quickjs::ffi_counters::free_value(cx, eq);
             }
         }
-        let mut state = data.borrow_mut();
-        if state.disposed {
-            free_atom(cx, opt_atom);
+        let (sig_id_opt, unused_atom) = {
+            let mut state = data.borrow_mut();
+            if state.disposed {
+                (None, opt_atom)
+            } else if let Some(entry) = state.subs.get_mut(&skey) {
+                entry.refcount = entry.refcount.saturating_add(1);
+                (Some(entry.sig_id), opt_atom)
+            } else {
+                let was_empty = state.subs.is_empty();
+                let initial = if matched { qjs::JS_TRUE } else { qjs::JS_FALSE };
+                // SAFETY: short borrow of graph to allocate per-key signal and pin driver.
+                let (sig_id, sig_gen) = unsafe {
+                    let g = graph(cx);
+                    let id = g.signal(initial, Equals::Default);
+                    let generation = g.generation(id);
+                    if was_empty
+                        && state.driver_id != r::NONE
+                        && g.live(state.driver_id, state.driver_gen, u32::MAX)
+                    {
+                        g.pin_active(state.driver_id);
+                    }
+                    (id, generation)
+                };
+                // SAFETY: duplicates borrowed `key_arg` for storage in `SubEntry`.
+                let key_val =
+                    unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, key_arg) };
+                state.subs.insert(
+                    skey,
+                    SubEntry {
+                        key_val,
+                        owned_atom: opt_atom,
+                        sig_id,
+                        sig_gen,
+                        refcount: 1,
+                    },
+                );
+                (Some(sig_id), None)
+            }
+        };
+        free_atom(cx, unused_atom);
+        let Some(sig_id) = sig_id_opt else {
             return finish(cx, if matched { qjs::JS_TRUE } else { qjs::JS_FALSE });
-        }
-        if let Some(entry) = state.subs.get_mut(&skey) {
-            entry.refcount = entry.refcount.saturating_add(1);
-            free_atom(cx, opt_atom);
-            entry.sig_id
-        } else {
-            let was_empty = state.subs.is_empty();
-            let initial = if matched { qjs::JS_TRUE } else { qjs::JS_FALSE };
-            // SAFETY: short borrow of graph to allocate per-key signal and pin driver.
-            let (sig_id, sig_gen) = unsafe {
-                let g = graph(cx);
-                let id = g.signal(initial, Equals::Default);
-                let generation = g.generation(id);
-                if was_empty
-                    && state.driver_id != r::NONE
-                    && g.live(state.driver_id, state.driver_gen, u32::MAX)
-                {
-                    g.pin_active(state.driver_id);
-                }
-                (id, generation)
-            };
-            // SAFETY: duplicates borrowed `key_arg` for storage in `SubEntry`.
-            let key_val = unsafe { crate::runtime::quickjs::ffi_counters::dup_value(cx, key_arg) };
-            state.subs.insert(
-                skey,
-                SubEntry {
-                    key_val,
-                    owned_atom: opt_atom,
-                    sig_id,
-                    sig_gen,
-                    refcount: 1,
-                },
-            );
-            sig_id
-        }
+        };
+        sig_id
     };
 
     let weak = Rc::downgrade(&data);
@@ -770,7 +772,15 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark_fn: qjs::J
         if ptr.is_null() {
             return;
         }
-        let state = (*ptr).borrow();
+        // Invariant: no `SelectorData` borrow guard spans `JS_NewObject*`, `JS_Call`,
+        // `JS_FreeValue*`, `JS_FreeAtom*`, or `JS_RunGC`. QuickJS only invokes `gc_mark`
+        // from `JS_RunGC` (`js_trigger_gc` in `JS_NewObjectFromShape`, `JS_FreeRuntime`,
+        // or explicit GC), so `try_borrow()` cannot conflict during GC marking; the
+        // fail-closed abort guards against silently skipping live edges on regressions.
+        let Ok(state) = (*ptr).try_borrow() else {
+            // Never silently skip live GC references: abort rather than allow premature collection.
+            std::process::abort();
+        };
         qjs::JS_MarkValue(rt, state.source, mark_fn);
         if let Some(eq) = state.custom_equals {
             qjs::JS_MarkValue(rt, eq, mark_fn);
@@ -792,10 +802,12 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark_fn: qjs::J
 unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: `obj` owns one strong `Rc` pointer stored in its opaque slot.
     let data = unsafe {
-        let ptr = qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)).cast::<RefCell<SelectorData>>();
+        let class_id = qjs::JS_GetClassID(obj);
+        let ptr = qjs::JS_GetOpaque(obj, class_id).cast::<RefCell<SelectorData>>();
         if ptr.is_null() {
             return;
         }
+        qjs::JS_SetOpaque(obj, ptr::null_mut());
         Rc::from_raw(ptr)
     };
     let (source, custom_equals, prev_val, prev_atom, subs, driver_id, driver_gen) = {
@@ -847,5 +859,132 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
                 crate::runtime::quickjs::ffi_counters::free_atom_rt(rt, atom);
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "selector FFI safety tests"
+)]
+mod tests {
+    use crate::runtime::Runtime;
+    use crate::runtime::quickjs::reactive::api_object;
+
+    #[test]
+    fn selector_driver_and_comparator_reentrancy_and_gc_cycles() {
+        let mut runtime = Runtime::builder().build_unstarted().expect("runtime");
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx).unwrap()).unwrap();
+            let gc_fn = rquickjs::Function::new(ctx.clone(), |ctx: rquickjs::Ctx<'_>| {
+                let _ = crate::runtime::quickjs::reactive_api::collect_and_compact(&ctx);
+                Ok::<_, rquickjs::Error>(())
+            })
+            .unwrap();
+            ctx.globals().set("gcNow", gc_fn).unwrap();
+            let result: String = ctx
+                .eval(
+                    r#"
+                    // 1. Dispose selector inside source() to hit run_driver's disposed path
+                    //    where next_val/next_atom must be freed outside RefCell::borrow_mut.
+                    let disposeOuter;
+                    const src = R.signal({ tag: "a" });
+                    let sel;
+                    R.root((stop) => {
+                        disposeOuter = stop;
+                        sel = R.selector(() => {
+                            const v = src();
+                            if (v.tag === "dispose-now") {
+                                disposeOuter();
+                            }
+                            return "dyn_" + v.tag;
+                        });
+                        // Subscribe once so driver runs.
+                        R.effect(() => sel("dyn_a"));
+                    });
+                    src.set({ tag: "dispose-now" });
+                    R.flush();
+
+                    // 2. Unchanged dynamic-string key path releases next_val/next_atom cleanly.
+                    const num = R.signal(1);
+                    let flips = 0;
+                    let dispose2;
+                    R.root((stop) => {
+                        dispose2 = stop;
+                        const isSel = R.selector(() => "key_" + (num() > 0 ? "pos" : "neg"));
+                        R.effect(() => {
+                            if (isSel("key_pos")) flips += 1;
+                        });
+                        num.set(2);
+                        R.flush();
+                        num.set(3);
+                        R.flush();
+                        gcNow();
+                    });
+                    dispose2();
+
+                    // 3. Custom comparator re-entering and disposing during subscription.
+                    let dispose3;
+                    let cmpResult = false;
+                    R.root((stop) => {
+                        dispose3 = stop;
+                        const val = R.signal({ id: 1 });
+                        const isEq = R.selector(val, (a, b) => {
+                            if (a && a.id === 99) {
+                                dispose3();
+                            }
+                            return Boolean(a && b && a.id === b.id);
+                        });
+                        cmpResult = isEq({ id: 99 });
+                        val.set({ id: 2 });
+                        R.flush();
+                    });
+
+                    // 4. Cyclic selector source & comparator collected cleanly by GC.
+                    for (let i = 0; i < 8; i++) {
+                        let stop;
+                        R.root((d) => {
+                            stop = d;
+                            const s = R.selector(() => s);
+                            s(null);
+                        });
+                        stop();
+                    }
+                    gcNow();
+                    [flips, cmpResult].join("|");
+                    "#,
+                )
+                .unwrap_or_else(|e| {
+                    let (msg, stack) = crate::runtime::quickjs::exception_text(&ctx, ctx.catch());
+                    panic!("selector test JS error ({e:?}): {msg}\n{stack}");
+                });
+            assert_eq!(result, "1|false");
+        });
+        let _ = runtime.run_gc();
+        runtime.shutdown();
+
+        // Recreate fresh VM and verify selectors stay isolated.
+        let mut fresh = Runtime::builder().build_unstarted().expect("fresh runtime");
+        fresh.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx).unwrap()).unwrap();
+            let hit: bool = ctx
+                .eval(
+                    r#"
+                    const s = R.signal("x");
+                    let out = false;
+                    R.root(() => {
+                        const isSel = R.selector(s);
+                        R.effect(() => { out = isSel("y"); });
+                        s.set("y");
+                        R.flush();
+                    });
+                    out;
+                    "#,
+                )
+                .unwrap();
+            assert!(hit);
+        });
+        fresh.shutdown();
     }
 }

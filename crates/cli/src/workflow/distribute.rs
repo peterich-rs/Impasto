@@ -3,7 +3,14 @@ use std::{env, fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 
-const SOURCE_DIRS: [&str; 3] = ["crates", "packages", "examples/devtools-desktop"];
+const CORE_CRATE_DIRS: [&str; 6] = [
+    "crates/embedder",
+    "crates/engine",
+    "crates/impasto-macros",
+    "crates/impasto",
+    "crates/javascript",
+    "crates/cli",
+];
 const SKIP_ENTRIES: [&str; 14] = [
     ".DS_Store",
     ".cargo",
@@ -31,7 +38,7 @@ pub(crate) fn write(base_dir: &Path, output: &Path) -> Result<()> {
     let parent = parent.canonicalize()?;
     let output = parent.join(output.file_name().context("invalid distribution path")?);
     if framework.starts_with(&output)
-        || SOURCE_DIRS
+        || CORE_CRATE_DIRS
             .iter()
             .any(|directory| output.starts_with(framework.join(directory)))
     {
@@ -114,7 +121,9 @@ fn stage_framework_and_manifest(
 ) -> Result<crate::project::sdk::SdkManifest> {
     let destination = tools_dir.join("framework");
     fs::create_dir_all(&destination)?;
-    for directory in SOURCE_DIRS {
+    // Ship only the 6 core workspace crates (no packages/, crates/dev-host/,
+    // examples/devtools-desktop/, or experimental tools/ohos-skia/).
+    for directory in CORE_CRATE_DIRS {
         copy_sources(
             framework,
             &framework.join(directory),
@@ -122,13 +131,18 @@ fn stage_framework_and_manifest(
             &SKIP_ENTRIES,
         )?;
     }
-    for file in [
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
-        "LICENSE",
-        "NOTICE",
-    ] {
+    let root_manifest = fs::read_to_string(framework.join("Cargo.toml"))
+        .with_context(|| format!("read {}", framework.join("Cargo.toml").display()))?;
+    let standalone_manifest = rewrite_standalone_workspace_manifest(&root_manifest)?;
+    fs::write(destination.join("Cargo.toml"), standalone_manifest)
+        .with_context(|| format!("write {}", destination.join("Cargo.toml").display()))?;
+    let source_lock = framework.join("Cargo.lock");
+    if source_lock.is_file() {
+        fs::copy(&source_lock, destination.join("Cargo.lock"))
+            .with_context(|| format!("copy {}", source_lock.display()))?;
+    }
+    regenerate_standalone_lockfile(&destination)?;
+    for file in ["rust-toolchain.toml", "LICENSE", "NOTICE"] {
         fs::copy(framework.join(file), destination.join(file))?;
     }
     let gradle_src = framework.join("crates/cli/gradle");
@@ -156,6 +170,82 @@ fn stage_framework_and_manifest(
     fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)
         .with_context(|| format!("write {}", manifest_path.display()))?;
     Ok(manifest)
+}
+
+/// Rewrite the repository workspace `Cargo.toml` into a standalone 6-crate SDK
+/// workspace without `packages/*`, `crates/dev-host`, or `examples/*`.
+fn rewrite_standalone_workspace_manifest(source: &str) -> Result<String> {
+    use toml_edit::{Array, DocumentMut, Item, Value};
+
+    let mut doc: DocumentMut = source
+        .parse()
+        .context("parse framework workspace Cargo.toml")?;
+    let workspace = doc
+        .get_mut("workspace")
+        .and_then(Item::as_table_like_mut)
+        .context("framework Cargo.toml is missing [workspace]")?;
+
+    let mut members = Array::new();
+    for dir in CORE_CRATE_DIRS {
+        members.push(dir);
+    }
+    members.fmt();
+    workspace.insert("members", Item::Value(Value::Array(members)));
+    workspace.remove("exclude");
+
+    if let Some(deps) = workspace
+        .get_mut("dependencies")
+        .and_then(Item::as_table_like_mut)
+    {
+        let drop_keys: Vec<String> = deps
+            .iter()
+            .filter_map(|(key, item)| {
+                let path = item.get("path").and_then(Item::as_str)?;
+                let normalized = path.trim_start_matches("./").trim_end_matches('/');
+                let kept = CORE_CRATE_DIRS.contains(&normalized);
+                (!kept).then(|| key.to_owned())
+            })
+            .collect();
+        for key in drop_keys {
+            deps.remove(&key);
+        }
+    }
+
+    Ok(doc.to_string())
+}
+
+/// Prune removed workspace members from the seeded `Cargo.lock` and verify `--locked` resolution.
+fn regenerate_standalone_lockfile(destination: &Path) -> Result<()> {
+    let mut resolve = Command::new("cargo");
+    resolve
+        .current_dir(destination)
+        .args(["metadata", "--format-version", "1"]);
+    crate::project::toolchain::apply_offline_flag(&mut resolve);
+    let resolve_out = resolve
+        .output()
+        .context("run cargo metadata to prune standalone SDK Cargo.lock")?;
+    if !resolve_out.status.success() {
+        bail!(
+            "Failed to generate standalone SDK Cargo.lock:\n{}",
+            String::from_utf8_lossy(&resolve_out.stderr)
+        );
+    }
+
+    let mut verify = Command::new("cargo");
+    verify
+        .current_dir(destination)
+        .args(["metadata", "--locked", "--format-version", "1"]);
+    crate::project::toolchain::apply_offline_flag(&mut verify);
+    let verify_out = verify
+        .output()
+        .context("verify standalone SDK Cargo.lock with --locked")?;
+    if !verify_out.status.success() {
+        bail!(
+            "Standalone SDK workspace failed `cargo metadata --locked`:\n{}",
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+    }
+    Ok(())
 }
 
 fn package_compiler(framework: &Path, output: &Path, staging: &Path) -> Result<()> {
@@ -293,19 +383,121 @@ mod tests {
     use crate::project::sdk::{SDK_MANIFEST_SCHEMA_VERSION, SdkManifest, sha256_hex};
 
     #[test]
+    fn rewrites_standalone_workspace_to_six_core_crates() -> Result<()> {
+        let source = r#"
+[workspace]
+resolver = "3"
+members = [
+    "crates/embedder",
+    "crates/engine",
+    "crates/impasto-macros",
+    "crates/impasto",
+    "crates/javascript",
+    "crates/cli",
+    "crates/dev-host",
+    "packages/http/rust",
+]
+exclude = [
+    "examples/native-order/rust",
+    "examples/devtools-desktop/rust",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+thiserror = "2"
+embedder = { package = "impasto-embedder", version = "=0.1.0", path = "crates/embedder" }
+engine = { package = "impasto-engine", version = "=0.1.0", path = "crates/engine" }
+impasto-macros = { version = "=0.1.0", path = "crates/impasto-macros" }
+impasto = { version = "=0.1.0", path = "crates/impasto" }
+javascript = { package = "impasto-javascript", version = "=0.1.0", path = "crates/javascript" }
+impasto-cli = { version = "=0.1.0", path = "crates/cli" }
+impasto-http = { version = "0.1.0", path = "packages/http/rust" }
+"#;
+        let rewritten = rewrite_standalone_workspace_manifest(source)?;
+        let parsed: toml::Value = toml::from_str(&rewritten)?;
+        let members: Vec<&str> = parsed["workspace"]["members"]
+            .as_array()
+            .context("members array")?
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(members, CORE_CRATE_DIRS);
+        assert!(parsed["workspace"].get("exclude").is_none());
+        let deps = parsed["workspace"]["dependencies"]
+            .as_table()
+            .context("deps table")?;
+        assert!(deps.contains_key("thiserror"));
+        assert!(deps.contains_key("impasto-cli"));
+        assert!(!deps.contains_key("impasto-http"));
+        Ok(())
+    }
+
+    #[test]
     fn stages_gradle_plugins_compat_and_sdk_manifest() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let framework = dir.path().join("framework");
-        for dir_name in SOURCE_DIRS {
-            fs::create_dir_all(framework.join(dir_name))?;
+        for dir_name in CORE_CRATE_DIRS {
+            let crate_dir = framework.join(dir_name);
+            fs::create_dir_all(crate_dir.join("src"))?;
+            let pkg_name = match dir_name {
+                "crates/embedder" => "impasto-embedder",
+                "crates/engine" => "impasto-engine",
+                "crates/impasto-macros" => "impasto-macros",
+                "crates/impasto" => "impasto",
+                "crates/javascript" => "impasto-javascript",
+                "crates/cli" => "impasto-cli",
+                _ => unreachable!(),
+            };
+            let lib_file = if pkg_name == "impasto-cli" {
+                "src/main.rs"
+            } else {
+                "src/lib.rs"
+            };
+            fs::write(
+                crate_dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{pkg_name}\"\nversion.workspace = true\nedition.workspace = true\n"
+                ),
+            )?;
+            fs::write(
+                crate_dir.join(lib_file),
+                if pkg_name == "impasto-cli" {
+                    "fn main() {}\n"
+                } else {
+                    ""
+                },
+            )?;
         }
-        for file in [
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain.toml",
-            "LICENSE",
-            "NOTICE",
-        ] {
+        fs::create_dir_all(framework.join("crates/dev-host/src"))?;
+        fs::create_dir_all(framework.join("packages/http"))?;
+        fs::create_dir_all(framework.join("examples/devtools-desktop"))?;
+        fs::write(
+            framework.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "3"
+members = [
+    "crates/embedder",
+    "crates/engine",
+    "crates/impasto-macros",
+    "crates/impasto",
+    "crates/javascript",
+    "crates/cli",
+    "crates/dev-host",
+]
+exclude = ["examples/devtools-desktop/rust"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+impasto-http = { version = "0.1.0", path = "packages/http/rust" }
+"#,
+        )?;
+        for file in ["rust-toolchain.toml", "LICENSE", "NOTICE"] {
             fs::write(framework.join(file), "stub\n")?;
         }
         let gradle = framework.join("crates/cli/gradle");
@@ -333,6 +525,12 @@ mod tests {
         assert_eq!(manifest.template_version, 1);
         assert_eq!(manifest.compat_sha256, sha256_hex(compat_bytes));
         assert!(manifest.gradle_included);
+
+        let staged_framework = tools.join("framework");
+        assert!(!staged_framework.join("packages").exists());
+        assert!(!staged_framework.join("crates/dev-host").exists());
+        assert!(!staged_framework.join("examples/devtools-desktop").exists());
+        assert!(staged_framework.join("Cargo.lock").is_file());
 
         let manifest_json: serde_json::Value =
             serde_json::from_slice(&fs::read(tools.join("sdk-manifest.json"))?)?;

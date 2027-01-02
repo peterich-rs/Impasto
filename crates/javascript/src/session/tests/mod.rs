@@ -145,11 +145,15 @@ fn declarations_match_native_exports() {
     {
         let mut names = names.to_vec();
         names.sort_unstable();
-        let declarations = if index == 0 {
-            &files["impasto/index.d.ts"]
-        } else {
-            &files["impasto/globals.d.ts"]
+        let decl_path = match module {
+            "impasto" => "impasto/index.d.ts",
+            "impasto/motion" => "impasto/motion.d.ts",
+            "impasto/canvas" => "impasto/canvas.d.ts",
+            "impasto/debug" => "impasto/debug.d.ts",
+            "impasto:rt" => "impasto/globals.d.ts",
+            _ => panic!("unexpected module in compile_declarations: {module}"),
         };
+        let declarations = &files[decl_path];
         let mut declared: Vec<_> = declarations
             .lines()
             .filter_map(|line| {
@@ -165,8 +169,8 @@ fn declarations_match_native_exports() {
             })
             .collect();
         declared.sort_unstable();
-        assert_eq!(declared, names);
-        if index == 1 {
+        assert_eq!(declared, names, "declaration mismatch for {module}");
+        if module == "impasto:rt" {
             assert!(
                 declarations.contains(
                     "export const element: (tag: string, ...props: unknown[]) => T.Node;"
@@ -180,6 +184,40 @@ fn declarations_match_native_exports() {
             ));
         }
         writeln!(script, "import * as m{index} from {module:?}; if(Object.keys(m{index}).sort().join(',') !== {:?}) throw Error({module:?});", names.join(",")).expect("write test");
+    }
+    assert_eq!(
+        files.len(),
+        7,
+        "expected 7 declaration files: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !types_dts.contains("Partial<P>[]"),
+        "split must use exact tuple generics"
+    );
+    assert!(!types_dts.contains("onImageLoad?:") && !types_dts.contains("onImageError?:"));
+    assert!(!types_dts.contains("onHover?:") && !types_dts.contains("onLeave?:"));
+    assert!(!types_dts.contains("scrollController?:") && !types_dts.contains("horizontal?:"));
+    assert!(
+        !types_dts.contains("brightness:")
+            && !types_dts.contains("scale: number;")
+            && !types_dts.contains("padding: Insets;")
+    );
+    assert!(!types_dts.contains("w: number; h: number;"));
+    assert!(types_dts.contains("onKeyUp?: (event: KeyEvent) => void;"));
+    assert!(types_dts.contains("onKeyDown?: (event: KeyEvent) => void;"));
+    assert!(
+        types_dts.contains("focusScope?: boolean;") && types_dts.contains("tabOrder?: number;")
+    );
+    for type_name in [
+        "export type SemanticsRole =",
+        "export interface ViewState",
+        "export type KeyboardType =",
+        "export type ImeAction =",
+        "export type AutofillHint =",
+        "export type OverlayPlacement =",
+    ] {
+        assert!(types_dts.contains(type_name), "missing {type_name}");
     }
     let code = tsx(&script);
     let bytecode = super::compile(&code, "main.js", true).expect("compile catalog");

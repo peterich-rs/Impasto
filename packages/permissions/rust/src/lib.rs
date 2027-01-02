@@ -555,4 +555,112 @@ mod tests {
             PermissionStatus::Limited
         );
     }
+
+    #[test]
+    fn wire_protocol_contract_matches_ohos_status_and_request_shapes() {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        let channel = Arc::new_cyclic(|reply: &std::sync::Weak<NativeChannel>| {
+            let reply = std::sync::Weak::clone(reply);
+            NativeChannel::new(move |id, operation, payload| {
+                recorded_cb
+                    .lock()
+                    .unwrap()
+                    .push((operation.to_owned(), payload.to_owned()));
+                let response = match operation {
+                    "@impasto/permissions/status" => {
+                        if payload == "camera" {
+                            Ok(Some("granted".to_owned()))
+                        } else {
+                            // Unmapped permissions default to denied.
+                            Ok(Some("denied".to_owned()))
+                        }
+                    }
+                    "@impasto/permissions/request" => {
+                        let parsed: serde_json::Value = serde_json::from_str(payload)
+                            .expect("request payload must be a JSON object");
+                        let names = parsed["names"]
+                            .as_array()
+                            .expect("request payload must include names array");
+                        assert!(parsed.get("notification").is_some());
+                        let statuses: Vec<&str> = names
+                            .iter()
+                            .map(|name| {
+                                if name.as_str() == Some("camera") {
+                                    "granted"
+                                } else {
+                                    "denied"
+                                }
+                            })
+                            .collect();
+                        Ok(Some(serde_json::to_string(&statuses).unwrap()))
+                    }
+                    _ => Err(impasto::os::ChannelError::Platform(
+                        "unexpected operation".into(),
+                    )),
+                };
+                reply.upgrade().is_some_and(|ch| ch.complete(id, response))
+            })
+        });
+        let client = PermissionClient {
+            channel: Some(channel),
+            hosted: true,
+            #[cfg(target_os = "macos")]
+            runtime: None,
+        };
+
+        assert_eq!(
+            resolve(client.status(Permission::Camera)).unwrap(),
+            PermissionStatus::Granted
+        );
+        assert_eq!(
+            resolve(client.status(Permission::Sms)).unwrap(),
+            PermissionStatus::Denied
+        );
+        let batch = resolve(client.request(&[Permission::Camera, Permission::Sms], None)).unwrap();
+        assert_eq!(
+            batch.get(&Permission::Camera),
+            Some(&PermissionStatus::Granted)
+        );
+        assert_eq!(batch.get(&Permission::Sms), Some(&PermissionStatus::Denied));
+
+        let log = recorded.lock().unwrap();
+        assert_eq!(
+            log[0],
+            ("@impasto/permissions/status".into(), "camera".into())
+        );
+        assert_eq!(log[1], ("@impasto/permissions/status".into(), "sms".into()));
+        assert_eq!(log[2].0, "@impasto/permissions/request");
+        let parsed: serde_json::Value = serde_json::from_str(&log[2].1).unwrap();
+        assert_eq!(parsed["names"], serde_json::json!(["camera", "sms"]));
+
+        // Verify legacy object-map and mismatched-length responses are rejected.
+        let bad_channel = |reply_body: &'static str| {
+            Arc::new_cyclic(|reply: &std::sync::Weak<NativeChannel>| {
+                let reply = std::sync::Weak::clone(reply);
+                NativeChannel::new(move |id, _, _| {
+                    reply
+                        .upgrade()
+                        .is_some_and(|ch| ch.complete(id, Ok(Some(reply_body.to_owned()))))
+                })
+            })
+        };
+        let obj_client = PermissionClient {
+            channel: Some(bad_channel(r#"{"camera":"denied"}"#)),
+            hosted: true,
+            #[cfg(target_os = "macos")]
+            runtime: None,
+        };
+        assert!(resolve(obj_client.request(&[Permission::Camera], None)).is_err());
+
+        let short_client = PermissionClient {
+            channel: Some(bad_channel(r#"["denied"]"#)),
+            hosted: true,
+            #[cfg(target_os = "macos")]
+            runtime: None,
+        };
+        assert!(
+            resolve(short_client.request(&[Permission::Camera, Permission::Sms], None)).is_err()
+        );
+    }
 }

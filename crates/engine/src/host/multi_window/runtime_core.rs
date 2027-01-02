@@ -6,12 +6,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use embedder::plugin::{PluginBundle, RuntimePluginScope};
 use embedder::{
-    BootError, EngineBackendFactory, MemoryPressureLevel, RuntimeHandle, RuntimeId, RuntimeSpec,
-    ScriptContextId, ScriptEvictionPolicy, ScriptExecutionPolicy, ScriptHandle, ScriptSpec,
-    SharedStateGroup, WindowHandle, WindowId, WindowSpec, WorkerPool,
+    BootError, DevtoolsMode, EngineBackendFactory, HostConfig, MemoryPressureLevel, RuntimeHandle,
+    RuntimeId, RuntimeSpec, ScriptContextId, ScriptEvictionPolicy, ScriptExecutionPolicy,
+    ScriptHandle, ScriptSpec, SharedStateGroup, WindowHandle, WindowId, WindowSpec, WorkerPool,
 };
 
 use super::eviction::EvictionController;
@@ -21,17 +22,96 @@ use super::shared_images::SharedImageService;
 use super::shared_raster::SharedRasterEngine;
 use super::shared_resources::{ScriptLanePool, SharedFontRegistry};
 use super::window_core::WindowCore;
+use crate::host::diagnostics::DiagnosticsStore;
+use crate::host::diagnostics::telemetry::{TelemetryProfile, mono_ns};
 use crate::session::ProgramLoader;
+
+#[cfg(any(debug_assertions, feature = "devtools-server"))]
+struct RuntimeDevtoolsDispatcher(Weak<RuntimeCore>);
+
+#[cfg(any(debug_assertions, feature = "devtools-server"))]
+impl crate::host::diagnostics::remote::DevtoolsUiDispatcher for RuntimeDevtoolsDispatcher {
+    fn dispatch(
+        &self,
+        target_surface: Option<crate::host::SurfaceId>,
+        query: crate::host::command::DevtoolsQuery,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
+    ) -> bool {
+        let Some(runtime) = self.0.upgrade() else {
+            return false;
+        };
+        runtime.dispatch_devtools_query(target_surface, query, reply)
+    }
+}
 
 struct RuntimeRegistry {
     windows: HashMap<WindowId, Arc<WindowCore>>,
+    primary_window: Option<WindowId>,
     scripts: HashMap<ScriptContextId, Arc<ScriptCore>>,
+}
+
+/// Resolves the destination window for a runtime-scoped inbound URL.
+///
+/// Routing policy:
+/// 1. Prefer the unique window with an actively focused surface (or OS window focus).
+///    If multiple windows simultaneously report focus, deliver only to an explicitly
+///    designated `primary_window` among them.
+/// 2. When no window is focused and exactly one window exists, route directly to it
+///    (standard single-window mobile/desktop deep-link wake).
+/// 3. When multiple windows exist and none is focused, route only to the explicitly
+///    designated `primary_window`; otherwise refuse (`None`) rather than silently
+///    delivering to an arbitrary unrelated window.
+fn select_url_target_window(reg: &RuntimeRegistry) -> Option<Arc<WindowCore>> {
+    if reg.windows.is_empty() {
+        return None;
+    }
+    let select_unique_or_primary = |matches: Vec<Arc<WindowCore>>| -> Option<Arc<WindowCore>> {
+        match matches.len() {
+            0 => None,
+            1 => matches.into_iter().next(),
+            _ => reg
+                .primary_window
+                .and_then(|primary_id| matches.into_iter().find(|w| w.id() == primary_id)),
+        }
+    };
+
+    let focused_surfaces: Vec<Arc<WindowCore>> = reg
+        .windows
+        .values()
+        .filter(|window| window.focused_surface().is_some())
+        .cloned()
+        .collect();
+    if !focused_surfaces.is_empty() {
+        return select_unique_or_primary(focused_surfaces);
+    }
+
+    let focused_windows: Vec<Arc<WindowCore>> = reg
+        .windows
+        .values()
+        .filter(|window| window.is_window_focused())
+        .cloned()
+        .collect();
+    if !focused_windows.is_empty() {
+        return select_unique_or_primary(focused_windows);
+    }
+
+    if reg.windows.len() == 1 {
+        return reg.windows.values().next().cloned();
+    }
+
+    reg.primary_window
+        .and_then(|primary_id| reg.windows.get(&primary_id).cloned())
 }
 
 /// Rust backend for one `ImpastoRuntime`.
 pub struct RuntimeCore {
     id: RuntimeId,
     self_weak: Weak<Self>,
+    config: HostConfig,
+    app_display_name: Option<String>,
+    diagnostics: Option<Arc<DiagnosticsStore>>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    remote: Mutex<Option<crate::host::diagnostics::remote::Server>>,
     worker_pool: Mutex<Option<WorkerPool>>,
     fonts: Arc<SharedFontRegistry>,
     images: Arc<SharedImageService>,
@@ -55,6 +135,40 @@ impl RuntimeCore {
         }
         let id = RuntimeId::fresh();
         let worker_pool = WorkerPool::new()?;
+        let devtools_cache_dir = spec.paths.cache_dir().ok().or(spec.cache_dir.as_deref());
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        let remote_config = crate::host::diagnostics::remote::Config::configured(
+            &spec.config.devtools,
+            devtools_cache_dir,
+        );
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        let remote_enabled = remote_config.is_some();
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let remote_enabled = {
+            let _ = devtools_cache_dir;
+            false
+        };
+        let trace_path = spec.config.trace_output_path.clone();
+        let profile = TelemetryProfile::resolve(
+            spec.config.telemetry_profile,
+            spec.config.telemetry_explicit,
+            spec.config.devtools.mode == DevtoolsMode::Enabled || spec.config.dump_path.is_some(),
+            remote_enabled,
+        );
+        let diagnostics = (profile != TelemetryProfile::Off
+            || trace_path.is_some()
+            || remote_enabled
+            || spec.config.dump_path.is_some()
+            || spec.config.devtools.mode == DevtoolsMode::Enabled)
+            .then(|| Arc::new(DiagnosticsStore::new()));
+        if let Some(hub) = diagnostics.as_ref() {
+            hub.set_profile(profile);
+            hub.set_raw_headers(spec.config.raw_headers);
+            mono_ns();
+            crate::host::sys::install_panic_hook(Arc::clone(hub));
+            crate::host::log_sub::install(Some(Arc::clone(hub)));
+        }
+
         let fonts = Arc::new(SharedFontRegistry::new(
             &spec.font_family,
             spec.primary_font,
@@ -72,14 +186,30 @@ impl RuntimeCore {
             &worker_pool,
             &raster,
             spec.decoder,
+            diagnostics.clone(),
             spec.cache_dir.as_deref(),
         )?;
         raster.attach_image_pipeline(images.loader(), images.registry(), images.upload_slot());
         let runtime_scope = Arc::new(RuntimePluginScope::new(id, spec.paths, images.registry()));
         let script_lanes = Arc::new(ScriptLanePool::new(spec.execution_policy));
-        Ok(Arc::new_cyclic(|self_weak| Self {
+        let trace_capture = spec.config.trace_capture;
+        let startup_capture = trace_path.zip(diagnostics.clone()).and_then(|(path, hub)| {
+            let capture_id = hub.begin_capture(
+                Some((path, true)),
+                crate::host::diagnostics::store::CaptureOptions::from_config(trace_capture),
+            )?;
+            Some((capture_id, hub))
+        });
+        let capture_runner = worker_pool.background_runner();
+        let runtime_handle = worker_pool.handle();
+        let runtime = Arc::new_cyclic(|self_weak| Self {
             id,
             self_weak: Weak::clone(self_weak),
+            config: spec.config,
+            app_display_name: spec.app_display_name,
+            diagnostics,
+            #[cfg(any(debug_assertions, feature = "devtools-server"))]
+            remote: Mutex::new(None),
             worker_pool: Mutex::new(Some(worker_pool)),
             fonts,
             images,
@@ -91,22 +221,203 @@ impl RuntimeCore {
             loader,
             registry: Mutex::new(RuntimeRegistry {
                 windows: HashMap::new(),
+                primary_window: None,
                 scripts: HashMap::new(),
             }),
             closed: AtomicBool::new(false),
-        }))
+        });
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        if let (Some(remote_config), Some(hub)) = (remote_config, runtime.diagnostics.clone()) {
+            let dispatcher = Arc::new(RuntimeDevtoolsDispatcher(Arc::downgrade(&runtime)));
+            match crate::host::diagnostics::remote::Server::start(
+                runtime_handle,
+                remote_config,
+                &runtime.config.devtools,
+                runtime.app_display_name.as_deref(),
+                hub,
+                dispatcher,
+            ) {
+                Ok(server) => {
+                    *runtime
+                        .remote
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = Some(server);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "impasto::devtools",
+                        %error,
+                        "DevTools listener unavailable"
+                    );
+                }
+            }
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools-server")))]
+        let _ = runtime_handle;
+        if let Some((capture_id, hub)) = startup_capture {
+            capture_runner.post_delayed(
+                Duration::from_secs(5),
+                Box::new(move || match hub.finish_trace(capture_id) {
+                    Ok(path) => tracing::info!(
+                        target: "impasto::trace",
+                        path = %path.display(),
+                        "trace exported"
+                    ),
+                    Err(error) => tracing::warn!(
+                        target: "impasto::trace",
+                        %error,
+                        "trace export failed"
+                    ),
+                }),
+            );
+        }
+        Ok(runtime)
     }
 
     pub fn runtime_plugin_scope(&self) -> &Arc<RuntimePluginScope> {
         &self.runtime_scope
     }
 
-    pub(super) fn unregister_window(&self, id: WindowId) {
-        self.registry
+    pub fn config(&self) -> &HostConfig {
+        &self.config
+    }
+
+    pub fn app_display_name(&self) -> Option<&str> {
+        self.app_display_name.as_deref()
+    }
+
+    pub fn diagnostics(&self) -> Option<&Arc<DiagnosticsStore>> {
+        self.diagnostics.as_ref()
+    }
+
+    /// Explicitly marks (or clears) the primary window used as the fallback
+    /// target for runtime-scoped inbound URLs when multiple windows exist and
+    /// none is currently focused.
+    ///
+    /// Returns `true` if the designation was cleared or applied to a live
+    /// window, or `false` if `Some(id)` does not match a live window.
+    pub fn set_primary_window(&self, window_id: Option<WindowId>) -> bool {
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match window_id {
+            None => {
+                reg.primary_window = None;
+                true
+            }
+            Some(id) if reg.windows.contains_key(&id) => {
+                reg.primary_window = Some(id);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    #[cfg(all(test, any(debug_assertions, feature = "devtools-server")))]
+    pub(crate) fn devtools_addr(&self) -> Option<std::net::SocketAddr> {
+        self.remote
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .windows
-            .remove(&id);
+            .as_ref()
+            .map(crate::host::diagnostics::remote::Server::local_addr)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_surface_compositor_running(&self, id: crate::host::SurfaceId) -> bool {
+        let windows: Vec<Arc<WindowCore>> = {
+            let reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            reg.windows.values().cloned().collect()
+        };
+        windows
+            .into_iter()
+            .find_map(|window| window.surface(id))
+            .is_some_and(|surface| surface.compositor_running())
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn resolve_devtools_script(
+        &self,
+        target_surface: Option<crate::host::SurfaceId>,
+    ) -> Result<Arc<ScriptCore>, String> {
+        let (windows, scripts): (Vec<Arc<WindowCore>>, Vec<Arc<ScriptCore>>) = {
+            let reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                reg.windows.values().cloned().collect(),
+                reg.scripts.values().cloned().collect(),
+            )
+        };
+        if let Some(surface_id) = target_surface {
+            for window in &windows {
+                if let Some(surface) = window.surface(surface_id) {
+                    return surface
+                        .attached_script()
+                        .ok_or_else(|| format!("surface {} has no attached script", surface_id.0));
+                }
+            }
+            return Err(format!("surface {} not found", surface_id.0));
+        }
+        if let Some(script) = windows.iter().find_map(|window| {
+            window
+                .focused_surface_core()
+                .and_then(|s| s.attached_script())
+        }) {
+            return Ok(script);
+        }
+        if let Some(script) = windows
+            .iter()
+            .find_map(|window| window.any_attached_script())
+        {
+            return Ok(script);
+        }
+        scripts
+            .into_iter()
+            .find(|script| {
+                matches!(
+                    ScriptHandle::state(script.as_ref()),
+                    embedder::ScriptState::Ready
+                        | embedder::ScriptState::Attached
+                        | embedder::ScriptState::Detached
+                )
+            })
+            .ok_or_else(|| "no active script context".to_owned())
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    fn dispatch_devtools_query(
+        &self,
+        target_surface: Option<crate::host::SurfaceId>,
+        query: crate::host::command::DevtoolsQuery,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
+    ) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let console_eval = cfg!(debug_assertions) && self.config.devtools.console_eval;
+        match self.resolve_devtools_script(target_surface) {
+            Ok(script) => script.dispatch_devtools_query(query, reply, console_eval),
+            Err(message) => {
+                let _ = reply.send(Err(message));
+                true
+            }
+        }
+    }
+
+    pub(super) fn unregister_window(&self, id: WindowId) {
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reg.windows.remove(&id);
+        if reg.primary_window == Some(id) {
+            reg.primary_window = None;
+        }
     }
 
     pub(super) fn unregister_script(&self, id: ScriptContextId) {
@@ -230,6 +541,7 @@ impl RuntimeHandle for RuntimeCore {
         let acquired = self.script_lanes.acquire_lane()?;
         let script_decoder = Arc::clone(&spec.decoder);
         let script = ScriptCore::new(
+            self.id,
             Arc::downgrade(&self_arc),
             spec,
             self.script_lanes.policy(),
@@ -238,6 +550,7 @@ impl RuntimeHandle for RuntimeCore {
             Arc::clone(&self.raster),
             Arc::clone(&self.loader),
             self.plugin_bundle,
+            self.diagnostics.clone(),
             Arc::clone(&self.runtime_scope),
             worker_pool,
             acquired,
@@ -261,17 +574,30 @@ impl RuntimeHandle for RuntimeCore {
         Ok(script as Arc<dyn ScriptHandle>)
     }
 
+    /// Validates and routes an inbound URL to a target window.
+    ///
+    /// Returns `true` when the raw URL passes [`super::validate_inbound_url`] and a
+    /// destination window accepts window-level delivery (`WindowHandle::open_url` /
+    /// `WindowCallbacks::open_url`).
+    ///
+    /// Note: when the selected window owns multiple surfaces and none is focused,
+    /// `WindowCore::open_url` invokes window-level callbacks without guessing an
+    /// arbitrary unfocused surface; therefore `true` reflects window-level acceptance
+    /// only and does not guarantee that a specific attached script received
+    /// `PlatformCommand::LaunchUrl`.
     fn open_url(&self, url: &str) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(url) = super::validate_inbound_url(url) else {
+            return false;
+        };
         let target = {
             let reg = self
                 .registry
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            reg.windows
-                .values()
-                .find(|window| window.focused_surface().is_some())
-                .cloned()
-                .or_else(|| reg.windows.values().next().cloned())
+            select_url_target_window(&reg)
         };
         if let Some(window) = target {
             window.open_url(url);
@@ -344,11 +670,20 @@ impl RuntimeHandle for RuntimeCore {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        #[cfg(any(debug_assertions, feature = "devtools-server"))]
+        {
+            let _ = self
+                .remote
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+        }
         let (windows, scripts) = {
             let mut reg = self
                 .registry
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            reg.primary_window = None;
             let windows: Vec<Arc<WindowCore>> = reg.windows.drain().map(|(_, w)| w).collect();
             let scripts: Vec<Arc<ScriptCore>> = reg.scripts.drain().map(|(_, s)| s).collect();
             (windows, scripts)

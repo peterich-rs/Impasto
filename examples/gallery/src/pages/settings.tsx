@@ -94,7 +94,7 @@ export function SettingsPage(props: { router: { push(path: string): unknown } })
           <Rule />
           <Section>
             <Label size={12} color={colors.faint} style={{ textAlign: "center" }}>
-              {loc("Impasto Quotes · Skia + Solid2 · 模拟盘", "Impasto Quotes · Skia + Solid2 · paper trading")}
+              {loc("Impasto Quotes · Skia · 模拟盘", "Impasto Quotes · Skia · paper trading")}
             </Label>
           </Section>
           <View style={{ height: 90, flexShrink: 0 }} />

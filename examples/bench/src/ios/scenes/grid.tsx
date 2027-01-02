@@ -1,13 +1,9 @@
 import {
-  bindMotion,
   cleanup,
   computed,
   createScrollController,
   effect,
   List,
-  motionValue,
-  play,
-  spring,
   Text,
   View,
   type AnimationHandle,
@@ -15,6 +11,7 @@ import {
   type MotionValue,
   type Node,
 } from "impasto";
+import { bindMotion, motionValue, play, spring } from "impasto/motion";
 import { registerTarget } from "../gestures";
 import type { BenchStore } from "../store";
 import { paletteFor, type MediaItem } from "../theme";

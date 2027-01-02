@@ -635,23 +635,46 @@ pub fn value_identity(value: &Value<'_>) -> ValueIdentity {
     ValueIdentity { tag, bits }
 }
 
-/// Returns `true` when `value` is a JS Array or a Proxy wrapping one (such as a store array).
-#[expect(unsafe_code, reason = "`value` is live on `ctx`")]
+/// Returns `true` when `value` is a JS Array or nested Proxies wrapping one (such as a store array).
+#[expect(unsafe_code, reason = "`value` is verified to belong to live `ctx`")]
 pub fn is_array(ctx: &Ctx<'_>, value: &Value<'_>) -> bool {
-    let raw = value.as_raw();
-    // SAFETY: `raw` is a live value on `ctx`.
+    if value.ctx().as_raw() != ctx.as_raw() {
+        return false;
+    }
+    const MAX_PROXY_DEPTH: usize = 64;
+    let cx = ctx.as_raw().as_ptr();
+    let mut current = value.as_raw();
+    let mut owned = false;
+    // SAFETY: `value` belongs to live `ctx`; `owned` tracks references returned by `JS_GetProxyTarget`.
     unsafe {
-        if qjs::JS_IsArray(raw) {
-            return true;
+        let mut matched = false;
+        for _ in 0..=MAX_PROXY_DEPTH {
+            if qjs::JS_IsArray(current) {
+                matched = true;
+                break;
+            }
+            if !qjs::JS_IsProxy(current) {
+                break;
+            }
+            let next = qjs::JS_GetProxyTarget(cx, current);
+            if owned {
+                crate::runtime::quickjs::ffi_counters::free_value(cx, current);
+            }
+            if qjs::JS_IsException(next) {
+                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
+                return false;
+            }
+            if !qjs::JS_IsObject(next) {
+                crate::runtime::quickjs::ffi_counters::free_value(cx, next);
+                return false;
+            }
+            current = next;
+            owned = true;
         }
-        if qjs::JS_IsProxy(raw) {
-            let cx = ctx.as_raw().as_ptr();
-            let target = qjs::JS_GetProxyTarget(cx, raw);
-            let matched = qjs::JS_IsArray(target);
-            crate::runtime::quickjs::ffi_counters::free_value(cx, target);
-            return matched;
+        if owned {
+            crate::runtime::quickjs::ffi_counters::free_value(cx, current);
         }
-        false
+        matched
     }
 }
 
@@ -723,30 +746,103 @@ unsafe extern "C" fn bound_trampoline(
     magic: c_int,
     func_data: *mut qjs::JSValue,
 ) -> qjs::JSValue {
-    let cap_count = usize::try_from(magic).unwrap_or(0);
-    let arg_count = usize::try_from(argc).unwrap_or(0);
-    let mut call_args = Vec::with_capacity(1 + cap_count + arg_count);
-    call_args.push(this);
-    for idx in 0..cap_count {
-        // SAFETY: `func_data` has `1 + cap_count` live JSValues allocated by `bound_fn`.
-        let cap = unsafe { *func_data.add(1 + idx) };
-        call_args.push(cap);
+    if cx.is_null() {
+        return qjs::JS_EXCEPTION;
     }
-    if arg_count > 0 && !argv.is_null() {
-        // SAFETY: `argv` points to `arg_count` live JSValues on QuickJS stack.
-        let args_slice = unsafe { std::slice::from_raw_parts(argv, arg_count) };
-        call_args.extend_from_slice(args_slice);
-    }
-    let total = c_int::try_from(call_args.len()).unwrap_or(c_int::MAX);
-    // SAFETY: `func_data[0]` is our live inner callback Function and all arguments are borrowed cleanly.
-    unsafe {
-        qjs::JS_Call(
-            cx,
-            *func_data,
-            qjs::JS_UNDEFINED,
-            total,
-            call_args.as_mut_ptr(),
-        )
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if func_data.is_null() {
+            // SAFETY: `cx` is non-null and live.
+            unsafe {
+                let _ = qjs::JS_ThrowInternalError(cx, c"bound callback state is missing".as_ptr());
+            }
+            return qjs::JS_EXCEPTION;
+        }
+        let cap_count = usize::try_from(magic).unwrap_or(0);
+        let arg_count = usize::try_from(argc).unwrap_or(0);
+        if arg_count > 0 && argv.is_null() {
+            // SAFETY: `cx` is non-null and live.
+            unsafe {
+                let _ = qjs::JS_ThrowInternalError(
+                    cx,
+                    c"bound callback arguments are missing".as_ptr(),
+                );
+            }
+            return qjs::JS_EXCEPTION;
+        }
+        let Some(total_usize) = 1usize
+            .checked_add(cap_count)
+            .and_then(|n| n.checked_add(arg_count))
+        else {
+            // SAFETY: `cx` is non-null and live.
+            unsafe {
+                let _ = qjs::JS_ThrowRangeError(cx, c"too many bound callback arguments".as_ptr());
+            }
+            return qjs::JS_EXCEPTION;
+        };
+        let Ok(total) = c_int::try_from(total_usize) else {
+            // SAFETY: `cx` is non-null and live.
+            unsafe {
+                let _ = qjs::JS_ThrowRangeError(cx, c"too many bound callback arguments".as_ptr());
+            }
+            return qjs::JS_EXCEPTION;
+        };
+        const STACK_CAP: usize = 8;
+        if total_usize <= STACK_CAP {
+            let mut stack_args = [qjs::JS_UNDEFINED; STACK_CAP];
+            stack_args[0] = this;
+            for idx in 0..cap_count {
+                // SAFETY: `func_data` has `1 + cap_count` live JSValues allocated by `bound_fn`.
+                stack_args[1 + idx] = unsafe { *func_data.add(1 + idx) };
+            }
+            for idx in 0..arg_count {
+                // SAFETY: `argv` points to `arg_count` live JSValues on QuickJS stack.
+                stack_args[1 + cap_count + idx] = unsafe { *argv.add(idx) };
+            }
+            // SAFETY: `func_data[0]` is our live inner callback Function and all arguments are borrowed cleanly.
+            unsafe {
+                qjs::JS_Call(
+                    cx,
+                    *func_data,
+                    qjs::JS_UNDEFINED,
+                    total,
+                    stack_args.as_mut_ptr(),
+                )
+            }
+        } else {
+            let mut call_args = Vec::with_capacity(total_usize);
+            call_args.push(this);
+            for idx in 0..cap_count {
+                // SAFETY: `func_data` has `1 + cap_count` live JSValues allocated by `bound_fn`.
+                call_args.push(unsafe { *func_data.add(1 + idx) });
+            }
+            if arg_count > 0 {
+                // SAFETY: `argv` points to `arg_count` live JSValues on QuickJS stack.
+                let args_slice = unsafe { std::slice::from_raw_parts(argv, arg_count) };
+                call_args.extend_from_slice(args_slice);
+            }
+            // SAFETY: `func_data[0]` is our live inner callback Function and all arguments are borrowed cleanly.
+            unsafe {
+                qjs::JS_Call(
+                    cx,
+                    *func_data,
+                    qjs::JS_UNDEFINED,
+                    total,
+                    call_args.as_mut_ptr(),
+                )
+            }
+        }
+    }));
+    match result {
+        Ok(value) => value,
+        Err(_) => {
+            // SAFETY: `cx` is a non-null live QuickJS context pointer.
+            unsafe {
+                if !qjs::JS_HasException(cx) {
+                    let _ = qjs::JS_ThrowInternalError(cx, c"bound callback panicked".as_ptr());
+                }
+            }
+            qjs::JS_EXCEPTION
+        }
     }
 }
 
@@ -1030,5 +1126,114 @@ mod tests {
             0,
             "Runtime must not hold a strong cycle to its owning Host"
         );
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "constructs borrowed Ctx handle for a live secondary Context to test foreign-context isolation"
+    )]
+    fn kernel_is_array_unwraps_nested_proxies_and_rejects_foreign_context() {
+        let rt_a = boot_runtime();
+        let secondary = {
+            let rt = rt_a.state.vm.runtime().unwrap();
+            rquickjs::Context::full(&rt).unwrap()
+        };
+        let foreign_raw = secondary.with(|foreign_ctx| foreign_ctx.as_raw());
+
+        rt_a.extension().with(|ctx| {
+            let nested_arr: Value = ctx
+                .eval("new Proxy(new Proxy(new Proxy([1, 2], {}), {}), {})")
+                .unwrap();
+            assert!(is_array(&ctx, &nested_arr));
+
+            let nested_obj: Value = ctx.eval("new Proxy(new Proxy({ a: 1 }, {}), {})").unwrap();
+            assert!(!is_array(&ctx, &nested_obj));
+
+            let revoked_arr: Value = ctx
+                .eval("const r = Proxy.revocable([1], {}); r.revoke(); r.proxy")
+                .unwrap();
+            // Must not panic or leave a pending exception.
+            let _ = is_array(&ctx, &revoked_arr);
+            assert!(!ctx.has_exception());
+
+            // SAFETY: `secondary` stays alive for the duration of this closure on the same thread.
+            let foreign_ctx = unsafe { Ctx::from_raw(foreign_raw) };
+            assert!(!is_array(&foreign_ctx, &nested_arr));
+            assert!(!foreign_ctx.has_exception());
+        });
+        drop(secondary);
+    }
+
+    #[test]
+    #[expect(unsafe_code, reason = "tests null guards on bound_trampoline directly")]
+    fn kernel_bound_trampoline_stack_heap_exceptions_and_null_guards() {
+        let runtime = boot_runtime();
+        runtime.extension().with(|ctx| {
+            // Fast path: 1 (this) + 2 (captures) + 2 (args) = 5 <= 8.
+            let c1 = Value::new_int(ctx.clone(), 10);
+            let c2 = Value::new_int(ctx.clone(), 20);
+            let fast = bound_fn(&ctx, &[c1, c2], |ctx, this, args, caps| {
+                let sum = caps[0].as_int().unwrap()
+                    + caps[1].as_int().unwrap()
+                    + args[0].as_int().unwrap()
+                    + args[1].as_int().unwrap()
+                    + this.as_int().unwrap_or(0);
+                Ok(Value::new_int(ctx.clone(), sum))
+            })
+            .unwrap();
+            ctx.globals().set("fastFn", fast).unwrap();
+            let sum: i32 = ctx.eval("fastFn.call(5, 1, 2)").unwrap();
+            assert_eq!(sum, 38);
+
+            // Heap fallback: 1 (this) + 6 (captures) + 4 (args) = 11 > 8.
+            let caps: Vec<Value> = (1..=6).map(|i| Value::new_int(ctx.clone(), i)).collect();
+            let heap = bound_fn(&ctx, &caps, |ctx, _this, args, caps| {
+                let mut total = 0;
+                for v in caps.iter().chain(args.iter()) {
+                    total += v.as_int().unwrap();
+                }
+                Ok(Value::new_int(ctx.clone(), total))
+            })
+            .unwrap();
+            ctx.globals().set("heapFn", heap).unwrap();
+            let heap_sum: i32 = ctx.eval("heapFn(7, 8, 9, 10)").unwrap();
+            assert_eq!(heap_sum, 55);
+
+            // Exception propagation through bound_trampoline.
+            let boom = bound_fn(&ctx, &[], |ctx, _, _, _| {
+                Err(Exception::throw_range(ctx, "bound-boom"))
+            })
+            .unwrap();
+            ctx.globals().set("boomFn", boom).unwrap();
+            let msg: String = ctx
+                .eval("(() => { try { boomFn(); return 'ok'; } catch (e) { return e.name + ':' + e.message; } })()")
+                .unwrap();
+            assert_eq!(msg, "RangeError:bound-boom");
+
+            // Null pointer guards must return JS_EXCEPTION instead of aborting/UB.
+            // SAFETY: verifies null-pointer guard paths in `bound_trampoline` on live `ctx`.
+            unsafe {
+                assert!(qjs::JS_IsException(bound_trampoline(
+                    ptr::null_mut(),
+                    qjs::JS_UNDEFINED,
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                )));
+                let cx = ctx.as_raw().as_ptr();
+                assert!(qjs::JS_IsException(bound_trampoline(
+                    cx,
+                    qjs::JS_UNDEFINED,
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                )));
+                assert!(qjs::JS_HasException(cx));
+                crate::runtime::quickjs::ffi_counters::free_value(cx, qjs::JS_GetException(cx));
+            }
+        });
     }
 }

@@ -1,8 +1,12 @@
 //! Mounts the Gallery with the production JSX compiler and host runtime.
 
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use impasto::session::{
     FrameOutput, FrameTime, Method, Metrics, Module, ModuleConfig, ModuleExports, ModuleRegistry,
     PluginValue, ScriptExecution, Session,
@@ -12,6 +16,104 @@ use impasto::ui::{
     text::{MonoShaper, Shaper},
 };
 use javascript::session::JsSession;
+
+pub(crate) fn gallery_plugin_manifest(
+    framework: &Path,
+    modules: &[Module],
+) -> Result<javascript::bundler::PluginManifest> {
+    let gallery_dir = framework.join(crate::GALLERY_DIR);
+    let packages_dir = framework.join("packages").canonicalize()?;
+    let app_toml_path = gallery_dir.join("app.toml");
+    let app_toml: toml::Value = toml::from_str(
+        &fs::read_to_string(&app_toml_path)
+            .with_context(|| format!("read {}", app_toml_path.display()))?,
+    )
+    .with_context(|| format!("parse {}", app_toml_path.display()))?;
+    let deps = app_toml
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .with_context(|| format!("missing [dependencies] in {}", app_toml_path.display()))?;
+    let native_specifiers: BTreeSet<&str> = modules.iter().map(|module| module.specifier).collect();
+    let mut entries = BTreeMap::new();
+    for (dep_name, dep_value) in deps {
+        let rel_path = dep_value
+            .get("path")
+            .and_then(toml::Value::as_str)
+            .with_context(|| {
+                format!(
+                    "expected explicit path dependency for {dep_name} in {}",
+                    app_toml_path.display()
+                )
+            })?;
+        let pkg_dir = gallery_dir.join(rel_path).canonicalize().with_context(|| {
+            format!(
+                "resolve {dep_name} at {}",
+                gallery_dir.join(rel_path).display()
+            )
+        })?;
+        ensure!(
+            pkg_dir.starts_with(&packages_dir),
+            "{dep_name} resolved outside {}: {}",
+            packages_dir.display(),
+            pkg_dir.display()
+        );
+        let pkg_json_path = pkg_dir.join("package.json");
+        let pkg_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&pkg_json_path)
+                .with_context(|| format!("read {}", pkg_json_path.display()))?,
+        )
+        .with_context(|| format!("parse {}", pkg_json_path.display()))?;
+        let exports = pkg_json
+            .get("exports")
+            .and_then(serde_json::Value::as_object)
+            .with_context(|| format!("missing exports map in {}", pkg_json_path.display()))?;
+        for (subpath, target_value) in exports {
+            let target_rel = target_value.as_str().with_context(|| {
+                format!(
+                    "expected string export target for {dep_name} {subpath} in {}",
+                    pkg_json_path.display()
+                )
+            })?;
+            let specifier = if subpath == "." {
+                dep_name.clone()
+            } else if let Some(rest) = subpath.strip_prefix("./") {
+                format!("{dep_name}/{rest}")
+            } else {
+                bail!(
+                    "unexpected export key {subpath:?} in {}",
+                    pkg_json_path.display()
+                );
+            };
+            // Skip native stub entries so `manifest.modules` resolves them as externals.
+            if native_specifiers.contains(specifier.as_str()) {
+                continue;
+            }
+            let target = pkg_dir.join(target_rel).canonicalize().with_context(|| {
+                format!(
+                    "resolve export {specifier} at {}",
+                    pkg_dir.join(target_rel).display()
+                )
+            })?;
+            entries.insert(specifier, target);
+        }
+    }
+    let native_modules = modules.iter().map(|module| {
+        (
+            module.specifier.to_owned(),
+            module
+                .methods
+                .iter()
+                .map(|method| method.name.to_owned())
+                .collect(),
+        )
+    });
+    Ok(javascript::bundler::PluginManifest::new(
+        "headless".to_owned(),
+        entries,
+        BTreeSet::new(),
+        native_modules,
+    ))
+}
 
 fn open_gallery(shaper: impl Shaper + 'static) -> Result<JsSession> {
     let framework = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -65,14 +167,12 @@ fn open_gallery(shaper: impl Shaper + 'static) -> Result<JsSession> {
             exports: ModuleExports::default(),
         },
     ];
+    let plugins = gallery_plugin_manifest(&framework, &modules)?;
     let code = javascript::bundler::bundle(javascript::bundler::BundleOptions {
-        externals: modules
-            .iter()
-            .map(|module| module.specifier.to_owned())
-            .collect(),
         entry: root.join("src/quotes.tsx"),
         root,
         framework,
+        plugins: Some(plugins),
         ..Default::default()
     })?
     .code;

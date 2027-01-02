@@ -599,7 +599,8 @@ fn unwrap_raw_owned(cx: *mut JsContext, val: JsValue) -> JsValue {
         }
         let obj_ptr = qjs::JS_GetOpaque(val, sc.object).cast::<RefCell<StoreNode>>();
         if !obj_ptr.is_null() {
-            return crate::runtime::quickjs::ffi_counters::dup_value(cx, (*obj_ptr).borrow().raw);
+            let raw = (*obj_ptr).borrow().raw;
+            return crate::runtime::quickjs::ffi_counters::dup_value(cx, raw);
         }
         if qjs::JS_IsProxy(val) {
             let handler = qjs::JS_GetProxyHandler(cx, val);
@@ -912,7 +913,8 @@ fn wrap_child(
             Ok(proxy) => {
                 let owned_atom = crate::runtime::quickjs::ffi_counters::dup_atom(cx, atom);
                 let cache_dup = crate::runtime::quickjs::ffi_counters::dup_value(cx, proxy);
-                if let Some(prev_proxy) = node.borrow_mut().children.insert(owned_atom, cache_dup) {
+                let prev_proxy = node.borrow_mut().children.insert(owned_atom, cache_dup);
+                if let Some(prev_proxy) = prev_proxy {
                     crate::runtime::quickjs::ffi_counters::free_atom(cx, owned_atom);
                     crate::runtime::quickjs::ffi_counters::free_value(cx, prev_proxy);
                 }
@@ -995,3 +997,269 @@ use produce::*;
 pub(super) use produce::{create_store, produce_fn, reconcile_fn, unwrap_fn};
 use proxy::*;
 use reconcile::*;
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "store FFI safety tests"
+)]
+mod tests {
+    use crate::runtime::Runtime;
+    use crate::runtime::quickjs::reactive::api_object;
+
+    #[test]
+    fn produce_define_property_dynamic_key_notifies_and_evicts_child() {
+        let mut runtime = Runtime::builder().build_unstarted().expect("runtime");
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx).unwrap()).unwrap();
+            let result: String = ctx
+                .eval(
+                    r#"
+                    const [state, setState] = R.store({ dyn_1: { label: "old" } });
+                    const dynKey = "dyn_" + String(1);
+                    const firstChild = state[dynKey];
+                    let hits = 0;
+                    let seen = "";
+                    R.root(() => {
+                        R.effect(() => {
+                            hits += 1;
+                            seen = state[dynKey].label;
+                        });
+                    });
+                    setState(R.produce((draft) => {
+                        Object.defineProperty(draft, dynKey, {
+                            value: { label: "new" },
+                            writable: true,
+                            enumerable: true,
+                            configurable: true,
+                        });
+                    }));
+                    R.flush();
+                    const secondChild = state[dynKey];
+                    const addedKey = "extra_" + String(42);
+                    let extraSeen = "missing";
+                    R.root(() => {
+                        R.effect(() => {
+                            extraSeen = addedKey in state ? state[addedKey] : "missing";
+                        });
+                    });
+                    setState(R.produce((draft) => {
+                        Object.defineProperty(draft, addedKey, {
+                            value: "ok",
+                            writable: true,
+                            enumerable: true,
+                            configurable: true,
+                        });
+                    }));
+                    R.flush();
+                    [hits, seen, firstChild !== secondChild, firstChild.label, secondChild.label, extraSeen].join("|");
+                    "#,
+                )
+                .unwrap();
+            assert_eq!(result, "2|new|true|old|new|ok");
+        });
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn produce_define_property_early_returns_and_throwing_descriptors_release_cleanly() {
+        let mut runtime = Runtime::builder().build_unstarted().expect("runtime");
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx).unwrap()).unwrap();
+            #[cfg(feature = "ffi-counters")]
+            crate::runtime::quickjs::ffi_counters::reset();
+            let result: String = ctx
+                .eval(
+                    r#"
+                    const [state, setState] = R.store({ a: 1 });
+                    const errors = [];
+                    for (const makeDesc of [
+                        () => null,
+                        () => ({ get configurable() { throw new Error("cfg-boom"); } }),
+                        () => ({ get enumerable() { throw new Error("enum-boom"); } }),
+                        () => ({ get writable() { throw new Error("writ-boom"); } }),
+                        () => ({ get value() { throw new Error("val-boom"); } }),
+                        () => ({ value: 2, get get() { throw new Error("get-boom"); } }),
+                        () => ({ get() { return 1; }, get set() { throw new Error("set-boom"); } }),
+                    ]) {
+                        try {
+                            setState(R.produce((draft) => {
+                                const k = "k_" + String(errors.length);
+                                Object.defineProperty(draft, k, makeDesc());
+                            }));
+                            errors.push("no-error");
+                        } catch (e) {
+                            errors.push(e.message);
+                        }
+                    }
+                    errors.join("|") + "::" + state.a;
+                    "#,
+                )
+                .unwrap();
+            assert_eq!(
+                result,
+                "Property description must be an object|cfg-boom|enum-boom|writ-boom|val-boom|get-boom|set-boom::1"
+            );
+            // Repeat throwing descriptors and confirm live QuickJS object/atom counts do not grow.
+            let run_batch = |iters: usize| {
+                ctx.eval::<(), _>(format!(
+                    r#"
+                    for (let i = 0; i < {iters}; i++) {{
+                        for (const makeDesc of [
+                            () => ({{ get configurable() {{ throw new Error("c"); }} }}),
+                            () => ({{ get value() {{ throw new Error("v"); }} }}),
+                            () => ({{ value: {{ x: i }}, get get() {{ throw new Error("g"); }} }}),
+                            () => ({{ get() {{ return 1; }}, get set() {{ throw new Error("s"); }} }}),
+                        ]) {{
+                            try {{
+                                setState(R.produce((draft) => {{
+                                    Object.defineProperty(draft, "leak_" + i, makeDesc());
+                                }}));
+                            }} catch (_) {{}}
+                        }}
+                    }}
+                    "#
+                ))
+                .unwrap();
+            };
+            run_batch(16);
+            let _ = crate::runtime::quickjs::reactive_api::collect_and_compact(&ctx);
+            let base = runtime
+                .extension()
+                .memory_detail(&ctx)
+                .expect("memory detail");
+            run_batch(128);
+            let _ = crate::runtime::quickjs::reactive_api::collect_and_compact(&ctx);
+            let after = runtime
+                .extension()
+                .memory_detail(&ctx)
+                .expect("memory detail");
+            assert_eq!(
+                after.obj_count, base.obj_count,
+                "early-return descriptors leaked JS objects: base={base:?} after={after:?}"
+            );
+            assert_eq!(
+                after.atom_count, base.atom_count,
+                "early-return descriptors leaked JS atoms: base={base:?} after={after:?}"
+            );
+        });
+        let _ = runtime.run_gc();
+        runtime.shutdown();
+        #[cfg(feature = "ffi-counters")]
+        {
+            let counts = crate::runtime::quickjs::ffi_counters::snapshot();
+            // `JS_NewObject`/`JS_GetPropertyStr`/`JS_NewAtom` produce owned refs without
+            // bumping dup counters, so balanced teardown always has net <= 0.
+            assert!(
+                counts.net_live_values() <= 0,
+                "leaked JS values: {counts:?}"
+            );
+            assert!(counts.net_live_atoms() <= 0, "leaked JS atoms: {counts:?}");
+        }
+    }
+
+    #[test]
+    fn wrap_child_replaces_cached_proxy_with_reentrant_getter_without_borrow_panic() {
+        let mut runtime = Runtime::builder().build_unstarted().expect("runtime");
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx).unwrap()).unwrap();
+            let gc_fn = rquickjs::Function::new(ctx.clone(), |ctx: rquickjs::Ctx<'_>| {
+                let _ = crate::runtime::quickjs::reactive_api::collect_and_compact(&ctx);
+                Ok::<_, rquickjs::Error>(())
+            })
+            .unwrap();
+            ctx.globals().set("gcNow", gc_fn).unwrap();
+            let result: String = ctx
+                .eval(
+                    r#"
+                    const [state, setState] = R.store({ nested: { v: 1 } });
+                    const p1 = state.nested;
+                    // Replace nested target via null -> new object (since plain object set merges)
+                    // so wrap_child takes the eviction+replace path cleanly.
+                    setState("nested", null);
+                    setState("nested", { v: 2 });
+                    const p2 = state.nested;
+                    // Also trigger getter re-entrancy reading back into the store.
+                    const holder = {};
+                    Object.defineProperty(holder, "reenter", {
+                        enumerable: true,
+                        configurable: true,
+                        get() {
+                            return state.nested.v + ":" + p1.v + ":" + p2.v;
+                        },
+                    });
+                    setState("holder", holder);
+                    // Force a property update through a custom getter reading the store.
+                    const v = state.holder.reenter;
+                    // Verify raw replacement directly inside produce + read during GC.
+                    setState(R.produce((draft) => {
+                        draft.nested = { v: 3 };
+                        draft.check = draft.nested.v;
+                    }));
+                    gcNow();
+                    [v, state.nested.v, state.check, p1 !== p2].join("|");
+                    "#,
+                )
+                .unwrap();
+            assert_eq!(result, "2:1:2|3|3|true");
+        });
+        let _ = runtime.run_gc();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn store_gc_mark_collects_cycles_and_survives_destructor_reentrancy() {
+        let mut runtime = Runtime::builder().build_unstarted().expect("runtime");
+        runtime.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx).unwrap()).unwrap();
+            let gc_fn = rquickjs::Function::new(ctx.clone(), |ctx: rquickjs::Ctx<'_>| {
+                let _ = crate::runtime::quickjs::reactive_api::collect_and_compact(&ctx);
+                Ok::<_, rquickjs::Error>(())
+            })
+            .unwrap();
+            ctx.globals().set("gcNow", gc_fn).unwrap();
+            let ok: bool = ctx
+                .eval(
+                    r#"
+                    const [state, setState] = R.store({
+                        node: { label: "root" },
+                    });
+                    // Build a cyclic graph through a cached child proxy and run GC while live.
+                    const child = state.node;
+                    const ring = { back: child };
+                    setState("node", "ring", ring);
+                    // Keep a produce modifier alive across GC to exercise modifier_mark.
+                    const mod = R.produce((draft) => {
+                        draft.touched = true;
+                    });
+                    gcNow();
+                    const alive = state.node.ring.back.label === "root";
+                    setState(mod);
+                    const touched = state.touched === true;
+                    // Replace cached child repeatedly while triggering GC cycles.
+                    for (let i = 0; i < 16; i++) {
+                        setState("node", { label: "n-" + i, prev: state.node.label });
+                        if (i % 4 === 0) gcNow();
+                    }
+                    alive && touched && state.node.label === "n-15";
+                    "#,
+                )
+                .unwrap();
+            assert!(ok);
+        });
+        let _ = runtime.run_gc();
+        runtime.shutdown();
+
+        // Recreate a fresh VM after teardown and verify store still works cleanly.
+        let mut fresh = Runtime::builder().build_unstarted().expect("fresh runtime");
+        fresh.extension().with(|ctx| {
+            ctx.globals().set("R", api_object(&ctx).unwrap()).unwrap();
+            let value: i32 = ctx
+                .eval("const [s, set] = R.store({ n: 5 }); set('n', 9); s.n;")
+                .unwrap();
+            assert_eq!(value, 9);
+        });
+        fresh.shutdown();
+    }
+}

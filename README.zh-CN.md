@@ -4,13 +4,13 @@
 
 [![CI](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml/badge.svg)](https://github.com/peterich-rs/Impasto/actions/workflows/check.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-![Platforms](https://img.shields.io/badge/Platforms-macOS%2013%2B%20%C2%B7%20iOS%2015%2B%20%C2%B7%20Android%20API%2026%2B-informational)
+![Platforms](https://img.shields.io/badge/Platforms-macOS%2013%2B%20%C2%B7%20iOS%2015%2B%20%C2%B7%20Android%20API%2026%2B%20%C2%B7%20OHOS%20(experimental)-informational)
 
 [English](README.md) | 简体中文
 
 </div>
 
-用 TSX 为 macOS、iOS 和 Android 写界面。Impasto 在 QuickJS 中运行业务代码，Rust 引擎用 Taffy 计算布局，Skia 负责文字排版和 GPU 绘制。
+用 TSX 为 macOS、iOS 和 Android（以及实验性 HarmonyOS / OpenHarmony 6.1.1）写原生界面。Impasto 在 QuickJS 中运行业务代码，Rust 引擎提供细粒度响应式依赖图、Taffy 布局和 Skia Graphite/Ganesh GPU 绘制。
 
 ## Impasto Studio
 
@@ -20,7 +20,7 @@
 
 在 macOS 上从仓库根目录运行 `just studio`。点色块切换材质，拖动雕塑查看不同角度的反光，点 **Play** 继续自动变形。
 
-> **当前状态：** Impasto 处于 1.0 之前的活跃开发阶段，接口与内部 crate 仍在随示例与测试套件持续演进。
+> **当前状态（1.0 之前）：** Impasto 处于活跃开发阶段。v0.1.0 首发支持范围为统一四对象运行时上的 **Android（API 26+）**、**iOS（`ImpastoViewController`，iOS 15+）** 与 **macOS（单窗口默认模板，macOS 13+）**。**HarmonyOS / OpenHarmony 6.1.1（`ohos`）**、跨窗口迁移、独立嵌入视图及未实机验证的 GPU/插件路径均标记为 **experimental（实验性）**。
 
 ## 第一个 TSX 组件
 
@@ -45,22 +45,24 @@ mount(Counter);
 
 ## 核心特性
 
-- **原生布局与样式**：Taffy Flex/Grid 布局、Tailwind v4 工具类、主题令牌及交互状态。参见[样式与主题](docs/guides/styling-and-theming.md)。
-- **独立光栅与滚动合成线程**：Skia Ganesh 渲染（`Metal` / `Vulkan` / `GLES`）、`SkParagraph` 文字排版、SkSL `RuntimeEffect` 着色器与按显示刷新率采样的合成滚动（[Scrolling & Gestures](docs/guides/scrolling-and-gestures.md)、[Rendering Pipeline](docs/architecture/rendering-pipeline.md)）。 [JS 阻塞对照实验](examples/bench/README.md#motion-lab)
-- **Rust 原生模块与插件**：`#[impasto::module]` / `#[impasto::export]` SDK 与 `PluginContext` 宿主原语，支持 Android Gradle 权限收敛与 Apple SwiftPM 集成（[Plugins & Rust](docs/guides/plugins-and-rust.md)）。
-- **原生 Rust 编译工具链（无需 Node.js）**：Oxc JSX 降级、Rolldown 链接、支持路由分包的 IQJS 字节码、固定版本 TypeScript 7 检查、内存增量热重载与无头 `impasto test`（[Toolchain](docs/architecture/toolchain.md)）。
-- **进程外 DevTools 与 Perfetto 剖析**：独立 macOS 桌面工作台与浏览器客户端，配合有界遥测环与 GPU 时间戳采样（[DevTools & Profiling](docs/guides/devtools-and-profiling.md)）。
-- **内置平台能力包**：[`packages/`](packages) 提供 HTTP、WebSocket、SQLite、相机、权限、文件系统、存储、生物识别、定位、通知、本地化等官方包。
+- **5 个原生 JS 模块导出面**：`"impasto"`（核心 UI、响应式、布局、输入、38 种 `SemanticsRole`、`focusScope`/`tabOrder`）、`"impasto/motion"`（原生 `MotionGraph`/`MotionTimeline`）、`"impasto/canvas"`（`Path2D`、离屏画布、SkSL 着色器）、`"impasto/debug"` 与内部 `"impasto:rt"`（[Architecture Overview](docs/architecture/overview.md)）。
+- **原生布局与样式**：Taffy Flex/Grid 布局、Tailwind v4 工具类、增量主题令牌、RTL 自动识别及交互状态（[样式与主题](docs/guides/styling-and-theming.md)）。
+- **独立光栅与滚动合成线程**：Skia Graphite 与 Ganesh 渲染（`Metal` / `Vulkan` / `GLES`）、`SkParagraph` 文字排版、SkSL `RuntimeEffect` 着色器、同步输入-Vsync 武装，以及经 TLA+ 形式化验证的离线程 `CompositorMode` 合成滚动与动画（[Scrolling & Gestures](docs/guides/scrolling-and-gestures.md)、[Rendering Pipeline](docs/architecture/rendering-pipeline.md)、[Animation Architecture](docs/architecture/animation-architecture.md)）。[JS 阻塞对照实验](examples/bench/README.md#motion-lab)
+- **统一四对象运行时与 Rust 插件 SDK**：`RuntimeCore` / `WindowCore` / `SurfaceCore` / `ScriptCore` 架构，配合 `#[impasto::module]` / `#[impasto::export]` 宏、`PluginContext` 宿主原语、Android Gradle 权限裁剪、Apple SwiftPM 集成与全平台统一 `rustls + aws-lc-rs + webpki-roots` TLS 栈（[Plugins & Rust](docs/guides/plugins-and-rust.md)、[Network & TLS Stack](docs/architecture/network-tls-stack.md)）。
+- **原生 Rust 编译工具链（无需 Node.js）**：Oxc JSX 降级、Rolldown 链接、支持路由分包的 IQJS 字节码、固定版本 TypeScript 7 检查、内存增量热重载与无头/GPU `impasto test`（[Toolchain](docs/architecture/toolchain.md)）。
+- **独立 DevTools 与 Perfetto 剖析**：独立安装或构建的 macOS `Impasto DevTools.app` 工作台（`examples/devtools-desktop`，不随 SDK 打包），支持多窗口 DevTools v2 路由、有界遥测环与 GPU 时间戳采样（[DevTools & Profiling](docs/guides/devtools-and-profiling.md)）。
+- **独立平台能力包**：[`packages/`](packages) 下的官方包（HTTP、WebSocket、SQLite、相机、权限、文件系统、存储、生物识别、定位、通知、本地化、`@impasto/glisse`、`@impasto/sakuga` 等）属于独立包，**不随 Framework SDK 发布**，统一通过 `{ path = "..." }` 或 `{ git = "...", tag = "..." }` 显式声明。
 
 ## 快速开始
 
 ### 环境要求
 
-- **Rust**：stable 工具链（见 [`rust-toolchain.toml`](rust-toolchain.toml)）
+- **Rust**：stable 工具链 **1.97+**（`rust-version = "1.97"`，见 [`rust-toolchain.toml`](rust-toolchain.toml)）
 - **[just](https://github.com/casey/just)** 与 **Python 3**
 - **Linux**：`libfontconfig-dev` 与 `mesa-vulkan-drivers`（用于无头 GPU 测试）
 - **macOS / iOS**：Xcode 及对应 Apple Rust target（`aarch64-apple-ios`、`aarch64-apple-ios-sim`、`x86_64-apple-ios`）
 - **Android**：JDK 17、Android SDK 35、NDK `28.2.13676358` 及 `aarch64-linux-android`、`x86_64-linux-android` target
+- **HarmonyOS / OpenHarmony（实验性）**：OpenHarmony 6.1.1-LTS SDK / DevEco Studio 与 `aarch64-unknown-linux-ohos` target（见 [Platform Targets](docs/guides/platforms.md)）
 
 ### 运行内置示例
 
@@ -96,24 +98,28 @@ impasto build macos                          # 或 apk / appbundle / aar / ios /
 
 ## 架构概览
 
+独立分发的 Framework SDK 仅包含 **6 个核心 crate**（`impasto-embedder`、`impasto-engine`、`impasto-macros`、`impasto`、`impasto-javascript`、`impasto-cli`）。
+
 ```text
-Impasto TSX ─▶ Oxc + Rolldown (crates/bundler) ─▶ QuickJS (crates/javascript)
-                                                          │ javascript::host
-Embedder (macOS / iOS / Android) ◀─ Skia (crates/raster) ◀─ Engine (crates/engine)
+语言层:    impasto-javascript（TSX 编译打包 · QuickJS 运行时 · 响应式依赖图 · 5 模块会话）
+                 │
+框架接口:  impasto + impasto-macros（统一框架门面 · 插件 SDK · 应用宿主入口）
+                 │
+核心引擎:  impasto-engine（UI 树 · 样式 · 着色器 · 动画 · Skia Graphite/Ganesh · 四对象运行时）
+                 │
+平台壳层:  impasto-embedder（OS 壳：macOS / iOS / Android / 实验性 OHOS · Vsync · ABI · TLS）
 ```
 
 | 目录 | 职责 |
 |---|---|
-| `crates/engine` | UI 树、状态样式、命中测试、手势、Taffy 布局与 `LayerTree` 录制 |
-| `crates/style`, `crates/reactive` | Tailwind v4 与内联样式解析、主题令牌与响应式依赖图 |
-| `crates/raster`, `crates/shader` | Skia Ganesh 与 `SkParagraph` 文本/2D 渲染、SkSL 校验与 uniform 反射 |
-| `crates/javascript` | 独立 QuickJS 运行时、IQJS 字节码编译器、Web 标准子集与纯 `std` `javascript::host` |
-| `crates/embedder/{common,macos,ios,android,bundled}` | 任务队列、帧调度、平台窗口、vsync、IME、无障碍与插件宿主 |
-| `crates/impasto`, `crates/impasto-macros` | 插件 SDK 与 `#[impasto::module]` / `#[impasto::export]` 过程宏 |
-| `crates/cli`, `crates/bundler`, `crates/testing` | CLI 驱动、Oxc/Rolldown 编译链与无头测试运行器 |
-| `crates/dev-protocol`, `crates/devtools-*` | 热更新协议、DevTools RPC 协议与符号还原侧车 |
-| `packages/` | `@impasto/devtools` 及平台能力包 |
-| `examples/` | `showcase`, `bench`, `gallery`, `devtools-desktop`, `native-order`, `native-camera`, `media-webview-acceptance` |
+| `crates/javascript`（`impasto-javascript`） | QuickJS 运行时、IQJS 字节码编译器、Web 标准子集、Rust 响应式依赖图、5 模块 UI 会话适配层（`api.rs`）与可选 Oxc/Rolldown TSX 打包器（`bundler` / `bundler-wasm`） |
+| `crates/impasto`、`crates/impasto-macros` | 统一公开框架 API、Rust 原生插件 SDK、`#[impasto::module]` / `#[impasto::export]` 过程宏与 `impasto::app` 宿主入口 |
+| `crates/engine`（`impasto-engine`） | UI 树、Tailwind v4 与内联样式、SkSL 着色器反射、原生动画、Taffy 布局、DevTools v2 多窗口诊断、可选 Skia Graphite/Ganesh 与 `SkParagraph` 光栅器，以及统一四对象运行时（`RuntimeCore` / `WindowCore` / `SurfaceCore` / `ScriptCore`） |
+| `crates/embedder`（`impasto-embedder`） | 最底层平台抽象：跨语言 ABI、插件宿主原语、`WindowDisplayClock`/Vsync、可选 `rustls` TLS（`network-tls`），以及 macOS / iOS / Android / 实验性 OHOS 原生壳 |
+| `crates/cli`（`impasto-cli`） | 宿主 CLI（`impasto` / `cargo-impasto`）、`assemble` 构建后端、无头/GPU 测试运行器（`impasto:test`）与 6 核心 crate SDK 打包 |
+| `crates/dev-host`（`impasto-dev-host`，内部） | 仅工作区使用的预览宿主（`macos`）与开发运行器（`impasto-dev`，`publish = false`） |
+| `packages/` | 独立官方包（`@impasto/devtools`、`@impasto/glisse`、`@impasto/sakuga` 及平台能力插件；通过 `{ path }` 或 `{ git, tag }` 声明，不随 SDK 打包） |
+| `examples/` | `showcase`、`bench`、`gallery`、`glisse`、`sakuga`、`devtools-desktop`、`native-order`、`native-camera`、`media-webview-acceptance` |
 
 ## 文档导航
 
@@ -126,14 +132,17 @@ Embedder (macOS / iOS / Android) ◀─ Skia (crates/raster) ◀─ Engine (crat
 | 滚动与手势合成 | [docs/guides/scrolling-and-gestures.md](docs/guides/scrolling-and-gestures.md) |
 | 插件与原生 Rust 模块 | [docs/guides/plugins-and-rust.md](docs/guides/plugins-and-rust.md) |
 | DevTools 与性能剖析 | [docs/guides/devtools-and-profiling.md](docs/guides/devtools-and-profiling.md) |
-| 平台目标（macOS / iOS / Android） | [docs/guides/platforms.md](docs/guides/platforms.md) |
+| 平台目标（macOS / iOS / Android / 实验性 OHOS） | [docs/guides/platforms.md](docs/guides/platforms.md) |
 | iOS 构建与 UIKit 嵌入 | [crates/embedder/ios/README.md](crates/embedder/ios/README.md) |
-| 架构总览、依赖边界与线程模型 | [docs/architecture/overview.md](docs/architecture/overview.md) |
+| 架构总览与 5 模块导出面 | [docs/architecture/overview.md](docs/architecture/overview.md) |
 | 光栅渲染管线与宿主调度 | [docs/architecture/rendering-pipeline.md](docs/architecture/rendering-pipeline.md) |
+| 动画架构（`impasto/motion`） | [docs/architecture/animation-architecture.md](docs/architecture/animation-architecture.md) |
 | 原生编译与测试工具链 | [docs/architecture/toolchain.md](docs/architecture/toolchain.md) |
+| 统一网络与 TLS 栈（`rustls`） | [docs/architecture/network-tls-stack.md](docs/architecture/network-tls-stack.md) |
+| 模块边界与反回归护栏 | [docs/architecture/entropy-reduction.md](docs/architecture/entropy-reduction.md) |
 
 ## 参与贡献与许可证
 
-- 请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 了解本地门禁（`just check`）、依赖隔离检查（`just boundaries`）和 Rust Lint 规范。
+- 请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 了解本地门禁（`just check`）、依赖隔离检查（`just boundaries`）、TLA+ Vsync 验证（`just vsync-check`）和 Rust Lint 规范。
 - 行为准则：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · 安全漏洞反馈：[SECURITY.md](SECURITY.md)。
 - 产品代码基于 [Apache-2.0](LICENSE) 开源（第三方声明见 [NOTICE](NOTICE)）。

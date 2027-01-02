@@ -33,6 +33,7 @@ MMKVPath_t mappedKVPathWithID(const std::string &mmapID, const MMKVPath_t *rootP
 #else
 MMKVPath_t mappedKVPathWithID(const std::string &mmapID, const MMKVPath_t *rootPath, MMKVMode mode = MMKV_MULTI_PROCESS, bool alreadyAbsolute = false);
 #endif
+MMKVPath_t mappedKVPathReadOnly(const std::string &mmapID, const MMKVPath_t *rootPath, bool alreadyAbsolute = false, bool *outEncoded = nullptr);
 MMKVPath_t crcPathWithPath(const MMKVPath_t &kvPath);
 
 MMKVRecoverStrategic onMMKVCRCCheckFail(const std::string &mmapID);

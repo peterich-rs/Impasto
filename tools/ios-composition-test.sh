@@ -57,7 +57,7 @@ printf '\n[ios]\nbundle_id = "%s"\n' "$bundle" >> "$app/app.toml"
     cargo run --locked --manifest-path "$root/Cargo.toml" -p impasto-cli -- build ios --ios-simulator --debug
 )
 
-project="$app/build/ios/iphonesimulator/debug"
+project="$app/build/darwin/ios/default/Debug-iphonesimulator"
 product="$project/xcode/Build/Products/Debug-iphonesimulator/Impasto.app"
 architecture="$(xcrun lipo -archs "$product/Impasto")"
 cp "$fixture/App.swift" "$app/ios/Runner/App.swift"

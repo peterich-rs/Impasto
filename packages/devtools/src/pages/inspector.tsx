@@ -1,4 +1,5 @@
-import { View, computed, createAnimationLoop, selector, signal, Scroll, Text, cleanup, debug } from "impasto";
+import { View, computed, createAnimationLoop, selector, signal, Scroll, Text, cleanup } from "impasto";
+import { debug } from "impasto/debug";
 import { Button, Row, useTheme } from "../ui.tsx";
 /** Inspector page: tree snapshot plus pointer probe with breadcrumbs. */
 
@@ -77,8 +78,8 @@ export function InspectorPage() {
         {
           x: rect.x,
           y: rect.y,
-          w: rect.w,
-          h: rect.h,
+          w: rect.width,
+          h: rect.height,
           color,
         },
       ]);

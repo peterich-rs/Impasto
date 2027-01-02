@@ -161,7 +161,7 @@ export function Stepper(props: StepperProps) {
           press.onPointerCancel(e);
           stopRepeat();
         }}
-        onLeave={stopRepeat}
+        onPointerLeave={stopRepeat}
         onClick={() => {
           if (pointerHandled) {
             pointerHandled = false;

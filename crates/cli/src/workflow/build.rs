@@ -488,15 +488,12 @@ pub(crate) fn pack(
         "--flavor requires app.toml"
     );
     let is_bytecode = output.extension().and_then(|ext| ext.to_str()) == Some("bin");
-    let manifest = if is_bytecode {
-        app.as_ref()
-            .and_then(|app| app.targets.first().map(|target| (app, target.as_str())))
-            .map(|(app, target)| plugins::watch_manifest(app, target, options.verbose))
-            .transpose()?
-            .map(|native| native.linker_manifest())
-    } else {
-        None
-    };
+    let manifest = app
+        .as_ref()
+        .and_then(|app| app.targets.first().map(|target| (app, target.as_str())))
+        .map(|(app, target)| plugins::watch_manifest(app, target, options.verbose))
+        .transpose()?
+        .map(|native| native.linker_manifest());
     let linked = link_source_mode(
         project_root,
         app.as_ref(),

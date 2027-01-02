@@ -1,14 +1,12 @@
 import {
   cleanup,
   createAnimationLoop,
-  motionValue,
   platformSettings,
-  play,
-  spring,
   type Accessor,
   type AnimationHandle,
   type MotionValue,
 } from "impasto";
+import { motionValue, play, spring } from "impasto/motion";
 
 export interface NativeSpringSetOptions {
   instant?: boolean;

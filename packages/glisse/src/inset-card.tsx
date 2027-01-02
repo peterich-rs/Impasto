@@ -1,5 +1,4 @@
 import {
-  bindMotion,
   cleanup,
   effect,
   signal,
@@ -14,6 +13,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import { forwardNodeRef } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { ChevronDownIcon } from "./internal/icons";

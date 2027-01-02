@@ -1,11 +1,8 @@
-//! [`crate::session::MethodExec`] backed by the process runtime and an optional main poster.
+//! [`crate::session::MethodExec`] backed by the process runtime and an optional main runner.
 
 use std::sync::Arc;
 
-use crate::session::{IoEvent, MethodExec, PluginResult, Settle, Work};
-
-use crate::host::command::Command;
-use crate::host::queue::Inbox;
+use crate::session::{MethodExec, PluginResult, Settle, Work};
 
 use crate::host::TaskRunner;
 
@@ -28,7 +25,25 @@ impl MethodExec for RtExec {
         match &self.main {
             Some(main) if main.runs_on_current_thread() => settle.send(work()),
             Some(main) => {
-                main.post(Box::new(move || settle.send(work())));
+                let payload = Arc::new(std::sync::Mutex::new(Some((settle, work))));
+                let task_payload = Arc::clone(&payload);
+                if !main.post(Box::new(move || {
+                    if let Some((settle, work)) = task_payload
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take()
+                    {
+                        settle.send(work());
+                    }
+                })) && let Some((settle, _)) = payload
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take()
+                {
+                    settle.send(PluginResult::Failed {
+                        message: "module needs an attached main-thread host".into(),
+                    });
+                }
             }
             None => settle.send(PluginResult::Failed {
                 message: "module needs a main-thread host".into(),
@@ -39,13 +54,4 @@ impl MethodExec for RtExec {
     fn now(&self, settle: Settle, result: PluginResult) {
         settle.send(result);
     }
-}
-
-pub fn settle_factory(inbox: Arc<Inbox>) -> Arc<dyn Fn(u64) -> Settle + Send + Sync> {
-    Arc::new(move |token| {
-        let inbox = Arc::clone(&inbox);
-        Settle::new(move |result| {
-            inbox.post(Command::Io(IoEvent::Plugin { token, result }));
-        })
-    })
 }

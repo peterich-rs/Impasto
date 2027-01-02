@@ -107,11 +107,11 @@ required-features = ["runtime", "bundler"]
 
 [[test]]
 name = "list_ffi_counts"
-required-features = ["runtime"]
+required-features = ["runtime", "ffi-counters"]
 
 [[test]]
 name = "steady_alloc_counts"
-required-features = ["runtime"]
+required-features = ["runtime", "ffi-counters"]
 
 [[test]]
 name = "impasto_exports"

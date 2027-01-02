@@ -619,6 +619,23 @@ impl LogSink for DiagnosticsStoreSink {
     }
 }
 
+/// Routes QuickJS `console.*` output and unhandled rejections into the tracing subscriber.
+pub fn console_log() -> crate::host::ConsoleLog {
+    Box::new(|level, message| {
+        // QuickJS console levels: 0 log, 1 info, 2 warn, 3 error, 4 debug.
+        if message.starts_with("unhandled rejection:") {
+            tracing::error!(target: "impasto::script::promise", "{message}");
+            return;
+        }
+        match level {
+            3 => tracing::error!(target: "impasto::script::console", "{message}"),
+            2 => tracing::warn!(target: "impasto::script::console", "{message}"),
+            4 => tracing::debug!(target: "impasto::script::console", "{message}"),
+            _ => tracing::info!(target: "impasto::script::console", "{message}"),
+        }
+    })
+}
+
 /// Installs the process subscriber once and registers `devtools` for log fan-out.
 pub fn install(devtools: Option<Arc<DiagnosticsStore>>) {
     if let Some(devtools) = devtools {

@@ -3,19 +3,17 @@ import {
   type Child,
   type Node,
   type Path,
-  Path2D,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  invalidateCanvas,
-  motionValue,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, motionValue } from "impasto/motion";
+import { Path2D, invalidateCanvas } from "impasto/canvas";
 import {
   P,
   SakugaIcon,

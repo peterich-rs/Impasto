@@ -7,6 +7,15 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Command-line interface, Cargo subcommand, and test runner for Impasto apps."
 default-run = "impasto"
+exclude = [
+    "gradle/.gradle/",
+    "gradle/build/",
+    "gradle/.kotlin/",
+    "gradle/**/build/",
+    "gradle/**/.gradle/",
+    "gradle/**/.kotlin/",
+    "**/.DS_Store",
+]
 
 [[bin]]
 name = "impasto"
@@ -145,12 +154,14 @@ tempfile = "3"
 workspace = true
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/impasto-cli-{ target }-v{ version }.{ archive-format }"
+pkg-url = "{ repo }/releases/download/v{ version }/impasto-cli-{ target }-v{ version }.tar.gz"
 bin-dir = "impasto-cli-{ target }-v{ version }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/impasto-cli-{ target }-v{ version }{ archive-suffix }"
 pkg-fmt = "zip"
 
 [package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/impasto-cli-{ target }-v{ version }{ archive-suffix }"
 pkg-fmt = "zip"

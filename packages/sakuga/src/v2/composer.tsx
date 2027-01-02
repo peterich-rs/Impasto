@@ -4,12 +4,12 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   effect,
   signal,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import {
   SakugaIcon,
   SakugaLayerHost,

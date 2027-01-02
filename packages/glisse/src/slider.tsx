@@ -1,4 +1,15 @@
-import { add, bindMotion, cleanup, effect, multiply, signal, split, subtract, View, type GestureEvent, type Node, type Ref, type ViewProps } from "impasto";
+import {
+  cleanup,
+  effect,
+  signal,
+  split,
+  View,
+  type GestureEvent,
+  type Node,
+  type Ref,
+  type ViewProps,
+} from "impasto";
+import { add, bindMotion, mul, sub } from "impasto/motion";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
 import { createMotionSpring } from "./internal/motion";
@@ -54,9 +65,9 @@ export function Slider(props: SliderProps) {
   const lensMounted = signal(false);
 
   const liftSpring = createMotionSpring(0, 580, 38, reduceMotion);
-  const scaleX = add(1, multiply(liftSpring.value, 0.45));
-  const scaleY = add(1, multiply(liftSpring.value, 0.48));
-  const faceOpacity = subtract(1, multiply(liftSpring.value, 0.88)).clamp(0, 1);
+  const scaleX = add(1, mul(liftSpring.value, 0.45));
+  const scaleY = add(1, mul(liftSpring.value, 0.48));
+  const faceOpacity = sub(1, mul(liftSpring.value, 0.88)).clamp(0, 1);
 
   effect(() => {
     const node = thumbNode();

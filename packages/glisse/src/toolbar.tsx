@@ -142,8 +142,8 @@ function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
       ref={groupNode}
       role="group"
       onSizeChange={(size) => updateSizeSignal(groupSize, size)}
-      onHover={() => press.onHover()}
-      onLeave={() => press.onLeave()}
+      onPointerEnter={() => press.onHover()}
+      onPointerLeave={() => press.onLeave()}
       onPointerDown={(e: PointerEvent) => press.onPointerDown(e)}
       onPointerMove={(e: PointerEvent) => press.onPointerMove(e)}
       onPointerUp={(e: PointerEvent) => press.onPointerUp(e)}
@@ -214,8 +214,8 @@ function ToolbarGroup(props: { items: readonly ToolbarItem[] }) {
                   selected: Boolean(item().pressed),
                   disabled: isDisabled(),
                 }}
-                onHover={() => hovered.set(true)}
-                onLeave={() => {
+                onPointerEnter={() => hovered.set(true)}
+                onPointerLeave={() => {
                   hovered.set(false);
                   active.set(false);
                 }}

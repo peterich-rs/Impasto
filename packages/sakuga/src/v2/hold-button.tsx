@@ -4,16 +4,15 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  invalidateCanvas,
-  motionValue,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, motionValue } from "impasto/motion";
+import { invalidateCanvas } from "impasto/canvas";
 import {
   P,
   SakugaLayerHost,

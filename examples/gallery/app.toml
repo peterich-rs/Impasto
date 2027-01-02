@@ -20,7 +20,7 @@ application_id = "dev.impasto.gallery"
 bundle_name = "dev.impasto.gallery"
 
 [dependencies]
-"@impasto/storage" = "builtin"
-"@impasto/clipboard" = "builtin"
-"@impasto/devtools" = "builtin"
-"@impasto/linking" = "builtin"
+"@impasto/storage" = { path = "../../packages/storage" }
+"@impasto/clipboard" = { path = "../../packages/clipboard" }
+"@impasto/devtools" = { path = "../../packages/devtools" }
+"@impasto/linking" = { path = "../../packages/linking" }

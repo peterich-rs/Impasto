@@ -4,10 +4,9 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use super::*;
-use crate::api::{IMPASTO_EXPORTS, IMPASTO_RT_EXPORTS};
 use crate::runtime::kernel::{LoadedModule, NativeExports, SafeLoader, SafeResolver};
 
-pub(crate) fn compile_declarations() -> [(&'static str, &'static [&'static str]); 2] {
+pub(crate) fn compile_declarations() -> [(&'static str, &'static [&'static str]); 5] {
     crate::api::MODULES
 }
 
@@ -146,28 +145,50 @@ impl AppLoader {
 
 impl SafeLoader for AppLoader {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> js::Result<LoadedModule> {
-        match name {
-            "impasto" => {
-                return Ok(LoadedModule::Native {
-                    exports: IMPASTO_EXPORTS,
-                    evaluate: Rc::new(|ctx, exports| {
+        if let Some(module_exports) = crate::api::exports(name) {
+            return match name {
+                "impasto" => Ok(LoadedModule::Native {
+                    exports: module_exports,
+                    evaluate: Rc::new(move |ctx, exports| {
                         let api = reactive::install(ctx)?;
                         dom::populate_public(ctx, &api)?;
-                        evaluate_exports(IMPASTO_EXPORTS, ctx, exports, api)
+                        evaluate_exports(module_exports, ctx, exports, api)
                     }),
-                });
-            }
-            "impasto:rt" => {
-                return Ok(LoadedModule::Native {
-                    exports: IMPASTO_RT_EXPORTS,
-                    evaluate: Rc::new(|ctx, exports| {
+                }),
+                "impasto/motion" => Ok(LoadedModule::Native {
+                    exports: module_exports,
+                    evaluate: Rc::new(move |ctx, exports| {
+                        let api = Object::new(ctx.clone())?;
+                        dom::populate_motion(ctx, &api)?;
+                        evaluate_exports(module_exports, ctx, exports, api)
+                    }),
+                }),
+                "impasto/canvas" => Ok(LoadedModule::Native {
+                    exports: module_exports,
+                    evaluate: Rc::new(move |ctx, exports| {
+                        let api = Object::new(ctx.clone())?;
+                        dom::populate_canvas(ctx, &api)?;
+                        evaluate_exports(module_exports, ctx, exports, api)
+                    }),
+                }),
+                "impasto/debug" => Ok(LoadedModule::Native {
+                    exports: module_exports,
+                    evaluate: Rc::new(move |ctx, exports| {
+                        let api = Object::new(ctx.clone())?;
+                        dom::populate_debug(ctx, &api)?;
+                        evaluate_exports(module_exports, ctx, exports, api)
+                    }),
+                }),
+                "impasto:rt" => Ok(LoadedModule::Native {
+                    exports: module_exports,
+                    evaluate: Rc::new(move |ctx, exports| {
                         let api = Object::new(ctx.clone())?;
                         dom::populate_runtime(ctx, &api)?;
-                        evaluate_exports(IMPASTO_RT_EXPORTS, ctx, exports, api)
+                        evaluate_exports(module_exports, ctx, exports, api)
                     }),
-                });
-            }
-            _ => {}
+                }),
+                _ => unreachable!("unhandled native module in api::MODULES: {name}"),
+            };
         }
         if self.registry.by_specifier(name).is_some() || is_host(name) {
             return Ok(LoadedModule::Host);

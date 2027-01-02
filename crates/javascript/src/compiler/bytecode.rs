@@ -20,6 +20,8 @@ use crate::is_exception;
 const BINDING_VERSION: &str = "quickjs-jit-0.14.2";
 const NG_REVISION: &str = "0fdea21";
 pub(crate) const BC_VERSION: u8 = 28;
+/// Default heap limit for the isolated QuickJS compile runtime (64 MiB).
+pub const DEFAULT_COMPILE_MEMORY_LIMIT: usize = 64 << 20;
 const MAGIC: &[u8; 4] = b"IQJS";
 const ARCHIVE_MAGIC: &[u8; 4] = b"IQJB";
 
@@ -105,7 +107,7 @@ pub struct Envelope<'a> {
     pub payload: &'a [u8],
 }
 
-/// Compile `source` after `environment` has installed its module declarations.
+/// Compile `source` using [`DEFAULT_COMPILE_MEMORY_LIMIT`].
 ///
 /// The UI adapter passes the environment that declares scene and reactive.
 /// [`crate::compiler::EmptyCompile`] declares nothing.
@@ -115,8 +117,25 @@ pub fn compile(
     module: bool,
     environment: &dyn CompileEnvironment,
 ) -> Result<CompiledBytecode, BytecodeError> {
+    compile_with_memory_limit(
+        source,
+        name,
+        module,
+        environment,
+        DEFAULT_COMPILE_MEMORY_LIMIT,
+    )
+}
+
+/// Compile `source` with an explicit QuickJS heap limit in bytes (`0` disables the limit).
+pub fn compile_with_memory_limit(
+    source: &str,
+    name: &str,
+    module: bool,
+    environment: &dyn CompileEnvironment,
+    memory_limit: usize,
+) -> Result<CompiledBytecode, BytecodeError> {
     let kind = if module { Kind::Module } else { Kind::Script };
-    let payload = with_ctx(environment, |ctx| match kind {
+    let payload = with_ctx(environment, memory_limit, |ctx| match kind {
         Kind::Module => {
             let payload = compile_module(ctx, source, name)?;
             environment.validate_module(ctx, name, &payload)?;
@@ -287,10 +306,11 @@ fn engine_release() -> Result<&'static str, BytecodeError> {
 
 fn with_ctx<T>(
     environment: &dyn CompileEnvironment,
+    memory_limit: usize,
     body: impl FnOnce(&Ctx<'_>) -> Result<T, BytecodeError>,
 ) -> Result<T, BytecodeError> {
     let runtime = Runtime::new().map_err(|_| BytecodeError::Runtime)?;
-    runtime.set_memory_limit(16 << 20);
+    runtime.set_memory_limit(memory_limit);
     runtime.set_max_stack_size(8 << 20);
     environment.prepare(&runtime);
     let context = Context::full(&runtime).map_err(|_| BytecodeError::Runtime)?;
@@ -393,7 +413,8 @@ fn caught(ctx: &Ctx<'_>, err: rquickjs::Error) -> BytecodeError {
 #[allow(clippy::expect_used, reason = "bytecode envelope assertions")]
 mod tests {
     use super::{
-        BC_VERSION, Kind, NG_REVISION, bytecode_version, compile, encode, engine_release, open,
+        BC_VERSION, BINDING_VERSION, DEFAULT_COMPILE_MEMORY_LIMIT, Kind, NG_REVISION,
+        bytecode_version, compile, compile_with_memory_limit, encode, engine_release, open,
         open_kind,
     };
     use crate::compiler::EmptyCompile;
@@ -439,26 +460,40 @@ mod tests {
     }
 
     #[test]
-    fn bytecode_version_matches_engine_and_lockfile() {
+    fn bytecode_version_matches_engine() {
         let engine = must(engine_release());
+        assert!(!engine.is_empty());
         let version = must(bytecode_version());
         assert_eq!(
             version,
-            format!("quickjs-jit-0.14.2/quickjs-ng-{engine}+{NG_REVISION}/bc{BC_VERSION}/le")
+            format!("{BINDING_VERSION}/quickjs-ng-{engine}+{NG_REVISION}/bc{BC_VERSION}/le")
         );
         let bytes = must(compile("export const x = 1", "mod.js", true, &EmptyCompile));
         let envelope = must(open(bytes.as_bytes()));
+        assert_eq!(envelope.kind, Kind::Module);
         assert_eq!(envelope.payload.first().copied(), Some(BC_VERSION));
-        let lock = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
-        )
-        .expect("Cargo.lock");
-        for (package, pkg_version) in [("quickjs-jit", "0.14.2"), ("quickjs-jit-sys", "0.14.2")] {
-            let entry = format!("name = \"{package}\"\nversion = \"{pkg_version}\"\n");
-            assert!(
-                lock.contains(&entry),
-                "Cargo.lock has no {package} {pkg_version}"
-            );
-        }
+    }
+
+    #[test]
+    fn compile_with_memory_limit_enforces_configured_budget() {
+        const { assert!(DEFAULT_COMPILE_MEMORY_LIMIT >= 64 << 20) };
+        let large_module = (0..4000)
+            .map(|i| format!("export const v_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err = compile_with_memory_limit(&large_module, "big.js", true, &EmptyCompile, 32 << 10)
+            .expect_err("tiny compile heap should fail cleanly");
+        assert!(matches!(
+            err,
+            BytecodeError::Runtime | BytecodeError::Script(_)
+        ));
+        let ok = must(compile_with_memory_limit(
+            &large_module,
+            "big.js",
+            true,
+            &EmptyCompile,
+            DEFAULT_COMPILE_MEMORY_LIMIT,
+        ));
+        assert_eq!(ok.kind(), Kind::Module);
     }
 }

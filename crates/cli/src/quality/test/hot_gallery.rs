@@ -22,15 +22,12 @@ fn gallery_patch_preserves_the_tab_scroll_and_focused_field() -> Result<()> {
     copy_sources(&source, &root.join("src"))?;
 
     let modules = gallery_native_modules();
-    let externals: std::collections::BTreeSet<_> = modules
-        .iter()
-        .map(|module| module.specifier.to_owned())
-        .collect();
+    let plugins = crate::testing::gallery_gpu::gallery_plugin_manifest(&framework, &modules)?;
     let options = || javascript::bundler::BundleOptions {
         framework: framework.clone(),
         root: root.to_owned(),
         entry: root.join("src/quotes.tsx"),
-        externals: externals.clone(),
+        plugins: Some(plugins.clone()),
         hot: true,
         ..Default::default()
     };

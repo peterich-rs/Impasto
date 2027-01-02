@@ -94,14 +94,12 @@ impl Host {
                 while let Some(id) = current {
                     let mut local = None;
                     let phases = [
-                        (Some(EventRoute::capture(kind)), true),
-                        (Some(EventRoute::bubble(kind)), false),
-                        (bindings::pointer_alias(kind), false),
+                        (EventRoute::capture(kind), true),
+                        (EventRoute::bubble(kind), false),
                     ];
                     for (route, capturing) in phases {
-                        let Some(callback) = route.and_then(|route| {
-                            node::handler(self, &ctx, id, HandlerId::Route(route))
-                        }) else {
+                        let Some(callback) = node::handler(self, &ctx, id, HandlerId::Route(route))
+                        else {
                             continue;
                         };
                         let coords = *local.get_or_insert_with(|| {
@@ -132,7 +130,6 @@ impl Host {
                         EventKind::DragBy | EventKind::DragEnd | EventKind::Wheel => {
                             vec![number(&ctx, delta[0]), number(&ctx, delta[1])]
                         }
-                        EventKind::KeyUp => vec![key.unwrap_or_default().into_js(&ctx)?],
                         _ => vec![],
                     };
                     args.push(event.clone());
@@ -860,15 +857,13 @@ impl Host {
         self.with_turn(|ctx| {
             let result = (|| {
                 use protocol::PropId;
-                let (primary, alias) = if matches!(status, ImageLoadStatus::Loaded { .. }) {
-                    (PropId::OnLoad, PropId::OnImageLoad)
+                let primary = if matches!(status, ImageLoadStatus::Loaded { .. }) {
+                    PropId::OnLoad
                 } else {
-                    (PropId::OnError, PropId::OnImageError)
+                    PropId::OnError
                 };
                 let Some(callback) =
-                    node::handler(self, &ctx, observation.node, HandlerId::Prop(primary)).or_else(
-                        || node::handler(self, &ctx, observation.node, HandlerId::Prop(alias)),
-                    )
+                    node::handler(self, &ctx, observation.node, HandlerId::Prop(primary))
                 else {
                     return Ok(Value::new_undefined(ctx.clone()));
                 };

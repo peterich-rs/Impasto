@@ -31,16 +31,18 @@ impl<'a> ExtensionContext<'a> {
     }
 
     /// Use the context already on the native callback stack for nested entry.
-    pub fn with_current<R>(self, ctx: &Ctx<'_>, body: impl FnOnce() -> R) -> R {
-        assert!(
-            self.vm.owns(ctx),
-            "extension context belongs to another runtime"
-        );
+    pub fn with_current<R>(self, ctx: &Ctx<'_>, body: impl FnOnce() -> R) -> rquickjs::Result<R> {
+        if !self.vm.owns(ctx) {
+            return Err(rquickjs::Exception::throw_type(
+                ctx,
+                "extension context belongs to another runtime",
+            ));
+        }
         if self.vm.is_active() {
-            return body();
+            return Ok(body());
         }
         let _active = self.vm.enter(ctx);
-        body()
+        Ok(body())
     }
 
     pub fn budget(self, phase: &'static str, id: u64) -> Budget<'a> {
@@ -186,4 +188,27 @@ pub fn exception_text<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> (String, String
         drop(ctx.catch());
     }
     (message, stack)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn with_current_rejects_foreign_context_without_panicking() {
+        let rt1 = Runtime::builder().build().expect("rt1");
+        let rt2 = Runtime::builder().build().expect("rt2");
+        let ext1 = rt1.extension();
+        rt2.extension().with(|foreign_ctx| {
+            let err = ext1
+                .with_current(&foreign_ctx, || 1usize)
+                .expect_err("foreign context must return TypeError");
+            assert!(err.is_exception(), "unexpected error: {err:?}");
+            let msg = super::exception_text(&foreign_ctx, foreign_ctx.catch()).0;
+            assert!(
+                msg.contains("another runtime"),
+                "unexpected error message: {msg}"
+            );
+        });
+    }
 }

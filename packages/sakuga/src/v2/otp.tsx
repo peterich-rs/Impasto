@@ -4,15 +4,14 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  interpolate,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, interpolate } from "impasto/motion";
 import {
   SakugaIcon,
   SakugaLayerHost,
@@ -183,7 +182,7 @@ export function SakugaOtp(props: SakugaOtpProps): Child {
           <Input
             ref={inputNode}
             value={code()}
-            keyboardType="number-pad"
+            keyboardType="numeric"
             accessibilityLabel="4-digit PIN code"
             onChange={handleInput}
             style={{

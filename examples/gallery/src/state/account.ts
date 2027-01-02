@@ -20,7 +20,7 @@ export type SubmitResult =
   | { ok: false; reason: string };
 
 /**
- * Mock brokerage backed by a native Solid2 store.
+ * Mock brokerage backed by a native store.
  * Multi-field mutations (cash + positions + orders) batch atomically inside `flush`,
  * and `reconcile` preserves row identities across hydration and fills.
  */

@@ -1,5 +1,4 @@
 import {
-  bindMotion,
   cleanup,
   context,
   effect,
@@ -21,6 +20,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import { AuroraBackdrop } from "./aurora-shell";
 import { Button, type ButtonProps } from "./button";
 import { forwardNodeRef, Glass } from "./glass";

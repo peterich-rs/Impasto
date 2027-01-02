@@ -33,6 +33,7 @@ typedef struct ImpastoMacOSWindowCallbacks {
     void *context;
     void (*back_enabled_changed)(void *context, bool enabled);
     void (*unhandled_back)(void *context);
+    void (*window_drag_regions)(void *context, const char *json);
     void (*open_url)(void *context, const char *url);
     void (*service_request)(void *context, uint64_t id, const char *operation, const char *payload);
     void (*release)(void *context);
@@ -41,6 +42,7 @@ typedef struct ImpastoMacOSWindowCallbacks {
 typedef struct ImpastoMacOSSurfaceCallbacks {
     void *context;
     void (*ime_update)(void *context, const char *json);
+    void (*window_drag_regions)(void *context, const char *json);
     bool (*compositor_layers)(void *context, size_t count);
     bool (*composed_frame)(void *context, const char *json);
     void (*request_exit)(void *context);
@@ -72,6 +74,11 @@ ImpastoMacOSWindow *impasto_macos_window_create(
 );
 void impasto_macos_window_set_lifecycle(ImpastoMacOSWindow *window, uint32_t lifecycle);
 void impasto_macos_window_set_focus(ImpastoMacOSWindow *window, bool focused);
+void impasto_macos_window_attach_display_link(
+    ImpastoMacOSWindow *window,
+    void *ns_window,
+    uint32_t max_rate
+);
 void impasto_macos_window_update_display(ImpastoMacOSWindow *window, int32_t display_id, float refresh_rate);
 void impasto_macos_window_update_insets(
     ImpastoMacOSWindow *window,
@@ -194,6 +201,60 @@ void impasto_macos_surface_pointer(
     float delta_y,
     float zoom
 );
+void impasto_macos_surface_pointer_exit(
+    ImpastoMacOSSurface *surface,
+    float x,
+    float y,
+    double time_ms,
+    uint32_t modifiers
+);
+void impasto_macos_surface_scroll(
+    ImpastoMacOSSurface *surface,
+    float x,
+    float y,
+    double time_ms,
+    uint32_t modifiers,
+    float delta_x,
+    float delta_y,
+    uint32_t scroll_phase,
+    bool trackpad
+);
+bool impasto_macos_surface_key_down(
+    ImpastoMacOSSurface *surface,
+    const char *key,
+    uint32_t modifiers,
+    bool shift
+);
+bool impasto_macos_surface_key_up(
+    ImpastoMacOSSurface *surface,
+    const char *key,
+    uint32_t modifiers,
+    bool shift
+);
+void impasto_macos_surface_flags_changed(ImpastoMacOSSurface *surface, uint32_t modifiers);
+bool impasto_macos_surface_command_by_selector(ImpastoMacOSSurface *surface, const char *selector);
+void impasto_macos_surface_edit_action(ImpastoMacOSSurface *surface, uint32_t action);
+void impasto_macos_surface_ime_insert(ImpastoMacOSSurface *surface, const char *text);
+void impasto_macos_surface_ime_set_marked(ImpastoMacOSSurface *surface, const char *text);
+void impasto_macos_surface_ime_unmark(ImpastoMacOSSurface *surface);
+bool impasto_macos_surface_ime_ranges(
+    ImpastoMacOSSurface *surface,
+    size_t *sel_location,
+    size_t *sel_length,
+    size_t *marked_location,
+    size_t *marked_length
+);
+bool impasto_macos_surface_ime_caret_rect(
+    ImpastoMacOSSurface *surface,
+    float *out_x,
+    float *out_y,
+    float *out_w,
+    float *out_h
+);
+void impasto_macos_surface_attach_view(ImpastoMacOSSurface *surface, void *ns_view);
+void impasto_macos_surface_detach_view(ImpastoMacOSSurface *surface);
+void impasto_macos_surface_accessibility_queried(ImpastoMacOSSurface *surface);
+void *impasto_macos_surface_accessibility_children(ImpastoMacOSSurface *surface);
 void impasto_macos_surface_close(ImpastoMacOSSurface *surface);
 
 // ---- ImpastoScriptContext ----

@@ -5,15 +5,9 @@ import {
   type MotionValue,
   type Node,
   type ViewStyle,
-  add,
-  bindMotion,
   cleanup,
-  motionValue,
-  multiply,
-  play,
-  spring,
-  subtract,
 } from "impasto";
+import { add, bindMotion, motionValue, mul, play, spring, sub } from "impasto/motion";
 import {
   isCalm,
   registerFrame,
@@ -422,12 +416,12 @@ export function useSquashy({
   const pop = createSakugaSpring(1, 300, 12);
   const tilt = createSakugaSpring(0, 260, 10);
 
-  const oneMinusSquash = subtract(1, squash.value);
-  const spread = multiply(oneMinusSquash, wide);
+  const oneMinusSquash = sub(1, squash.value);
+  const spread = mul(oneMinusSquash, wide);
   const widened = add(1, spread);
-  const scaleX = multiply(widened, pop.value);
-  const scaleY = multiply(squash.value, pop.value);
-  const rotateRad = multiply(tilt.value, Math.PI / 180);
+  const scaleX = mul(widened, pop.value);
+  const scaleY = mul(squash.value, pop.value);
+  const rotateRad = mul(tilt.value, Math.PI / 180);
 
   let activeUnbind: Dispose | null = null;
 

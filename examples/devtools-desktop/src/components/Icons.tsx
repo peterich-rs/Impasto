@@ -1,4 +1,5 @@
-import { Canvas, Path2D, colorScheme, type Path } from "impasto";
+import { Canvas, colorScheme, type Path } from "impasto";
+import { Path2D } from "impasto/canvas";
 import { toneColor, type Tone } from "../theme/tokens";
 
 type IconSpec = {

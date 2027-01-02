@@ -1,18 +1,14 @@
 import {
   Canvas,
-  bindMotion,
   cleanup,
   effect,
-  loop,
-  motionValue,
-  play,
   split,
-  timing,
   type AnimationHandle,
   type Dispose,
   type Node,
   type ViewProps,
 } from "impasto";
+import { bindMotion, loop, motionValue, play, timing } from "impasto/motion";
 import { parseColorToLinearRgba, useGlisseTheme } from "./internal/tokens";
 
 export interface SpinnerProps extends ViewProps {

@@ -133,6 +133,60 @@ impl GpuBackend {
         }
     }
 
+    pub(crate) fn read_downscaled_image(
+        &mut self,
+        image: &skia_safe::Image,
+        info: &skia_safe::ImageInfo,
+        rgba: &mut [u8],
+        row_bytes: usize,
+    ) -> bool {
+        match self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Metal(metal) => metal.read_downscaled_image(image, info, rgba, row_bytes),
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
+            Self::Vulkan(vk) => vk.read_downscaled_image(image, info, rgba, row_bytes),
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
+            Self::Gles(egl) => {
+                if egl.is_lost() || egl.direct_context.abandoned() {
+                    return false;
+                }
+                let Some(mut surf) = skia_safe::gpu::surfaces::render_target(
+                    &mut egl.direct_context,
+                    skia_safe::gpu::Budgeted::Yes,
+                    info,
+                    None,
+                    skia_safe::gpu::SurfaceOrigin::TopLeft,
+                    None,
+                    false,
+                    false,
+                ) else {
+                    return false;
+                };
+                let dest = skia_safe::Rect::from_wh(info.width() as f32, info.height() as f32);
+                let sampling = skia_safe::SamplingOptions::new(
+                    skia_safe::FilterMode::Linear,
+                    skia_safe::MipmapMode::None,
+                );
+                let mut paint = skia_safe::Paint::default();
+                paint.set_blend_mode(skia_safe::BlendMode::Src);
+                surf.canvas()
+                    .draw_image_rect_with_sampling_options(image, None, dest, sampling, &paint);
+                let _ = egl.direct_context.flush_surface(&mut surf);
+                surf.read_pixels(info, rgba, row_bytes, (0, 0))
+            }
+            #[cfg(not(any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "android",
+                target_env = "ohos"
+            )))]
+            Self::Unsupported => {
+                let _ = (image, info, rgba, row_bytes);
+                false
+            }
+        }
+    }
+
     pub(crate) fn trim_gpu(&mut self) {
         match self {
             #[cfg(any(target_os = "ios", target_os = "macos"))]

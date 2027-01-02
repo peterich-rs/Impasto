@@ -112,13 +112,7 @@ pub(super) fn set_prop_value<'js>(
             };
             dom::set_node_text(host, ctx, id, Arc::from(text))?;
         }
-        PropId::Source
-        | PropId::OnLoad
-        | PropId::OnError
-        | PropId::OnImageLoad
-        | PropId::OnImageError
-            if tag == Tag::Image =>
-        {
+        PropId::Source | PropId::OnLoad | PropId::OnError if tag == Tag::Image => {
             if prop_id == PropId::Source {
                 node::set_rare_prop(host, ctx, node, "source", value)?;
             } else {
@@ -126,7 +120,7 @@ pub(super) fn set_prop_value<'js>(
             }
             image(host, ctx, node, id)?;
         }
-        PropId::Source | PropId::OnLoad | PropId::OnImageLoad | PropId::OnImageError => {}
+        PropId::Source | PropId::OnLoad => {}
         PropId::Kind | PropId::ClipPath if tag == Tag::PlatformView => {
             node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
             let kind = Option::<String>::from_js(ctx, node::rare_prop(host, ctx, node, "kind")?)?;
@@ -224,7 +218,35 @@ pub(super) fn set_prop_value<'js>(
         PropId::Anchor | PropId::Placement => {
             node::set_rare_prop(host, ctx, node, prop_id.as_str(), value)?;
         }
-        PropId::ScrollController => drivers::bind_node(host, ctx, &value, id)?,
+        PropId::Controller => drivers::bind_node(host, ctx, &value, id)?,
+        PropId::FocusScope => {
+            let enabled = kernel::to_bool(ctx, &value)?;
+            let gestures = dom::set_focus_scope(host, id, enabled);
+            if !gestures.is_empty() {
+                dom::finish_gestures(host, ctx, gestures)?;
+            }
+        }
+        PropId::TabOrder => {
+            let order = if value.is_null() || value.is_undefined() {
+                None
+            } else {
+                let raw = kernel::to_number(ctx, &value)?;
+                if !raw.is_finite()
+                    || raw.fract() != 0.0
+                    || raw < f64::from(i32::MIN)
+                    || raw > f64::from(i32::MAX)
+                {
+                    return Err(type_error(ctx, "tabOrder must be a 32-bit integer"));
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "validated exact integer within i32 bounds"
+                )]
+                Some(raw as i32)
+            };
+            node::with_semantics_mut(host, ctx, node, |_, s| s.order = order)?;
+            semantics_from_node(host, ctx, node, id, tag)?;
+        }
         PropId::Ref => {
             dom::set_ref(host, ctx, value, node.clone())?;
         }

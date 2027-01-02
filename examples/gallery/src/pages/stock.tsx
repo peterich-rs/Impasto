@@ -286,7 +286,7 @@ export function StockView(props: {
   return (
     <Column style={[filling, { backgroundColor: colors.bg }]}>
       <Row style={filling}>
-        <Scroll style={filling} scrollController={main.controller}>
+        <Scroll style={filling} controller={main.controller}>
           <Column style={{ width: "100%", flexShrink: 0 }}>
             <If when={mounted("quote")}>
               <QuoteHeader engine={props.engine} data={snapshot()} time={time()} wide={!!props.wide} />
@@ -319,7 +319,7 @@ export function StockView(props: {
           <Rule vertical />
           <Scroll
             style={{ width: "39%", height: "100%", flex: 0, flexShrink: 0, minWidth: 290 }}
-            scrollController={side.controller}
+            controller={side.controller}
           >
             <Column style={{ width: "100%", flexShrink: 0 }}>
               {activity(bookSide, tapeSide)}

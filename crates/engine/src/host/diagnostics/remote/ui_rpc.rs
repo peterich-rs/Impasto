@@ -1,5 +1,6 @@
 //! UI-thread-owned view tree, overlay, and JavaScript runtime RPC handlers.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::diagnostics::devtools_protocol::BinaryMsgType;
@@ -8,33 +9,52 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::host::Poster;
-use crate::host::command::{Command, DevtoolsQuery};
+use crate::host::command::{DevtoolsQuery, SurfaceId};
 
-use super::{IO_TIMEOUT, PENDING_RPC_LIMIT, RpcContext, binary, error, response, text};
+use super::{
+    DevtoolsUiDispatcher, IO_TIMEOUT, PENDING_RPC_LIMIT, RpcContext, binary, error, response, text,
+};
+
+struct UiOwnerState {
+    id: u64,
+    ui: Arc<dyn DevtoolsUiDispatcher>,
+    targets: Vec<Option<SurfaceId>>,
+}
 
 #[derive(Default)]
-pub(super) struct UiOwner(Option<(u64, Poster)>);
+pub(super) struct UiOwner(Option<UiOwnerState>);
 
 impl UiOwner {
-    fn claim(&mut self, poster: &Poster) -> u64 {
+    fn claim(
+        &mut self,
+        ui: &Arc<dyn DevtoolsUiDispatcher>,
+        target_surface: Option<SurfaceId>,
+    ) -> u64 {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
-        self.0
-            .get_or_insert_with(|| (NEXT_OWNER.fetch_add(1, Ordering::Relaxed), poster.clone()))
-            .0
+        let entry = self.0.get_or_insert_with(|| UiOwnerState {
+            id: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            ui: Arc::clone(ui),
+            targets: Vec::new(),
+        });
+        if !entry.targets.contains(&target_surface) {
+            entry.targets.push(target_surface);
+        }
+        entry.id
     }
 }
 
 impl Drop for UiOwner {
     fn drop(&mut self) {
-        if let Some((owner, poster)) = &self.0 {
-            for query in [
-                DevtoolsQuery::ClearOverlay { owner: *owner },
-                DevtoolsQuery::ClearSampler { owner: *owner },
-            ] {
-                let (reply, abandoned) = tokio::sync::oneshot::channel();
-                drop(abandoned);
-                poster.post(Command::Devtools { query, reply });
+        if let Some(state) = &self.0 {
+            for &target in &state.targets {
+                for query in [
+                    DevtoolsQuery::ClearOverlay { owner: state.id },
+                    DevtoolsQuery::ClearSampler { owner: state.id },
+                ] {
+                    let (reply, abandoned) = tokio::sync::oneshot::channel();
+                    drop(abandoned);
+                    let _ = state.ui.dispatch(target, query, reply);
+                }
             }
         }
     }
@@ -57,9 +77,13 @@ pub(super) fn handle(
     if pending.len() >= PENDING_RPC_LIMIT {
         return Some(ctx.fail(-32002, "too many pending requests"));
     }
-    let Some(poster) = &ctx.agent.poster else {
+    let Some(ui) = &ctx.agent.ui else {
         return Some(ctx.fail(-32004, "session closed"));
     };
+    let target_surface = params
+        .get("surface_id")
+        .and_then(Value::as_u64)
+        .map(SurfaceId);
     let query = match ctx.method {
         "view.snapshot" => DevtoolsQuery::ViewSnapshot {
             max_nodes: usize::try_from(params["max_nodes"].as_u64().unwrap_or(512).min(20_000))
@@ -105,7 +129,7 @@ pub(super) fn handle(
                 return Some(ctx.fail(-32602, "invalid sampler configuration"));
             };
             DevtoolsQuery::SetSampler {
-                owner: ui_owner.claim(poster),
+                owner: ui_owner.claim(ui, target_surface),
                 config,
             }
         }
@@ -114,13 +138,13 @@ pub(super) fn handle(
                 return Some(ctx.fail(-32602, "invalid overlay configuration"));
             };
             DevtoolsQuery::ViewSetOverlay {
-                owner: ui_owner.claim(poster),
+                owner: ui_owner.claim(ui, target_surface),
                 config,
             }
         }
     };
     let (reply, done) = tokio::sync::oneshot::channel();
-    if !poster.post_devtools(Command::Devtools { query, reply }) {
+    if !ui.dispatch(target_surface, query, reply) {
         return Some(ctx.fail(-32002, "UI queue is unavailable or busy"));
     }
     let binary_kind = (ctx.method == "view.snapshot").then_some(BinaryMsgType::ViewSnapshot);

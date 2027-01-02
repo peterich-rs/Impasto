@@ -38,6 +38,7 @@ pub struct HttpRequest {
 #[derive(Clone, Default)]
 pub struct RequestExtras {
     pub upload: Option<std::path::PathBuf>,
+    pub upload_lease: Option<std::sync::Arc<impasto_file_system::FilePathLease>>,
     pub progress: bool,
     pub upload_reporter: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
     pub cookies: Option<std::sync::Arc<crate::options::CookieJar>>,

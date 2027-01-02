@@ -149,4 +149,4 @@ Cleanup:
 
 ## Maintenance
 
-Use `/maintain-verification-skill` to audit this skill and keep [`features/`](features/README.md) aligned with codebase changes.
+Audit this skill and keep [`features/`](features/README.md) aligned with codebase changes whenever CLI, DevTools v2, or macOS host behavior changes.

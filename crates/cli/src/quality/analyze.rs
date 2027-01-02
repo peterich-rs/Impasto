@@ -54,6 +54,10 @@ pub fn framework(tsc: Option<&Path>) -> Result<()> {
     };
     let framework = toolchain::framework()?;
     let packages = framework.join("packages");
+    anyhow::ensure!(
+        packages.is_dir(),
+        "`impasto analyze --framework` requires an Impasto source checkout containing packages/"
+    );
     let sandbox = tempfile::tempdir()?;
 
     let mut registrar = impasto::PluginRegistrar::default();

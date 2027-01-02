@@ -12,7 +12,6 @@ use super::{
 use crate::{
     project::app::App,
     project::sdk,
-    project::toolchain,
     workflow::request::{LockfilePolicy, NetworkPolicy, ResolutionPolicy},
 };
 
@@ -32,10 +31,9 @@ pub(crate) fn discover_with_policy(
     refresh: Option<Option<&str>>,
     policy: ResolutionPolicy,
 ) -> Result<Discovery> {
-    let framework = sdk::resolve_with_policy(policy.network)?.framework;
+    let _ = sdk::resolve_with_policy(policy.network)?;
     let root = root.canonicalize()?;
-    let mut resolver =
-        crate::plugins::dependencies::Resolver::new(&root, &framework, refresh, policy)?;
+    let mut resolver = crate::plugins::dependencies::Resolver::new(&root, refresh, policy)?;
     let mut found = BTreeMap::<String, Dependency>::new();
     let mut edges = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     let mut pending = vec![root.clone()];
@@ -78,15 +76,11 @@ pub(crate) fn discover_with_policy(
                 .ancestors()
                 .map(|path| path.join("node_modules").join(name))
                 .find(|path| path.join("package.json").is_file());
-            let bundled = name
-                .strip_prefix("@impasto/")
-                .map(|folder| framework.join("packages").join(folder));
             let Some(path) = explicit
                 .get(name)
                 .cloned()
                 .or(local)
                 .or(installed)
-                .or(bundled)
                 .filter(|path| path.join("package.json").is_file())
             else {
                 continue;
@@ -244,9 +238,8 @@ pub(super) fn resolve_source_entries(
     app: &App,
     entries: &mut BTreeMap<String, PathBuf>,
 ) -> Result<()> {
-    let framework = toolchain::framework()?;
     for (name, root) in &app.sources {
-        if root.join("plugin.toml").is_file() || root.starts_with(framework.join("packages")) {
+        if root.join("plugin.toml").is_file() {
             continue;
         }
         let package: JavaScriptPackage =
@@ -486,31 +479,41 @@ pub(super) fn version(version: &str) -> Result<Vec<u32>> {
 
 pub(super) fn validate_specifier(specifier: &str) -> Result<()> {
     if !impasto::abi::valid_specifier(specifier)
-        || matches!(specifier, "impasto" | "impasto:rt" | "app.js")
+        || matches!(
+            specifier,
+            "impasto"
+                | "impasto/motion"
+                | "impasto/canvas"
+                | "impasto/debug"
+                | "impasto:rt"
+                | "app.js"
+        )
     {
         bail!("The plugin module uses a reserved or invalid specifier: {specifier:?}");
     }
-    if let Some(path) = specifier.strip_prefix("@impasto/") {
-        let (package, subpath) = path.split_once('/').unwrap_or((path, ""));
-        let key = if subpath.is_empty() {
-            ".".into()
-        } else {
-            format!("./{subpath}")
-        };
-        let manifest = toolchain::framework()?
-            .join("packages")
-            .join(package)
-            .join("package.json");
-        if manifest.is_file() && !manifest.with_file_name("plugin.toml").is_file() {
-            let package: serde_json::Value = serde_json::from_slice(&fs::read(manifest)?)?;
-            if package
-                .get("exports")
-                .and_then(|exports| exports.get(key))
-                .is_some()
-            {
-                bail!("Plugin entry {specifier:?} conflicts with a framework package");
-            }
-        }
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_specifier;
+
+    #[test]
+    fn validate_specifier_rejects_split_framework_modules() {
+        for reserved in [
+            "impasto",
+            "impasto/motion",
+            "impasto/canvas",
+            "impasto/debug",
+            "impasto:rt",
+            "app.js",
+        ] {
+            assert!(
+                validate_specifier(reserved).is_err(),
+                "{reserved} must be reserved"
+            );
+        }
+        assert!(validate_specifier("@impasto/glisse").is_ok());
+        assert!(validate_specifier("@impasto/sakuga").is_ok());
+    }
 }

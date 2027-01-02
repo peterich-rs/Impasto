@@ -174,7 +174,7 @@ export function startHostJourneyCoordinator(store: BenchStore, config: RunConfig
         emit("ready", {
           step_id: step.id,
           target: step.target,
-          rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+          rect: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
           input: step.input,
         });
         const totalWaitMs = inputDurationMs(step.input) + (step.settleMs ?? 120);

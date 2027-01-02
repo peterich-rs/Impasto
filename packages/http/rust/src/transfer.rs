@@ -4,16 +4,17 @@ use sha2::{Digest as _, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use impasto::{
-    Bytes, CancelToken, CanonicalPathRegistry, DiagnosticsSink, ImpastoType, PluginContext,
-    TypedSink,
+    Bytes, CancelToken, DiagnosticsSink, ImpastoError as _, ImpastoType, PluginContext, TypedSink,
 };
-use impasto_file_system::{Scope, resolve_path};
+use impasto_file_system::{
+    FilePathLease, PathAccess, Scope, acquire_paths, acquire_shared, resolve_path,
+};
 
 use crate::wire::OpenWireClient;
 use crate::{
@@ -55,6 +56,13 @@ pub(crate) fn upload(
         ));
     }
     let path = scoped(ctx, options.scope.unwrap_or_default(), &options.path)?;
+    let lease = acquire_shared(&path).map_err(|err| {
+        if err.code() == "busy" {
+            error("io", "Upload file is currently in use")
+        } else {
+            error("io", "Upload file is unavailable")
+        }
+    })?;
     let metadata = path
         .metadata()
         .map_err(|_| error("io", "Upload file is unavailable"))?;
@@ -68,6 +76,7 @@ pub(crate) fn upload(
         request.headers.push(("content-type".into(), content_type));
     }
     request.extra.upload = Some(path);
+    request.extra.upload_lease = Some(Arc::new(lease));
     request.extra.progress = true;
     Ok(())
 }
@@ -133,11 +142,10 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 struct Destination {
-    _lease: impasto::CanonicalPathLease<'static, ()>,
+    _lease: FilePathLease,
     path: PathBuf,
     partial_paths: Option<(PathBuf, PathBuf)>,
 }
-static DOWNLOADS: OnceLock<CanonicalPathRegistry<()>> = OnceLock::new();
 
 impl Destination {
     fn reserve(
@@ -149,18 +157,21 @@ impl Destination {
         let path = scoped(ctx, scope, destination_path)?;
         let partial = scoped(ctx, scope, &format!("{destination_path}.part"))?;
         let validator = scoped(ctx, scope, &format!("{destination_path}.part.validator"))?;
-        let lease = DOWNLOADS
-            .get_or_init(CanonicalPathRegistry::new)
-            .reserve_group([path.as_path(), partial.as_path(), validator.as_path()])
-            .map_err(|err| match err {
-                impasto::PathReserveError::Io(io) => io_error(io),
-                impasto::PathReserveError::Occupied(_) => {
-                    error("io", "A download already owns this destination")
-                }
-                impasto::PathReserveError::Poisoned => {
-                    error("io", "Download destination is unavailable")
-                }
-            })?;
+        let lease = acquire_paths([
+            (path.as_path(), PathAccess::Exclusive),
+            (partial.as_path(), PathAccess::Exclusive),
+            (validator.as_path(), PathAccess::Exclusive),
+        ])
+        .map_err(|err| {
+            if err.code() == "busy" {
+                error(
+                    "io",
+                    "A download or file operation already owns this destination",
+                )
+            } else {
+                error("io", "Download destination is unavailable")
+            }
+        })?;
         Ok(Self {
             _lease: lease,
             path,
@@ -890,5 +901,91 @@ mod tests {
         fs::write(&alias_target, b"x").unwrap();
         std::os::unix::fs::symlink(&alias_target, real.join("alias.bin.part")).unwrap();
         assert!(Destination::reserve(&ctx, Scope::Cache, "real/alias.bin", true).is_err());
+    }
+
+    #[test]
+    fn cross_plugin_upload_and_download_leases_coordinate_with_file_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_a = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        let ctx_b = PluginContext::new_unhosted(
+            impasto::Runtime::default(),
+            impasto::AppPaths::isolated(dir.path()).unwrap(),
+            |_| false,
+        );
+        let target = scoped(&ctx_a, Scope::Cache, "payload.bin").unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"hello").unwrap();
+
+        let make_req = || HttpRequest {
+            hops: None,
+            method: "POST".into(),
+            url: "https://example.invalid/upload".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            cancel: CancelToken::new(),
+            timeout_ms: None,
+            redirect: crate::wire::RedirectMode::Follow,
+            max_body_bytes: None,
+            extra: crate::wire::RequestExtras::default(),
+        };
+
+        // Upload holds a shared lease: concurrent readers/uploads coexist, writes/deletes/downloads fail.
+        let mut req_a = make_req();
+        upload(
+            &ctx_a,
+            &mut req_a,
+            UploadOptions {
+                path: "payload.bin".into(),
+                scope: Some(Scope::Cache),
+                content_type: None,
+            },
+        )
+        .unwrap();
+        let mut req_b = make_req();
+        upload(
+            &ctx_b,
+            &mut req_b,
+            UploadOptions {
+                path: "payload.bin".into(),
+                scope: Some(Scope::Cache),
+                content_type: None,
+            },
+        )
+        .unwrap();
+        let fs_reader = acquire_shared(&target).unwrap();
+        assert!(impasto_file_system::acquire_exclusive(&target).is_err());
+        assert!(Destination::reserve(&ctx_b, Scope::Cache, "payload.bin", false).is_err());
+        drop(req_a);
+        drop(req_b);
+        assert!(impasto_file_system::acquire_exclusive(&target).is_err());
+        drop(fs_reader);
+
+        // Download holds exclusive leases on target, .part, and .part.validator, blocking upload and FS.
+        let download = Destination::reserve(&ctx_a, Scope::Cache, "payload.bin", true).unwrap();
+        let mut blocked_upload = make_req();
+        assert!(
+            upload(
+                &ctx_b,
+                &mut blocked_upload,
+                UploadOptions {
+                    path: "payload.bin".into(),
+                    scope: Some(Scope::Cache),
+                    content_type: None,
+                },
+            )
+            .is_err()
+        );
+        let part_path = scoped(&ctx_b, Scope::Cache, "payload.bin.part").unwrap();
+        let val_path = scoped(&ctx_b, Scope::Cache, "payload.bin.part.validator").unwrap();
+        assert!(acquire_shared(&target).is_err());
+        assert!(impasto_file_system::acquire_exclusive(&part_path).is_err());
+        assert!(impasto_file_system::acquire_exclusive(&val_path).is_err());
+        assert!(impasto_file_system::acquire_exclusive_subtree(target.parent().unwrap()).is_err());
+        drop(download);
+        assert!(impasto_file_system::acquire_exclusive(&target).is_ok());
     }
 }

@@ -11,8 +11,8 @@ package = "@impasto/notifications-ohos"
 plugin_class = "NotificationsPlugin"
 
 [dependencies]
-"@impasto/file-system" = "builtin"
-"@impasto/permissions" = "builtin"
+"@impasto/file-system" = { path = "../file-system" }
+"@impasto/permissions" = { path = "../permissions" }
 
 [ios]
 path = "apple/ios"

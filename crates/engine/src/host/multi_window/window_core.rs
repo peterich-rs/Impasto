@@ -9,8 +9,8 @@ use embedder::plugin::WindowPluginAnchor;
 use embedder::types::{BackGesture, PlatformSettings, WindowDisplay, WindowDragRegion};
 use embedder::{
     BackArbiter, BootError, FocusArbiter, FocusTransition, InsetProjector, PlatformCommand,
-    PowerSource, ScriptContextId, SurfaceHandle, SurfaceId, SurfaceSpec, TaskRunner,
-    WindowCallbacks, WindowDisplayClock, WindowHandle, WindowId, WindowLifecycle,
+    PowerSource, RuntimeHandle, RuntimeId, ScriptContextId, SurfaceHandle, SurfaceId, SurfaceSpec,
+    TaskRunner, WindowCallbacks, WindowDisplayClock, WindowHandle, WindowId, WindowLifecycle,
     WindowSpaceInsets, WindowSpec,
 };
 
@@ -36,6 +36,7 @@ struct WindowStateInner {
 /// Rust backend for one `ImpastoWindow`.
 pub struct WindowCore {
     id: WindowId,
+    runtime_id: RuntimeId,
     self_weak: Weak<Self>,
     runtime: Weak<RuntimeCore>,
     raster: Arc<SharedRasterEngine>,
@@ -66,6 +67,7 @@ impl WindowCore {
         ));
         Arc::new_cyclic(|self_weak| Self {
             id,
+            runtime_id: runtime.id(),
             self_weak: Weak::clone(self_weak),
             runtime: Arc::downgrade(runtime),
             raster,
@@ -94,12 +96,48 @@ impl WindowCore {
         self.id
     }
 
+    pub(super) fn runtime_id(&self) -> RuntimeId {
+        self.runtime_id
+    }
+
     pub(super) fn plugin_anchor(&self) -> Arc<WindowPluginAnchor> {
         Arc::clone(&self.plugin_anchor)
     }
 
     pub(super) fn platform_runner(&self) -> Option<Arc<dyn TaskRunner>> {
         self.platform_runner.as_ref().map(Arc::clone)
+    }
+
+    pub(super) fn surface(&self, id: SurfaceId) -> Option<Arc<SurfaceCore>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .surfaces
+            .get(&id)
+            .cloned()
+    }
+
+    pub(super) fn focused_surface_core(&self) -> Option<Arc<SurfaceCore>> {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner
+            .focus_arbiter
+            .effective_focused_surface()
+            .and_then(|id| inner.surfaces.get(&id).cloned())
+    }
+
+    pub(super) fn is_window_focused(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        !inner.closed && inner.focus_arbiter.window_focused()
+    }
+
+    pub(super) fn any_attached_script(&self) -> Option<Arc<super::script_core::ScriptCore>> {
+        let surfaces: Vec<Arc<SurfaceCore>> = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            inner.surfaces.values().cloned().collect()
+        };
+        surfaces
+            .into_iter()
+            .find_map(|surface| surface.attached_script())
     }
 
     pub(super) fn note_script_attached(&self, script_id: ScriptContextId) {
@@ -321,6 +359,11 @@ impl WindowHandle for WindowCore {
         let Some(self_arc) = self.self_weak.upgrade() else {
             return Err(BootError::Cancelled);
         };
+        let (compositor_enabled, diagnostics) = self
+            .runtime
+            .upgrade()
+            .map(|rt| (rt.config().compositor_enabled, rt.diagnostics().cloned()))
+            .unwrap_or((true, None));
         let surface_vsync = self.display_clock.create_surface_vsync();
         let surface = SurfaceCore::new(
             &self_arc,
@@ -332,6 +375,8 @@ impl WindowHandle for WindowCore {
             false,
             initial_settings,
             initial_display,
+            compositor_enabled,
+            diagnostics,
         );
         self.images.subscribe_surface(&surface);
         let surface_id = surface.id();
@@ -510,16 +555,27 @@ impl WindowHandle for WindowCore {
     }
 
     fn open_url(&self, url: &str) {
+        let Some(url) = super::validate_inbound_url(url) else {
+            return;
+        };
         let target = {
             let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if inner.closed {
                 return;
             }
-            inner
+            if let Some(focused) = inner
                 .focus_arbiter
                 .effective_focused_surface()
                 .and_then(|id| inner.surfaces.get(&id).cloned())
-                .or_else(|| inner.surfaces.values().next().cloned())
+            {
+                Some(focused)
+            } else if inner.surfaces.len() == 1 {
+                // Single-surface window: deterministic delivery even while unfocused.
+                // Multi-surface unfocused windows avoid silently picking an arbitrary surface.
+                inner.surfaces.values().next().cloned()
+            } else {
+                None
+            }
         };
         self.callbacks.open_url(url);
         if let Some(surface) = target {

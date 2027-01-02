@@ -14,5 +14,5 @@ min_width = 760
 min_height = 520
 
 [dependencies]
-"@impasto/clipboard" = "builtin"
-"@impasto/linking" = "builtin"
+"@impasto/clipboard" = { path = "../../packages/clipboard" }
+"@impasto/linking" = { path = "../../packages/linking" }

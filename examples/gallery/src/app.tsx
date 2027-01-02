@@ -35,7 +35,7 @@ export function App(props: { initial?: string }) {
   const quotes = wireQuotes();
   const account = accountRef();
 
-  // Subscribes only to `settings.brightness` via the native Solid2 store.
+  // Subscribes only to `settings.brightness` via the native store.
   effect(() => setColorScheme(settings.brightness));
 
   // Route incoming runtime deep-link URLs (`impasto://stock/AAPL.US`, etc.).

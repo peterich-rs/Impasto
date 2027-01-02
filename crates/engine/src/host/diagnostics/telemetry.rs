@@ -105,6 +105,7 @@ impl ScheduleTiming {
             .map(|target| duration_ms(target, self.present_done_ns))
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_present(&mut self, present_done_ns: u64, succeeded: bool) {
         self.present_done_ns = present_done_ns;
         self.present_succeeded = succeeded;

@@ -1,13 +1,6 @@
 import {
-  bindMotion,
   cleanup,
-  delay,
-  motionValue,
-  parallel,
-  play,
-  sequence,
   signal,
-  spring,
   type Accessor,
   type AnimationHandle,
   type Dispose,
@@ -16,6 +9,7 @@ import {
   type Node,
   type PointerEvent,
 } from "impasto";
+import { bindMotion, delay, motionValue, parallel, play, sequence, spring } from "impasto/motion";
 import { MOTION_SPEC } from "./tokens";
 
 interface PressFeel {

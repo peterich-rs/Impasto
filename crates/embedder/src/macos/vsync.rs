@@ -44,6 +44,16 @@ impl DisplayLink {
         }
     }
 
+    pub fn update_rate(&self, max_rate: u32) {
+        if let Self::Window(clock) = self {
+            clock
+                .0
+                .maximum_rate
+                .store(max_rate.max(1), Ordering::Relaxed);
+            clock.dispatch_update();
+        }
+    }
+
     fn backend(&self) -> &dyn Vsync {
         match self {
             Self::Window(clock) => clock,

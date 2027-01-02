@@ -36,9 +36,10 @@ enum class ImpastoMemoryPressureLevel(internal val wireCode: Int) {
     companion object {
         @Suppress("DEPRECATION")
         fun fromAndroidTrimLevel(level: Int): ImpastoMemoryPressureLevel = when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> CRITICAL
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> CRITICAL
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> BACKGROUND
+            level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL until ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
+                CRITICAL
             else -> MODERATE
         }
     }
@@ -336,8 +337,9 @@ class ImpastoRuntime private constructor(
     }
 
     fun openUrl(url: String): Boolean {
+        val safeUrl = LaunchIntentPolicy.sanitizeDeepLink(url) ?: return false
         val h = handle
-        return h != 0L && NativeBridge.nativeRuntimeOpenUrl(h, url)
+        return h != 0L && NativeBridge.nativeRuntimeOpenUrl(h, safeUrl)
     }
 
     fun trimMemory(level: ImpastoMemoryPressureLevel) {

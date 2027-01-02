@@ -19,7 +19,15 @@ pub(super) unsafe extern "C" fn store_node_mark(
         if ptr.is_null() {
             return;
         }
-        let state = (*ptr).borrow();
+        // Invariant: no `StoreNode` borrow guard spans `JS_NewObject*`, `JS_Call`,
+        // `JS_FreeValue*`, `JS_FreeAtom*`, or `JS_RunGC`. QuickJS only invokes `gc_mark`
+        // from `JS_RunGC` (`js_trigger_gc` in `JS_NewObjectFromShape`, `JS_FreeRuntime`,
+        // or explicit GC), so `try_borrow()` cannot conflict during GC marking; the
+        // fail-closed abort guards against silently skipping live edges on regressions.
+        let Ok(state) = (*ptr).try_borrow() else {
+            // Never silently skip live GC edges: abort rather than allow premature collection.
+            std::process::abort();
+        };
         qjs::JS_MarkValue(rt, state.raw, mark_fn);
         for &child in state.children.values() {
             qjs::JS_MarkValue(rt, child, mark_fn);
@@ -96,10 +104,12 @@ pub(super) fn release_store_node(rt: *mut qjs::JSRuntime, node: Rc<RefCell<Store
 pub(super) unsafe extern "C" fn store_node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: `obj` owns one strong `Rc` pointer stored in its opaque slot.
     let node = unsafe {
-        let ptr = qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)).cast::<RefCell<StoreNode>>();
+        let class_id = qjs::JS_GetClassID(obj);
+        let ptr = qjs::JS_GetOpaque(obj, class_id).cast::<RefCell<StoreNode>>();
         if ptr.is_null() {
             return;
         }
+        qjs::JS_SetOpaque(obj, ptr::null_mut());
         Rc::from_raw(ptr)
     };
     release_store_node(rt, node);
@@ -125,10 +135,12 @@ pub(super) unsafe extern "C" fn draft_mark(
 pub(super) unsafe extern "C" fn draft_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: `obj` owns one boxed `DraftData` in its opaque slot.
     let draft = unsafe {
-        let ptr = qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)).cast::<DraftData>();
+        let class_id = qjs::JS_GetClassID(obj);
+        let ptr = qjs::JS_GetOpaque(obj, class_id).cast::<DraftData>();
         if ptr.is_null() {
             return;
         }
+        qjs::JS_SetOpaque(obj, ptr::null_mut());
         *Box::from_raw(ptr)
     };
     // SAFETY: `draft.primary` is a QuickJS value duplicated for this `DraftData` on `rt`.
@@ -161,10 +173,12 @@ pub(super) unsafe extern "C" fn modifier_mark(
 pub(super) unsafe extern "C" fn modifier_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: `obj` owns one boxed `Modifier` whose JS values belong to `rt`.
     unsafe {
-        let ptr = qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)).cast::<Modifier>();
+        let class_id = qjs::JS_GetClassID(obj);
+        let ptr = qjs::JS_GetOpaque(obj, class_id).cast::<Modifier>();
         if ptr.is_null() {
             return;
         }
+        qjs::JS_SetOpaque(obj, ptr::null_mut());
         let modifier = *Box::from_raw(ptr);
         match modifier {
             Modifier::Reconcile { target, key, .. } => {

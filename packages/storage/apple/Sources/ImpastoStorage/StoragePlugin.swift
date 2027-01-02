@@ -143,7 +143,8 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
                 let attrAccessible = try Self.secAccessible(payload.accessible)
                 let hex = try Self.getOrCreateMasterKey(
                     id: payload.id,
-                    service: Self.masterKeyService(payload.service, defaultService: service),
+                    v2Service: Self.masterKeyServiceV2(payload.service, defaultService: service),
+                    legacyService: Self.legacyMasterKeyService(payload.service, defaultService: service),
                     accessGroup: payload.accessGroup,
                     accessible: attrAccessible,
                     byteLength: payload.byteLength
@@ -154,7 +155,12 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
             dispatch(request, DeleteMasterKeyRequest.self) { service, payload in
                 try Self.deleteItem(
                     account: payload.id,
-                    service: Self.masterKeyService(payload.service, defaultService: service),
+                    service: Self.masterKeyServiceV2(payload.service, defaultService: service),
+                    accessGroup: payload.accessGroup
+                )
+                try Self.deleteItem(
+                    account: payload.id,
+                    service: Self.legacyMasterKeyService(payload.service, defaultService: service),
                     accessGroup: payload.accessGroup
                 )
                 return .empty
@@ -215,7 +221,20 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
         }
     }
 
-    private nonisolated static func directService(_ requested: String?, defaultService: String) throws -> String {
+    private nonisolated static let reservedMasterKeyServiceSuffix = ".mmkv-keys"
+    private nonisolated static let reservedMasterKeyServicePrefix = "impasto.mmkv-keys."
+    private nonisolated static let masterKeyServiceV2Prefix = "impasto.mmkv-keys.v2."
+
+    private nonisolated static func isReservedMasterKeyService(_ service: String) -> Bool {
+        let lower = service.lowercased()
+        let trimmedLower = service.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasSuffix(reservedMasterKeyServiceSuffix)
+            || trimmedLower.hasSuffix(reservedMasterKeyServiceSuffix)
+            || lower.hasPrefix(reservedMasterKeyServicePrefix)
+            || trimmedLower.hasPrefix(reservedMasterKeyServicePrefix)
+    }
+
+    private nonisolated static func baseService(_ requested: String?, defaultService: String) throws -> String {
         guard let requested else { return defaultService }
         let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -224,9 +243,24 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
         return requested
     }
 
-    private nonisolated static func masterKeyService(_ requested: String?, defaultService: String) throws -> String {
-        let base = try directService(requested, defaultService: defaultService)
-        return "\(base).mmkv-keys"
+    private nonisolated static func directService(_ requested: String?, defaultService: String) throws -> String {
+        let resolved = try baseService(requested, defaultService: defaultService)
+        if isReservedMasterKeyService(resolved) {
+            throw KeychainFailure.invalidArgument(
+                "secure storage service cannot use reserved master-key namespace (.mmkv-keys or impasto.mmkv-keys.*)"
+            )
+        }
+        return resolved
+    }
+
+    private nonisolated static func masterKeyServiceV2(_ requested: String?, defaultService: String) throws -> String {
+        let base = try baseService(requested, defaultService: defaultService)
+        return "\(masterKeyServiceV2Prefix)\(base)"
+    }
+
+    private nonisolated static func legacyMasterKeyService(_ requested: String?, defaultService: String) throws -> String {
+        let base = try baseService(requested, defaultService: defaultService)
+        return "\(base)\(reservedMasterKeyServiceSuffix)"
     }
 
     private nonisolated static func secAccessible(_ value: String) throws -> CFString {
@@ -381,15 +415,22 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
 
     private nonisolated static func getOrCreateMasterKey(
         id: String,
-        service: String,
+        v2Service: String,
+        legacyService: String,
         accessGroup: String?,
         accessible: CFString,
         byteLength: Int
     ) throws -> String {
-        if let existing = try readItem(account: id, service: service, accessGroup: accessGroup),
+        if let existing = try readItem(account: id, service: v2Service, accessGroup: accessGroup),
            existing.count == byteLength * 2
         {
             return existing
+        }
+        // Preserve compatibility with legacy `<base>.mmkv-keys` entries without relocating/deleting them.
+        if let legacy = try readItem(account: id, service: legacyService, accessGroup: accessGroup),
+           legacy.count == byteLength * 2
+        {
+            return legacy
         }
 
         var raw = Data(count: byteLength)
@@ -406,14 +447,14 @@ public final class ImpastoStoragePlugin: ImpastoPlugin {
             throw KeychainFailure.platform("failed to encode generated master key")
         }
 
-        var addQuery = baseQuery(service: service, accessGroup: accessGroup)
+        var addQuery = baseQuery(service: v2Service, accessGroup: accessGroup)
         addQuery[kSecAttrAccount as String] = id
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = accessible
 
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         if status == errSecDuplicateItem {
-            if let raced = try readItem(account: id, service: service, accessGroup: accessGroup),
+            if let raced = try readItem(account: id, service: v2Service, accessGroup: accessGroup),
                raced.count == byteLength * 2
             {
                 return raced

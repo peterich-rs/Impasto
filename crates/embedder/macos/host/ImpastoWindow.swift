@@ -49,6 +49,13 @@ public final class ImpastoWindow {
                 let box = Unmanaged<WindowCallbackBox>.fromOpaque(context).takeUnretainedValue()
                 MainActor.assumeIsolated { box.window?.onUnhandledBack?() }
             },
+            window_drag_regions: { context, jsonPtr in
+                guard let context, let jsonPtr else { return }
+                let box = Unmanaged<WindowCallbackBox>.fromOpaque(context).takeUnretainedValue()
+                let json = String(cString: jsonPtr)
+                let regions = ImpastoDragRegion.decodeArray(json: json)
+                MainActor.assumeIsolated { box.window?.applyDragRegions(regions) }
+            },
             open_url: { context, urlPtr in
                 guard let context, let urlPtr, let url = URL(string: String(cString: urlPtr)) else { return }
                 let box = Unmanaged<WindowCallbackBox>.fromOpaque(context).takeUnretainedValue()
@@ -183,6 +190,12 @@ public final class ImpastoWindow {
         runtime?.dispatchNativeRequest(request)
     }
 
+    private func applyDragRegions(_ regions: [ImpastoDragRegion]) {
+        for surf in liveSurfaces() {
+            surf.applyDragRegions(regions)
+        }
+    }
+
     private func installObservers(for window: NSWindow) {
         let center = NotificationCenter.default
         let names: [Notification.Name] = [
@@ -210,9 +223,19 @@ public final class ImpastoWindow {
             }
             observers.append(token)
         }
+        let powerToken = center.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncWindowState()
+            }
+        }
+        observers.append(powerToken)
     }
 
-    private func syncWindowState() {
+    func syncWindowState() {
         guard let h = handle, let win = nsWindow else { return }
         let visible = win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
         let lifecycle: UInt32 = if !visible {
@@ -227,20 +250,32 @@ public final class ImpastoWindow {
 
         let screen = win.screen ?? NSScreen.main
         let displayId = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.int32Value ?? 0
-        let refreshRate = Float(screen?.maximumFramesPerSecond ?? 60)
-        impasto_macos_window_update_display(h, displayId, refreshRate)
+        let rawRate = max(1, screen?.maximumFramesPerSecond ?? 60)
+        let effectiveRate = ProcessInfo.processInfo.isLowPowerModeEnabled ? min(rawRate, 60) : rawRate
+        impasto_macos_window_attach_display_link(
+            h,
+            Unmanaged.passUnretained(win).toOpaque(),
+            UInt32(effectiveRate)
+        )
+        impasto_macos_window_update_display(h, displayId, Float(effectiveRate))
 
         let contentBounds = win.contentView?.bounds ?? .zero
         let scale = Float(win.backingScaleFactor > 0 ? win.backingScaleFactor : 2.0)
         let fullscreen = win.styleMask.contains(.fullScreen)
-        let titlebarHeight = Float(max(0, win.frame.height - win.contentLayoutRect.height))
+        let titlebarRect = measureDefaultTitlebarRect(for: win, contentBounds: contentBounds, fullscreen: fullscreen)
+        for surf in liveSurfaces() {
+            surf.setDefaultTitlebarRect(titlebarRect)
+        }
         impasto_macos_window_update_insets(
             h,
             Float(contentBounds.width),
             Float(contentBounds.height),
             scale,
-            0, 0, 0, 0,
-            0, 0, Float(contentBounds.width), titlebarHeight,
+            0, Float(fullscreen ? 0 : titlebarRect.height), 0, 0,
+            Float(titlebarRect.origin.x),
+            Float(titlebarRect.origin.y),
+            Float(titlebarRect.size.width),
+            Float(titlebarRect.size.height),
             fullscreen
         )
 
@@ -258,5 +293,45 @@ public final class ImpastoWindow {
                 NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
             )
         }
+    }
+
+    private func measureDefaultTitlebarRect(
+        for window: NSWindow,
+        contentBounds: CGRect,
+        fullscreen: Bool
+    ) -> CGRect {
+        guard !fullscreen, window.styleMask.contains(.fullSizeContentView),
+              let contentView = window.contentView
+        else { return .zero }
+        let barHeight = max(0, contentBounds.height - window.contentLayoutRect.height)
+        guard barHeight > 0, contentBounds.width > 0 else { return .zero }
+        var minX = CGFloat.infinity
+        var maxX = -CGFloat.infinity
+        let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        for kind in kinds {
+            guard let button = window.standardWindowButton(kind), !button.isHidden else { continue }
+            let rect = contentView.convert(button.frame, from: button.superview)
+            if rect.width > 0, rect.height > 0 {
+                minX = min(minX, rect.minX)
+                maxX = max(maxX, rect.maxX)
+            }
+        }
+        let width = contentBounds.width
+        let x: CGFloat
+        let w: CGFloat
+        if minX.isFinite, maxX.isFinite, maxX > minX {
+            if minX < width * 0.5 {
+                let start = min(max(maxX, 0), width)
+                x = start
+                w = max(0, width - start)
+            } else {
+                x = 0
+                w = min(max(minX, 0), width)
+            }
+        } else {
+            x = 0
+            w = width
+        }
+        return w > 0 ? CGRect(x: x, y: 0, width: w, height: barHeight) : .zero
     }
 }

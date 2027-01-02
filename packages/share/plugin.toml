@@ -26,4 +26,4 @@ package = "@impasto/share-ohos"
 plugin_class = "SharePlugin"
 
 [dependencies]
-"@impasto/file-system" = "builtin"
+"@impasto/file-system" = { path = "../file-system" }

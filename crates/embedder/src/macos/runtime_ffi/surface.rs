@@ -41,13 +41,20 @@ pub unsafe extern "C" fn impasto_macos_surface_create(
         let font = installed_backend_factory()
             .map(|f| default_font_bytes(f.default_sans_font()))
             .unwrap_or_else(|| Arc::from([]));
+        let marked = Arc::new(Mutex::new(Marked::default()));
+        let a11y = Arc::new(A11yHostSlot::default());
+        let poster = Arc::new(OnceLock::new());
         let services = Box::new(SurfaceServicesBridge {
             context: ctx_addr,
             ime_update: cb.and_then(|c| c.ime_update),
+            window_drag_regions: cb.and_then(|c| c.window_drag_regions),
             request_exit: cb.and_then(|c| c.request_exit),
             release: cb.and_then(|c| c.release),
             platform_views: compositor.is_some(),
             font,
+            marked: Arc::clone(&marked),
+            a11y: Arc::clone(&a11y),
+            poster: Arc::clone(&poster),
         });
         let render_compositor = compositor.clone();
         let exit_code = Arc::new(AtomicI32::new(0));
@@ -76,11 +83,20 @@ pub unsafe extern "C" fn impasto_macos_surface_create(
             restored_state: restored,
         };
         match win.window.create_surface(spec) {
-            Ok(surface) => arc_into_raw(Arc::new(MacSurfaceObj {
-                surface,
-                compositor,
-                active_layer: Mutex::new(None),
-            })),
+            Ok(surface) => {
+                let _ = poster.set(Poster::new(Arc::new(SurfacePosterSink(Arc::downgrade(
+                    &surface,
+                )))));
+                arc_into_raw(Arc::new(MacSurfaceObj {
+                    surface,
+                    compositor,
+                    active_layer: Mutex::new(None),
+                    marked,
+                    modifiers: AtomicU8::new(0),
+                    a11y,
+                    poster,
+                }))
+            }
             Err(_) => ptr::null_mut(),
         }
     })
@@ -491,6 +507,49 @@ pub unsafe extern "C" fn impasto_macos_surface_texture_rejected(surface: *mut Ar
     });
 }
 
+fn parse_key_name(name: &str) -> Option<Key> {
+    let key = match name {
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "enter" | "return" => Key::Enter,
+        "tab" => Key::Tab,
+        "escape" => Key::Escape,
+        "arrowLeft" => Key::Left,
+        "arrowRight" => Key::Right,
+        "arrowUp" => Key::Up,
+        "arrowDown" => Key::Down,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "wordLeft" => Key::WordLeft,
+        "wordRight" => Key::WordRight,
+        "documentStart" => Key::DocumentStart,
+        "documentEnd" => Key::DocumentEnd,
+        "deleteWord" => Key::DeleteWord,
+        "deleteWordForward" => Key::DeleteWordForward,
+        "deleteToLineStart" => Key::DeleteToLineStart,
+        "deleteToLineEnd" => Key::DeleteToLineEnd,
+        other => {
+            let mut chars = other.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() || ch.is_control() {
+                return None;
+            }
+            Key::Char(ch)
+        }
+    };
+    Some(key)
+}
+
+fn post_input_events(surf: &MacSurfaceObj, events: Vec<InputEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    let _dispatch = enter_event_dispatch();
+    for event in events {
+        surf.surface.post_command(PlatformCommand::Input(event));
+    }
+}
+
 /// Dispatches a pointer event in surface-local logical coordinates.
 ///
 /// # Safety
@@ -545,8 +604,518 @@ pub unsafe extern "C" fn impasto_macos_surface_pointer(
             scroll_phase: ScrollPhase::Discrete,
             pen: None,
         };
+        let _dispatch = enter_event_dispatch();
         surf.surface.post_command(PlatformCommand::Pointer(ev));
     });
+}
+
+/// Dispatches a pointer-exit event when the cursor leaves `surface`.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_pointer_exit(
+    surface: *mut Arc<MacSurfaceObj>,
+    x: f32,
+    y: f32,
+    time_ms: f64,
+    modifiers: u32,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return;
+        };
+        let ev = PointerEvent {
+            pointer: PointerId(0),
+            kind: PointerKind::Mouse,
+            phase: Phase::Move,
+            x,
+            y,
+            time_ms,
+            button: Button::None,
+            buttons: Buttons::empty(),
+            modifiers: Modifiers::from_bits(u8::try_from(modifiers & 0b1111).unwrap_or_default()),
+            dx: 0.0,
+            dy: 0.0,
+            zoom: 0.0,
+            scroll_phase: ScrollPhase::Discrete,
+            pen: None,
+        };
+        let _dispatch = enter_event_dispatch();
+        surf.surface.post_command(PlatformCommand::PointerExit(ev));
+    });
+}
+
+/// Dispatches a scroll-wheel or trackpad scroll sample with explicit phase.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_scroll(
+    surface: *mut Arc<MacSurfaceObj>,
+    x: f32,
+    y: f32,
+    time_ms: f64,
+    modifiers: u32,
+    delta_x: f32,
+    delta_y: f32,
+    scroll_phase: u32,
+    trackpad: bool,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return;
+        };
+        let phase = match scroll_phase {
+            1 => ScrollPhase::MayBegin,
+            2 => ScrollPhase::Began,
+            3 => ScrollPhase::Changed,
+            4 => ScrollPhase::Ended,
+            5 => ScrollPhase::Cancelled,
+            6 => ScrollPhase::MomentumBegan,
+            7 => ScrollPhase::MomentumChanged,
+            8 => ScrollPhase::MomentumEnded,
+            _ => ScrollPhase::Discrete,
+        };
+        let ev = PointerEvent {
+            pointer: PointerId(0),
+            kind: if trackpad {
+                PointerKind::Trackpad
+            } else {
+                PointerKind::Mouse
+            },
+            phase: Phase::Wheel,
+            x,
+            y,
+            time_ms,
+            button: Button::None,
+            buttons: Buttons::empty(),
+            modifiers: Modifiers::from_bits(u8::try_from(modifiers & 0b1111).unwrap_or_default()),
+            dx: delta_x,
+            dy: delta_y,
+            zoom: 0.0,
+            scroll_phase: phase,
+            pen: None,
+        };
+        let _dispatch = enter_event_dispatch();
+        surf.surface.post_command(PlatformCommand::Pointer(ev));
+    });
+}
+
+/// Dispatches a key-down event on `surface`.
+///
+/// # Safety
+/// `surface` must be null or live; `key` must be null or a valid UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_key_down(
+    surface: *mut Arc<MacSurfaceObj>,
+    key: *const c_char,
+    modifiers: u32,
+    shift: bool,
+) -> bool {
+    ffi_guard(|| {
+        // SAFETY: `surface` and `key` are valid for this call.
+        let (Some(surf), Some(name)) = (unsafe { (arc_clone_raw(surface), c_str_to_string(key)) })
+        else {
+            return false;
+        };
+        let Some(parsed) = parse_key_name(&name) else {
+            return false;
+        };
+        let mods = Modifiers::from_bits(u8::try_from(modifiers & 0b1111).unwrap_or_default());
+        surf.modifiers.store(mods.bits(), Ordering::Relaxed);
+        post_input_events(
+            &surf,
+            vec![InputEvent::Key(KeyPress {
+                key: parsed,
+                shift: shift || mods.contains(Modifiers::SHIFT),
+                modifiers: mods,
+            })],
+        );
+        true
+    })
+}
+
+/// Dispatches a key-up event on `surface`.
+///
+/// # Safety
+/// `surface` must be null or live; `key` must be null or a valid UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_key_up(
+    surface: *mut Arc<MacSurfaceObj>,
+    key: *const c_char,
+    modifiers: u32,
+    shift: bool,
+) -> bool {
+    ffi_guard(|| {
+        // SAFETY: `surface` and `key` are valid for this call.
+        let (Some(surf), Some(name)) = (unsafe { (arc_clone_raw(surface), c_str_to_string(key)) })
+        else {
+            return false;
+        };
+        let Some(parsed) = parse_key_name(&name) else {
+            return false;
+        };
+        let mods = Modifiers::from_bits(u8::try_from(modifiers & 0b1111).unwrap_or_default());
+        surf.modifiers.store(mods.bits(), Ordering::Relaxed);
+        post_input_events(
+            &surf,
+            vec![InputEvent::KeyUp(KeyPress {
+                key: parsed,
+                shift: shift || mods.contains(Modifiers::SHIFT),
+                modifiers: mods,
+            })],
+        );
+        true
+    })
+}
+
+/// Records updated AppKit modifier flags from `flagsChanged:`.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_flags_changed(
+    surface: *mut Arc<MacSurfaceObj>,
+    modifiers: u32,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        if let Some(surf) = unsafe { arc_clone_raw(surface) } {
+            let bits = u8::try_from(modifiers & 0b1111).unwrap_or_default();
+            surf.modifiers.store(bits, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Handles an `NSTextInputClient` `doCommandBySelector:` command on `surface`.
+///
+/// # Safety
+/// `surface` must be null or live; `selector` must be null or a valid UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_command_by_selector(
+    surface: *mut Arc<MacSurfaceObj>,
+    selector: *const c_char,
+) -> bool {
+    ffi_guard(|| {
+        // SAFETY: `surface` and `selector` are valid for this call.
+        let (Some(surf), Some(name)) =
+            (unsafe { (arc_clone_raw(surface), c_str_to_string(selector)) })
+        else {
+            return false;
+        };
+        if let Some(press) = command_key(&name) {
+            post_input_events(&surf, vec![InputEvent::Key(press)]);
+            return true;
+        }
+        let events = match name.as_str() {
+            "deleteBackward:" => surf
+                .marked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .backspace(),
+            "copy:" => vec![InputEvent::Copy],
+            "cut:" => vec![InputEvent::Cut],
+            "paste:" => vec![InputEvent::Paste {
+                plain: read_pasteboard(),
+                html: read_pasteboard_html(),
+            }],
+            _ => return false,
+        };
+        post_input_events(&surf, events);
+        true
+    })
+}
+
+/// Dispatches an AppKit responder editing action (`0`=copy, `1`=cut, `2`=paste, `3`=selectAll).
+///
+/// # Safety
+/// `surface` must be null or a live surface handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_edit_action(
+    surface: *mut Arc<MacSurfaceObj>,
+    action: u32,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return;
+        };
+        let event = match action {
+            0 => InputEvent::Copy,
+            1 => InputEvent::Cut,
+            2 => InputEvent::Paste {
+                plain: read_pasteboard(),
+                html: read_pasteboard_html(),
+            },
+            3 => InputEvent::Key(KeyPress {
+                key: Key::Char('a'),
+                modifiers: Modifiers::empty().with(Modifiers::META),
+                shift: false,
+            }),
+            _ => return,
+        };
+        post_input_events(&surf, vec![event]);
+    });
+}
+
+/// Commits text through the `NSTextInputClient` mirror on `surface`.
+///
+/// # Safety
+/// `surface` must be null or live; `text` must be null or a valid UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_ime_insert(
+    surface: *mut Arc<MacSurfaceObj>,
+    text: *const c_char,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` and `text` are valid for this call.
+        let (Some(surf), Some(text)) = (unsafe { (arc_clone_raw(surface), c_str_to_string(text)) })
+        else {
+            return;
+        };
+        let events = surf
+            .marked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(&text);
+        post_input_events(&surf, events);
+    });
+}
+
+/// Updates the marked IME composition string on `surface`.
+///
+/// # Safety
+/// `surface` must be null or live; `text` must be null or a valid UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_ime_set_marked(
+    surface: *mut Arc<MacSurfaceObj>,
+    text: *const c_char,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` and `text` are valid for this call.
+        let (Some(surf), Some(text)) = (unsafe { (arc_clone_raw(surface), c_str_to_string(text)) })
+        else {
+            return;
+        };
+        let events = surf
+            .marked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark(&text);
+        post_input_events(&surf, events);
+    });
+}
+
+/// Clears any marked IME composition string on `surface`.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_ime_unmark(surface: *mut Arc<MacSurfaceObj>) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return;
+        };
+        let events = surf
+            .marked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unmark();
+        post_input_events(&surf, events);
+    });
+}
+
+/// Reads the current UTF-16 selection and marked range from `surface`. Returns whether text is marked.
+///
+/// # Safety
+/// All non-null output pointers must be writable for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_ime_ranges(
+    surface: *mut Arc<MacSurfaceObj>,
+    sel_location: *mut usize,
+    sel_length: *mut usize,
+    marked_location: *mut usize,
+    marked_length: *mut usize,
+) -> bool {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return false;
+        };
+        let marked = surf.marked.lock().unwrap_or_else(|e| e.into_inner());
+        let sel_loc = marked.selection.start as usize;
+        let sel_len = marked.selection.end.saturating_sub(marked.selection.start) as usize;
+        // SAFETY: caller supplies valid writable pointers when non-null.
+        unsafe {
+            if !sel_location.is_null() {
+                *sel_location = sel_loc;
+            }
+            if !sel_length.is_null() {
+                *sel_length = sel_len;
+            }
+        }
+        match marked.marked_utf16() {
+            Some((loc, len)) => {
+                // SAFETY: caller supplies valid writable pointers when non-null.
+                unsafe {
+                    if !marked_location.is_null() {
+                        *marked_location = loc;
+                    }
+                    if !marked_length.is_null() {
+                        *marked_length = len;
+                    }
+                }
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// Reads the active IME caret rect in scene points. Returns `false` when empty.
+///
+/// # Safety
+/// All non-null output pointers must be writable for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_ime_caret_rect(
+    surface: *mut Arc<MacSurfaceObj>,
+    out_x: *mut f32,
+    out_y: *mut f32,
+    out_w: *mut f32,
+    out_h: *mut f32,
+) -> bool {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return false;
+        };
+        let caret = surf.marked.lock().unwrap_or_else(|e| e.into_inner()).caret;
+        if !(caret.w > 0.0 && caret.h > 0.0) {
+            return false;
+        }
+        // SAFETY: caller supplies valid writable pointers when non-null.
+        unsafe {
+            if !out_x.is_null() {
+                *out_x = caret.x;
+            }
+            if !out_y.is_null() {
+                *out_y = caret.y;
+            }
+            if !out_w.is_null() {
+                *out_w = caret.w;
+            }
+            if !out_h.is_null() {
+                *out_h = caret.h;
+            }
+        }
+        true
+    })
+}
+
+/// Attaches the host `NSView` for main-thread accessibility projection and VoiceOver KVO.
+///
+/// # Safety
+/// `surface` must be null or live; `ns_view` must be null or a live `NSView` pointer on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_attach_view(
+    surface: *mut Arc<MacSurfaceObj>,
+    ns_view: *mut c_void,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return;
+        };
+        if ns_view.is_null() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(poster) = surf.poster.get().cloned() else {
+            return;
+        };
+        // SAFETY: caller passes a live `NSView` pointer on the main thread for this call.
+        let weak_view = ObjCWeak::new(unsafe { &*ns_view.cast::<NSView>() });
+        let subscription = AccessibilitySubscription::new(poster);
+        let observer = AccessibilityObserver::watch(subscription.clone());
+        subscription.refresh();
+        surf.a11y.replace(MainBound::new(
+            mtm,
+            A11yHostState {
+                view: weak_view,
+                cache: A11yElementCache::new(),
+                subscription,
+                observer,
+            },
+        ));
+    });
+}
+
+/// Detaches the host `NSView` accessibility observer and clears cached elements.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_detach_view(surface: *mut Arc<MacSurfaceObj>) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        if let Some(surf) = unsafe { arc_clone_raw(surface) } {
+            surf.a11y.detach();
+        }
+    });
+}
+
+/// Notifies the accessibility demand tracker that AppKit queried this surface.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_accessibility_queried(
+    surface: *mut Arc<MacSurfaceObj>,
+) {
+    ffi_guard(|| {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return;
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        surf.a11y
+            .with(|bound| bound.get(mtm).subscription.queried());
+    });
+}
+
+/// Returns a +1 retained `NSArray` of root AppKit accessibility elements for `surface`.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle; must be called on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn impasto_macos_surface_accessibility_children(
+    surface: *mut Arc<MacSurfaceObj>,
+) -> *mut c_void {
+    ffi_guard_with(ptr::null_mut(), || {
+        // SAFETY: `surface` is live.
+        let Some(surf) = (unsafe { arc_clone_raw(surface) }) else {
+            return ptr::null_mut();
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            return ptr::null_mut();
+        };
+        surf.a11y
+            .with(|bound| {
+                let state = bound.get(mtm);
+                state.subscription.queried();
+                let children = state.cache.root_children();
+                Retained::into_raw(children).cast::<c_void>()
+            })
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// Closes `surface`, retiring any attached layer and consuming the handle.
@@ -558,6 +1127,7 @@ pub unsafe extern "C" fn impasto_macos_surface_close(surface: *mut Arc<MacSurfac
     ffi_guard(|| {
         // SAFETY: caller transfers unique ownership of `surface`.
         if let Some(surf) = unsafe { arc_take_raw(surface) } {
+            surf.a11y.detach();
             if let Some(comp) = surf.compositor.as_ref() {
                 comp.close();
             }

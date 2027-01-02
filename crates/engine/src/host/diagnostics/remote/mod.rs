@@ -9,6 +9,8 @@ mod trace_rpc;
 mod ui_rpc;
 
 use std::io;
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::pin::pin;
@@ -35,11 +37,21 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::host::Poster;
+use crate::host::command::{DevtoolsQuery, SurfaceId};
 use crate::host::config::{DevtoolsConfig, DevtoolsMode};
 
 use super::remote_stream::Subscription;
 use super::{DiagnosticsStore, discovery};
+
+/// Multi-window UI query router backed by [`crate::host::RuntimeCore`].
+pub(crate) trait DevtoolsUiDispatcher: Send + Sync {
+    fn dispatch(
+        &self,
+        target_surface: Option<SurfaceId>,
+        query: DevtoolsQuery,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
+    ) -> bool;
+}
 
 const REQUEST_LIMIT: usize = 64 * 1024;
 const CLIENT_LIMIT: usize = 4;
@@ -100,6 +112,8 @@ impl Config {
 }
 
 pub(crate) struct Server {
+    #[cfg(test)]
+    addr: SocketAddr,
     task: JoinHandle<()>,
     _registration: Option<discovery::Registration>,
 }
@@ -111,7 +125,7 @@ impl Server {
         devtools: &DevtoolsConfig,
         bundle_name: Option<&str>,
         hub: Arc<DiagnosticsStore>,
-        poster: Poster,
+        ui: Arc<dyn DevtoolsUiDispatcher>,
     ) -> io::Result<Self> {
         let _enter = runtime.enter();
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
@@ -136,15 +150,22 @@ impl Server {
         let state = Arc::new(Agent {
             token: config.token,
             hub,
-            poster: Some(poster),
+            ui: Some(ui),
             name,
-            os: crate::host::runtime::host_os_version(),
+            os: crate::host::sys::host_os_version(),
             console_eval: cfg!(debug_assertions) && devtools.console_eval,
         });
         Ok(Self {
+            #[cfg(test)]
+            addr: address,
             task: runtime.spawn(listen(listener, state)),
             _registration: registration,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.addr
     }
 }
 
@@ -157,7 +178,7 @@ impl Drop for Server {
 pub(super) struct Agent {
     token: Arc<str>,
     pub(super) hub: Arc<DiagnosticsStore>,
-    pub(super) poster: Option<Poster>,
+    pub(super) ui: Option<Arc<dyn DevtoolsUiDispatcher>>,
     name: String,
     os: String,
     pub(super) console_eval: bool,

@@ -8,13 +8,13 @@ import {
   cleanup,
   context,
   effect,
-  invalidateCanvas,
   registerTopLayer,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { invalidateCanvas } from "impasto/canvas";
 import {
   attachSakugaLayerCanvas,
   clearAllFx,
@@ -66,7 +66,7 @@ export interface SakugaProviderProps {
  * Mounts the shared top-most Sakuga VFX canvas and portal host via a single
  * `registerTopLayer` call so anime effects always render above dialogs,
  * command palettes, and scroll containers without intercepting pointer input.
- * Uses targeted `invalidateCanvas` redraws (zero Solid2 signal churn per frame).
+ * Uses targeted `invalidateCanvas` redraws (zero signal churn per frame).
  */
 export function SakugaProvider(props: SakugaProviderProps): Child {
   effect(() => {

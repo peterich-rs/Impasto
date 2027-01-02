@@ -1,16 +1,5 @@
-import {
-  bindMotion,
-  bindScroll,
-  cleanup,
-  createScrollController,
-  effect,
-  List,
-  motionValue,
-  signal,
-  Text,
-  View,
-  type Node,
-} from "impasto";
+import { cleanup, createScrollController, effect, List, signal, Text, View, type Node } from "impasto";
+import { bindMotion, bindScroll, motionValue } from "impasto/motion";
 import { PageHeader, usePalette } from "../components/chrome";
 
 interface JournalRow {

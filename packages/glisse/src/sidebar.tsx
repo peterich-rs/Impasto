@@ -1,6 +1,5 @@
 import {
   bindKeymap,
-  bindMotion,
   cleanup,
   context,
   effect,
@@ -22,6 +21,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import { Button, type ButtonProps } from "./button";
 import { forwardNodeRef, Glass } from "./glass";
 import { useControllable } from "./internal/controllable";
@@ -645,8 +645,8 @@ export function SidebarGroupLabel(props: ViewProps) {
       <View
         role={collapsible() ? "button" : undefined}
         focusable={collapsible()}
-        onHover={() => hovered.set(true)}
-        onLeave={() => hovered.set(false)}
+        onPointerEnter={() => hovered.set(true)}
+        onPointerLeave={() => hovered.set(false)}
         onClick={(e) => {
           toggle?.();
           own.onClick?.(e);
@@ -790,8 +790,8 @@ export function SidebarMenuItem(props: SidebarMenuItemProps) {
             <View
               {...rest}
               ref={(node) => forwardNodeRef(own.ref, node)}
-              onHover={() => rowHovered.set(true)}
-              onLeave={() => rowHovered.set(false)}
+              onPointerEnter={() => rowHovered.set(true)}
+              onPointerLeave={() => rowHovered.set(false)}
               style={[{ position: "relative", gap: 2 }, own.style]}
             >
               {own.children}
@@ -882,8 +882,8 @@ export function SidebarMenuButton(props: SidebarMenuButtonProps) {
         btnNode.set(node);
         forwardNodeRef(own.ref, node);
       }}
-      onHover={() => hovered.set(true)}
-      onLeave={() => hovered.set(false)}
+      onPointerEnter={() => hovered.set(true)}
+      onPointerLeave={() => hovered.set(false)}
       onClick={activate}
       onKeyDown={(e) => {
         if (itemCollapsible() && e.key === "ArrowRight" && !itemOpen()) {
@@ -1137,8 +1137,8 @@ export function SidebarMenuSubButton(props: SidebarMenuSubButtonProps) {
       state={{ selected: active() }}
       {...rest}
       ref={(node) => forwardNodeRef(own.ref, node)}
-      onHover={() => hovered.set(true)}
-      onLeave={() => hovered.set(false)}
+      onPointerEnter={() => hovered.set(true)}
+      onPointerLeave={() => hovered.set(false)}
       onClick={(e) => {
         if (own.value !== undefined && selection) {
           selection.select(own.value);

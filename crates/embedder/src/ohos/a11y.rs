@@ -9,8 +9,19 @@ use crate::types::{SemanticsActions, SemanticsFlags, SemanticsRole};
 /// Map Impasto [`SemanticsRole`] to ArkUI accessibility component type strings.
 pub fn component_type_for_role(role: SemanticsRole) -> &'static str {
     match role {
+        SemanticsRole::Generic
+        | SemanticsRole::RadioGroup
+        | SemanticsRole::Tree
+        | SemanticsRole::TreeItem
+        | SemanticsRole::Table
+        | SemanticsRole::ComboBox
+        | SemanticsRole::Group
+        | SemanticsRole::Complementary => "View",
         SemanticsRole::Button => "Button",
-        SemanticsRole::Text => "Text",
+        SemanticsRole::Text
+        | SemanticsRole::Alert
+        | SemanticsRole::Status
+        | SemanticsRole::Heading => "Text",
         SemanticsRole::Image => "Image",
         SemanticsRole::Scroll => "Scroll",
         SemanticsRole::Switch => "Toggle",
@@ -22,12 +33,16 @@ pub fn component_type_for_role(role: SemanticsRole) -> &'static str {
         SemanticsRole::TabList => "Tabs",
         SemanticsRole::Tab => "TabBar",
         SemanticsRole::TabPanel => "TabContent",
-        SemanticsRole::ListBox => "List",
-        SemanticsRole::Option => "ListItem",
+        SemanticsRole::ListBox | SemanticsRole::List => "List",
+        SemanticsRole::Option | SemanticsRole::ListItem => "ListItem",
         SemanticsRole::Menu => "Menu",
         SemanticsRole::MenuItem => "MenuItem",
         SemanticsRole::Separator => "Divider",
-        _ => "View",
+        SemanticsRole::Dialog | SemanticsRole::AlertDialog => "Dialog",
+        SemanticsRole::ProgressBar => "Progress",
+        SemanticsRole::SpinButton => "Counter",
+        SemanticsRole::Toolbar => "ToolBar",
+        SemanticsRole::Link => "Hyperlink",
     }
 }
 
@@ -780,5 +795,30 @@ mod tests {
         assert!(is_clickable(SemanticsActions(SemanticsActions::ACTIVATE)));
         assert!(!is_clickable(SemanticsActions(0)));
         assert!(is_password(SemanticsFlags(SemanticsFlags::PASSWORD)));
+        assert_eq!(component_type_for_role(SemanticsRole::Dialog), "Dialog");
+        assert_eq!(
+            component_type_for_role(SemanticsRole::AlertDialog),
+            "Dialog"
+        );
+        assert_eq!(
+            component_type_for_role(SemanticsRole::ProgressBar),
+            "Progress"
+        );
+        assert_eq!(component_type_for_role(SemanticsRole::List), "List");
+        assert_eq!(component_type_for_role(SemanticsRole::ListItem), "ListItem");
+        assert_eq!(component_type_for_role(SemanticsRole::Group), "View");
+        assert_eq!(
+            component_type_for_role(SemanticsRole::SpinButton),
+            "Counter"
+        );
+        assert_eq!(
+            component_type_for_role(SemanticsRole::Complementary),
+            "View"
+        );
+        assert_eq!(component_type_for_role(SemanticsRole::Toolbar), "ToolBar");
+        assert_eq!(component_type_for_role(SemanticsRole::Heading), "Text");
+        assert_eq!(component_type_for_role(SemanticsRole::Alert), "Text");
+        assert_eq!(component_type_for_role(SemanticsRole::Status), "Text");
+        assert_eq!(component_type_for_role(SemanticsRole::Link), "Hyperlink");
     }
 }

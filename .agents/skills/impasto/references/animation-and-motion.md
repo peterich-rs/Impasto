@@ -2,9 +2,9 @@
 
 Canonical sources:
 - Architecture spec: [`docs/architecture/animation-architecture.md`](../../../../docs/architecture/animation-architecture.md)
-- Public TS declarations: [`crates/runtime-js/src/declarations.rs`](../../../../crates/runtime-js/src/declarations.rs)
-- JS wrappers: [`crates/runtime-js/src/player/vm/dom/motion.js`](../../../../crates/runtime-js/src/player/vm/dom/motion.js), [`crates/runtime-js/src/player/vm/dom/frame_clock.js`](../../../../crates/runtime-js/src/player/vm/dom/frame_clock.js)
-- QuickJS native bridge: [`crates/runtime-js/src/player/vm/dom/motion.rs`](../../../../crates/runtime-js/src/player/vm/dom/motion.rs), [`crates/runtime-js/src/player/vm/dom/public.rs`](../../../../crates/runtime-js/src/player/vm/dom/public.rs)
+- Public TS declarations: [`crates/javascript/src/session/declarations.rs`](../../../../crates/javascript/src/session/declarations.rs)
+- JS wrappers: [`crates/javascript/src/session/player/vm/dom/motion.js`](../../../../crates/javascript/src/session/player/vm/dom/motion.js), [`crates/javascript/src/session/player/vm/dom/frame_clock.js`](../../../../crates/javascript/src/session/player/vm/dom/frame_clock.js)
+- QuickJS native bridge: [`crates/javascript/src/session/player/vm/dom/motion.rs`](../../../../crates/javascript/src/session/player/vm/dom/motion.rs), [`crates/javascript/src/session/player/vm/dom/public.rs`](../../../../crates/javascript/src/session/player/vm/dom/public.rs)
 - Engine kernel & Raster programs: [`crates/engine/src/motion/graph.rs`](../../../../crates/engine/src/motion/graph.rs), [`crates/engine/src/motion/timeline.rs`](../../../../crates/engine/src/motion/timeline.rs), [`crates/engine/src/tree/motion_graph.rs`](../../../../crates/engine/src/tree/motion_graph.rs), [`crates/engine/src/scene/compositor_program.rs`](../../../../crates/engine/src/scene/compositor_program.rs)
 
 ---

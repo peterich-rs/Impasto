@@ -28,18 +28,18 @@ Read only the reference needed for your current task:
 
 | Task | Read | Canonical Source of Truth |
 |---|---|---|
-| Signals, async `computed`, `store`, `resource`, `selector`, JSX, props, events, `Node` | [references/reactive-and-dom.md](references/reactive-and-dom.md) | [`crates/impasto-api/src/lib.rs`](../../../crates/impasto-api/src/lib.rs), [`crates/runtime-js/src/declarations.rs`](../../../crates/runtime-js/src/declarations.rs) |
-| Animations, `MotionValue`, derived math, `bindMotion`, `bindScroll`, `play`/`timing`/`spring`/`loop`/`sequence`, `CompositorProgram`, `createAnimationLoop`, `invalidateCanvas` | [references/animation-and-motion.md](references/animation-and-motion.md) | [`docs/architecture/animation-architecture.md`](../../../docs/architecture/animation-architecture.md), [`crates/runtime-js/src/player/vm/dom/motion.js`](../../../crates/runtime-js/src/player/vm/dom/motion.js), [`crates/engine/src/tree/motion_graph.rs`](../../../crates/engine/src/tree/motion_graph.rs) |
+| Signals, async `computed`, `store`, `resource`, `selector`, JSX, props, events, `Node` | [references/reactive-and-dom.md](references/reactive-and-dom.md) | [`crates/javascript/src/api.rs`](../../../crates/javascript/src/api.rs), [`crates/javascript/src/session/declarations.rs`](../../../crates/javascript/src/session/declarations.rs) |
+| Animations, `MotionValue`, derived math, `bindMotion`, `bindScroll`, `play`/`timing`/`spring`/`loop`/`sequence`, `CompositorProgram`, `createAnimationLoop`, `invalidateCanvas` | [references/animation-and-motion.md](references/animation-and-motion.md) | [`docs/architecture/animation-architecture.md`](../../../docs/architecture/animation-architecture.md), [`crates/javascript/src/session/player/vm/dom/motion.js`](../../../crates/javascript/src/session/player/vm/dom/motion.js), [`crates/engine/src/tree/motion_graph.rs`](../../../crates/engine/src/tree/motion_graph.rs) |
 | `<Scroll>`, virtualized `<List>`, `ListStore`, `ListPool`, bounce physics, `ScrollController` | [references/scroll-and-list.md](references/scroll-and-list.md) | [`docs/guides/scrolling-and-gestures.md`](../../../docs/guides/scrolling-and-gestures.md), [`crates/engine/src/motion/mod.rs`](../../../crates/engine/src/motion/mod.rs) |
-| Skia rendering, SkSL shaders, `<Canvas>`, `Path2D`, SVG, Tailwind v4, styles, `@impasto/glisse` | [references/rendering-style-shaders.md](references/rendering-style-shaders.md) | [`crates/style/src/ts_types.rs`](../../../crates/style/src/ts_types.rs), [`crates/shader/src/lib.rs`](../../../crates/shader/src/lib.rs), [`packages/glisse/src/index.ts`](../../../packages/glisse/src/index.ts) |
-| `app.toml`, flavors/branding, routing/deep-links, `@impasto/*` packages, CLI | [references/app-routing-and-packages.md](references/app-routing-and-packages.md) | [`crates/cli/src/app.rs`](../../../crates/cli/src/app.rs), [`crates/cli/src/main.rs`](../../../crates/cli/src/main.rs), [`examples/gallery/src/ui/router.tsx`](../../../examples/gallery/src/ui/router.tsx) |
-| Headless & GPU snapshot tests (`impasto:test`) | [references/testing.md](references/testing.md) | [`crates/testing/src/test.d.ts`](../../../crates/testing/src/test.d.ts), [`crates/testing/src/test.js`](../../../crates/testing/src/test.js) |
+| Skia rendering, SkSL shaders, `<Canvas>`, `Path2D`, SVG, Tailwind v4, styles, `@impasto/glisse` | [references/rendering-style-shaders.md](references/rendering-style-shaders.md) | [`crates/engine/src/style/ts_types.rs`](../../../crates/engine/src/style/ts_types.rs), [`crates/engine/src/shader.rs`](../../../crates/engine/src/shader.rs), [`packages/glisse/src/index.ts`](../../../packages/glisse/src/index.ts) |
+| `app.toml`, flavors/branding, routing/deep-links, `@impasto/*` packages, CLI | [references/app-routing-and-packages.md](references/app-routing-and-packages.md) | [`crates/cli/src/project/app.rs`](../../../crates/cli/src/project/app.rs), [`crates/cli/src/main.rs`](../../../crates/cli/src/main.rs), [`examples/gallery/src/ui/router.tsx`](../../../examples/gallery/src/ui/router.tsx) |
+| Headless & GPU snapshot tests (`impasto:test`) | [references/testing.md](references/testing.md) | [`crates/cli/src/testing/test.d.ts`](../../../crates/cli/src/testing/test.d.ts), [`crates/cli/src/testing/test.js`](../../../crates/cli/src/testing/test.js) |
 
 ## Cross-Skill Delegation
 
 - **End-to-end macOS verification, Metal capture, DevTools v2 inspection:** use [verify-impasto](../verify-impasto/SKILL.md).
 - **Display-link / vsync / `FrameScheduler` changes:** use [verify-vsync-ownership](../verify-vsync-ownership/SKILL.md).
-- **Rust crate edits:** use [rust-best-practice](../rust-best-practice/SKILL.md) and run `just check` before finishing.
+- **Rust crate edits:** use [rust-best-practice](../rust-best-practice/SKILL.md) alongside [AGENTS.md](../../../AGENTS.md) and run `just check` before finishing.
 
 ## Daily Workflow
 
@@ -55,11 +55,11 @@ impasto build bundle --platform macos         # Release bytecode (app.bin + app.
 ## Maintaining This Skill
 
 Whenever framework APIs change, re-sync this skill against these canonical files rather than relying on memory:
-1. [`crates/impasto-api/src/lib.rs`](../../../crates/impasto-api/src/lib.rs) (`IMPASTO_EXPORTS`, `IMPASTO_RT_EXPORTS`, shader limits)
-2. [`crates/runtime-js/src/declarations.rs`](../../../crates/runtime-js/src/declarations.rs) (all TS types for `impasto` & `impasto:rt`)
-3. [`crates/style/src/ts_types.rs`](../../../crates/style/src/ts_types.rs) (supported & excluded style properties)
-4. [`crates/shader/src/lib.rs`](../../../crates/shader/src/lib.rs) & [`crates/bundler/assets.d.ts`](../../../crates/bundler/assets.d.ts) (SkSL & static asset contracts)
-5. [`crates/testing/src/test.d.ts`](../../../crates/testing/src/test.d.ts) (`impasto:test` surface)
-6. [`crates/cli/src/app.rs`](../../../crates/cli/src/app.rs) & [`crates/cli/src/main.rs`](../../../crates/cli/src/main.rs) (`app.toml` schema & CLI commands)
+1. [`crates/javascript/src/api.rs`](../../../crates/javascript/src/api.rs) (`IMPASTO_EXPORTS`, `IMPASTO_RT_EXPORTS`, shader limits)
+2. [`crates/javascript/src/session/declarations.rs`](../../../crates/javascript/src/session/declarations.rs) (all TS types for `impasto` & `impasto:rt`)
+3. [`crates/engine/src/style/ts_types.rs`](../../../crates/engine/src/style/ts_types.rs) (supported & excluded style properties)
+4. [`crates/engine/src/shader.rs`](../../../crates/engine/src/shader.rs) & [`crates/javascript/assets.d.ts`](../../../crates/javascript/assets.d.ts) (SkSL & static asset contracts)
+5. [`crates/cli/src/testing/test.d.ts`](../../../crates/cli/src/testing/test.d.ts) (`impasto:test` surface)
+6. [`crates/cli/src/project/app.rs`](../../../crates/cli/src/project/app.rs) & [`crates/cli/src/main.rs`](../../../crates/cli/src/main.rs) (`app.toml` schema & CLI commands)
 7. [`packages/glisse/src/index.ts`](../../../packages/glisse/src/index.ts) & `packages/` directory listing
-8. [`docs/architecture/animation-architecture.md`](../../../docs/architecture/animation-architecture.md) & [`crates/runtime-js/src/player/vm/dom/motion.js`](../../../crates/runtime-js/src/player/vm/dom/motion.js) (v2 Motion & `FrameClock` contracts)
+8. [`docs/architecture/animation-architecture.md`](../../../docs/architecture/animation-architecture.md) & [`crates/javascript/src/session/player/vm/dom/motion.js`](../../../crates/javascript/src/session/player/vm/dom/motion.js) (v2 Motion & `FrameClock` contracts)

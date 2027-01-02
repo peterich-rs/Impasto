@@ -1,8 +1,9 @@
-use crate::host::command::Command;
-use crate::host::queue::QueuedCommand;
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(test)]
 const POINTER_ACTIVITY_HOLD: Duration = Duration::from_millis(150);
 
 use crate::input::{Button, Buttons, Phase, PointerEvent, PointerHistory, PointerId};
@@ -60,7 +61,9 @@ pub enum FrameInput {
 pub struct FrameIn {
     pub events: VecDeque<FrameInput>,
     pub metrics: Option<Metrics>,
+    #[cfg(test)]
     pub paused: bool,
+    #[cfg(test)]
     pub earliest_input_ns: Option<u64>,
 }
 
@@ -298,6 +301,7 @@ impl Input {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn has_pointer_activity(&self) -> bool {
         !self.active.is_empty()
             || matches!(
@@ -306,10 +310,12 @@ impl Input {
             )
     }
 
+    #[cfg(test)]
     pub(crate) fn has_recent_pointer_activity(&self) -> bool {
         self.has_recent_pointer_activity_at(Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn has_recent_pointer_activity_at(&self, now: Instant) -> bool {
         self.has_pointer_activity()
             || self
@@ -326,6 +332,7 @@ impl Input {
         self.frozen.take()
     }
 
+    #[cfg(test)]
     pub fn set_metrics(&mut self, metrics: Metrics) -> bool {
         if self.pending_metrics.or(self.sent_metrics) == Some(metrics) {
             return false;
@@ -341,20 +348,14 @@ impl Input {
         !self.paused
     }
 
-    pub fn reset_for_source_update(&mut self) {
-        self.events.clear();
-        self.pending_direct_input_ns = None;
-        self.frozen = None;
-        self.active.clear();
-        self.last_pointer_activity = None;
-    }
-
     pub fn begin_frame(&mut self) -> FrameIn {
         if let Some(events) = self.frozen.take() {
             return FrameIn {
                 events,
                 metrics: None,
+                #[cfg(test)]
                 paused: true,
+                #[cfg(test)]
                 earliest_input_ns: None,
             };
         }
@@ -362,7 +363,9 @@ impl Input {
             return FrameIn {
                 events: VecDeque::new(),
                 metrics: None,
+                #[cfg(test)]
                 paused: true,
+                #[cfg(test)]
                 earliest_input_ns: None,
             };
         }
@@ -376,10 +379,14 @@ impl Input {
             merge_earliest_ns(&mut earliest_input_ns, queued.entry_ns);
             events.push_back(queued.event);
         }
+        #[cfg(not(test))]
+        let _ = earliest_input_ns;
         FrameIn {
             events,
             metrics,
+            #[cfg(test)]
             paused: false,
+            #[cfg(test)]
             earliest_input_ns,
         }
     }
@@ -604,126 +611,13 @@ mod tests {
         assert!(!input.set_metrics(portrait));
         assert!(input.begin_frame().metrics.is_none());
     }
-}
-
-pub(crate) fn push_coalesced(
-    commands: &mut VecDeque<QueuedCommand>,
-    queued: QueuedCommand,
-) -> Option<QueuedCommand> {
-    if let Command::BackGesture(crate::session::BackGesture::Progress(next)) = queued.command
-        && let Some(QueuedCommand {
-            command: Command::BackGesture(crate::session::BackGesture::Progress(previous)),
-            input_entry_ns,
-        }) = commands.back_mut()
-    {
-        *previous = next;
-        merge_earliest_ns(input_entry_ns, queued.input_entry_ns);
-        return None;
-    }
-    if matches!(queued.command, Command::PollRetiredTextures)
-        && commands
-            .iter()
-            .any(|existing| matches!(existing.command, Command::PollRetiredTextures))
-    {
-        return None;
-    }
-    let evicted = if let Command::WindowStateChanged(key) = &queued.command {
-        commands
-            .iter()
-            .rposition(|existing| {
-                matches!(&existing.command, Command::WindowStateChanged(existing) if key == existing)
-            })
-            .and_then(|index| commands.remove(index))
-    } else if let Command::ExternalTexture { source, .. }
-    | Command::ExternalGpuTexture { source, .. } = &queued.command
-    {
-        commands
-            .iter()
-            .rposition(|existing| {
-                matches!(&existing.command, Command::ExternalTexture { source: existing, .. }
-                    | Command::ExternalGpuTexture { source: existing, .. } if source == existing)
-            })
-            .and_then(|index| commands.remove(index))
-    } else {
-        None
-    };
-    commands.push_back(queued);
-    evicted
-}
-
-#[cfg(test)]
-mod queue_tests {
-    use super::*;
-    use crate::input::{Phase, PointerEvent};
-
-    fn move_event(x: f32, time_ms: f64) -> PointerEvent {
-        PointerEvent::new(Phase::Move, x, 0.0, time_ms)
-    }
-
-    #[test]
-    fn a_move_after_a_down_stays_in_order() {
-        let mut commands = VecDeque::new();
-        push_coalesced(
-            &mut commands,
-            QueuedCommand::with_entry_ns(
-                Command::Pointer(PointerEvent::new(Phase::Down, 0.0, 0.0, 0.0)),
-                Some(10),
-            ),
-        );
-        push_coalesced(
-            &mut commands,
-            QueuedCommand::with_entry_ns(Command::Pointer(move_event(3.0, 4.0)), Some(20)),
-        );
-        assert_eq!(commands.len(), 2);
-    }
-
-    #[test]
-    fn wheels_stay_in_order() {
-        let mut commands = VecDeque::new();
-        push_coalesced(
-            &mut commands,
-            QueuedCommand::with_entry_ns(
-                Command::Pointer(PointerEvent::wheel(1.0, 2.0, 0.0, 0.0, 4.0)),
-                Some(10),
-            ),
-        );
-        push_coalesced(
-            &mut commands,
-            QueuedCommand::with_entry_ns(
-                Command::Pointer(PointerEvent::wheel(1.0, 2.0, 8.0, 0.0, 6.0)),
-                Some(20),
-            ),
-        );
-        assert_eq!(commands.len(), 2);
-    }
-
-    #[test]
-    fn back_gesture_coalescing_preserves_earliest_entry_timestamp() {
-        let mut commands = VecDeque::new();
-        push_coalesced(
-            &mut commands,
-            QueuedCommand::with_entry_ns(
-                Command::BackGesture(crate::session::BackGesture::Progress(0.2)),
-                Some(1_000),
-            ),
-        );
-        push_coalesced(
-            &mut commands,
-            QueuedCommand::with_entry_ns(
-                Command::BackGesture(crate::session::BackGesture::Progress(0.5)),
-                Some(2_000),
-            ),
-        );
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].input_entry_ns, Some(1_000));
-    }
 
     #[test]
     fn recent_pointer_activity_holds_across_drained_frames_and_expires() {
         let mut input = Input::new();
         assert!(!input.has_recent_pointer_activity());
 
-        assert!(input.push_pointer(move_event(12.0, 4.0)));
+        assert!(input.push_pointer(PointerEvent::new(Phase::Move, 12.0, 0.0, 4.0)));
         let _ = input.begin_frame();
         assert!(!input.has_pointer_activity());
 
@@ -733,5 +627,16 @@ mod queue_tests {
 
         input.pause();
         assert!(!input.has_recent_pointer_activity());
+    }
+
+    #[test]
+    fn earliest_input_timestamp_is_preserved_across_coalesced_moves_and_direct_inputs() {
+        let mut input = Input::new();
+        assert!(input.push_pointer_at(PointerEvent::new(Phase::Move, 1.0, 0.0, 10.0), Some(5_000)));
+        assert!(input.push_pointer_at(PointerEvent::new(Phase::Move, 2.0, 0.0, 14.0), Some(8_000)));
+        input.note_direct_input(Some(3_000));
+        let frame = input.begin_frame();
+        assert_eq!(frame.earliest_input_ns, Some(3_000));
+        assert_eq!(input.begin_frame().earliest_input_ns, None);
     }
 }

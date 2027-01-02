@@ -145,34 +145,7 @@ impl ImageService {
             .sync_active_animations(requirements, scale_bucket(dpr));
     }
 
-    pub(crate) fn clear_inactive_animations(&self, requirements: &[(Arc<str>, bool)]) {
-        self.loader.retain_active_animations(requirements, None);
-        let mut sources = lock(&self.loader.animated_sources);
-        sources.retain(|key, _| requirements.iter().any(|(source, _)| source == &key.source));
-    }
-
-    pub(crate) fn stop_animation(&self, source: &str) {
-        self.loader.stop_animation(source);
-    }
-
-    pub(crate) fn forget_animation(&self, source: &str) {
-        lock(&self.loader.animated_sources).retain(|key, _| key.source.as_ref() != source);
-        self.stop_animation(source);
-    }
-
-    pub(crate) fn stop_animation_scheme(&self, scheme: &str) {
-        self.loader.stop_animation_scheme(scheme);
-    }
-
     pub(crate) fn stop_all_animations(&self) {
         self.loader.stop_all_animations();
-    }
-
-    pub(crate) fn pause_animations(&self) {
-        self.loader.pause_animations();
-    }
-
-    pub(crate) fn take_paused_animations(&self) -> Vec<Arc<str>> {
-        self.loader.take_paused_animations()
     }
 }

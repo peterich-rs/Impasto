@@ -13,47 +13,47 @@ RasterToks == 101..(100 + MaxRasterTok)
 AllToks == {NONE} \cup UiToks \cup RasterToks
 
 VARIABLES
-    \* Platform Vsync trait state (crates/embedder/android/src/vsync.rs FrameClock,
-    \* crates/embedder/macos/src/vsync.rs WindowClock, crates/embedder/ios/src/vsync.rs DisplayLink).
+    \* Platform Vsync trait & WindowDisplayClock state (crates/embedder/src/display_clock.rs,
+    \* crates/embedder/src/{android,macos,ios,ohos}/vsync.rs).
     vsyncPending,      \* ClockState::pending / WindowState::pending / DisplayLinkState::pending
-    vsyncInFlight,     \* Token popped by on_vsync/tick/frame before sink(token) posts/routes (boot.rs:960-999)
+    vsyncInFlight,     \* Token popped by on_vsync/tick/frame before SurfaceVsync sink routes (surface_core.rs)
 
-    \* FrameScheduler (crates/embedder/common/src/scheduler.rs:111-116)
+    \* FrameScheduler (crates/engine/src/host/scheduler.rs)
     schedNext,         \* FrameScheduler::next
     schedArmed,        \* FrameScheduler::armed
     schedInFlight,     \* FrameScheduler::in_flight
     schedPending,      \* FrameScheduler::pending
 
-    \* UiEngine & FramePipeline (crates/embedder/common/src/host.rs:674-704, 764-793)
-    uiCompGen,         \* UiEngine::compositor.generation
-    uiFramesInFlight,  \* FramePipeline::in_flight (0..1)
-    uiPaused,          \* Input::is_paused()
-    uiSurfaceOpen,     \* UiEngine::surface.active.is_some()
+    \* SurfaceCore state (crates/engine/src/host/multi_window/surface_core.rs)
+    uiCompGen,         \* SurfaceStateInner::compositor_generation
+    uiFramesInFlight,  \* SurfaceStateInner::in_flight_present (0..1)
+    uiPaused,          \* SurfaceStateInner::is_paused()
+    uiSurfaceOpen,     \* SurfaceStateInner::surface_open
 
-    \* CompositorMode (crates/embedder/common/src/host/compositor_animation.rs:30-36)
-    compExpected,      \* CompositorMode::expected
-    compNext,          \* CompositorMode::next
-    compActiveGen,     \* CompositorMode::active.generation
+    \* SurfaceCompositorState (crates/engine/src/host/multi_window/compositor.rs)
+    compExpected,      \* SurfaceCompositorState::expected
+    compNext,          \* SurfaceCompositorState::next
+    compActiveGen,     \* SurfaceCompositorState::active.generation
     prefetch,          \* ListWindow and its requested UI turn
-    motionDeadline,    \* "idle" or "armed": occluded finite motion deadline timer (host.rs:994 refresh_wake)
+    motionDeadline,    \* "idle" or "armed": occluded finite motion deadline timer
 
-    \* Raster thread state (compositor_animation.rs:268-384, surface.rs)
-    rasterPc,          \* "idle" or "rendering" inside CompositorMode::frame
-    rasterTok,         \* Token argument to CompositorMode::frame
-    rasterGen,         \* Snapshot of run.generation read at compositor_animation.rs:279-284
-    rasterSurfaceOpen, \* RasterEngine::surfaces.is_open() (crates/embedder/common/src/host/raster_engine.rs)
+    \* SharedRasterEngine thread state (crates/engine/src/host/multi_window/shared_raster.rs)
+    rasterPc,          \* "idle" or "rendering" inside SharedRasterState::run_compositor_frame
+    rasterTok,         \* Token argument to SharedRasterState::run_compositor_frame
+    rasterGen,         \* Snapshot of run.generation read in SurfaceCompositorState::begin_frame
+    rasterSurfaceOpen, \* SurfaceRasterSlot::surfaces.is_open() (shared_raster.rs)
 
-    \* Cross-thread queues (queue.rs Inbox, ui_frame.rs, compositor_animation.rs)
-    inboxFrames,       \* SUBSET UiToks: Command::Frame in Inbox::commands
-    inboxCommits,      \* SUBSET RasterToks: Command::CommitCompositorState in Inbox::commands
-    inboxWakes,        \* BOOLEAN: coalesced Command::Wake in Inbox::commands
-    inboxInterrupt,    \* BOOLEAN: coalesced interrupting Command (Pointer/Input/Invalidate)
-    inboxCompletions,  \* 0..1: finish_raster_frame closures in Inbox::completions
-    inboxRetire,       \* BOOLEAN: surface_cmds::did_retire closure in Inbox::completions
-    inboxOpen,         \* BOOLEAN: surface_cmds::apply(Opened) closure in Inbox::completions
-    rasterUiFrames,    \* 0..1: raster_frame closures queued on Raster runner
-    rasterCompQueue,   \* SUBSET RasterToks: CompositorMode::frame closures queued on Raster runner
-    bootState,         \* Boot-phase Inbox binding, queued SurfaceReady, and DropWait fast-ack
+    \* Cross-thread queues (SurfaceCore <-> ScriptCore <-> SharedRasterEngine)
+    inboxFrames,       \* SUBSET UiToks: UI vsync ticks routed to SurfaceCore::on_vsync_tick
+    inboxCommits,      \* SUBSET RasterToks: CompositorFrameOutcome::Handoff callbacks to SurfaceCore
+    inboxWakes,        \* BOOLEAN: coalesced wake / deadline requests
+    inboxInterrupt,    \* BOOLEAN: coalesced interrupting PlatformCommand (Pointer/Input/Invalidate)
+    inboxCompletions,  \* 0..1: on_present_complete callbacks from SharedRasterEngine
+    inboxRetire,       \* BOOLEAN: on_native_surface_retired callback from SharedRasterEngine
+    inboxOpen,         \* BOOLEAN: on_native_surface_open_result(Opened) callback from SharedRasterEngine
+    rasterUiFrames,    \* 0..1: submit_and_present closures queued on SharedRasterEngine
+    rasterCompQueue,   \* SUBSET RasterToks: run_compositor_frame closures queued on SharedRasterEngine
+    bootState,         \* Surface registration, queued native_surface_ready, and DropWait fast-ack
     hostClock,         \* Async host vsync dispatch channel with monotonic order tags & surface/clock preservation
     scriptAttach       \* Cross-generation ImpastoSurface <-> ImpastoScriptContext attachment state
 
@@ -156,8 +156,8 @@ Init ==
 \* Helper predicates for the two-step UI actions (on_command -> stop -> arm)
 \* ---------------------------------------------------------------------------
 
-\* Whether Inbox::has_pending() is FALSE after removing current completion/command.
-\* Checked by compositor_animation::activate (compositor_animation.rs:658).
+\* Whether no competing UI commands/callbacks are pending when activating
+\* SurfaceCompositorState in SurfaceCore::on_present_complete (surface_core.rs).
 InboxEmpty(frames, commits, wakes, interrupt, comps, retire, open) ==
     /\ frames = {}
     /\ commits = {}
@@ -171,7 +171,7 @@ InboxEmpty(frames, commits, wakes, interrupt, comps, retire, open) ==
 CanArmUi(curUiCompGen, curArmed, curInFlight) ==
     (curUiCompGen = NONE /\ curArmed = NONE /\ ~curInFlight) => schedNext < MaxUiTok
 
-\* Effect of host.rs::arm(runtime) given post-stop uiCompGen and current scheduler/vsync state.
+\* Effect of surface_core.rs::arm_vsync given post-stop uiCompGen and current scheduler/vsync state.
 ArmUiStep(curUiCompGen, curArmed, curInFlight, curPending, curVsync) ==
     IF curUiCompGen = NONE THEN
         IF curArmed = NONE /\ ~curInFlight THEN
@@ -190,7 +190,7 @@ ArmUiStep(curUiCompGen, curArmed, curInFlight, curPending, curVsync) ==
           pending |-> curPending,
           vsync |-> curVsync ]
 
-\* Effect of host.rs::end_frame(runtime, again, FALSE) + scheduler.rs::finish(again)
+\* Effect of surface_core.rs frame completion + scheduler.rs::finish(again)
 \* when schedInFlight is TRUE right after scheduler.accept(t).
 EndFrameFromInFlight(curArmed, curPending, curVsync, again) ==
     IF curArmed /= NONE THEN
@@ -223,8 +223,8 @@ EndFrameFromInFlight(curArmed, curPending, curVsync, again) ==
 CanEndFrameFromInFlight(curArmed, curPending, again) ==
     (curArmed = NONE /\ (again \/ curPending)) => schedNext < MaxUiTok
 
-\* Effect of compositor_animation::stop(runtime, snapshot) (compositor_animation.rs:710-742)
-\* plus CompositorMode::cancel(vsync) under callback_gate (compositor_animation.rs:217-223).
+\* Effect of SurfaceCore::stop_compositor (surface_core.rs)
+\* plus SurfaceCompositorState::cancel_and_take under callback_gate (compositor.rs).
 StopCompositorStep(curVsync) ==
     IF uiCompGen = NONE THEN
         [ uiGen |-> NONE,
@@ -237,7 +237,7 @@ StopCompositorStep(curVsync) ==
           activeGen |-> NONE,
           vsync |-> IF compExpected /= NONE /\ curVsync = compExpected THEN NONE ELSE curVsync ]
 
-\* Effect of UiEngine::cancel_vsync (host.rs:745-749) + FrameScheduler::cancel (scheduler.rs:183-186).
+\* Effect of SurfaceCore::cancel_all_scheduling (surface_core.rs) + FrameScheduler::cancel (scheduler.rs).
 CancelUiVsyncStep(curVsync) ==
     IF schedArmed /= NONE THEN
         [ armed |-> NONE,
@@ -249,7 +249,7 @@ CancelUiVsyncStep(curVsync) ==
           vsync |-> curVsync ]
 
 \* ---------------------------------------------------------------------------
-\* 1-3. Platform Vsync callback pop & routing (android/vsync.rs, macos/vsync.rs, ios/vsync.rs, boot.rs:960-999)
+\* 1-3. Platform Vsync callback pop & SurfaceVsync routing (display_clock.rs, {android,macos,ios,ohos}/vsync.rs, surface_core.rs)
 \* ---------------------------------------------------------------------------
 
 \* Platform display-link/Choreographer pops pending token before invoking sink(token) outside lock.
@@ -266,7 +266,7 @@ PlatformTickPop ==
                     inboxCompletions, inboxRetire, inboxOpen,
                     rasterUiFrames, rasterCompQueue >>
 
-\* sink(token) routes UI token to Inbox (boot.rs:986-997).
+\* sink(token) routes UI token to SurfaceCore::on_vsync_tick (surface_core.rs).
 PlatformRouteUiToken ==
     /\ vsyncInFlight \in UiToks
     /\ inboxFrames' = inboxFrames \cup {vsyncInFlight}
@@ -280,7 +280,7 @@ PlatformRouteUiToken ==
                     inboxCompletions, inboxRetire, inboxOpen,
                     rasterUiFrames, rasterCompQueue >>
 
-\* sink(token) routes Raster token through CompositorMode::route (compositor_animation.rs:239-266).
+\* sink(token) routes Raster token through SurfaceCore::on_compositor_vsync_tick -> SharedRasterEngine::run_compositor_frame.
 PlatformRouteRasterToken ==
     /\ vsyncInFlight \in RasterToks
     /\ rasterCompQueue' = IF compExpected = vsyncInFlight
@@ -297,7 +297,7 @@ PlatformRouteRasterToken ==
                     rasterUiFrames >>
 
 \* ---------------------------------------------------------------------------
-\* 4. External / platform command producers (queue.rs Inbox)
+\* 4. External / platform command producers (surface_core.rs / script_core.rs)
 \* ---------------------------------------------------------------------------
 
 PostInterrupt ==
@@ -325,14 +325,14 @@ PostWake ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 5. UiHandleFrame: Command::Frame (host.rs:924-929, frame_cmds.rs:181-196, ui_frame.rs)
+\* 5. UiHandleFrame: UI Vsync tick (surface_core.rs::on_vsync_tick -> script_core.rs::tick_frame)
 \* ---------------------------------------------------------------------------
 
 UiHandleFrame ==
     \E t \in inboxFrames :
         /\ inboxFrames' = inboxFrames \ {t}
         /\ IF schedInFlight \/ schedArmed /= t THEN
-               \* Stale token ignored (frame_cmds.rs:187-190)
+               \* Stale token ignored (surface_core.rs::on_vsync_tick)
                UNCHANGED << vsyncPending, vsyncInFlight,
                             schedNext, schedArmed, schedInFlight, schedPending,
                             uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
@@ -387,7 +387,7 @@ UiHandleFrame ==
                                rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 6. UiHandleWake: Command::Wake (host.rs:924-929, frame_cmds.rs:112-161)
+\* 6. UiHandleWake: Deadline / wake tick (script_core.rs::on_wake_timer -> surface_core.rs)
 \* ---------------------------------------------------------------------------
 
 UiHandleWake ==
@@ -407,12 +407,12 @@ UiHandleWake ==
               /\ UNCHANGED << schedNext, schedArmed, schedInFlight,
                               uiFramesInFlight, rasterUiFrames >>
           ELSE IF schedArmed /= NONE THEN
-              \* Wake must not steal an already armed platform token (frame_cmds.rs:124-127)
+              \* Wake must not steal an already armed platform token (scheduler.rs / surface_core.rs)
               /\ vsyncPending' = st.vsync
               /\ UNCHANGED << schedNext, schedArmed, schedInFlight, schedPending,
                               uiFramesInFlight, rasterUiFrames >>
           ELSE
-              \* Allocate & accept local token without posting to vsyncPending (frame_cmds.rs:148-160)
+              \* Allocate & accept local token without posting to vsyncPending (scheduler.rs)
               /\ schedNext < MaxUiTok
               /\ LET nextAfterAccept == schedNext + 1 IN
                  \E submitted \in BOOLEAN, wantAgain \in BOOLEAN :
@@ -445,7 +445,7 @@ UiHandleWake ==
                     rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 7. UiHandleInterrupt: Pointer/Input/Invalidate (host.rs:866-873)
+\* 7. UiHandleInterrupt: Pointer/Input/Invalidate (script_core.rs::deliver_command_batch -> surface_core.rs)
 \* ---------------------------------------------------------------------------
 
 UiHandleInterrupt ==
@@ -474,7 +474,7 @@ UiHandleInterrupt ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 8-9. Lifecycle Pause / Resume (host.rs:866-873, session_cmds.rs:184-254)
+\* 8-9. Lifecycle Pause / Resume (surface_core.rs::set_lifecycle / script_core.rs)
 \* ---------------------------------------------------------------------------
 
 UiLifecyclePause ==
@@ -518,14 +518,14 @@ UiLifecycleResume ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 10-11. Surface Retire & Open (boot.rs:552-582, surface_cmds.rs:37-64, 85-223)
+\* 10-11. Surface Retire & Open (surface_core.rs / shared_raster.rs)
 \* ---------------------------------------------------------------------------
 
 RasterRetireSurface ==
     /\ rasterSurfaceOpen
     /\ rasterSurfaceOpen' = FALSE
     /\ inboxRetire' = TRUE
-    /\ inboxOpen' = FALSE \* models Inbox::discard_surface / admits_surface rejecting stale open
+    /\ inboxOpen' = FALSE \* models SurfaceCore generation gating rejecting stale open
     /\ UNCHANGED << vsyncPending, vsyncInFlight,
                     schedNext, schedArmed, schedInFlight, schedPending,
                     uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
@@ -563,7 +563,7 @@ UiDidRetireSurface ==
 RasterOpenSurface ==
     /\ ~rasterSurfaceOpen
     /\ ~inboxOpen
-    \* queue.rs:156-165: take_work drains completions (did_retire) before commands (SurfaceReady).
+    \* Retire completion is applied before a subsequent native_surface_ready open (surface_core.rs / shared_raster.rs).
     /\ ~inboxRetire
     \* SurfaceReady arrived through on_command (stop compositor) before posting open to Raster.
     /\ LET st == StopCompositorStep(vsyncPending) IN
@@ -604,7 +604,7 @@ UiApplySurfaceOpened ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 12-13. Raster UI Frame & finish_raster_frame (ui_frame.rs:369-543, compositor_animation.rs:646-707)
+\* 12-13. SharedRasterEngine UI Frame & SurfaceCore::on_present_complete (shared_raster.rs, surface_core.rs, compositor.rs)
 \* ---------------------------------------------------------------------------
 
 RasterRunUiFrame ==
@@ -677,7 +677,7 @@ UiFinishRasterFrameNormal ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 14-16. Raster Compositor Frame, Continue, Handoff (compositor_animation.rs:268-384, 544-555)
+\* 14-16. SharedRasterState Compositor Frame, Continue, Handoff (shared_raster.rs, compositor.rs)
 \* ---------------------------------------------------------------------------
 
 RasterStartCompositorFrame ==
@@ -742,7 +742,7 @@ RasterCompositorHandoff ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* ---------------------------------------------------------------------------
-\* 17. UiHandleCommitCompositorState (host.rs:924-929, frame_cmds.rs:89-110)
+\* 17. SurfaceCore::on_compositor_frame_outcome(Handoff) (surface_core.rs)
 \* ---------------------------------------------------------------------------
 
 UiHandleCommitCompositorState ==
@@ -813,9 +813,10 @@ UiHandleCommitCompositorState ==
 \*      multi-window FrameTicket settlement (surface_core.rs, script_core.rs)
 \* ---------------------------------------------------------------------------
 
-\* SurfaceCore::on_vsync_tick accepts an armed UI token and dispatches an async
-\* FrameTicket to ScriptCore::tick_frame, leaving schedInFlight = TRUE until
-\* settled by UiCompleteScriptFrame or revoked by UiDetachScript.
+\* SurfaceCore::on_vsync_tick accepts an armed UI token. When unpaused and the
+\* native surface is open, it dispatches an async FrameTicket to ScriptCore::tick_frame
+\* leaving schedInFlight = TRUE; if paused or the native surface is closed, it cancels
+\* and finishes immediately without launching a script frame or re-arming vsync.
 UiAcceptScriptFrame ==
     /\ scriptAttach.attached
     /\ uiCompGen = NONE
@@ -825,9 +826,14 @@ UiAcceptScriptFrame ==
         /\ schedArmed = t
         /\ inboxFrames' = inboxFrames \ {t}
         /\ schedArmed' = NONE
-        /\ schedInFlight' = TRUE
+        /\ IF ~uiPaused /\ uiSurfaceOpen THEN
+               /\ schedInFlight' = TRUE
+               /\ UNCHANGED schedPending
+           ELSE
+               /\ schedInFlight' = FALSE
+               /\ schedPending' = FALSE
         /\ UNCHANGED << vsyncPending, vsyncInFlight,
-                        schedNext, schedPending,
+                        schedNext,
                         uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
                         compExpected, compNext, compActiveGen,
                         rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
@@ -836,28 +842,61 @@ UiAcceptScriptFrame ==
                         rasterUiFrames, rasterCompQueue, scriptAttach >>
 
 \* Live FrameTicket::finish (again = TRUE/FALSE) or FrameTicket::drop (again = FALSE)
-\* settles schedInFlight for the active generation and arms any pending follow-up frame.
+\* settles schedInFlight for the active generation and arms any pending follow-up frame
+\* ONLY when unpaused and uiSurfaceOpen; otherwise cancels without re-arming.
 UiCompleteScriptFrame ==
     /\ scriptAttach.attached
     /\ schedInFlight
     /\ uiCompGen = NONE
     /\ compExpected = NONE
-    /\ \E again \in BOOLEAN :
-        /\ (again => ~uiPaused)
-        /\ CanEndFrameFromInFlight(schedArmed, schedPending, again)
-        /\ LET ef == EndFrameFromInFlight(schedArmed, schedPending, vsyncPending, again) IN
-           /\ schedNext' = ef.next
-           /\ schedArmed' = ef.armed
-           /\ schedInFlight' = ef.inFlight
-           /\ schedPending' = ef.pending
-           /\ vsyncPending' = ef.vsync
-        /\ UNCHANGED << vsyncInFlight,
-                        uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
-                        compExpected, compNext, compActiveGen,
-                        rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
-                        inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
-                        inboxCompletions, inboxRetire, inboxOpen,
-                        rasterUiFrames, rasterCompQueue, scriptAttach >>
+    /\ IF ~uiPaused /\ uiSurfaceOpen THEN
+           \E again \in BOOLEAN :
+               /\ CanEndFrameFromInFlight(schedArmed, schedPending, again)
+               /\ LET ef == EndFrameFromInFlight(schedArmed, schedPending, vsyncPending, again) IN
+                  /\ schedNext' = ef.next
+                  /\ schedArmed' = ef.armed
+                  /\ schedInFlight' = ef.inFlight
+                  /\ schedPending' = ef.pending
+                  /\ vsyncPending' = ef.vsync
+       ELSE
+           LET cv == CancelUiVsyncStep(vsyncPending) IN
+           /\ schedNext' = schedNext
+           /\ schedArmed' = cv.armed
+           /\ schedInFlight' = FALSE
+           /\ schedPending' = cv.pending
+           /\ vsyncPending' = cv.vsync
+    /\ UNCHANGED << vsyncInFlight,
+                    uiCompGen, uiFramesInFlight, uiPaused, uiSurfaceOpen,
+                    compExpected, compNext, compActiveGen,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue, scriptAttach >>
+
+\* SurfaceCore::transition_lifecycle(Hidden | Paused) immediately cancels any armed
+\* UI vsync token and revokes any in-flight FrameTicket.
+UiSurfacePause ==
+    /\ scriptAttach.attached
+    /\ ~uiPaused
+    /\ LET st == StopCompositorStep(vsyncPending)
+           cv == CancelUiVsyncStep(st.vsync)
+       IN
+       /\ uiCompGen' = st.uiGen
+       /\ compExpected' = st.expected
+       /\ compActiveGen' = st.activeGen
+       /\ schedArmed' = cv.armed
+       /\ schedInFlight' = FALSE
+       /\ schedPending' = cv.pending
+       /\ vsyncPending' = cv.vsync
+       /\ uiPaused' = TRUE
+    /\ scriptAttach' = [scriptAttach EXCEPT !.staleTick = scriptAttach.staleTick \/ schedInFlight]
+    /\ UNCHANGED << vsyncInFlight, schedNext,
+                    uiFramesInFlight, uiSurfaceOpen,
+                    compNext,
+                    rasterPc, rasterTok, rasterGen, rasterSurfaceOpen,
+                    inboxFrames, inboxCommits, inboxWakes, inboxInterrupt,
+                    inboxCompletions, inboxRetire, inboxOpen,
+                    rasterUiFrames, rasterCompQueue >>
 
 \* Orphaned old-generation FrameTicket wakes up or drops after detach/reattach.
 \* Because SurfaceCore validates (generation, seq), stale settlement is a strict no-op
@@ -895,11 +934,11 @@ UiDetachScript ==
                     rasterUiFrames, rasterCompQueue >>
 
 \* SurfaceCore::attach_script bumps AttachmentGeneration and arms a fresh UI frame
-\* when unpaused (preserving SingleVsyncOwner and NoOrphanedUiToken across generations).
+\* ONLY when unpaused and uiSurfaceOpen (preserving SingleVsyncOwner and NoOrphanedUiToken).
 UiAttachScript ==
     /\ ~scriptAttach.attached
     /\ scriptAttach.gen < MaxAttachGen
-    /\ IF ~uiPaused THEN
+    /\ IF ~uiPaused /\ uiSurfaceOpen THEN
            /\ CanArmUi(uiCompGen, schedArmed, schedInFlight)
            /\ LET armRes == ArmUiStep(uiCompGen, schedArmed, schedInFlight, schedPending, vsyncPending) IN
               /\ schedNext' = armRes.next
@@ -964,6 +1003,7 @@ CoreNext ==
     \/ (scriptAttach.attached /\ UiHandleCommitCompositorState /\ UNCHANGED scriptAttach)
     \/ UiAcceptScriptFrame
     \/ UiCompleteScriptFrame
+    \/ UiSurfacePause
     \/ UiDropStaleScriptTick
     \/ UiDetachScript
     \/ UiAttachScript
@@ -1021,8 +1061,8 @@ UiSettleMotionDeadline ==
     /\ UNCHANGED << coreVars, prefetch >>
 
 \* ---------------------------------------------------------------------------
-\* 19. Boot-phase SurfaceReady queueing, DropWait fast-ack, and Inbox::bind
-\*     (queue.rs:184-207, host.rs:195-213, boot.rs:317-321)
+\* 19. Boot-phase native_surface_ready queueing, DropWait fast-ack, and surface registration
+\*     (surface_core.rs, shared_raster.rs)
 \* ---------------------------------------------------------------------------
 
 BootQueueSurfaceReady ==
@@ -1032,8 +1072,8 @@ BootQueueSurfaceReady ==
     /\ bootState' = [bootState EXCEPT !.queuedReady = TRUE]
     /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
 
-\* Link::begin_destroy before Inbox::bind removes the undelivered SurfaceReady
-\* and resolves DropWait immediately without blocking on open_ui.
+\* Surface destruction before registration completes removes the undelivered native_surface_ready
+\* and resolves retirement immediately without blocking on UI open.
 BootFastAckRetire ==
     /\ ~bootState.bound
     /\ bootState.queuedReady
@@ -1041,13 +1081,13 @@ BootFastAckRetire ==
     /\ bootState' = [bootState EXCEPT !.queuedReady = FALSE]
     /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
 
-\* Shell::initialize binds Inbox; any queued SurfaceReady becomes eligible for RasterOpenSurface.
+\* Surface registration completes; any queued native_surface_ready becomes eligible for RasterOpenSurface.
 BootBindInbox ==
     /\ ~bootState.bound
     /\ bootState' = [bootState EXCEPT !.bound = TRUE]
     /\ UNCHANGED << coreVars, prefetch, motionDeadline >>
 
-\* After Inbox::bind, platform requests surface destruction (arms DropWait) and waits for Raster.
+\* After surface registration, platform requests surface destruction and waits for SharedRasterEngine.
 PostBindRequestRetire ==
     /\ bootState.bound
     /\ rasterSurfaceOpen
@@ -1175,7 +1215,7 @@ SingleVsyncOwner ==
     ~(schedArmed /= NONE /\ compExpected /= NONE)
 
 \* Every UI token that FrameScheduler believes is armed is still deliverable on the
-\* platform clock, in-flight in the router, or waiting in Inbox::commands.
+\* platform clock, in-flight in the router, or waiting for SurfaceCore::on_vsync_tick.
 NoOrphanedUiToken ==
     schedArmed /= NONE =>
         (  vsyncPending = schedArmed
@@ -1205,8 +1245,8 @@ MotionDeadlineSingleOwner ==
     motionDeadline = "armed" =>
         (~uiPaused /\ schedArmed = NONE /\ compExpected = NONE /\ uiCompGen = NONE)
 
-\* Before Inbox::bind, no surface can be opened or awaiting Raster retirement; once a surface
-\* is open/opening on Raster or UI, Inbox::bind must have occurred and queuedReady is drained.
+\* Before surface registration completes, no surface can be opened or awaiting Raster retirement;
+\* once a surface is open/opening on Raster or UI, registration must have occurred and queuedReady is drained.
 BootSurfaceAckSafe ==
     /\ (~bootState.bound =>
             (~rasterSurfaceOpen /\ ~uiSurfaceOpen /\ ~inboxOpen /\ ~inboxRetire /\ ~bootState.pendingAck))

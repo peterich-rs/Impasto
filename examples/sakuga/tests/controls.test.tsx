@@ -376,9 +376,9 @@ test("v2 controls (batch 2): Accordion, PullRefresh, Dial, HoldButton, Dropzone,
   const holdNode = await screen.byRole("button", { name: "Hold deploy" });
   const holdRect = screen.rect(holdNode);
   assert.ok(holdRect !== null);
-  await fire.pointer("down", { x: holdRect.x + holdRect.w * 0.5, y: holdRect.y + holdRect.h * 0.5 });
+  await fire.pointer("down", { x: holdRect.x + holdRect.width * 0.5, y: holdRect.y + holdRect.height * 0.5 });
   await screen.advanceFrames(70, 20);
-  await fire.pointer("up", { x: holdRect.x + holdRect.w * 0.5, y: holdRect.y + holdRect.h * 0.5 });
+  await fire.pointer("up", { x: holdRect.x + holdRect.width * 0.5, y: holdRect.y + holdRect.height * 0.5 });
   assert.equal(holdConfirmed, true);
 
   // Dial overdrive simulate
@@ -689,13 +689,13 @@ test("SakugaButton done() animates natively with zero layout passes and stays an
       (item): item is { id: number; r: NonNullable<ReturnType<typeof screen.rect>> } =>
         item.r !== null &&
         item.r.x >= btnRect.x &&
-        item.r.x + item.r.w <= btnRect.x + btnRect.w + 2 &&
+        item.r.x + item.r.width <= btnRect.x + btnRect.width + 2 &&
         item.r.y >= btnRect.y &&
-        item.r.y + item.r.h <= btnRect.y + btnRect.h + 2 &&
-        item.r.w > 12 &&
-        item.r.w <= 26 &&
-        item.r.h > 10 &&
-        item.r.h <= 22,
+        item.r.y + item.r.height <= btnRect.y + btnRect.height + 2 &&
+        item.r.width > 12 &&
+        item.r.width <= 26 &&
+        item.r.height > 10 &&
+        item.r.height <= 22,
     );
   assert.ok(checkMatches.length >= 1, "expected settled checkmark View rect inside button");
 
@@ -835,10 +835,10 @@ test("SakugaSegmented unequal-width hop animates with zero layout passes and exa
     const rectA = screen.rect(tabA);
     const rectB = screen.rect(tabB);
     assert.ok(barRect && rectA && rectB);
-    assert.ok(rectB.w > rectA.w + 40, `expected unequal widths: S=${rectA.w}, Long=${rectB.w}`);
+    assert.ok(rectB.width > rectA.width + 40, `expected unequal widths: S=${rectA.width}, Long=${rectB.width}`);
 
     const findPillCandidates = async () => {
-      const innerH = barRect.h - sakugaTokens().borderWidth * 2 - 8;
+      const innerH = barRect.height - sakugaTokens().borderWidth * 2 - 8;
       const nodes = await screen.nodes("generic");
       return nodes
         .map((n) => ({ id: n.id, r: screen.rect(n.id) }))
@@ -846,13 +846,13 @@ test("SakugaSegmented unequal-width hop animates with zero layout passes and exa
           (item): item is { id: number; r: NonNullable<ReturnType<typeof screen.rect>> } =>
             item.r !== null &&
             item.r.y > barRect.y &&
-            item.r.y + item.r.h < barRect.y + barRect.h &&
-            Math.abs(item.r.h - innerH) <= 2 &&
+            item.r.y + item.r.height < barRect.y + barRect.height &&
+            Math.abs(item.r.height - innerH) <= 2 &&
             item.id !== barId &&
             item.id !== tabA &&
             item.id !== tabB &&
             item.r.x >= Math.min(rectA.x, rectB.x) - 40 &&
-            item.r.x + item.r.w <= Math.max(rectA.x + rectA.w, rectB.x + rectB.w) + 40,
+            item.r.x + item.r.width <= Math.max(rectA.x + rectA.width, rectB.x + rectB.width) + 40,
         );
     };
 
@@ -864,8 +864,8 @@ test("SakugaSegmented unequal-width hop animates with zero layout passes and exa
     const initialPill = await findPillBody();
     assert.ok(initialPill, "expected pill node inside SakugaSegmented");
     assert.ok(
-      Math.abs(initialPill.r.w - rectA.w) <= 2,
-      `expected initial pill width (${initialPill.r.w}) near S (${rectA.w})`,
+      Math.abs(initialPill.r.width - rectA.width) <= 2,
+      `expected initial pill width (${initialPill.r.width}) near S (${rectA.width})`,
     );
 
     await fire.click(tabB);
@@ -889,18 +889,18 @@ test("SakugaSegmented unequal-width hop animates with zero layout passes and exa
     assert.ok(settledPill, "expected settled pill node");
     const dbg = `bar=${JSON.stringify(barRect)} A=${JSON.stringify(rectA)} B=${JSON.stringify(rectB)} cands=${JSON.stringify(allCandidates)}`;
     const leftErr = Math.abs(settledPill.r.x - rectB.x);
-    const rightErr = Math.abs(settledPill.r.x + settledPill.r.w - (rectB.x + rectB.w));
+    const rightErr = Math.abs(settledPill.r.x + settledPill.r.width - (rectB.x + rectB.width));
     assert.ok(
       leftErr <= 1.5,
       `expected pill left (${settledPill.r.x}) within 1.5px of target left (${rectB.x}), err=${leftErr} ${dbg}`,
     );
     assert.ok(
       rightErr <= 1.5,
-      `expected pill right (${settledPill.r.x + settledPill.r.w}) within 1.5px of target right (${rectB.x + rectB.w}), err=${rightErr}`,
+      `expected pill right (${settledPill.r.x + settledPill.r.width}) within 1.5px of target right (${rectB.x + rectB.width}), err=${rightErr}`,
     );
     assert.ok(
-      settledPill.r.w > rectA.w + 40,
-      `expected pill width (${settledPill.r.w}) to grow from S (${rectA.w})`,
+      settledPill.r.width > rectA.width + 40,
+      `expected pill width (${settledPill.r.width}) to grow from S (${rectA.width})`,
     );
     assert.equal(frontLayer.live.length, 0);
 
@@ -973,12 +973,12 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
             item.r !== null &&
             item.r.y < barRect.y - 4 &&
             item.r.y > barRect.y - 30 &&
-            item.r.h > 20 &&
-            item.r.w < barRect.w - 10,
+            item.r.height > 20 &&
+            item.r.width < barRect.width - 10,
         );
       if (slices.length !== 3) return null;
-      const caps = slices.filter((s) => Math.abs(s.r.w - 14) <= 0.5).sort((a, b) => a.r.x - b.r.x);
-      const mid = slices.find((s) => Math.abs(s.r.w - 14) > 0.5);
+      const caps = slices.filter((s) => Math.abs(s.r.width - 14) <= 0.5).sort((a, b) => a.r.x - b.r.x);
+      const mid = slices.find((s) => Math.abs(s.r.width - 14) > 0.5);
       if (caps.length !== 2 || !mid) {
         slices.sort((a, b) => a.r.x - b.r.x);
         return { left: slices[0].r, mid: slices[1].r, right: slices[2].r };
@@ -994,7 +994,7 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
     const liveSettingsRect = screen.rect(tabSettings)!;
     let sawMidFlightStretch = false;
     let maxExtraStretch = 0;
-    const baseMaxW = Math.max(rectHome.w, liveSettingsRect.w);
+    const baseMaxW = Math.max(rectHome.width, liveSettingsRect.width);
 
     const animCounters = await trace(async () => {
       for (let i = 0; i < 25; i++) {
@@ -1004,17 +1004,17 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
           const s = await findSlices();
           if (s) {
             const dbgS = `i=${i} L=${JSON.stringify(s.left)} M=${JSON.stringify(s.mid)} R=${JSON.stringify(s.right)} home=${JSON.stringify(rectHome)} set=${JSON.stringify(rectSettings)}`;
-            assert.ok(s.mid.w > 0, `expected mid slice width > 0 mid-flight, got ${s.mid.w} ${dbgS}`);
+            assert.ok(s.mid.width > 0, `expected mid slice width > 0 mid-flight, got ${s.mid.width} ${dbgS}`);
             assert.ok(
-              s.mid.x <= s.left.x + s.left.w + 0.5,
-              `gap between left (${s.left.x + s.left.w}) and mid (${s.mid.x}) ${dbgS}`,
+              s.mid.x <= s.left.x + s.left.width + 0.5,
+              `gap between left (${s.left.x + s.left.width}) and mid (${s.mid.x}) ${dbgS}`,
             );
             assert.ok(
-              s.right.x <= s.mid.x + s.mid.w + 0.5,
-              `gap between mid (${s.mid.x + s.mid.w}) and right (${s.right.x}) ${dbgS}`,
+              s.right.x <= s.mid.x + s.mid.width + 0.5,
+              `gap between mid (${s.mid.x + s.mid.width}) and right (${s.right.x}) ${dbgS}`,
             );
-            const totalW = s.right.x + s.right.w - s.left.x;
-            const extra = totalW - rectSettings.w;
+            const totalW = s.right.x + s.right.width - s.left.x;
+            const extra = totalW - rectSettings.width;
             if (extra > 1) sawMidFlightStretch = true;
             if (totalW - baseMaxW > maxExtraStretch) maxExtraStretch = totalW - baseMaxW;
           }
@@ -1045,9 +1045,9 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
     );
     assert.ok(
       Math.abs(
-        settledRight.right.x + settledRight.right.w - (settledSettingsRect.x + settledSettingsRect.w),
+        settledRight.right.x + settledRight.right.width - (settledSettingsRect.x + settledSettingsRect.width),
       ) <= 1.5,
-      `expected right-settled right (${settledRight.right.x + settledRight.right.w}) within 1.5px of Settings right (${settledSettingsRect.x + settledSettingsRect.w})`,
+      `expected right-settled right (${settledRight.right.x + settledRight.right.width}) within 1.5px of Settings right (${settledSettingsRect.x + settledSettingsRect.width})`,
     );
 
     // Switch back left to "Home" and verify alignment & zero global particles.
@@ -1064,8 +1064,8 @@ test("SakugaTabs 3-slice bidirectional stretch, zero-layout motion, rapid interr
       `expected left-settled left (${settledLeft.left.x}) within 1.5px of Home (${settledHomeRect.x})`,
     );
     assert.ok(
-      Math.abs(settledLeft.right.x + settledLeft.right.w - (settledHomeRect.x + settledHomeRect.w)) <= 1.5,
-      `expected left-settled right (${settledLeft.right.x + settledLeft.right.w}) within 1.5px of Home right (${settledHomeRect.x + settledHomeRect.w})`,
+      Math.abs(settledLeft.right.x + settledLeft.right.width - (settledHomeRect.x + settledHomeRect.width)) <= 1.5,
+      `expected left-settled right (${settledLeft.right.x + settledLeft.right.width}) within 1.5px of Home right (${settledHomeRect.x + settledHomeRect.width})`,
     );
     assert.equal(frontLayer.live.length, 0);
     assert.ok(sawMidFlightStretch || maxExtraStretch >= 0);
@@ -1130,16 +1130,16 @@ test("SakugaInput and SakugaSlider preserve props.style widths", async () => {
   const inputRect = screen.rect(inputId);
   assert.ok(inputRect, "expected SakugaInput rect");
   assert.ok(
-    Math.abs(inputRect.w - 320) <= 1,
-    `expected SakugaInput width ≈ 320, got ${inputRect.w}`,
+    Math.abs(inputRect.width - 320) <= 1,
+    `expected SakugaInput width ≈ 320, got ${inputRect.width}`,
   );
 
   const sliderId = await screen.byRole("slider", { name: "Styled Slider" });
   const sliderRect = screen.rect(sliderId);
   assert.ok(sliderRect, "expected SakugaSlider rect");
   assert.ok(
-    Math.abs(sliderRect.w - 300) <= 1,
-    `expected SakugaSlider width ≈ 300, got ${sliderRect.w}`,
+    Math.abs(sliderRect.width - 300) <= 1,
+    `expected SakugaSlider width ≈ 300, got ${sliderRect.width}`,
   );
 });
 
@@ -1530,9 +1530,9 @@ test("All 29 FX-bearing Sakuga controls route VFX to local layers (only allowlis
     const holdNode = await screen.byRole("button", { name: "FXHold" });
     const holdRect = screen.rect(holdNode);
     assert.ok(holdRect);
-    await fire.pointer("down", { x: holdRect.x + holdRect.w * 0.5, y: holdRect.y + holdRect.h * 0.5 });
+    await fire.pointer("down", { x: holdRect.x + holdRect.width * 0.5, y: holdRect.y + holdRect.height * 0.5 });
     await pump(180);
-    await fire.pointer("up", { x: holdRect.x + holdRect.w * 0.5, y: holdRect.y + holdRect.h * 0.5 });
+    await fire.pointer("up", { x: holdRect.x + holdRect.width * 0.5, y: holdRect.y + holdRect.height * 0.5 });
     await pump(80);
     assertGlobalClean("SakugaHoldButton");
 
@@ -1627,16 +1627,16 @@ test("SakugaCopy pill wraps command text and Copy button cleanly without overflo
   assert.ok(pillRect && cmdRect && copyRect);
 
   assert.ok(
-    cmdRect.x >= pillRect.x && cmdRect.x + cmdRect.w <= pillRect.x + pillRect.w,
+    cmdRect.x >= pillRect.x && cmdRect.x + cmdRect.width <= pillRect.x + pillRect.width,
     `command text (${JSON.stringify(cmdRect)}) overflowed pill (${JSON.stringify(pillRect)})`,
   );
   assert.ok(
-    copyRect.x >= pillRect.x && copyRect.x + copyRect.w <= pillRect.x + pillRect.w,
+    copyRect.x >= pillRect.x && copyRect.x + copyRect.width <= pillRect.x + pillRect.width,
     `Copy button (${JSON.stringify(copyRect)}) overflowed pill (${JSON.stringify(pillRect)})`,
   );
   assert.ok(
-    copyRect.x >= cmdRect.x + cmdRect.w,
-    `Copy button (${copyRect.x}) overlapped command text right (${cmdRect.x + cmdRect.w})`,
+    copyRect.x >= cmdRect.x + cmdRect.width,
+    `Copy button (${copyRect.x}) overlapped command text right (${cmdRect.x + cmdRect.width})`,
   );
 });
 
@@ -1725,16 +1725,16 @@ test("SakugaInput supports percentage width, parent resize, flex sizing, and def
   assert.ok(pctRect1 && flexRect && defRect);
 
   assert.ok(
-    Math.abs(pctRect1.w - 500) <= 1,
-    `expected 100% width input to be 500px, got ${pctRect1.w}`,
+    Math.abs(pctRect1.width - 500) <= 1,
+    `expected 100% width input to be 500px, got ${pctRect1.width}`,
   );
   assert.ok(
-    Math.abs(flexRect.w - 400) <= 1,
-    `expected flexGrow:1 input in 500px row with 100px sibling to be 400px, got ${flexRect.w}`,
+    Math.abs(flexRect.width - 400) <= 1,
+    `expected flexGrow:1 input in 500px row with 100px sibling to be 400px, got ${flexRect.width}`,
   );
   assert.ok(
-    Math.abs(defRect.w - 230) <= 1,
-    `expected default SakugaInput width to be 230px, got ${defRect.w}`,
+    Math.abs(defRect.width - 230) <= 1,
+    `expected default SakugaInput width to be 230px, got ${defRect.width}`,
   );
 
   // Resize parent container from 500px to 360px and verify percentage input tracks it.
@@ -1743,8 +1743,8 @@ test("SakugaInput supports percentage width, parent resize, flex sizing, and def
   const pctRect2 = screen.rect(pctId);
   assert.ok(pctRect2);
   assert.ok(
-    Math.abs(pctRect2.w - 360) <= 1,
-    `expected resized 100% width input to be 360px, got ${pctRect2.w}`,
+    Math.abs(pctRect2.width - 360) <= 1,
+    `expected resized 100% width input to be 360px, got ${pctRect2.width}`,
   );
 });
 
@@ -1794,12 +1794,12 @@ test("SakugaTabs controlled mode stays aligned when accepted and stays put when 
             item.r !== null &&
             item.r.y < barRect.y - 4 &&
             item.r.y > barRect.y - 30 &&
-            item.r.h > 20 &&
-            item.r.w < barRect.w - 10,
+            item.r.height > 20 &&
+            item.r.width < barRect.width - 10,
         );
       if (slices.length !== 3) return null;
-      const caps = slices.filter((s) => Math.abs(s.r.w - 14) <= 0.5).sort((a, b) => a.r.x - b.r.x);
-      const mid = slices.find((s) => Math.abs(s.r.w - 14) > 0.5);
+      const caps = slices.filter((s) => Math.abs(s.r.width - 14) <= 0.5).sort((a, b) => a.r.x - b.r.x);
+      const mid = slices.find((s) => Math.abs(s.r.width - 14) > 0.5);
       if (caps.length !== 2 || !mid) return null;
       return { left: caps[0].r, mid: mid.r, right: caps[1].r };
     };
@@ -1838,9 +1838,9 @@ test("SakugaTabs controlled mode stays aligned when accepted and stays put when 
     );
     assert.ok(
       Math.abs(
-        acceptedSlices.right.x + acceptedSlices.right.w - (liveSettingsRect.x + liveSettingsRect.w),
+        acceptedSlices.right.x + acceptedSlices.right.width - (liveSettingsRect.x + liveSettingsRect.width),
       ) <= 1,
-      `controlled accepted right err: ind=${acceptedSlices.right.x + acceptedSlices.right.w}, tab=${liveSettingsRect.x + liveSettingsRect.w}`,
+      `controlled accepted right err: ind=${acceptedSlices.right.x + acceptedSlices.right.width}, tab=${liveSettingsRect.x + liveSettingsRect.width}`,
     );
 
     // Scenario B: Controlled reject keeps indicator on Home and triggers 0 arrival haptics.

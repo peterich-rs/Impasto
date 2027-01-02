@@ -36,7 +36,7 @@ type WatchlistState = {
 };
 
 /**
- * Watchlist state backed by a native Solid2 store.
+ * Watchlist state backed by a native store.
  * `lookup[symbol]` provides O(1) membership and O(1) reactive fan-out so toggling
  * one star updates only that symbol's row instead of every visible row.
  */

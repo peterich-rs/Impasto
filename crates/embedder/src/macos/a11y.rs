@@ -10,12 +10,13 @@ use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibilityButtonRole, NSAccessibilityCheckBoxRole, NSAccessibilityComboBoxRole,
-    NSAccessibilityGroupRole, NSAccessibilityImageRole, NSAccessibilityListRole,
-    NSAccessibilityMenuItemRole, NSAccessibilityMenuRole, NSAccessibilityOutlineRole,
+    NSAccessibilityGroupRole, NSAccessibilityImageRole, NSAccessibilityIncrementorRole,
+    NSAccessibilityLinkRole, NSAccessibilityListRole, NSAccessibilityMenuItemRole,
+    NSAccessibilityMenuRole, NSAccessibilityOutlineRole, NSAccessibilityProgressIndicatorRole,
     NSAccessibilityRadioButtonRole, NSAccessibilityRole, NSAccessibilityRowRole,
     NSAccessibilityScrollAreaRole, NSAccessibilitySliderRole, NSAccessibilitySplitterRole,
     NSAccessibilityStaticTextRole, NSAccessibilityTabGroupRole, NSAccessibilityTableRole,
-    NSAccessibilityTextFieldRole, NSView,
+    NSAccessibilityTextFieldRole, NSAccessibilityToolbarRole, NSView,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRange, NSRect, NSString};
@@ -67,6 +68,10 @@ pub enum AxRole {
     Splitter,
     TabGroup,
     Table,
+    ProgressIndicator,
+    Incrementor,
+    Toolbar,
+    Link,
 }
 
 /// Stable slot for one [`crate::types::SemanticsId`]. Disappeared ids are dropped.
@@ -145,6 +150,19 @@ pub fn ax_role(role: crate::types::SemanticsRole) -> Option<AxRole> {
         crate::types::SemanticsRole::Menu => Some(AxRole::Menu),
         crate::types::SemanticsRole::MenuItem => Some(AxRole::MenuItem),
         crate::types::SemanticsRole::Separator => Some(AxRole::Splitter),
+        crate::types::SemanticsRole::Dialog
+        | crate::types::SemanticsRole::AlertDialog
+        | crate::types::SemanticsRole::Alert
+        | crate::types::SemanticsRole::Status
+        | crate::types::SemanticsRole::Group
+        | crate::types::SemanticsRole::Complementary => Some(AxRole::Group),
+        crate::types::SemanticsRole::ProgressBar => Some(AxRole::ProgressIndicator),
+        crate::types::SemanticsRole::List => Some(AxRole::List),
+        crate::types::SemanticsRole::ListItem => Some(AxRole::Row),
+        crate::types::SemanticsRole::SpinButton => Some(AxRole::Incrementor),
+        crate::types::SemanticsRole::Toolbar => Some(AxRole::Toolbar),
+        crate::types::SemanticsRole::Heading => Some(AxRole::StaticText),
+        crate::types::SemanticsRole::Link => Some(AxRole::Link),
     }
 }
 
@@ -245,6 +263,19 @@ define_class!(
                     crate::types::SemanticsRole::Menu => Some(NSAccessibilityMenuRole.retain()),
                     crate::types::SemanticsRole::MenuItem => Some(NSAccessibilityMenuItemRole.retain()),
                     crate::types::SemanticsRole::Separator => Some(NSAccessibilitySplitterRole.retain()),
+                    crate::types::SemanticsRole::Dialog
+                    | crate::types::SemanticsRole::AlertDialog
+                    | crate::types::SemanticsRole::Alert
+                    | crate::types::SemanticsRole::Status
+                    | crate::types::SemanticsRole::Group
+                    | crate::types::SemanticsRole::Complementary => Some(NSAccessibilityGroupRole.retain()),
+                    crate::types::SemanticsRole::ProgressBar => Some(NSAccessibilityProgressIndicatorRole.retain()),
+                    crate::types::SemanticsRole::List => Some(NSAccessibilityListRole.retain()),
+                    crate::types::SemanticsRole::ListItem => Some(NSAccessibilityRowRole.retain()),
+                    crate::types::SemanticsRole::SpinButton => Some(NSAccessibilityIncrementorRole.retain()),
+                    crate::types::SemanticsRole::Toolbar => Some(NSAccessibilityToolbarRole.retain()),
+                    crate::types::SemanticsRole::Heading => Some(NSAccessibilityStaticTextRole.retain()),
+                    crate::types::SemanticsRole::Link => Some(NSAccessibilityLinkRole.retain()),
                 }
             }
         }
@@ -648,5 +679,28 @@ mod tests {
         let text = node(3, None, SemanticsRole::Text, "Hi");
         assert!(button.actions.contains(SemanticsActions::ACTIVATE));
         assert!(!text.actions.contains(SemanticsActions::ACTIVATE));
+    }
+
+    #[test]
+    fn extended_semantics_roles_map_to_appkit_roles() {
+        assert_eq!(ax_role(SemanticsRole::Dialog), Some(AxRole::Group));
+        assert_eq!(ax_role(SemanticsRole::AlertDialog), Some(AxRole::Group));
+        assert_eq!(ax_role(SemanticsRole::Alert), Some(AxRole::Group));
+        assert_eq!(ax_role(SemanticsRole::Status), Some(AxRole::Group));
+        assert_eq!(
+            ax_role(SemanticsRole::ProgressBar),
+            Some(AxRole::ProgressIndicator)
+        );
+        assert_eq!(ax_role(SemanticsRole::List), Some(AxRole::List));
+        assert_eq!(ax_role(SemanticsRole::ListItem), Some(AxRole::Row));
+        assert_eq!(ax_role(SemanticsRole::Group), Some(AxRole::Group));
+        assert_eq!(
+            ax_role(SemanticsRole::SpinButton),
+            Some(AxRole::Incrementor)
+        );
+        assert_eq!(ax_role(SemanticsRole::Complementary), Some(AxRole::Group));
+        assert_eq!(ax_role(SemanticsRole::Toolbar), Some(AxRole::Toolbar));
+        assert_eq!(ax_role(SemanticsRole::Heading), Some(AxRole::StaticText));
+        assert_eq!(ax_role(SemanticsRole::Link), Some(AxRole::Link));
     }
 }

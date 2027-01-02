@@ -9,17 +9,10 @@ DEFAULT_CFG="${SCRIPT_DIR}/VsyncOwnership.cfg"
 
 COVERED_FILES=(
   "crates/engine/src/host/scheduler.rs"
-  "crates/engine/src/host/runtime/compositor_animation.rs"
-  "crates/engine/src/host/runtime.rs"
-  "crates/engine/src/host/runtime/boot.rs"
-  "crates/engine/src/host/runtime/raster_engine.rs"
-  "crates/engine/src/host/runtime/frame_cmds.rs"
-  "crates/engine/src/host/runtime/ui_frame.rs"
-  "crates/engine/src/host/runtime/session_cmds.rs"
-  "crates/engine/src/host/runtime/surface_cmds.rs"
-  "crates/engine/src/host/queue.rs"
+  "crates/engine/src/host/multi_window/compositor.rs"
   "crates/engine/src/host/multi_window/surface_core.rs"
   "crates/engine/src/host/multi_window/script_core.rs"
+  "crates/engine/src/host/multi_window/shared_raster.rs"
   "crates/embedder/src/display_clock.rs"
   "crates/embedder/src/android/vsync.rs"
   "crates/embedder/src/macos/vsync.rs"
@@ -152,10 +145,10 @@ update_baseline() {
 }
 
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage:
   check.sh [SPEC] [CFG]      Run TLC model checking on VsyncOwnership.tla
-  check.sh --check-drift     Verify the 17 covered files match tools/vsync-ownership/covered.sha256
+  check.sh --check-drift     Verify the ${#COVERED_FILES[@]} covered files match tools/vsync-ownership/covered.sha256
   check.sh --update-baseline Recompute tools/vsync-ownership/covered.sha256 from the current working tree
 EOF
 }

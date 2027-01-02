@@ -44,6 +44,14 @@ mod bridge {
             value: Vec<u8>,
         }
 
+        struct StoragePaths {
+            real_root: String,
+            kv_path: String,
+            crc_path: String,
+            encoded: bool,
+            case_sensitive: bool,
+        }
+
         unsafe extern "C++" {
             include!("mmkv_bridge.hpp");
 
@@ -57,7 +65,9 @@ mod bridge {
                 aes256: bool,
             ) -> Result<UniquePtr<MmkvInstance>>;
 
-            fn remove_storage(root_dir: &str, id: &str) -> bool;
+            fn resolve_storage_paths(root_dir: &str, id: &str) -> Result<StoragePaths>;
+
+            fn remove_storage(root_dir: &str, id: &str) -> Result<bool>;
 
             fn is_valid(&self) -> bool;
             fn set_string(&self, key: &str, value: &str) -> Result<bool>;
@@ -116,6 +126,14 @@ mod ffi {
         pub value: Vec<u8>,
     }
 
+    pub struct StoragePaths {
+        pub real_root: String,
+        pub kv_path: String,
+        pub crc_path: String,
+        pub encoded: bool,
+        pub case_sensitive: bool,
+    }
+
     pub struct MmkvInstance;
 
     pub struct UniquePtr<T>(T);
@@ -140,8 +158,20 @@ mod ffi {
         Ok(UniquePtr(MmkvInstance))
     }
 
-    pub fn remove_storage(_root_dir: &str, _id: &str) -> bool {
-        false
+    pub fn resolve_storage_paths(root_dir: &str, id: &str) -> Result<StoragePaths, &'static str> {
+        let kv_path = format!("{root_dir}/{id}");
+        let crc_path = format!("{kv_path}.crc");
+        Ok(StoragePaths {
+            real_root: root_dir.to_owned(),
+            kv_path,
+            crc_path,
+            encoded: false,
+            case_sensitive: true,
+        })
+    }
+
+    pub fn remove_storage(_root_dir: &str, _id: &str) -> Result<bool, &'static str> {
+        Ok(false)
     }
 
     impl MmkvInstance {
@@ -291,6 +321,7 @@ struct CryptSpec {
 
 struct StoreInner {
     registry_key: PathBuf,
+    registry_keys: [PathBuf; 2],
     root: PathBuf,
     id: String,
     crypt: Mutex<Option<CryptSpec>>,
@@ -298,13 +329,20 @@ struct StoreInner {
 }
 
 enum RegistrySlot {
-    Opening,
+    Opening {
+        owner: PathBuf,
+    },
     Open {
+        owner: PathBuf,
         inner: Arc<StoreInner>,
         open_handles: usize,
     },
-    Closing,
-    Deleting,
+    Closing {
+        owner: PathBuf,
+    },
+    Deleting {
+        owner: PathBuf,
+    },
 }
 
 struct StoreRegistry {
@@ -327,9 +365,22 @@ fn store_registry() -> &'static StoreRegistry {
     REGISTRY.get_or_init(StoreRegistry::new)
 }
 
+fn remove_owned_slots(
+    map: &mut std::collections::BTreeMap<PathBuf, RegistrySlot>,
+    keys: &[PathBuf; 2],
+    predicate: impl Fn(&RegistrySlot) -> bool,
+) {
+    for key in keys {
+        if map.get(key).is_some_and(&predicate) {
+            map.remove(key);
+        }
+    }
+}
+
 struct OpenGuard<'a> {
     registry: &'a StoreRegistry,
-    key: PathBuf,
+    owner: PathBuf,
+    keys: [PathBuf; 2],
     committed: bool,
 }
 
@@ -341,9 +392,11 @@ impl Drop for OpenGuard<'_> {
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(map.get(&self.key), Some(RegistrySlot::Opening)) {
-                map.remove(&self.key);
-            }
+            remove_owned_slots(
+                &mut map,
+                &self.keys,
+                |slot| matches!(slot, RegistrySlot::Opening { owner } if owner == &self.owner),
+            );
             self.registry.changed.notify_all();
         }
     }
@@ -351,7 +404,8 @@ impl Drop for OpenGuard<'_> {
 
 struct CloseGuard<'a> {
     registry: &'a StoreRegistry,
-    key: PathBuf,
+    owner: PathBuf,
+    keys: [PathBuf; 2],
 }
 
 impl Drop for CloseGuard<'_> {
@@ -361,16 +415,19 @@ impl Drop for CloseGuard<'_> {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(map.get(&self.key), Some(RegistrySlot::Closing)) {
-            map.remove(&self.key);
-        }
+        remove_owned_slots(
+            &mut map,
+            &self.keys,
+            |slot| matches!(slot, RegistrySlot::Closing { owner } if owner == &self.owner),
+        );
         self.registry.changed.notify_all();
     }
 }
 
 struct DeleteGuard<'a> {
     registry: &'a StoreRegistry,
-    key: PathBuf,
+    owner: PathBuf,
+    keys: [PathBuf; 2],
 }
 
 impl Drop for DeleteGuard<'_> {
@@ -380,20 +437,151 @@ impl Drop for DeleteGuard<'_> {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(map.get(&self.key), Some(RegistrySlot::Deleting)) {
-            map.remove(&self.key);
-        }
+        remove_owned_slots(
+            &mut map,
+            &self.keys,
+            |slot| matches!(slot, RegistrySlot::Deleting { owner } if owner == &self.owner),
+        );
         self.registry.changed.notify_all();
     }
 }
 
-fn canonical_store_key(root: &Path, id: &str) -> Result<PathBuf, MmkvError> {
+/// Canonical physical paths and lock keys for an MMKV store as resolved by MMKV itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedStoragePaths {
+    pub canonical_root: PathBuf,
+    pub primary_path: PathBuf,
+    pub crc_path: PathBuf,
+    pub primary_key: PathBuf,
+    pub crc_key: PathBuf,
+    pub encoded: bool,
+}
+
+fn reject_file_symlink(path: &Path) -> Result<(), MmkvError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(MmkvError::InvalidArgument(format!(
+            "storage path cannot be a symlink: {path:?}"
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MmkvError::Io(err.to_string())),
+    }
+}
+
+fn fold_key_leaf_for_case_insensitive(resolved: &Path) -> PathBuf {
+    let Some(file_name) = resolved.file_name().and_then(|name| name.to_str()) else {
+        return resolved.to_path_buf();
+    };
+    let folded = file_name.to_lowercase();
+    match resolved.parent() {
+        Some(parent) => parent.join(folded),
+        None => PathBuf::from(folded),
+    }
+}
+
+/// Resolves an MMKV store's native physical paths and registry lock keys, rejecting
+/// reserved `.crc` targets and file-level symlinks without creating directories.
+///
+/// # Errors
+/// Returns [`MmkvError::InvalidArgument`] if `id` is invalid, either path is a symlink,
+/// the canonical primary filename ends with `.crc`, or both paths resolve to the same target.
+pub fn resolve_storage_paths(root: &Path, id: &str) -> Result<ResolvedStoragePaths, MmkvError> {
+    let id = normalize_id(Some(id))?;
     let canonical_root = canonicalize_target(root).map_err(|err| MmkvError::Io(err.to_string()))?;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let leaf = id.to_lowercase();
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let leaf = id;
-    Ok(canonical_root.join(leaf))
+    let root_str = canonical_root
+        .to_str()
+        .ok_or_else(|| MmkvError::InvalidArgument("storage root path is not UTF-8".into()))?;
+    let native =
+        ffi::resolve_storage_paths(root_str, &id).map_err(|err| MmkvError::Io(err.to_string()))?;
+    let real_root = PathBuf::from(&native.real_root);
+    let primary_path = PathBuf::from(&native.kv_path);
+    let crc_path = PathBuf::from(&native.crc_path);
+
+    if native.encoded
+        && let Some(special_dir) = primary_path.parent()
+    {
+        match fs::symlink_metadata(special_dir) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(MmkvError::InvalidArgument(
+                    "MMKV specialCharacter directory cannot be a symlink or non-directory".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(MmkvError::Io(err.to_string())),
+        }
+    }
+    reject_file_symlink(&primary_path)?;
+    reject_file_symlink(&crc_path)?;
+
+    let primary_resolved =
+        canonicalize_target(&primary_path).map_err(|err| MmkvError::Io(err.to_string()))?;
+    let crc_resolved =
+        canonicalize_target(&crc_path).map_err(|err| MmkvError::Io(err.to_string()))?;
+    if primary_resolved
+        .file_name()
+        .is_some_and(|part| has_reserved_crc_suffix_bytes(part.as_encoded_bytes()))
+    {
+        return Err(MmkvError::InvalidArgument(
+            "storage target cannot end with reserved .crc suffix".into(),
+        ));
+    }
+    if primary_resolved == crc_resolved {
+        return Err(MmkvError::InvalidArgument(
+            "storage file and .crc companion resolve to the same path".into(),
+        ));
+    }
+
+    let (primary_key, crc_key) = if !native.encoded && !native.case_sensitive {
+        (
+            fold_key_leaf_for_case_insensitive(&primary_resolved),
+            fold_key_leaf_for_case_insensitive(&crc_resolved),
+        )
+    } else {
+        (primary_resolved, crc_resolved)
+    };
+    if primary_key == crc_key {
+        return Err(MmkvError::InvalidArgument(
+            "storage file and .crc companion resolve to the same lock key".into(),
+        ));
+    }
+
+    Ok(ResolvedStoragePaths {
+        canonical_root: real_root,
+        primary_path,
+        crc_path,
+        primary_key,
+        crc_key,
+        encoded: native.encoded,
+    })
+}
+
+/// Rejects destructive open or delete operations when a store's `.crc` companion path
+/// appears to be a legacy standalone MMKV database (both `<id>.crc` and `<id>.crc.crc` exist).
+///
+/// # Errors
+/// Returns [`MmkvError::InvalidArgument`] when both companion files exist, or [`MmkvError::Io`]
+/// on non-`ENOENT` filesystem metadata failures.
+pub fn ensure_companion_crc_not_standalone(crc_path: &Path) -> Result<(), MmkvError> {
+    let crc_exists = match fs::symlink_metadata(crc_path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(MmkvError::Io(err.to_string())),
+    };
+    if !crc_exists {
+        return Ok(());
+    }
+    let mut double_crc_os = crc_path.as_os_str().to_os_string();
+    double_crc_os.push(".crc");
+    let double_crc = PathBuf::from(double_crc_os);
+    match fs::symlink_metadata(&double_crc) {
+        Ok(_) => Err(MmkvError::InvalidArgument(
+            "refusing to open or delete companion path that is a legacy standalone MMKV store"
+                .into(),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MmkvError::Io(err.to_string())),
+    }
 }
 
 /// Safe, thread-safe handle to a single MMKV instance inside a namespace root.
@@ -409,9 +597,11 @@ impl Clone for MmkvStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(RegistrySlot::Open {
+            owner,
             inner,
             open_handles,
         }) = map.get_mut(&self.inner.registry_key)
+            && owner == &self.inner.registry_key
             && Arc::ptr_eq(inner, &self.inner)
         {
             *open_handles = open_handles.saturating_add(1);
@@ -432,9 +622,11 @@ impl Drop for MmkvStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(RegistrySlot::Open {
+                    owner,
                     inner,
                     open_handles,
                 }) = map.get_mut(&self.inner.registry_key)
+                    && owner == &self.inner.registry_key
                     && Arc::ptr_eq(inner, &self.inner)
                 {
                     *open_handles = open_handles.saturating_sub(1);
@@ -442,7 +634,14 @@ impl Drop for MmkvStore {
                         // Transition to Closing BEFORE releasing the registry lock so
                         // concurrent open()/remove_storage() callers wait until
                         // MMKV::close() finishes on the C++ singleton.
-                        map.insert(self.inner.registry_key.clone(), RegistrySlot::Closing);
+                        for key in &self.inner.registry_keys {
+                            map.insert(
+                                key.clone(),
+                                RegistrySlot::Closing {
+                                    owner: self.inner.registry_key.clone(),
+                                },
+                            );
+                        }
                         true
                     } else {
                         false
@@ -454,7 +653,8 @@ impl Drop for MmkvStore {
             if close {
                 let _close_guard = CloseGuard {
                     registry,
-                    key: self.inner.registry_key.clone(),
+                    owner: self.inner.registry_key.clone(),
+                    keys: self.inner.registry_keys.clone(),
                 };
                 let mut guard = self
                     .inner
@@ -499,10 +699,13 @@ impl MmkvStore {
         let id = normalize_id(config.id.as_deref())?;
         let crypt = validate_crypt_spec(config.encryption_key, config.aes256)?;
         let root = prepare_root(root_dir.as_ref())?;
-        let root_str = root
+        let resolved = resolve_storage_paths(&root, &id)?;
+        let root_str = resolved
+            .canonical_root
             .to_str()
             .ok_or_else(|| MmkvError::InvalidArgument("storage root path is not UTF-8".into()))?;
-        let registry_key = canonical_store_key(&root, &id)?;
+        let registry_keys = [resolved.primary_key, resolved.crc_key];
+        let registry_key = registry_keys[0].clone();
         let registry = store_registry();
 
         {
@@ -513,9 +716,10 @@ impl MmkvStore {
             loop {
                 match map.get_mut(&registry_key) {
                     Some(RegistrySlot::Open {
+                        owner,
                         inner,
                         open_handles,
-                    }) => {
+                    }) if owner == &registry_key => {
                         let current = inner
                             .crypt
                             .lock()
@@ -534,23 +738,43 @@ impl MmkvStore {
                         });
                     }
                     Some(
-                        RegistrySlot::Opening | RegistrySlot::Closing | RegistrySlot::Deleting,
-                    ) => {
+                        RegistrySlot::Opening { owner }
+                        | RegistrySlot::Closing { owner }
+                        | RegistrySlot::Deleting { owner },
+                    ) if owner == &registry_key => {
                         map = registry.changed.wait(map).map_err(|_| {
                             MmkvError::Native("storage registry lock poisoned".into())
                         })?;
+                        continue;
                     }
-                    None => {
-                        map.insert(registry_key.clone(), RegistrySlot::Opening);
-                        break;
+                    Some(_) => {
+                        return Err(MmkvError::Busy(format!(
+                            "storage '{id}' conflicts with an active store or .crc companion"
+                        )));
                     }
+                    None => {}
                 }
+                if registry_keys.iter().any(|key| map.contains_key(key)) {
+                    return Err(MmkvError::Busy(format!(
+                        "storage '{id}' conflicts with an active store or .crc companion"
+                    )));
+                }
+                for key in &registry_keys {
+                    map.insert(
+                        key.clone(),
+                        RegistrySlot::Opening {
+                            owner: registry_key.clone(),
+                        },
+                    );
+                }
+                break;
             }
         }
 
         let mut open_guard = OpenGuard {
             registry,
-            key: registry_key.clone(),
+            owner: registry_key.clone(),
+            keys: registry_keys.clone(),
             committed: false,
         };
 
@@ -558,6 +782,7 @@ impl MmkvStore {
             Some(spec) => (true, spec.key.as_slice(), spec.aes256),
             None => (false, &[][..], false),
         };
+        ensure_companion_crc_not_standalone(&resolved.crc_path)?;
         let handle = ffi::open_handle(root_str, &id, has_key, key_bytes, aes256)
             .map_err(|err| MmkvError::Native(err.to_string()))?;
         if !handle.as_ref().is_some_and(ffi::MmkvInstance::is_valid) {
@@ -566,6 +791,7 @@ impl MmkvStore {
 
         let inner = Arc::new(StoreInner {
             registry_key: registry_key.clone(),
+            registry_keys: registry_keys.clone(),
             root,
             id,
             crypt: Mutex::new(crypt),
@@ -576,13 +802,16 @@ impl MmkvStore {
                 .entries
                 .lock()
                 .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
-            map.insert(
-                registry_key,
-                RegistrySlot::Open {
-                    inner: Arc::clone(&inner),
-                    open_handles: 1,
-                },
-            );
+            for key in &registry_keys {
+                map.insert(
+                    key.clone(),
+                    RegistrySlot::Open {
+                        owner: registry_key.clone(),
+                        inner: Arc::clone(&inner),
+                        open_handles: 1,
+                    },
+                );
+            }
             open_guard.committed = true;
             registry.changed.notify_all();
         }
@@ -826,17 +1055,23 @@ impl MmkvStore {
     pub fn remove_storage(root_dir: impl AsRef<Path>, id: &str) -> Result<bool, MmkvError> {
         let id = normalize_id(Some(id))?;
         let root_ref = root_dir.as_ref();
-        if !root_ref.exists() {
+        if !root_ref
+            .try_exists()
+            .map_err(|err| MmkvError::Io(err.to_string()))?
+        {
             return Ok(false);
         }
         let root = root_ref
             .canonicalize()
             .map_err(|err| MmkvError::Io(err.to_string()))?;
-        let root_str = root
+        let resolved = resolve_storage_paths(&root, &id)?;
+        let root_str = resolved
+            .canonical_root
             .to_str()
             .ok_or_else(|| MmkvError::InvalidArgument("storage root path is not UTF-8".into()))?;
 
-        let key = canonical_store_key(&root, &id)?;
+        let keys = [resolved.primary_key, resolved.crc_key];
+        let owner_key = keys[0].clone();
         let registry = store_registry();
         {
             let mut map = registry
@@ -844,28 +1079,52 @@ impl MmkvStore {
                 .lock()
                 .map_err(|_| MmkvError::Native("storage registry lock poisoned".into()))?;
             loop {
-                match map.get(&key) {
+                match map.get(&owner_key) {
                     Some(RegistrySlot::Open { .. }) => {
                         return Err(MmkvError::Busy(format!(
                             "storage '{id}' is still open; close all handles before deleting"
                         )));
                     }
                     Some(
-                        RegistrySlot::Opening | RegistrySlot::Closing | RegistrySlot::Deleting,
-                    ) => {
+                        RegistrySlot::Opening { owner }
+                        | RegistrySlot::Closing { owner }
+                        | RegistrySlot::Deleting { owner },
+                    ) if owner == &owner_key => {
                         map = registry.changed.wait(map).map_err(|_| {
                             MmkvError::Native("storage registry lock poisoned".into())
                         })?;
+                        continue;
                     }
-                    None => {
-                        map.insert(key.clone(), RegistrySlot::Deleting);
-                        break;
+                    Some(_) => {
+                        return Err(MmkvError::Busy(format!(
+                            "storage '{id}' conflicts with an active store or .crc companion"
+                        )));
                     }
+                    None => {}
                 }
+                if keys.iter().any(|key| map.contains_key(key)) {
+                    return Err(MmkvError::Busy(format!(
+                        "storage '{id}' conflicts with an active store or .crc companion"
+                    )));
+                }
+                for key in &keys {
+                    map.insert(
+                        key.clone(),
+                        RegistrySlot::Deleting {
+                            owner: owner_key.clone(),
+                        },
+                    );
+                }
+                break;
             }
         }
-        let _delete_guard = DeleteGuard { registry, key };
-        Ok(ffi::remove_storage(root_str, &id))
+        let _delete_guard = DeleteGuard {
+            registry,
+            owner: owner_key,
+            keys,
+        };
+        ensure_companion_crc_not_standalone(&resolved.crc_path)?;
+        ffi::remove_storage(root_str, &id).map_err(|err| MmkvError::Io(err.to_string()))
     }
 }
 
@@ -876,6 +1135,16 @@ fn prepare_root(root_dir: &Path) -> Result<PathBuf, MmkvError> {
         .map_err(|err| MmkvError::Io(err.to_string()))
 }
 
+fn has_reserved_crc_suffix_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".crc")
+}
+
+fn has_reserved_crc_suffix(raw: &str) -> bool {
+    has_reserved_crc_suffix_bytes(raw.as_bytes())
+}
+
+const SPECIAL_CHARACTER_DIR: &str = "specialCharacter";
+
 fn normalize_id(id: Option<&str>) -> Result<String, MmkvError> {
     let raw = id.unwrap_or(DEFAULT_STORE_ID);
     if raw.is_empty()
@@ -883,6 +1152,8 @@ fn normalize_id(id: Option<&str>) -> Result<String, MmkvError> {
         || raw == ".."
         || raw.contains(['/', '\\', '\0'])
         || raw.contains("..")
+        || raw.eq_ignore_ascii_case(SPECIAL_CHARACTER_DIR)
+        || has_reserved_crc_suffix(raw)
     {
         return Err(MmkvError::InvalidArgument(format!(
             "invalid storage id {raw:?}"
@@ -1214,5 +1485,316 @@ mod tests {
         drop(upper);
         drop(lower);
         assert!(MmkvStore::remove_storage(dir.path(), "default").unwrap());
+    }
+
+    #[test]
+    fn crc_suffix_is_reserved_and_independent_stores_survive_reopen() {
+        let dir = TempDir::new().unwrap();
+        for reserved in ["alpha.crc", "alpha.CRC", ".crc"] {
+            assert!(matches!(
+                MmkvStore::open(
+                    dir.path(),
+                    StoreConfig {
+                        id: Some(reserved.into()),
+                        ..StoreConfig::default()
+                    },
+                ),
+                Err(MmkvError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                MmkvStore::remove_storage(dir.path(), reserved),
+                Err(MmkvError::InvalidArgument(_))
+            ));
+        }
+
+        let alpha = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("alpha".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        alpha.set_string("name", "alpha-data").unwrap();
+        alpha.sync().unwrap();
+        drop(alpha);
+
+        let beta = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("beta".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        beta.set_string("name", "beta-data").unwrap();
+        beta.sync().unwrap();
+        drop(beta);
+
+        assert!(MmkvStore::remove_storage(dir.path(), "alpha").unwrap());
+        let beta_reopened = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("beta".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            beta_reopened.get_string("name").unwrap().as_deref(),
+            Some("beta-data")
+        );
+        drop(beta_reopened);
+        assert!(MmkvStore::remove_storage(dir.path(), "beta").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_aliasing_primary_to_crc_and_reports_unlink_errors() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = TempDir::new().unwrap();
+        let primary = dir.path().join("alias");
+        let crc = dir.path().join("alias.crc");
+        fs::write(&crc, b"crc").unwrap();
+        symlink(&crc, &primary).unwrap();
+        assert!(matches!(
+            MmkvStore::open(
+                dir.path(),
+                StoreConfig {
+                    id: Some("alias".into()),
+                    ..StoreConfig::default()
+                },
+            ),
+            Err(MmkvError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            MmkvStore::remove_storage(dir.path(), "alias"),
+            Err(MmkvError::InvalidArgument(_))
+        ));
+
+        // Corrupt/unreadable .crc branch must remove both kv and .crc files when dir is writable.
+        let corrupt_dir = TempDir::new().unwrap();
+        let store = MmkvStore::open(
+            corrupt_dir.path(),
+            StoreConfig {
+                id: Some("unreadable-crc".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        store.set_string("k", "v").unwrap();
+        store.sync().unwrap();
+        drop(store);
+        let corrupt_kv = corrupt_dir.path().join("unreadable-crc");
+        let corrupt_crc = corrupt_dir.path().join("unreadable-crc.crc");
+        fs::set_permissions(&corrupt_crc, fs::Permissions::from_mode(0o000)).unwrap();
+        let removed = MmkvStore::remove_storage(corrupt_dir.path(), "unreadable-crc").unwrap();
+        assert!(removed);
+        assert!(!corrupt_kv.exists());
+        assert!(!corrupt_crc.exists());
+
+        // Real unlink failure (read-only parent directory) must return Err rather than Ok(true/false).
+        let ro_dir = TempDir::new().unwrap();
+        let ro_store = MmkvStore::open(
+            ro_dir.path(),
+            StoreConfig {
+                id: Some("locked-dir".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        ro_store.set_string("k", "v").unwrap();
+        ro_store.sync().unwrap();
+        drop(ro_store);
+        let orig_mode = fs::metadata(ro_dir.path()).unwrap().permissions().mode();
+        fs::set_permissions(ro_dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let remove_res = MmkvStore::remove_storage(ro_dir.path(), "locked-dir");
+        fs::set_permissions(ro_dir.path(), fs::Permissions::from_mode(orig_mode)).unwrap();
+        assert!(matches!(remove_res, Err(MmkvError::Io(_))));
+        assert!(MmkvStore::remove_storage(ro_dir.path(), "locked-dir").unwrap());
+
+        // File-level symlink pointing to a closed other.crc must be rejected on open and delete.
+        let other_dir = TempDir::new().unwrap();
+        let other_crc = other_dir.path().join("other.crc");
+        fs::write(&other_crc, b"keep-crc").unwrap();
+        symlink(&other_crc, other_dir.path().join("alias")).unwrap();
+        assert!(matches!(
+            MmkvStore::open(
+                other_dir.path(),
+                StoreConfig {
+                    id: Some("alias".into()),
+                    ..StoreConfig::default()
+                },
+            ),
+            Err(MmkvError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            MmkvStore::remove_storage(other_dir.path(), "alias"),
+            Err(MmkvError::InvalidArgument(_))
+        ));
+        assert_eq!(fs::read(&other_crc).unwrap(), b"keep-crc");
+    }
+
+    #[test]
+    fn protects_legacy_standalone_crc_store_across_reopen() {
+        let dir = TempDir::new().unwrap();
+        // Create a real MMKV store and move its files to legacy_beta.crc + legacy_beta.crc.crc.
+        let seed = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("seed-legacy".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        seed.set_string("owner", "legacy-crc-store").unwrap();
+        seed.sync().unwrap();
+        drop(seed);
+
+        let beta_crc = dir.path().join("beta.crc");
+        let beta_crc_crc = dir.path().join("beta.crc.crc");
+        fs::rename(dir.path().join("seed-legacy"), &beta_crc).unwrap();
+        fs::rename(dir.path().join("seed-legacy.crc"), &beta_crc_crc).unwrap();
+
+        assert!(matches!(
+            MmkvStore::remove_storage(dir.path(), "beta"),
+            Err(MmkvError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            MmkvStore::open(
+                dir.path(),
+                StoreConfig {
+                    id: Some("beta".into()),
+                    ..StoreConfig::default()
+                },
+            ),
+            Err(MmkvError::InvalidArgument(_))
+        ));
+        assert!(beta_crc.exists());
+        assert!(beta_crc_crc.exists());
+
+        // Restore legacy store under a valid ID and confirm original data survives intact.
+        let restored_kv = dir.path().join("restored-legacy");
+        let restored_crc = dir.path().join("restored-legacy.crc");
+        fs::rename(&beta_crc, &restored_kv).unwrap();
+        fs::rename(&beta_crc_crc, &restored_crc).unwrap();
+        let reopened = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("restored-legacy".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.get_string("owner").unwrap().as_deref(),
+            Some("legacy-crc-store")
+        );
+        drop(reopened);
+        assert!(MmkvStore::remove_storage(dir.path(), "restored-legacy").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_char_id_uses_native_paths_and_propagates_non_enoent_access_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let resolved_lower = resolve_storage_paths(dir.path(), "ns:vault").unwrap();
+        let resolved_upper = resolve_storage_paths(dir.path(), "NS:VAULT").unwrap();
+        assert!(resolved_lower.encoded);
+        assert!(resolved_upper.encoded);
+        assert!(
+            resolved_lower
+                .primary_path
+                .starts_with(resolved_lower.canonical_root.join("specialCharacter"))
+        );
+        // Encoded IDs hash case-sensitively, so their physical paths and lock keys must stay distinct.
+        assert_ne!(resolved_lower.primary_path, resolved_upper.primary_path);
+        assert_ne!(resolved_lower.primary_key, resolved_upper.primary_key);
+
+        let store = MmkvStore::open(
+            dir.path(),
+            StoreConfig {
+                id: Some("ns:vault".into()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        store.set_string("token", "colon-ok").unwrap();
+        store.sync().unwrap();
+        assert!(resolved_lower.primary_path.exists());
+        assert!(resolved_lower.crc_path.exists());
+        drop(store);
+        assert!(MmkvStore::remove_storage(dir.path(), "ns:vault").unwrap());
+        assert!(!resolved_lower.primary_path.exists());
+        assert!(!resolved_lower.crc_path.exists());
+
+        // Non-ENOENT access(F_OK) failure (EACCES on 0o000 specialCharacter dir) must propagate.
+        let special_dir = resolved_lower.canonical_root.join("specialCharacter");
+        let orig_mode = fs::metadata(&special_dir).unwrap().permissions().mode();
+        fs::set_permissions(&special_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let root_str = resolved_lower.canonical_root.to_str().unwrap();
+        let eacces_res = ffi::remove_storage(root_str, "ns:vault");
+        let rust_res = MmkvStore::remove_storage(dir.path(), "ns:vault");
+        fs::set_permissions(&special_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+        assert!(
+            eacces_res.is_err(),
+            "C++ access(F_OK) EACCES must not be swallowed"
+        );
+        assert!(matches!(rust_res, Err(MmkvError::Io(_))));
+
+        // Non-ENOENT access(F_OK) failure (ENOTDIR when specialCharacter is a file) must propagate.
+        let enotdir_dir = TempDir::new().unwrap();
+        fs::write(enotdir_dir.path().join("specialCharacter"), b"not-a-dir").unwrap();
+        let enotdir_root = enotdir_dir.path().canonicalize().unwrap();
+        let enotdir_cpp = ffi::remove_storage(enotdir_root.to_str().unwrap(), "ns:vault");
+        assert!(
+            enotdir_cpp.is_err(),
+            "C++ access(F_OK) ENOTDIR must not be swallowed"
+        );
+        assert!(matches!(
+            MmkvStore::remove_storage(enotdir_dir.path(), "ns:vault"),
+            Err(MmkvError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn normalize_id_rejects_reserved_special_character_directory_name() {
+        for reserved in ["specialCharacter", "SPECIALCHARACTER", "specialcharacter"] {
+            assert!(matches!(
+                normalize_id(Some(reserved)),
+                Err(MmkvError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                MmkvStore::open(
+                    TempDir::new().unwrap().path(),
+                    StoreConfig {
+                        id: Some(reserved.into()),
+                        ..StoreConfig::default()
+                    },
+                ),
+                Err(MmkvError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_storage_propagates_inaccessible_ancestor_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let orig_mode = fs::metadata(&locked).unwrap().permissions().mode();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = MmkvStore::remove_storage(locked.join("store"), "alpha");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(orig_mode)).unwrap();
+        assert!(
+            matches!(result, Err(MmkvError::Io(_))),
+            "expected Io error for inaccessible ancestor, got {result:?}"
+        );
     }
 }

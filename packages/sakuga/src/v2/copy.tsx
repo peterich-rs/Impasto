@@ -4,14 +4,13 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  interpolate,
   signal,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, interpolate } from "impasto/motion";
 import {
   P,
   SakugaIcon,

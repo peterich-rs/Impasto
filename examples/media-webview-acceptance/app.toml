@@ -9,6 +9,6 @@ icon = "assets/logo.png"
 bundle_id = "dev.impasto.media-acceptance"
 
 [dependencies]
-"@impasto/audio" = "builtin"
-"@impasto/video" = "builtin"
-"@impasto/webview" = "builtin"
+"@impasto/audio" = { path = "../../packages/audio" }
+"@impasto/video" = { path = "../../packages/video" }
+"@impasto/webview" = { path = "../../packages/webview" }

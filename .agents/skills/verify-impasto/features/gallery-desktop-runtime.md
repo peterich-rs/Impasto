@@ -35,7 +35,7 @@ Preconditions:
 
 ## Gotchas
 
-- `embedder-macos` uses AppKit `CADisplayLink` (`WindowClock` in `crates/embedder/macos/src/vsync.rs`), which does not tick while the macOS screen is locked or asleep (`CGDisplayIsAsleep == 1` / `CGDisplayIsActive == 0`). `control-impasto launch` and `capture` fail fast via CoreGraphics preflight when the display is asleep/locked instead of hanging for frame 1.
+- `embedder-macos` uses AppKit `CADisplayLink` (`WindowClock` in `crates/embedder/src/macos/vsync.rs`), which does not tick while the macOS screen is locked or asleep (`CGDisplayIsAsleep == 1` / `CGDisplayIsActive == 0`). `control-impasto launch` and `capture` fail fast via CoreGraphics preflight when the display is asleep/locked instead of hanging for frame 1.
 - Deep links require two slashes (`impasto://stock/00700.HK`); `initialPath()` in `examples/gallery/src/app.tsx` strips `impasto://` to `/` and falls back to `/watchlist` for unrecognized paths.
 - `/stock/:symbol`, `/account`, `/settings`, `/search`, `/order/:symbol`, and `/text-selection` are `lazy: () => import(...)` routes. A one-shot frame-1 `capture` on a lazy route can capture a frame before the dynamic chunk resolves; verify lazy deep links via `launch` + `snapshot` instead of relying solely on frame-1 `capture`.
 - Gallery defaults to `"zh"` copy (`自选`, `账户`, `设置`) unless macOS `AsyncStorage` persisted `"en"` from an earlier manual run; do not assume English labels when checking `view.snapshot` on a machine that ran Gallery manually before.

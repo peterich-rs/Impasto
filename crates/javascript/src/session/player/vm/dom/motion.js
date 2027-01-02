@@ -105,10 +105,10 @@
       },
       dispose,
       add(other) { return add(handle, other); },
-      sub(other) { return subtract(handle, other); },
-      mul(other) { return multiply(handle, other); },
-      div(other) { return divide(handle, other); },
-      mod(divisor) { return modulo(handle, divisor); },
+      sub(other) { return sub(handle, other); },
+      mul(other) { return mul(handle, other); },
+      div(other) { return div(handle, other); },
+      mod(divisor) { return mod(handle, divisor); },
       clamp(min, max) {
         const [lo, hi] = assertClampBounds(min, max, "clamp");
         return makeValueHandle(native.createDerived("clamp", [id, lo, hi]), false, [handle]);
@@ -142,12 +142,12 @@
   };
 
   const add = (a, b) => binaryOp("add", "addConst", null, a, b);
-  const subtract = (a, b) => binaryOp("sub", "subConst", "constSub", a, b);
-  const multiply = (a, b) => binaryOp("mul", "mulConst", null, a, b);
-  const divide = (a, b) => binaryOp("div", "divConst", "constDiv", a, b);
-  const modulo = (a, divisor) => {
+  const sub = (a, b) => binaryOp("sub", "subConst", "constSub", a, b);
+  const mul = (a, b) => binaryOp("mul", "mulConst", null, a, b);
+  const div = (a, b) => binaryOp("div", "divConst", "constDiv", a, b);
+  const mod = (a, divisor) => {
     if (!isValue(a) || typeof divisor !== "number") {
-      throw new TypeError("modulo requires (MotionValue, number)");
+      throw new TypeError("mod requires (MotionValue, number)");
     }
     return makeValueHandle(native.createDerived("mod", [a.__id, divisor]), false, [a]);
   };
@@ -438,7 +438,7 @@
     };
   };
 
-  const animateV2 = (node, targets, options) => {
+  const animate = (node, targets, options) => {
     const opts = options || {};
     const kind = opts.type ?? (opts.duration !== undefined ? "timing" : "spring");
     const spec = kind === "timing"
@@ -479,7 +479,7 @@
     return {
       ...presets,
       play,
-      animate: animateV2,
+      animate,
       timing,
       spring,
       decay,
@@ -493,12 +493,13 @@
   };
 
   return {
+    animate,
     motionValue,
     add,
-    subtract,
-    multiply,
-    divide,
-    modulo,
+    sub,
+    mul,
+    div,
+    mod,
     interpolate,
     diffClamp,
     bindMotion,
@@ -513,7 +514,6 @@
     stagger,
     loop,
     play,
-    animateV2,
     createMotion,
   };
 }

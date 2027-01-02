@@ -1,4 +1,5 @@
-import { Canvas, Path2D, type Path, type ViewStyle } from "impasto";
+import { Canvas, type Path, type ViewStyle } from "impasto";
+import { Path2D } from "impasto/canvas";
 import { Pressable, Role } from "../../ui/index.tsx";
 import { loc } from "../../copy.ts";
 import { colors } from "./theme.ts";

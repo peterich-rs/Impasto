@@ -42,7 +42,7 @@ pub(super) fn image<'js>(
         }),
     });
     let listen = !source.is_empty()
-        && ["onLoad", "onError", "onImageLoad", "onImageError"]
+        && ["onLoad", "onError"]
             .into_iter()
             .any(|key| node::has_handler(host, ctx, node, key));
     if listen {
@@ -100,6 +100,19 @@ pub(in crate::session::player::vm) fn semantics_from_node<'js>(
             Some("menu") => Some(SemanticsRole::Menu),
             Some("menuitem") => Some(SemanticsRole::MenuItem),
             Some("separator") => Some(SemanticsRole::Separator),
+            Some("dialog") => Some(SemanticsRole::Dialog),
+            Some("alertdialog") => Some(SemanticsRole::AlertDialog),
+            Some("alert") => Some(SemanticsRole::Alert),
+            Some("status") => Some(SemanticsRole::Status),
+            Some("progressbar") => Some(SemanticsRole::ProgressBar),
+            Some("list") => Some(SemanticsRole::List),
+            Some("listitem") => Some(SemanticsRole::ListItem),
+            Some("group") => Some(SemanticsRole::Group),
+            Some("spinbutton") => Some(SemanticsRole::SpinButton),
+            Some("complementary") => Some(SemanticsRole::Complementary),
+            Some("toolbar") => Some(SemanticsRole::Toolbar),
+            Some("heading") => Some(SemanticsRole::Heading),
+            Some("link") => Some(SemanticsRole::Link),
             _ if tag == Tag::Input => Some(if flags.contains(NodeFlags::MULTILINE) {
                 SemanticsRole::TextArea
             } else if s.return_key_type.as_deref() == Some("search") {
@@ -131,6 +144,7 @@ pub(in crate::session::player::vm) fn semantics_from_node<'js>(
             editable: (tag == Tag::Input).then_some(!read_only.unwrap_or(false)),
             password: s.secure.unwrap_or(false),
             autofill,
+            order: s.order,
             ..SemanticsHint::default()
         }
     })?

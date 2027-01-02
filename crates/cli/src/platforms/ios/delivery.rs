@@ -394,7 +394,6 @@ pub(crate) fn xcframework(app: &App, options: &BuildOptions) -> Result<PathBuf> 
             linker_flags: linker_flags.clone(),
             copy_plugin_sources: true,
             package_at_root: true,
-            framework_root: Some(framework),
         },
     )?;
 

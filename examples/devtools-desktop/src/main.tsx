@@ -9,7 +9,7 @@ function Desktop() {
   const resolvedScheme = computed<"dark" | "light">(() => {
     const preference = workspace.theme();
     if (preference === "dark" || preference === "light") return preference;
-    return platformSettings().brightness;
+    return platformSettings().colorScheme;
   });
   effect(() => {
     setColorScheme(resolvedScheme());

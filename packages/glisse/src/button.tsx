@@ -1,5 +1,4 @@
 import {
-  bindMotion,
   cleanup,
   effect,
   signal,
@@ -15,6 +14,7 @@ import {
   type ViewProps,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import { forwardNodeRef, Glass } from "./glass";
 import { createMotionSpring } from "./internal/motion";
 import { createPressController } from "./internal/press";
@@ -353,11 +353,11 @@ export function Button(props: ButtonProps) {
         updateSizeSignal(layoutSize, size);
         own.onSizeChange?.(size);
       }}
-      onHover={() => {
+      onPointerEnter={() => {
         hovered.set(true);
         press.onHover();
       }}
-      onLeave={() => {
+      onPointerLeave={() => {
         hovered.set(false);
         press.onLeave();
       }}

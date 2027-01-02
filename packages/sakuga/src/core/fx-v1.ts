@@ -1,4 +1,5 @@
-import { type CanvasRenderingContext2D, type Path, Path2D } from "impasto";
+import { type CanvasRenderingContext2D, type Path } from "impasto";
+import { Path2D } from "impasto/canvas";
 import { add, type SakugaLayer } from "./clock.ts";
 import { back, clamp, inn, lerp, out, rnd, TAU } from "./math.ts";
 import { drawPoly3D, MESH_CUBE, MESH_FRUSTUM, MESH_PYRAMID, oblique } from "./mesh3d.ts";

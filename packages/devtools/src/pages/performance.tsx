@@ -45,7 +45,7 @@ function rowsOf(frame: FrameSample, fallback: number): [string, string][] {
   } else if (frame.compositorBlock) {
     const node = frame.compositorBlockNode ? ` · 节点 #${frame.compositorBlockNode}` : "";
     const hint = frame.compositorBlock === "scroll_callback"
-      ? " · 可使用 useScrollThreshold 或 bindScrollStyle" : "";
+      ? " · 可使用 bindScroll + bindMotion" : "";
     rows.splice(1, 0, ["合成回退", frame.compositorBlock + node + hint]);
   }
   if (phase) {

@@ -28,7 +28,7 @@ final class WebViewTests: XCTestCase {
     defer { session.close() }
     let view = session.view
     let trusted = URL(string: "https://trusted.example/")!
-    session.loadHTML("<body>Document</body>", baseURL: trusted)
+    try session.loadHTML("<body>Document</body>", baseURL: trusted)
     try await wait { received.contains { $0["kind"] as? String == "loadEnd" } }
     _ = try await view.evaluateJavaScript("window.impastoBridge.postMessage('trusted');1")
     try await wait {
@@ -47,7 +47,7 @@ final class WebViewTests: XCTestCase {
     session.decide(decision, true)
     XCTAssertNotEqual(view.url?.host, "example.invalid")
     received.removeAll()
-    session.loadHTML("<body>Other origin</body>", baseURL: URL(string: "https://other.example/")!)
+    try session.loadHTML("<body>Other origin</body>", baseURL: URL(string: "https://other.example/")!)
     try await wait { received.contains { $0["kind"] as? String == "loadEnd" } }
     _ = try await view.evaluateJavaScript(
       "window.webkit.messageHandlers.impastoMessage.postMessage('untrusted');1")
@@ -72,6 +72,32 @@ final class WebViewTests: XCTestCase {
     _ = try await store.perform("clearData", ["scope": "cookies"])
     let after = try await store.perform("getCookies", ["url": valid]) as? [[String: Any]]
     XCTAssertEqual(after?.count, 0)
+  }
+
+  @MainActor
+  func testPolicyBlocksForbiddenAndUnmatchedSchemesAndInvalidBaseURL() async throws {
+    let session = try WebViewSession(
+      2,
+      options: [
+        "navigationRules": [
+          ["scheme": "javascript", "action": "allow"],
+          ["scheme": "file", "action": "allow"],
+          ["scheme": "content", "action": "allow"],
+          ["scheme": "myapp", "hostPattern": "open", "action": "allow"],
+        ]
+      ]
+    ) { _ in }
+    defer { session.close() }
+
+    for blocked in ["javascript:alert(1)", "file:///etc/passwd", "content://media/1", "data:text/html,hi"] {
+      XCTAssertThrowsError(try session.load(URL(string: blocked)!, headers: []))
+    }
+    XCTAssertThrowsError(try session.load(URL(string: "other://x")!, headers: []))
+    XCTAssertNoThrow(try session.load(URL(string: "myapp://open/item")!, headers: []))
+
+    XCTAssertThrowsError(try session.loadHTML("<b>x</b>", baseURL: URL(string: "file:///tmp")!))
+    XCTAssertThrowsError(try session.loadHTML("<b>x</b>", baseURL: URL(string: "javascript:1")!))
+    XCTAssertNoThrow(try session.loadHTML("<b>x</b>", baseURL: nil))
   }
 
   @MainActor

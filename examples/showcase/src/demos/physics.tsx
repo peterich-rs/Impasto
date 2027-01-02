@@ -1,21 +1,16 @@
 import {
-  bindMotion,
   Canvas,
   cleanup,
   createAnimationLoop,
-  decay,
   effect,
-  invalidateCanvas,
-  motionValue,
-  parallel,
-  play,
   signal,
-  spring,
   Text,
   View,
   type AnimationHandle,
   type Node,
 } from "impasto";
+import { bindMotion, decay, motionValue, parallel, play, spring } from "impasto/motion";
+import { invalidateCanvas } from "impasto/canvas";
 import { ActionButton, Card, Chip, PageHeader, Section, StatTile, usePalette } from "../components/chrome";
 
 const FEELS = {

@@ -1,15 +1,5 @@
-import {
-  bindMotion,
-  cleanup,
-  effect,
-  interpolate,
-  motionValue,
-  play,
-  spring,
-  Text,
-  View,
-  type Child,
-} from "impasto";
+import { cleanup, effect, Text, View, type Child } from "impasto";
+import { bindMotion, interpolate, motionValue, play, spring } from "impasto/motion";
 import { Glass } from "@impasto/glisse";
 import { dragVelocityToPerSec, registerTarget } from "../gestures";
 import type { BenchStore } from "../store";

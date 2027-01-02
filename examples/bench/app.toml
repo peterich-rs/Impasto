@@ -13,5 +13,5 @@ min_width = 760
 min_height = 600
 
 [dependencies]
-"@impasto/glisse" = "builtin"
-"@impasto/linking" = "builtin"
+"@impasto/glisse" = { path = "../../packages/glisse" }
+"@impasto/linking" = { path = "../../packages/linking" }

@@ -315,12 +315,27 @@ void MemoryFile::doCleanMemoryCache(bool forceClean) {
     m_size = 0;
 }
 
-bool isFileExist(const string &nsFilePath) {
+int checkFileExist(const string &nsFilePath) {
     if (nsFilePath.empty()) {
-        return false;
+        errno = 0;
+        return 0;
     }
 
-    return access(nsFilePath.c_str(), F_OK) == 0;
+    if (access(nsFilePath.c_str(), F_OK) == 0) {
+        errno = 0;
+        return 1;
+    }
+    int err = errno;
+    if (err == ENOENT) {
+        errno = 0;
+        return 0;
+    }
+    errno = err == 0 ? EIO : err;
+    return -1;
+}
+
+bool isFileExist(const string &nsFilePath) {
+    return checkFileExist(nsFilePath) > 0;
 }
 
 #ifndef MMKV_APPLE
@@ -693,6 +708,7 @@ bool deleteFile(const MMKVPath_t &path) {
     if (::unlink(filename) != 0) {
         auto err = errno;
         MMKVError("fail to delete file [%s], %d (%s)", filename, err, strerror(err));
+        errno = err;
         return false;
     }
     return true;

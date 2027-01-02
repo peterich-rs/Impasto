@@ -721,8 +721,8 @@ export function KeyValues(props: { fields: readonly DetailField[]; empty?: strin
     const depth = computed(() => field().depth);
     return (
       <View
-        onHover={() => hovered.set(index())}
-        onLeave={() => { if (hovered() === index()) hovered.set(-1); }}
+        onPointerEnter={() => hovered.set(index())}
+        onPointerLeave={() => { if (hovered() === index()) hovered.set(-1); }}
         class="flex-row gap-2 px-2 py-0.5 min-h-[24px] items-start rounded-md hover:bg-accent/50"
       >
         <Text

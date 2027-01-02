@@ -18,7 +18,7 @@ const [settingsState, setSettings] = store<Settings>({
 });
 const loaded = signal(false);
 
-/** Fine-grained Solid2 store: reading a single field subscribes only to that field. */
+/** Fine-grained store: reading a single field subscribes only to that field. */
 export const settings = settingsState;
 /** Accessor returning the fine-grained store proxy for ergonomic reactive reads. */
 export const settingsSig = (): Readonly<Settings> => settingsState;

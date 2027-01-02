@@ -206,36 +206,6 @@ impl Loader {
         sources.insert(key, spec);
     }
 
-    pub(super) fn stop_animation(&self, source: &str) {
-        let mut animations = lock(&self.animations);
-        animations.retain(|key, token| {
-            let stop = key.source.as_ref() == source;
-            if stop {
-                token.cancel();
-            }
-            !stop
-        });
-    }
-
-    pub(super) fn stop_animation_scheme(&self, scheme: &str) {
-        lock(&self.animated_sources).retain(|key, _| {
-            !key.source
-                .split_once(':')
-                .is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
-        });
-        let mut animations = lock(&self.animations);
-        animations.retain(|key, token| {
-            let stop = key
-                .source
-                .split_once(':')
-                .is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme));
-            if stop {
-                token.cancel();
-            }
-            !stop
-        });
-    }
-
     pub(super) fn stop_all_animations(&self) {
         lock(&self.animated_sources).clear();
         let mut animations = lock(&self.animations);
@@ -243,24 +213,6 @@ impl Loader {
             token.cancel();
         }
         lock(&self.paused_animations).clear();
-    }
-
-    pub(super) fn pause_animations(&self) {
-        let mut animations = lock(&self.animations);
-        if animations.is_empty() {
-            return;
-        }
-        let mut paused = lock(&self.paused_animations);
-        for (key, token) in animations.drain() {
-            token.cancel();
-            if !paused.iter().any(|existing| existing == &key.source) {
-                paused.push(key.source);
-            }
-        }
-    }
-
-    pub(super) fn take_paused_animations(&self) -> Vec<Arc<str>> {
-        std::mem::take(&mut *lock(&self.paused_animations))
     }
 
     pub(super) async fn decode(

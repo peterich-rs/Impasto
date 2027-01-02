@@ -1,9 +1,5 @@
-import {
-  type OffscreenCanvas,
-  type Path,
-  Path2D,
-  createOffscreenCanvas,
-} from "impasto";
+import { type OffscreenCanvas, type Path } from "impasto";
+import { Path2D, createOffscreenCanvas } from "impasto/canvas";
 import { add, type SakugaLayer } from "./clock.ts";
 import { clamp, inn, Spring, TAU } from "./math.ts";
 import { onPaletteInvalidated, P, tune } from "./theme.ts";

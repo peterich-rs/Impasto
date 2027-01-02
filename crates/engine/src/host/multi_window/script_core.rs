@@ -10,85 +10,39 @@
 //! [`SwitchableTaskRunner`].
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use embedder::plugin::{
-    PluginBundle, RuntimePluginScope, ScriptPluginScope, SurfacePluginEndpoint, WindowPluginAnchor,
-};
-use embedder::types::{PlatformSettings, WindowDisplay};
+use embedder::plugin::{PluginBundle, RuntimePluginScope, ScriptPluginScope};
 use embedder::{
-    AttachmentGeneration, BootError, FrameTime, Lifecycle, Metrics, PlatformCommand,
+    AttachmentGeneration, BootError, FrameTime, Lifecycle, PlatformCommand, RuntimeId,
     ScriptContextId, ScriptExecutionPolicy, ScriptHandle, ScriptSpec, ScriptState, SessionError,
     SurfaceHandle, SurfaceId, SwitchableTaskRunner, TaskHandle, TaskRunner, WorkerPool,
 };
 
-use super::plugin_router::{BuildScriptPlugins, ScriptPlugins, build_for_script};
+#[cfg(any(debug_assertions, feature = "devtools-server"))]
+mod devtools;
+mod prepare;
+mod support;
+
+pub(super) use support::SurfaceSnapshot;
+
+use self::support::{
+    CloseReceipt, DEFAULT_CLOSE_ACK_TIMEOUT, DynamicMainRunner, MigratedSession, PendingHandoff,
+    SessionGuard, SignalOnDrop, WeakSurfaceEndpoint,
+};
+use super::plugin_router::ScriptPlugins;
 use super::runtime_core::RuntimeCore;
 use super::shared_images::SharedImageService;
 use super::shared_raster::SharedRasterEngine;
 use super::shared_resources::{AcquiredLane, SharedFontRegistry};
 use super::surface_core::{FrameTicket, SurfaceCore};
+use crate::host::diagnostics::DiagnosticsStore;
 use crate::host::diagnostics::telemetry::mono_ns;
-use crate::host::exec::RtExec;
 use crate::host::input::{FrameInput, Input};
-use crate::host::task_runner::{ThreadBound, WorkerTaskRunner};
-use crate::session::{
-    Delivery, ImageCacheScope, ImageErrorCode, IoEvent, ModuleConfig, ProgramLoader,
-    ScriptExecution, Session, SessionOpen, Settle,
-};
-
-pub(super) struct SurfaceSnapshot {
-    pub(super) metrics: Metrics,
-    pub(super) settings: PlatformSettings,
-    pub(super) display: WindowDisplay,
-    pub(super) lifecycle: Lifecycle,
-    pub(super) focused: bool,
-    pub(super) window_anchor: Arc<WindowPluginAnchor>,
-    pub(super) surface_endpoint: Arc<SurfacePluginEndpoint>,
-    pub(super) platform_runner: Option<Arc<dyn TaskRunner>>,
-    pub(super) supports_window_drag_regions: bool,
-}
-
-#[derive(Clone)]
-pub(super) struct WeakSurfaceEndpoint {
-    pub(super) surface_id: SurfaceId,
-    pub(super) generation: AttachmentGeneration,
-    pub(super) surface: Weak<SurfaceCore>,
-}
-
-/// Wrapper allowing a prepared `Session` to cross from `ui-boot` to `platform-ui`
-/// during the controlled `SwitchableTaskRunner` handoff (no concurrent access).
-struct MigratedSession(Box<dyn Session>);
-
-#[expect(
-    unsafe_code,
-    reason = "Session has been quiesced via prepare_platform_handoff and extracted exclusively from ThreadBound on ui-boot before transfer to platform-ui"
-)]
-// SAFETY: `prepare_platform_handoff()` quiesces thread-affine JS state, `SwitchableTaskRunner::begin_migration()`
-// buffers all subsequent work, and `ThreadBound::extract` ensures unique ownership across the single handoff.
-unsafe impl Send for MigratedSession {}
-
-struct PendingHandoff {
-    session: Option<MigratedSession>,
-    target_platform: Arc<dyn TaskRunner>,
-}
-
-struct SessionGuard<'a>(&'a AtomicBool);
-
-impl<'a> SessionGuard<'a> {
-    fn try_enter(flag: &'a AtomicBool) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self(flag))
-    }
-}
-
-impl Drop for SessionGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
+use crate::host::task_runner::ThreadBound;
+use crate::scene::CompositorSnapshot;
+use crate::session::{Delivery, ImageCacheScope, ImageErrorCode, IoEvent, ProgramLoader, Session};
 
 struct ScriptInner {
     state: ScriptState,
@@ -99,12 +53,17 @@ struct ScriptInner {
     input: Input,
     wake_timer: Option<(u64, TaskHandle)>,
     next_wake_ticket: u64,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    overlay_owner: Option<u64>,
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    sampler_owner: Option<u64>,
     last_error: Option<BootError>,
 }
 
 /// Rust backend for one `ImpastoScriptContext`.
 pub struct ScriptCore {
     id: ScriptContextId,
+    runtime_id: RuntimeId,
     self_weak: Weak<Self>,
     runtime: Weak<RuntimeCore>,
     execution_policy: ScriptExecutionPolicy,
@@ -113,12 +72,15 @@ pub struct ScriptCore {
     raster: Arc<SharedRasterEngine>,
     loader: Arc<dyn ProgramLoader>,
     bundle: Option<PluginBundle>,
+    diagnostics: Option<Arc<DiagnosticsStore>>,
     runtime_scope: Arc<RuntimePluginScope>,
     script_scope: Arc<ScriptPluginScope>,
     worker_pool: WorkerPool,
     lane: Arc<dyn TaskRunner>,
     switchable: Option<Arc<SwitchableTaskRunner>>,
     boot_source: Arc<dyn TaskRunner>,
+    main_runner: Arc<DynamicMainRunner>,
+    close_receipt: Arc<CloseReceipt>,
     migrated_to_platform: AtomicBool,
     handoff_started: AtomicBool,
     disposed: AtomicBool,
@@ -137,6 +99,7 @@ impl ScriptCore {
         reason = "explicit shared runtime handles avoid implicit globals"
     )]
     pub(super) fn new(
+        runtime_id: RuntimeId,
         runtime: Weak<RuntimeCore>,
         spec: ScriptSpec,
         execution_policy: ScriptExecutionPolicy,
@@ -145,6 +108,7 @@ impl ScriptCore {
         raster: Arc<SharedRasterEngine>,
         loader: Arc<dyn ProgramLoader>,
         bundle: Option<PluginBundle>,
+        diagnostics: Option<Arc<DiagnosticsStore>>,
         runtime_scope: Arc<RuntimePluginScope>,
         worker_pool: WorkerPool,
         acquired: AcquiredLane,
@@ -158,6 +122,7 @@ impl ScriptCore {
         let initial_android = spec.plugin_services.android.clone();
         Arc::new_cyclic(|self_weak| Self {
             id,
+            runtime_id,
             self_weak: Weak::clone(self_weak),
             runtime,
             execution_policy,
@@ -166,12 +131,15 @@ impl ScriptCore {
             raster,
             loader,
             bundle,
+            diagnostics,
             runtime_scope,
             script_scope,
             worker_pool,
             lane: acquired.runner,
             switchable: acquired.switchable,
             boot_source: acquired.boot_source,
+            main_runner: Arc::new(DynamicMainRunner::new()),
+            close_receipt: Arc::new(CloseReceipt::new()),
             migrated_to_platform: AtomicBool::new(false),
             handoff_started: AtomicBool::new(false),
             disposed: AtomicBool::new(false),
@@ -187,12 +155,20 @@ impl ScriptCore {
                 input: Input::new(),
                 wake_timer: None,
                 next_wake_ticket: 0,
+                #[cfg(any(debug_assertions, feature = "devtools-server"))]
+                overlay_owner: None,
+                #[cfg(any(debug_assertions, feature = "devtools-server"))]
+                sampler_owner: None,
                 last_error: None,
             }),
             #[cfg(target_os = "android")]
             initial_android: Mutex::new(initial_android),
             next_cache_clear_id: AtomicU64::new(1),
         })
+    }
+
+    pub fn runtime_id(&self) -> RuntimeId {
+        self.runtime_id
     }
 
     pub(super) fn self_arc(&self) -> Option<Arc<Self>> {
@@ -242,6 +218,8 @@ impl ScriptCore {
         });
         inner.platform_runner = snapshot.platform_runner.clone();
         inner.state = ScriptState::Attached;
+        drop(inner);
+        self.main_runner.set(snapshot.platform_runner.clone());
         Ok(())
     }
 
@@ -314,6 +292,7 @@ impl ScriptCore {
             }
         };
         if should_detach {
+            self.main_runner.set(None);
             self.script_scope.detach();
         }
     }
@@ -391,6 +370,7 @@ impl ScriptCore {
         if !still_current {
             return;
         }
+        let _guard = SessionGuard::try_enter(&self.in_session);
         let mono_ms = crate::host::timing::ms_i64(self.lane.monotonic_ms());
         let (wants_frame, next_wake) = self
             .session
@@ -399,6 +379,7 @@ impl ScriptCore {
                 (session.wants_frame(), session.next_wake_ms())
             })
             .unwrap_or((false, None));
+        drop(_guard);
         self.refresh_wake_timer(next_wake);
         if wants_frame && let Some((_, generation, surface)) = self.current_endpoint() {
             surface.request_frame_from_script(generation);
@@ -408,6 +389,7 @@ impl ScriptCore {
     fn deliver_io_event(self: &Arc<Self>, event: IoEvent) {
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
+            let _guard = SessionGuard::try_enter(&script.in_session);
             let (wants_frame, next_wake) = script
                 .session
                 .with(|session| {
@@ -415,6 +397,7 @@ impl ScriptCore {
                     (session.wants_frame(), session.next_wake_ms())
                 })
                 .unwrap_or((false, None));
+            drop(_guard);
             script.refresh_wake_timer(next_wake);
             if wants_frame && let Some((_, generation, surface)) = script.current_endpoint() {
                 surface.request_frame_from_script(generation);
@@ -425,6 +408,7 @@ impl ScriptCore {
     fn deliver_js_io(self: &Arc<Self>, delivery: Delivery) {
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
+            let _guard = SessionGuard::try_enter(&script.in_session);
             let (wants_frame, next_wake) = script
                 .session
                 .with(|session| {
@@ -432,6 +416,7 @@ impl ScriptCore {
                     (session.wants_frame(), session.next_wake_ms())
                 })
                 .unwrap_or((false, None));
+            drop(_guard);
             script.refresh_wake_timer(next_wake);
             if wants_frame && let Some((_, generation, surface)) = script.current_endpoint() {
                 surface.request_frame_from_script(generation);
@@ -446,6 +431,7 @@ impl ScriptCore {
     ) {
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
+            let _guard = SessionGuard::try_enter(&script.in_session);
             let wants_frame = script
                 .session
                 .with(|session| {
@@ -453,6 +439,7 @@ impl ScriptCore {
                     session.wants_frame()
                 })
                 .unwrap_or(false);
+            drop(_guard);
             if wants_frame && let Some((_, generation, surface)) = script.current_endpoint() {
                 surface.request_frame_from_script(generation);
             }
@@ -462,6 +449,7 @@ impl ScriptCore {
     pub(super) fn notify_image_cache_cleared(self: &Arc<Self>, scope: ImageCacheScope) {
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
+            let _guard = SessionGuard::try_enter(&script.in_session);
             let wants_frame = script
                 .session
                 .with(|session| {
@@ -469,6 +457,7 @@ impl ScriptCore {
                     session.wants_frame()
                 })
                 .unwrap_or(false);
+            drop(_guard);
             if wants_frame && let Some((_, generation, surface)) = script.current_endpoint() {
                 surface.request_frame_from_script(generation);
             }
@@ -567,164 +556,13 @@ impl ScriptCore {
             .session
             .with(|session| {
                 for command in commands {
-                    match command {
-                        PlatformCommand::Pointer(event) => {
-                            if self
-                                .inner
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .input
-                                .push_pointer_at(event, entry_ns)
-                            {
-                                arm_frame = true;
-                            }
-                        }
-                        PlatformCommand::PointerMoves { event, history } => {
-                            if self
-                                .inner
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .input
-                                .push_pointer_moves_at(event, history, entry_ns)
-                            {
-                                arm_frame = true;
-                            }
-                        }
-                        PlatformCommand::Input(event) => {
-                            if self
-                                .inner
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .input
-                                .push_input_at(event, entry_ns)
-                            {
-                                arm_frame = true;
-                            }
-                        }
-                        PlatformCommand::BackGesture(gesture) => {
-                            if !session.back_gesture(gesture) {
-                                unhandled_back = true;
-                            }
-                            self.inner
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .input
-                                .note_direct_input(entry_ns);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::ImeDismissed => {
-                            if self
-                                .inner
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .input
-                                .dismiss_ime_at(entry_ns)
-                            {
-                                arm_frame = true;
-                            }
-                        }
-                        PlatformCommand::Metrics(metrics) => {
-                            session.metrics(&metrics);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::WindowDisplay(display) => {
-                            session.window_display(display);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::Settings(settings) => {
-                            session.settings(&settings);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::Lifecycle(state) => {
-                            if matches!(state, Lifecycle::Hidden | Lifecycle::Paused) {
-                                let frozen = {
-                                    let mut inner = self
-                                        .inner
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner());
-                                    if inner.input.pause() {
-                                        inner.input.take_frozen()
-                                    } else {
-                                        None
-                                    }
-                                };
-                                for ev in frozen.into_iter().flatten() {
-                                    match ev {
-                                        FrameInput::Pointer(cancel) => session.pointer(cancel),
-                                        FrameInput::PointerMoves { event, history } => {
-                                            session.pointer_moves(event, history.as_slice());
-                                        }
-                                        FrameInput::Session(input) => session.input(input),
-                                        FrameInput::DismissIme => session.ime_dismissed(),
-                                    }
-                                }
-                            } else if state == Lifecycle::Resumed
-                                || (state == Lifecycle::Inactive
-                                    && self
-                                        .inner
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner())
-                                        .input
-                                        .is_paused())
-                            {
-                                let _ = self
-                                    .inner
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .input
-                                    .resume();
-                                arm_frame = true;
-                            }
-                            session.lifecycle(state);
-                        }
-                        PlatformCommand::WindowFocus(focused) => {
-                            session.window_focus(focused);
-                            if !focused {
-                                arm_frame = true;
-                            }
-                        }
-                        PlatformCommand::PointerExit(event) => {
-                            session.pointer_exit(event);
-                            self.inner
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .input
-                                .note_direct_input(entry_ns);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::SemanticsEnabled(enabled) => {
-                            session.set_semantics_enabled(enabled);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::AutofillEnabled(enabled) => {
-                            session.set_autofill_enabled(enabled);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::SemanticsAction(action) => {
-                            session.semantics_action(action);
-                            self.inner
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .input
-                                .note_direct_input(entry_ns);
-                            arm_frame = true;
-                        }
-                        PlatformCommand::LaunchUrl(url) => session.set_launch_url(&url),
-                        PlatformCommand::WindowStateChanged(key) => {
-                            session.window_state_changed(key);
-                        }
-                        PlatformCommand::MemoryWarning => session.memory_pressure(),
-                        PlatformCommand::Invalidate => {
-                            arm_frame = true;
-                        }
-                        #[cfg(debug_assertions)]
-                        PlatformCommand::Development { action, reply } => {
-                            let res = self.apply_development(session.as_mut(), action);
-                            let _ = reply.send(res);
-                            arm_frame = true;
-                        }
-                        _ => {}
-                    }
+                    self.apply_platform_command(
+                        session.as_mut(),
+                        command,
+                        entry_ns,
+                        &mut unhandled_back,
+                        &mut arm_frame,
+                    );
                 }
                 back_enabled_update = session.take_back_enabled();
                 cursor_update = session.take_cursor();
@@ -755,35 +593,253 @@ impl ScriptCore {
         }
     }
 
-    #[cfg(debug_assertions)]
-    fn apply_development(
+    fn apply_platform_command(
         &self,
         session: &mut dyn Session,
-        action: embedder::dev_channel::Action,
-    ) -> Result<&'static str, String> {
-        match action {
-            embedder::dev_channel::Action::Source { patch, code } => {
-                if patch && session.apply_source_patch(&code)? {
-                    return Ok("patched");
+        command: PlatformCommand,
+        entry_ns: Option<u64>,
+        unhandled_back: &mut bool,
+        arm_frame: &mut bool,
+    ) {
+        match command {
+            PlatformCommand::Pointer(event) => {
+                if self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .push_pointer_at(event, entry_ns)
+                {
+                    *arm_frame = true;
                 }
-                let shaper = Box::new(self.fonts.create_shaper());
-                let now = FrameTime::at(self.lane.monotonic_ms());
-                session.update_source(&code, shaper, now)?;
-                Ok("reloaded")
             }
-            embedder::dev_channel::Action::Image(relative) => {
-                self.raster.reload_image(relative);
-                Ok("image_reloaded")
+            PlatformCommand::PointerMoves { event, history } => {
+                if self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .push_pointer_moves_at(event, history, entry_ns)
+                {
+                    *arm_frame = true;
+                }
             }
-            embedder::dev_channel::Action::Font { path, bytes } => {
-                session.reload_dev_font(&path, bytes)?;
-                Ok("font_reloaded")
+            PlatformCommand::Input(event) => {
+                if self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .push_input_at(event, entry_ns)
+                {
+                    *arm_frame = true;
+                }
             }
-            embedder::dev_channel::Action::Overlay(overlay) => {
-                let _ = session.set_dev_error(overlay);
-                Ok("overlay_updated")
+            PlatformCommand::BackGesture(gesture) => {
+                if !session.back_gesture(gesture) {
+                    *unhandled_back = true;
+                }
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .note_direct_input(entry_ns);
+                *arm_frame = true;
             }
+            PlatformCommand::ImeDismissed => {
+                if self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .dismiss_ime_at(entry_ns)
+                {
+                    *arm_frame = true;
+                }
+            }
+            PlatformCommand::Metrics(metrics) => {
+                session.metrics(&metrics);
+                *arm_frame = true;
+            }
+            PlatformCommand::WindowDisplay(display) => {
+                session.window_display(display);
+                *arm_frame = true;
+            }
+            PlatformCommand::Settings(settings) => {
+                session.settings(&settings);
+                *arm_frame = true;
+            }
+            PlatformCommand::Lifecycle(state) => {
+                self.apply_lifecycle_command(session, state, arm_frame);
+            }
+            PlatformCommand::WindowFocus(focused) => {
+                session.window_focus(focused);
+                if !focused {
+                    *arm_frame = true;
+                }
+            }
+            PlatformCommand::PointerExit(event) => {
+                session.pointer_exit(event);
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .note_direct_input(entry_ns);
+                *arm_frame = true;
+            }
+            PlatformCommand::SemanticsEnabled(enabled) => {
+                session.set_semantics_enabled(enabled);
+                *arm_frame = true;
+            }
+            PlatformCommand::AutofillEnabled(enabled) => {
+                session.set_autofill_enabled(enabled);
+                *arm_frame = true;
+            }
+            PlatformCommand::SemanticsAction(action) => {
+                session.semantics_action(action);
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .note_direct_input(entry_ns);
+                *arm_frame = true;
+            }
+            PlatformCommand::LaunchUrl(url) => session.set_launch_url(&url),
+            PlatformCommand::WindowStateChanged(key) => {
+                session.window_state_changed(key);
+            }
+            PlatformCommand::MemoryWarning => session.memory_pressure(),
+            PlatformCommand::Invalidate => {
+                *arm_frame = true;
+            }
+            #[cfg(debug_assertions)]
+            PlatformCommand::Development { action, reply } => {
+                let res = self.apply_development(session, action);
+                let _ = reply.send(res);
+                *arm_frame = true;
+            }
+            _ => {}
         }
+    }
+
+    fn apply_lifecycle_command(
+        &self,
+        session: &mut dyn Session,
+        state: Lifecycle,
+        arm_frame: &mut bool,
+    ) {
+        if matches!(state, Lifecycle::Hidden | Lifecycle::Paused) {
+            let frozen = {
+                let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+                if inner.input.pause() {
+                    inner.input.take_frozen()
+                } else {
+                    None
+                }
+            };
+            for ev in frozen.into_iter().flatten() {
+                match ev {
+                    FrameInput::Pointer(cancel) => session.pointer(cancel),
+                    FrameInput::PointerMoves { event, history } => {
+                        session.pointer_moves(event, history.as_slice());
+                    }
+                    FrameInput::Session(input) => session.input(input),
+                    FrameInput::DismissIme => session.ime_dismissed(),
+                }
+            }
+        } else if state == Lifecycle::Resumed
+            || (state == Lifecycle::Inactive
+                && self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .input
+                    .is_paused())
+        {
+            let _ = self
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .input
+                .resume();
+            *arm_frame = true;
+        }
+        session.lifecycle(state);
+    }
+
+    pub(super) fn commit_compositor_state(
+        self: &Arc<Self>,
+        surface_id: SurfaceId,
+        generation: AttachmentGeneration,
+        snapshot: Arc<CompositorSnapshot>,
+    ) {
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
+        let script = Arc::clone(self);
+        let _ = self.lane.post(Box::new(move || {
+            if script.disposed.load(Ordering::Acquire) {
+                return;
+            }
+            // Allow committing even if the script just detached, unless it was reattached
+            // to a newer surface/generation.
+            let stale = {
+                let inner = script
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                inner
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|ep| ep.surface_id != surface_id || ep.generation != generation)
+            };
+            if stale {
+                return;
+            }
+            let _guard = SessionGuard::try_enter(&script.in_session);
+            let _ = script.session.with(|session| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    session.commit_compositor_state(&snapshot);
+                }));
+            });
+        }));
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools-server"))]
+    pub(super) fn dispatch_devtools_query(
+        self: &Arc<Self>,
+        query: crate::host::command::DevtoolsQuery,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
+        console_eval: bool,
+    ) -> bool {
+        if self.disposed.load(Ordering::Acquire) {
+            return false;
+        }
+        let script = Arc::clone(self);
+        self.lane.post(Box::new(move || {
+            if script.disposed.load(Ordering::Acquire) {
+                let _ = reply.send(Err("session closed".to_owned()));
+                return;
+            }
+            let _guard = SessionGuard::try_enter(&script.in_session);
+            let mut should_arm = false;
+            let outcome = script
+                .session
+                .with(|session| {
+                    script.run_devtools_query(
+                        session.as_mut(),
+                        query,
+                        console_eval,
+                        &mut should_arm,
+                    )
+                })
+                .unwrap_or_else(|| Err("session closed".to_owned()));
+            drop(_guard);
+            if should_arm && let Some((_, generation, surface)) = script.current_endpoint() {
+                surface.request_frame_from_script(generation);
+            }
+            let _ = reply.send(outcome);
+        }))
     }
 
     pub(super) fn tick_frame(
@@ -944,6 +1000,7 @@ impl ScriptCore {
                 .session
                 .with(|session| session.finish_platform_handoff());
             self.session.clear();
+            self.close_receipt.signal();
             return;
         }
         switchable.begin_migration();
@@ -957,6 +1014,7 @@ impl ScriptCore {
             extracted.finish_platform_handoff();
             drop(extracted);
             switchable.abort_migration(Arc::clone(&self.boot_source));
+            self.close_receipt.signal();
             return;
         }
         *handoff_guard = Some(PendingHandoff {
@@ -981,6 +1039,7 @@ impl ScriptCore {
                 if self.disposed.load(Ordering::Acquire) {
                     drop(session);
                     switchable.abort_migration(Arc::clone(&self.boot_source));
+                    self.close_receipt.signal();
                 } else {
                     self.session
                         .install_migrated(self.boot_source.as_ref(), session);
@@ -1010,6 +1069,7 @@ impl ScriptCore {
         if self.disposed.load(Ordering::Acquire) {
             drop(session);
             switchable.abort_migration(pending.target_platform);
+            self.close_receipt.signal();
             return;
         }
         self.session
@@ -1018,200 +1078,10 @@ impl ScriptCore {
         switchable.complete_migration(pending.target_platform);
     }
 
-    pub(super) fn prepare_inner(
-        self: &Arc<Self>,
-        on_ready: Box<dyn FnOnce(Result<(), BootError>) + Send>,
-    ) {
-        let spec = {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            match inner.state {
-                ScriptState::Ready | ScriptState::Attached | ScriptState::Detached => {
-                    drop(inner);
-                    on_ready(Ok(()));
-                    return;
-                }
-                ScriptState::Failed => {
-                    let error = inner.last_error.clone().unwrap_or(BootError::Cancelled);
-                    drop(inner);
-                    on_ready(Err(error));
-                    return;
-                }
-                ScriptState::Disposed => {
-                    drop(inner);
-                    on_ready(Err(BootError::Cancelled));
-                    return;
-                }
-                ScriptState::Preparing => {
-                    drop(inner);
-                    on_ready(Err(BootError::Platform(
-                        "script context is already preparing".to_owned(),
-                    )));
-                    return;
-                }
-                ScriptState::Created => {
-                    inner.state = ScriptState::Preparing;
-                    inner.spec.take()
-                }
-            }
-        };
-
-        let Some(spec) = spec else {
-            on_ready(Err(BootError::Cancelled));
-            return;
-        };
-
-        let notify = Arc::new(Mutex::new(Some(on_ready)));
-        let notify_in_lane = Arc::clone(&notify);
-        let script = Arc::clone(self);
-        let posted = self.lane.post(Box::new(move || {
-            let open_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let shaper = script.fonts.create_shaper();
-                let open = SessionOpen {
-                    shaper: Box::new(shaper),
-                    log: crate::host::console_log(),
-                };
-                let io: Arc<dyn TaskRunner> =
-                    Arc::new(WorkerTaskRunner::new(script.worker_pool.handle()));
-                let weak_for_host_ev = Arc::downgrade(&script);
-                let post_event = Arc::new(move |event: embedder::plugin::abi::HostEvent| {
-                    let Some(target) = weak_for_host_ev.upgrade() else {
-                        return false;
-                    };
-                    if target.script_scope.cancel_token().is_cancelled() {
-                        return false;
-                    }
-                    target.deliver_io_event(IoEvent::Host(event));
-                    true
-                });
-
-                #[cfg(target_os = "android")]
-                let android = script
-                    .initial_android
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-
-                let (registry, script_plugins) = build_for_script(BuildScriptPlugins {
-                    bundle: script.bundle,
-                    runtime_scope: Arc::clone(&script.runtime_scope),
-                    script_scope: Arc::clone(&script.script_scope),
-                    initial_url: spec.initial_url.clone(),
-                    runtime_handle: script.worker_pool.handle(),
-                    io: Arc::clone(&io),
-                    main: None,
-                    post_event,
-                    #[cfg(target_os = "android")]
-                    android,
-                })?;
-
-                let weak_for_settle = Arc::downgrade(&script);
-                let settle: Arc<dyn Fn(u64) -> Settle + Send + Sync> = Arc::new(move |token| {
-                    let weak = Weak::clone(&weak_for_settle);
-                    Settle::new(move |result| {
-                        if let Some(target) = weak.upgrade()
-                            && !target.script_scope.cancel_token().is_cancelled()
-                        {
-                            target.deliver_io_event(IoEvent::Plugin { token, result });
-                        }
-                    })
-                });
-                let weak_for_delivery = Arc::downgrade(&script);
-                let post_delivery = Arc::new(move |delivery: Delivery| {
-                    if let Some(target) = weak_for_delivery.upgrade()
-                        && !target.script_scope.cancel_token().is_cancelled()
-                    {
-                        target.deliver_js_io(delivery);
-                    }
-                });
-
-                let clock = Arc::clone(&script.lane);
-                let decoder = Arc::clone(&spec.decoder);
-                let script_execution = match script.execution_policy {
-                    ScriptExecutionPolicy::MainInteractive => ScriptExecution::PlatformUi,
-                    ScriptExecutionPolicy::BackgroundPool { .. } => ScriptExecution::DedicatedUi,
-                };
-                let config = ModuleConfig {
-                    registry: Arc::new(registry),
-                    exec: Arc::new(RtExec {
-                        runtime: script.worker_pool.handle(),
-                        io,
-                        main: None,
-                    }),
-                    settle,
-                    post_delivery: Some(post_delivery),
-                    transport_clock: Some(Arc::new(move || {
-                        crate::host::timing::ms_i64(clock.monotonic_ms())
-                    })),
-                    asset_reader: Some(Arc::new(move |relative, limit| {
-                        decoder.read_packaged_asset(relative, limit)
-                    })),
-                    platform_view_capabilities: None,
-                    script_execution,
-                };
-                let session = script
-                    .loader
-                    .open(&spec.program, open, config)
-                    .map_err(BootError::Session)?;
-                Ok((session, script_plugins))
-            }))
-            .unwrap_or(Err(BootError::Panicked));
-
-            let final_result = {
-                let mut inner = script
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if inner.state == ScriptState::Disposed {
-                    Err(BootError::Cancelled)
-                } else {
-                    match open_result {
-                        Ok((mut session, plugins)) => {
-                            if let Some(url) = spec.initial_url.as_deref() {
-                                session.set_launch_url(url);
-                            }
-                            let next_wake = session.next_wake_ms();
-                            script.session.install(session);
-                            inner.plugins = Some(plugins);
-                            inner.state = ScriptState::Ready;
-                            drop(inner);
-                            script.refresh_wake_timer(next_wake);
-                            Ok(())
-                        }
-                        Err(error) => {
-                            inner.state = ScriptState::Failed;
-                            inner.last_error = Some(error.clone());
-                            Err(error)
-                        }
-                    }
-                }
-            };
-            if let Some(callback) = notify_in_lane
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-            {
-                callback(final_result);
-            }
-        }));
-
-        if !posted {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            inner.state = ScriptState::Failed;
-            inner.last_error = Some(BootError::Cancelled);
-            drop(inner);
-            if let Some(callback) = notify
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-            {
-                callback(Err(BootError::Cancelled));
-            }
-        }
-    }
-
     pub(super) fn run_gc_inner(self: &Arc<Self>) {
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
+            let _guard = SessionGuard::try_enter(&script.in_session);
             let _ = script.session.with(|session| {
                 let _ = session.run_js_gc();
             });
@@ -1221,6 +1091,7 @@ impl ScriptCore {
     pub(super) fn run_idle_gc_inner(self: &Arc<Self>) {
         let script = Arc::clone(self);
         let _ = self.lane.post(Box::new(move || {
+            let _guard = SessionGuard::try_enter(&script.in_session);
             let _ = script.session.with(|session| {
                 if session.idle_gc_needed() {
                     session.run_idle_gc();
@@ -1230,22 +1101,40 @@ impl ScriptCore {
     }
 
     pub(super) fn close_inner(&self, notify_runtime: bool) {
-        let (plugins, wake_handle, attached_endpoint) = {
+        self.close_inner_with_timeout(notify_runtime, DEFAULT_CLOSE_ACK_TIMEOUT);
+    }
+
+    pub(super) fn close_inner_with_timeout(&self, notify_runtime: bool, ack_timeout: Duration) {
+        let (already_disposed, plugins, wake_handle, attached_endpoint) = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if inner.state == ScriptState::Disposed {
-                return;
+                (true, None, None, None)
+            } else {
+                inner.state = ScriptState::Disposed;
+                self.disposed.store(true, Ordering::Release);
+                let endpoint = inner.attachment.take();
+                inner.platform_runner = None;
+                inner.spec = None;
+                (
+                    false,
+                    inner.plugins.take(),
+                    inner.wake_timer.take().map(|(_, h)| h),
+                    endpoint,
+                )
             }
-            inner.state = ScriptState::Disposed;
-            self.disposed.store(true, Ordering::Release);
-            let endpoint = inner.attachment.take();
-            inner.platform_runner = None;
-            inner.spec = None;
-            (
-                inner.plugins.take(),
-                inner.wake_timer.take().map(|(_, h)| h),
-                endpoint,
-            )
         };
+        if already_disposed {
+            // Never self-deadlock on the owning thread; complete session teardown inline if
+            // we are already on it, otherwise wait boundedly for the in-flight close receipt.
+            if self.lane.runs_on_current_thread() {
+                self.session.clear();
+                self.close_receipt.signal();
+            } else {
+                let _ = self.close_receipt.wait_timeout(ack_timeout);
+            }
+            return;
+        }
+        self.main_runner.set(None);
         if let Some(handle) = wake_handle {
             handle.cancel();
         }
@@ -1267,83 +1156,123 @@ impl ScriptCore {
                 self.images.unregister_script_decoder(self.id);
             }
         }
-        // Step 6: Destroy Session + Tree on the owning thread without blocking the
-        // destination platform UI thread if a first-frame migration is in flight.
+        // Step 6: Destroy Session + Tree on the owning thread and await the completion
+        // receipt on off-thread callers (bounded so stalled/rejected queues exit safely).
         let pending = self
             .pending_handoff
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        if let Some(mut pending) = pending {
-            if let Some(MigratedSession(mut session)) = pending.session.take() {
-                if pending.target_platform.runs_on_current_thread() {
-                    if let Some(switchable) = self.switchable.as_ref() {
-                        switchable.abort_migration(Arc::clone(&pending.target_platform));
-                    }
-                    session.finish_platform_handoff();
-                    drop(session);
-                    return;
-                }
-                if self.boot_source.runs_on_current_thread() {
-                    if let Some(switchable) = self.switchable.as_ref() {
-                        switchable.abort_migration(Arc::clone(&self.boot_source));
-                    }
-                    session.finish_platform_handoff();
-                    drop(session);
-                    return;
-                }
-                if let Some(switchable) = self.switchable.as_ref() {
-                    switchable.abort_migration(Arc::clone(&self.boot_source));
-                }
-                let payload = Arc::new(Mutex::new(Some(MigratedSession(session))));
-                let payload_boot = Arc::clone(&payload);
-                let (tx, rx) = mpsc::sync_channel(1);
-                if self.boot_source.post(Box::new(move || {
-                    if let Some(MigratedSession(mut session)) = payload_boot
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take()
-                    {
-                        session.finish_platform_handoff();
-                        drop(session);
-                    }
-                    let _ = tx.send(());
-                })) {
-                    let _ = rx.recv();
-                    return;
-                }
-                let _ = pending.target_platform.post(Box::new(move || {
-                    if let Some(MigratedSession(mut session)) = payload
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take()
-                    {
-                        session.finish_platform_handoff();
-                        drop(session);
-                    }
-                }));
-            }
+        if let Some(pending) = pending {
+            self.teardown_pending_handoff(pending, ack_timeout);
             return;
         }
         if self.lane.runs_on_current_thread() {
             self.session.clear();
+            self.close_receipt.signal();
             return;
         }
         let session = Arc::clone(&self.session);
-        if self.migrated_to_platform.load(Ordering::Acquire) {
-            // Session now belongs to the platform UI thread; avoid blocking an
-            // arbitrary caller thread on the main loop.
-            let _ = self.lane.post(Box::new(move || {
-                session.clear();
-            }));
+        let receipt = Arc::clone(&self.close_receipt);
+        let migrated = self.migrated_to_platform.load(Ordering::Acquire);
+        if self.lane.post(Box::new(move || {
+            let _done = SignalOnDrop(receipt);
+            session.clear();
+        })) {
+            if !self.close_receipt.wait_timeout(ack_timeout) {
+                tracing::warn!(
+                    target: "impasto::script",
+                    script = self.id.0,
+                    migrated,
+                    "script close ack timed out waiting for owning thread; continuing teardown"
+                );
+            }
+        } else {
+            tracing::warn!(
+                target: "impasto::script",
+                script = self.id.0,
+                migrated,
+                "script close rejected by owning thread queue"
+            );
+            self.close_receipt.signal();
+        }
+    }
+
+    fn teardown_pending_handoff(&self, mut pending: PendingHandoff, ack_timeout: Duration) {
+        let Some(MigratedSession(mut session)) = pending.session.take() else {
+            self.close_receipt.signal();
+            return;
+        };
+        if pending.target_platform.runs_on_current_thread() {
+            if let Some(switchable) = self.switchable.as_ref() {
+                switchable.abort_migration(Arc::clone(&pending.target_platform));
+            }
+            session.finish_platform_handoff();
+            drop(session);
+            self.close_receipt.signal();
             return;
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        if self.lane.post(Box::new(move || {
-            session.clear();
-            let _ = tx.send(());
+        if self.boot_source.runs_on_current_thread() {
+            if let Some(switchable) = self.switchable.as_ref() {
+                switchable.abort_migration(Arc::clone(&self.boot_source));
+            }
+            session.finish_platform_handoff();
+            drop(session);
+            self.close_receipt.signal();
+            return;
+        }
+        if let Some(switchable) = self.switchable.as_ref() {
+            switchable.abort_migration(Arc::clone(&self.boot_source));
+        }
+        let payload = Arc::new(Mutex::new(Some(MigratedSession(session))));
+        let payload_boot = Arc::clone(&payload);
+        let receipt_boot = Arc::clone(&self.close_receipt);
+        if self.boot_source.post(Box::new(move || {
+            let _done = SignalOnDrop(receipt_boot);
+            if let Some(MigratedSession(mut session)) = payload_boot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                session.finish_platform_handoff();
+                drop(session);
+            }
         })) {
-            let _ = rx.recv();
+            if !self.close_receipt.wait_timeout(ack_timeout) {
+                tracing::warn!(
+                    target: "impasto::script",
+                    script = self.id.0,
+                    "script pending-handoff close ack timed out on boot lane"
+                );
+            }
+            return;
+        }
+        let receipt_platform = Arc::clone(&self.close_receipt);
+        if pending.target_platform.post(Box::new(move || {
+            let _done = SignalOnDrop(receipt_platform);
+            if let Some(MigratedSession(mut session)) = payload
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                session.finish_platform_handoff();
+                drop(session);
+            }
+        })) {
+            if !self.close_receipt.wait_timeout(ack_timeout) {
+                tracing::warn!(
+                    target: "impasto::script",
+                    script = self.id.0,
+                    "script pending-handoff close ack timed out on platform lane"
+                );
+            }
+        } else {
+            tracing::warn!(
+                target: "impasto::script",
+                script = self.id.0,
+                "script pending-handoff close rejected by both boot and platform lanes"
+            );
+            self.close_receipt.signal();
         }
     }
 }

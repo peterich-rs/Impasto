@@ -36,8 +36,8 @@ export function TableRow(props: {
   onClick?: () => void;
   onExpand?: () => void;
   expanded?: boolean;
-  onHover?: () => void;
-  onLeave?: () => void;
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
   kindTone?: Tone;
   showGuides?: boolean;
   children?: Child;

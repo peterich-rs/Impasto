@@ -52,6 +52,19 @@ pub enum SemanticsRole {
     Menu,
     MenuItem,
     Separator,
+    Dialog,
+    AlertDialog,
+    Alert,
+    Status,
+    ProgressBar,
+    List,
+    ListItem,
+    Group,
+    SpinButton,
+    Complementary,
+    Toolbar,
+    Heading,
+    Link,
 }
 
 /// How a live region announces changes.

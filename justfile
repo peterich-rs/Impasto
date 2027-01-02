@@ -198,15 +198,15 @@ cross-linux-all *args:
 
 # ---- Mobile ----
 
-# Build the engine with the prebuilt ARM64 OpenHarmony Skia libraries.
+# (experimental) Build the engine with the prebuilt ARM64 OpenHarmony Skia libraries.
 ohos-engine:
     python3 "{{root}}/tools/ohos-skia.py" build
 
-# Cross-link the engine raster tests with the ARM64 OpenHarmony Skia archive.
+# (experimental) Cross-link the engine raster tests with the ARM64 OpenHarmony Skia archive.
 ohos-skia-check:
     python3 "{{root}}/tools/ohos-skia.py" check
 
-# Build the ARM64 OpenHarmony verification HAP (debug) and validate its ELF/package layout.
+# (experimental) Build the ARM64 OpenHarmony verification HAP (debug) and validate its ELF/package layout.
 ohos-build-check: gallery-dist
     #!/usr/bin/env bash
     set -euo pipefail
@@ -247,7 +247,7 @@ ohos-build-check: gallery-dist
     fi
     python3 "{{root}}/tools/check-ohos-package.py" "$hap_file" --max-needed-api 12 --expect-min-api 12 --expect-build-mode debug
 
-# Build the ARM64 OpenHarmony production Release HAP (opt-level=3, fat LTO, IQJS bytecode app.bin).
+# (experimental) Build the ARM64 OpenHarmony production Release HAP (opt-level=3, fat LTO, IQJS bytecode app.bin).
 ohos-release:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -289,7 +289,7 @@ ohos-release:
     fi
     python3 "{{root}}/tools/check-ohos-package.py" "$hap_file" --max-needed-api 12 --expect-min-api 12 --expect-build-mode release --expect-bytecode
 
-# Build the ARM64 OpenHarmony Release-Profile HAP (opt-level=3 + line-tables-only for HiPerf/HiTrace).
+# (experimental) Build the ARM64 OpenHarmony Release-Profile HAP (opt-level=3 + line-tables-only for HiPerf/HiTrace).
 ohos-profile:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -385,7 +385,7 @@ android-release:
 gradle-plugin-test:
     "{{root}}/crates/cli/gradle/gradlew" -p "{{root}}/crates/cli/gradle" test validatePlugins
 
-# Compile the plugins used by the acceptance apps on their native hosts.
+# Compile the plugins used by the acceptance apps on their native hosts (ohos is experimental).
 media-build-check platform:
     #!/usr/bin/env bash
     set -euo pipefail

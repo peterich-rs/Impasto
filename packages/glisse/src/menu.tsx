@@ -7,6 +7,7 @@ import {
   windowMetrics,
   type Child,
   type Node,
+  type OverlayPlacement,
   type Ref,
   type ViewProps,
 } from "impasto";
@@ -83,7 +84,7 @@ export function Menu(props: MenuProps) {
     });
   };
 
-  const placement = () => {
+  const placement = (): OverlayPlacement => {
     const align = own.align ?? "start";
     const node = triggerNode();
     if (!node) return `bottom-${align}`;

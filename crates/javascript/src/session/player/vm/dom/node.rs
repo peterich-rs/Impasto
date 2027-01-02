@@ -80,6 +80,7 @@ pub(in crate::session::player::vm) struct SemanticsProps {
     pub placeholder: Option<String>,
     pub read_only: Option<bool>,
     pub secure: Option<bool>,
+    pub order: Option<i32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -175,7 +176,6 @@ impl AtomCatalog {
             "y",
             "fromEnd",
             "hysteresis",
-            "horizontal",
             "overscan",
             "columns",
             "gap",
@@ -185,7 +185,6 @@ impl AtomCatalog {
             "key",
             "header",
             "footer",
-            "controller",
             "empty",
         ] {
             let atom = GcAtom::new(ctx, key)?;
@@ -213,16 +212,20 @@ pub(in crate::session::player::vm) struct Dom {
     index: Rc<RefCell<NodeIndex>>,
     pub(super) hot_invoke: RefCell<Option<Saved>>,
     pub(super) split: RefCell<Option<Saved>>,
+    pub(super) if_helper: RefCell<Option<Saved>>,
+    pub(super) each_helper: RefCell<Option<Saved>>,
     pub(super) frame_clock_api: RefCell<Option<Saved>>,
     pub(super) motion_api: RefCell<Option<Saved>>,
     pub(in crate::session::player::vm) timeline_resolvers:
         RefCell<HashMap<impasto::ui::motion::TimelineId, Saved>>,
     pub(super) vector_factory: RefCell<Option<Saved>>,
-    pub(super) path_constructor: RefCell<Option<Saved>>,
-    pub(super) offscreen_constructor: RefCell<Option<Saved>>,
+    pub(in crate::session::player::vm) path_constructor: RefCell<Option<Saved>>,
+    pub(in crate::session::player::vm) offscreen_constructor: RefCell<Option<Saved>>,
     pub(super) root: RefCell<Option<Saved>>,
+    pub(super) root_id: Cell<Option<impasto::ui::NodeId>>,
     pub(super) overlay: RefCell<Option<Saved>>,
     pub(super) overlay_id: Cell<Option<impasto::ui::NodeId>>,
+    pub(super) focus_scopes: RefCell<Vec<(impasto::ui::NodeId, bool)>>,
 }
 
 #[derive(Clone)]
@@ -356,8 +359,10 @@ impl Dom {
 
     pub(in crate::session::player::vm) fn clear(&self, _ctx: &Ctx<'_>) {
         self.root.take();
+        self.root_id.set(None);
         self.overlay.take();
         self.overlay_id.set(None);
+        self.focus_scopes.borrow_mut().clear();
         self.lists.take();
         self.scroll_controllers.borrow_mut().clear();
         self.subscribers.borrow_mut().clear();
@@ -366,6 +371,8 @@ impl Dom {
         self.index.borrow_mut().slots.clear();
         self.hot_invoke.take();
         self.split.take();
+        self.if_helper.take();
+        self.each_helper.take();
         self.frame_clock_api.take();
         self.motion_api.take();
         self.timeline_resolvers.borrow_mut().clear();

@@ -4,7 +4,7 @@ Native Impasto implementation of the **Liquid Glass Design Spec** (`Duoasa/Liqui
 
 ## Usage
 
-Add `@impasto/glisse = "builtin"` under `[dependencies]` in `app.toml`, then import any component directly in TSX:
+Add `@impasto/glisse = { path = "<path-to>/packages/glisse" }` (or `{ git = "<repo-url>", tag = "<tag>" }`) under `[dependencies]` in `app.toml`, then import any component directly in TSX:
 
 ```tsx
 import {

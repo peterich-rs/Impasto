@@ -1,13 +1,17 @@
 #include "mmkv_bridge.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "MMBuffer.h"
 #include "MMKV.h"
+#include "MMKV_IO.h"
+#include "MemoryFile.h"
 #include "impasto-mmkv-sys/src/lib.rs.h"
 
 namespace impasto_mmkv {
@@ -223,12 +227,49 @@ std::unique_ptr<MmkvInstance> open_handle(
     return std::make_unique<MmkvInstance>(kv);
 }
 
+StoragePaths resolve_storage_paths(rust::Str root_dir, rust::Str id) {
+    const std::string root = to_std_string(root_dir);
+    const std::string mmap_id = to_std_string(id);
+    if (mmap_id.empty()) {
+        throw std::runtime_error("MMKV storage id cannot be empty");
+    }
+    std::string real_root = mmkv::absolutePath(root);
+    if (real_root.ends_with(MMKV_PATH_SLASH)) {
+        real_root.erase(real_root.size() - 1);
+    }
+    bool encoded = false;
+    const std::string kv_path = mappedKVPathReadOnly(mmap_id, &real_root, true, &encoded);
+    const std::string crc_path = crcPathWithPath(kv_path);
+    bool case_sensitive = true;
+#if defined(_PC_CASE_SENSITIVE)
+    const long cs = ::pathconf(real_root.c_str(), _PC_CASE_SENSITIVE);
+    if (cs == 0) {
+        case_sensitive = false;
+    }
+#endif
+    return StoragePaths{
+        rust::String(real_root),
+        rust::String(kv_path),
+        rust::String(crc_path),
+        encoded,
+        case_sensitive,
+    };
+}
+
 bool remove_storage(rust::Str root_dir, rust::Str id) {
     const std::string root = to_std_string(root_dir);
     const std::string mmap_id = to_std_string(id);
     ensure_initialized(root);
     auto ns = MMKV::nameSpace(root);
-    return ns.removeStorage(mmap_id);
+    errno = 0;
+    const bool removed = ns.removeStorage(mmap_id);
+    if (!removed && errno != 0) {
+        const int err = errno;
+        throw std::runtime_error(
+            std::string("failed to remove MMKV storage: ") + std::strerror(err)
+        );
+    }
+    return removed;
 }
 
 } // namespace impasto_mmkv

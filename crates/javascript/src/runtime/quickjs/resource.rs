@@ -108,7 +108,14 @@ fn with_data<R>(cx: *mut JsContext, obj: JsValue, f: impl FnOnce(&mut Data) -> R
 )]
 unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: the opaque of a resource object is its boxed data.
-    let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) }.cast::<RefCell<Data>>();
+    let p = unsafe {
+        let class_id = qjs::JS_GetClassID(obj);
+        let p = qjs::JS_GetOpaque(obj, class_id).cast::<RefCell<Data>>();
+        if !p.is_null() {
+            qjs::JS_SetOpaque(obj, ptr::null_mut());
+        }
+        p
+    };
     if p.is_null() {
         return;
     }
@@ -148,7 +155,11 @@ unsafe extern "C" fn mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::JS_M
         return;
     }
     // SAFETY: The resource box remains live throughout this GC mark.
-    for v in unsafe { &*p }.borrow().values() {
+    // Never silently skip live references on borrow conflict.
+    let Ok(data) = unsafe { &*p }.try_borrow() else {
+        std::process::abort();
+    };
+    for v in data.values() {
         // SAFETY: Data owns this live value on the runtime being traced.
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
     }

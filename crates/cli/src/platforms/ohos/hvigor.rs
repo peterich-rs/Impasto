@@ -63,7 +63,7 @@ pub fn locate_hvigorw() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|p| p.is_file())
-        .or_else(|| which_in_path("hvigorw"))
+        .or_else(|| which_in_path_candidates(tool_candidates("hvigorw", cfg!(windows))))
 }
 
 pub fn locate_ohpm() -> Option<PathBuf> {
@@ -83,7 +83,17 @@ pub fn locate_ohpm() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|p| p.is_file())
-        .or_else(|| which_in_path("ohpm"))
+        .or_else(|| which_in_path_candidates(tool_candidates("ohpm", cfg!(windows))))
+}
+
+fn tool_candidates(name: &str, is_windows: bool) -> &'static [&'static str] {
+    match (name, is_windows) {
+        ("hvigorw", true) => &["hvigorw.bat", "hvigorw.cmd", "hvigorw"],
+        ("hvigorw", false) => &["hvigorw"],
+        ("ohpm", true) => &["ohpm.bat", "ohpm.cmd", "ohpm"],
+        ("ohpm", false) => &["ohpm"],
+        _ => &[],
+    }
 }
 
 fn deveco_node_bin() -> Option<PathBuf> {
@@ -131,11 +141,21 @@ fn augmented_path() -> std::ffi::OsString {
     env::join_paths(dirs).unwrap_or_default()
 }
 
-fn which_in_path(name: &str) -> Option<PathBuf> {
+fn which_in_path_candidates(names: &[&str]) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    which_in_paths(&path, names)
+}
+
+fn which_in_paths(path: &std::ffi::OsStr, names: &[&str]) -> Option<PathBuf> {
+    for dir in env::split_paths(path) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Build an OHOS HAP, APP, or HAR for `app`.
@@ -294,4 +314,34 @@ fn find_output_artifact(ohos_dir: &Path, kind: OhosArtifactKind) -> Result<PathB
         "hvigorw succeeded but no .{ext} artifact was found under {}",
         search_root.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_windows_bat_and_cmd_wrappers_for_hvigorw_and_ohpm() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("hvigorw.bat"), "")?;
+        fs::write(dir.path().join("ohpm.cmd"), "")?;
+        let path_env = env::join_paths([dir.path()])?;
+        assert_eq!(
+            which_in_paths(&path_env, tool_candidates("hvigorw", true)),
+            Some(dir.path().join("hvigorw.bat"))
+        );
+        assert_eq!(
+            which_in_paths(&path_env, tool_candidates("ohpm", true)),
+            Some(dir.path().join("ohpm.cmd"))
+        );
+        assert_eq!(
+            which_in_paths(&path_env, tool_candidates("hvigorw", false)),
+            None
+        );
+        assert_eq!(
+            which_in_paths(&path_env, tool_candidates("ohpm", false)),
+            None
+        );
+        Ok(())
+    }
 }

@@ -84,28 +84,83 @@ mod tests {
     #[test]
     fn standalone_devtools_resolves_clipboard() {
         let sandbox = Sandbox::new();
+        let clipboard_dir = sandbox.0.join("fixtures/clipboard");
+        let devtools_dir = sandbox.0.join("fixtures/devtools");
+        fs::create_dir_all(clipboard_dir.join("src")).expect("clipboard src");
+        fs::create_dir_all(devtools_dir.join("src")).expect("devtools src");
+        fs::create_dir_all(devtools_dir.join("rust/src")).expect("devtools rust src");
+        fs::write(
+            clipboard_dir.join("package.json"),
+            r#"{"name":"@fixture/clipboard","version":"0.1.0","exports":{".":"./src/index.ts"}}"#,
+        )
+        .expect("clipboard package.json");
+        fs::write(
+            clipboard_dir.join("src/index.ts"),
+            "export const clip = 1;\n",
+        )
+        .expect("clipboard index");
+        fs::write(
+            devtools_dir.join("package.json"),
+            r#"{"name":"@fixture/devtools","version":"0.1.0","exports":{".":"./src/index.ts"}}"#,
+        )
+        .expect("devtools package.json");
+        fs::write(
+            devtools_dir.join("rust/Cargo.toml"),
+            format!(
+                "[package]\nname = \"fixture-devtools\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nimpasto = {{ version = {:?}, registry = \"impasto\" }}\n",
+                impasto::VERSION
+            ),
+        )
+        .expect("devtools Cargo.toml");
+        fs::write(
+            devtools_dir.join("rust/src/lib.rs"),
+            "pub fn register(_registrar: &mut impasto::PluginRegistrar) {}\n",
+        )
+        .expect("devtools lib.rs");
+        fs::write(
+            devtools_dir.join("plugin.toml"),
+            format!(
+                "[plugin]\nplatforms = [\"macos\"]\n[rust]\npath = \"rust\"\n[dependencies]\n\"@fixture/clipboard\" = {{ path = {:?} }}\n",
+                clipboard_dir.display()
+            ),
+        )
+        .expect("devtools plugin.toml");
+        fs::write(
+            devtools_dir.join("src/index.ts"),
+            "export { clip } from '@fixture/clipboard';\n",
+        )
+        .expect("devtools index");
+
         fs::create_dir(sandbox.0.join("src")).expect("src");
         fs::write(
             sandbox.0.join("src/main.tsx"),
-            "export { installDevtools } from '@impasto/devtools';",
+            "export { clip } from '@fixture/devtools';\n",
         )
         .expect("entry");
         fs::write(
             sandbox.0.join("app.toml"),
-            "name = 'devtools-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n[dependencies]\n'@impasto/devtools' = 'builtin'\n",
+            format!(
+                "name = 'devtools-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n[dependencies]\n'@fixture/devtools' = {{ path = {:?} }}\n",
+                devtools_dir.display()
+            ),
         )
         .expect("manifest");
-        success(sandbox.cli(&["pack", "src/main.tsx", "out.js"]));
-        let bundle = fs::read_to_string(sandbox.0.join("out.js")).expect("bundle");
-        assert!(bundle.contains("@impasto/clipboard/native"), "{bundle}");
+        let sync = sandbox.cli(&["sync", "--platform", "macos"]);
+        success(sync);
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(sandbox.0.join(".impasto/plugins-manifest.macos.json")).expect("manifest"),
+        )
+        .expect("parse manifest");
+        assert!(manifest["entries"]["@fixture/devtools"].is_string());
+        assert!(manifest["entries"]["@fixture/clipboard"].is_string());
         let lock = fs::read_to_string(sandbox.0.join("impasto.lock")).expect("lockfile");
         let lock = lock.parse::<toml::Table>().expect("lockfile syntax");
         assert_eq!(
-            lock["graph"]["@impasto/devtools"]
+            lock["graph"]["@fixture/devtools"]
                 .as_array()
                 .expect("dependencies")[0]
                 .as_str(),
-            Some("@impasto/clipboard")
+            Some("@fixture/clipboard")
         );
     }
 
@@ -312,6 +367,37 @@ FLAVOR_VALUE = "'production'"
     }
 
     #[test]
+    fn pack_js_resolves_declared_package_dependency() {
+        let sandbox = Sandbox::new();
+        let pkg = sandbox.0.join("fixtures/ui-kit");
+        fs::create_dir_all(pkg.join("src")).expect("package src");
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@impasto/ui-kit","version":"0.1.0","type":"module","exports":{".":"./src/index.ts"}}"#,
+        )
+        .expect("package.json");
+        fs::write(
+            pkg.join("src/index.ts"),
+            "export const badge = 'declared-js-pkg-ok';\n",
+        )
+        .expect("package entry");
+        fs::create_dir(sandbox.0.join("src")).expect("src");
+        fs::write(
+            sandbox.0.join("app.toml"),
+            "name = 'pack-dep-fixture'\nversion = '1.0.0'\ntargets = ['macos']\n[dependencies]\n\"@impasto/ui-kit\" = { path = \"fixtures/ui-kit\" }\n",
+        )
+        .expect("app.toml");
+        fs::write(
+            sandbox.0.join("src/main.tsx"),
+            "import { badge } from '@impasto/ui-kit';\nexport const out = badge;\n",
+        )
+        .expect("entry");
+        success(sandbox.cli(&["pack", "src/main.tsx", "out.js"]));
+        let packed = fs::read_to_string(sandbox.0.join("out.js")).expect("packed output");
+        assert!(packed.contains("declared-js-pkg-ok"), "{packed}");
+    }
+
+    #[test]
     fn standalone_pack_resolves_an_explicit_project_and_validates_defines() {
         let sandbox = Sandbox::new();
         let project = sandbox.0.join("external");
@@ -496,13 +582,17 @@ FLAVOR_VALUE = "'production'"
         sandbox.0.push("audio-only");
         let app = sandbox.0.join("app.toml");
         let mut manifest = fs::read_to_string(&app).expect("app manifest");
-        manifest.push_str(
+        let packages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+        manifest.push_str(&format!(
             r#"
-"@impasto/audio" = "builtin"
-"@impasto/video" = "builtin"
-"@impasto/webview" = "builtin"
+"@impasto/audio" = {{ path = {:?} }}
+"@impasto/video" = {{ path = {:?} }}
+"@impasto/webview" = {{ path = {:?} }}
 "#,
-        );
+            packages.join("audio").display(),
+            packages.join("video").display(),
+            packages.join("webview").display(),
+        ));
         fs::write(app, manifest).expect("declare available plugins");
         fs::write(
             sandbox.0.join("src/main.tsx"),
@@ -665,16 +755,52 @@ test("click re-renders text", async () => {
     }
 
     #[test]
-    fn add_bundled_package_updates_source_and_cargo_manifests() {
+    fn add_rejects_builtin_and_accepts_explicit_path_dependency() {
         let mut sandbox = Sandbox::new();
-        success(sandbox.cli(&["create", "withhttp"]));
-        sandbox.0.push("withhttp");
-        success(sandbox.cli(&["add", "@impasto/http", "--rust"]));
+        success(sandbox.cli(&["create", "withpath"]));
+        let pkg_dir = sandbox.0.join("local-pkg");
+        fs::create_dir_all(pkg_dir.join("src")).expect("pkg src");
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"@impasto/glisse","version":"0.1.0","exports":{".":"./src/index.ts"}}"#,
+        )
+        .expect("pkg package.json");
+        fs::write(pkg_dir.join("src/index.ts"), "export const glass = true;\n").expect("pkg index");
+        sandbox.0.push("withpath");
+        let builtin = sandbox.cli(&["add", "@impasto/http", "--rust"]);
+        assert!(!builtin.status.success());
+        let stderr = String::from_utf8_lossy(&builtin.stderr);
+        assert!(stderr.contains("no longer bundled"), "{stderr}");
+        success(sandbox.cli(&["add", "@impasto/glisse", "--path", "../local-pkg"]));
         let manifest = fs::read_to_string(sandbox.0.join("app.toml")).expect("app manifest");
-        assert!(manifest.contains("@impasto/http"));
-        let manifest =
-            fs::read_to_string(sandbox.0.join("rust/Cargo.toml")).expect("Cargo manifest");
-        assert!(manifest.contains("impasto-http") && manifest.contains("registry = \"impasto\""));
+        assert!(manifest.contains("@impasto/glisse"));
+        let plugins_manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(sandbox.0.join(".impasto/plugins-manifest.macos.json"))
+                .expect("plugins manifest"),
+        )
+        .expect("parse manifest");
+        assert!(
+            plugins_manifest["entries"]["@impasto/glisse"].is_string(),
+            "explicit @impasto/glisse path dep must be written into PluginManifest.entries: {plugins_manifest}"
+        );
+    }
+
+    #[test]
+    fn multi_target_sync_retains_all_targets_in_cargo_workspace() {
+        let mut sandbox = Sandbox::new();
+        success(sandbox.cli(&["create", "multi"]));
+        sandbox.0.push("multi");
+        success(sandbox.cli(&["sync", "--platform", "macos"]));
+        success(sandbox.cli(&["sync", "--platform", "ios"]));
+        success(sandbox.cli(&["sync", "--platform", "android"]));
+        let workspace = fs::read_to_string(sandbox.0.join(".impasto/cargo/Cargo.toml"))
+            .expect("generated workspace");
+        assert!(workspace.contains("registry-macos"), "{workspace}");
+        assert!(workspace.contains("entry-macos"), "{workspace}");
+        assert!(workspace.contains("registry-ios"), "{workspace}");
+        assert!(workspace.contains("entry-ios"), "{workspace}");
+        assert!(workspace.contains("registry-android"), "{workspace}");
+        assert!(workspace.contains("entry-android"), "{workspace}");
     }
 
     #[test]

@@ -3,13 +3,13 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   effect,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion } from "impasto/motion";
 import {
   SakugaLocalCanvas,
   type SakugaPad,

@@ -257,8 +257,12 @@ impl Host {
         self.dom.timeline_resolvers.borrow().len()
     }
 
-    pub(super) fn with_current<R>(&self, ctx: &Ctx<'_>, body: impl FnOnce() -> R) -> R {
-        self.runtime.extension().with_current(ctx, body)
+    pub(super) fn with_current<R>(
+        &self,
+        ctx: &Ctx<'_>,
+        body: impl FnOnce() -> js::Result<R>,
+    ) -> js::Result<R> {
+        self.runtime.extension().with_current(ctx, body)?
     }
 
     #[cfg(any(test, feature = "test-support"))]

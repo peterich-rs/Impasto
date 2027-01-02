@@ -26,9 +26,9 @@ use super::host::{
     set_window_keep_screen_on, set_window_system_bars, state_group_handle, surface_handle,
     window_handle,
 };
-use super::nonempty_url;
 use super::surface::Renderer;
 use super::sys;
+use super::validated_inbound_url;
 use super::vsync::{OhosClockMode, OhosVsyncConfig};
 
 /// Register the OHOS N-API module with `libace_napi.z.so` (idempotent per process).
@@ -600,7 +600,7 @@ unsafe extern "C" fn napi_runtime_open_url(
     let [handle_val, url_val] = get_args::<2>(env, info);
     let ok = match (
         read_i64(env, handle_val).and_then(runtime_handle),
-        nonempty_url(read_string(env, url_val).as_deref()),
+        validated_inbound_url(read_string(env, url_val).as_deref(), None),
     ) {
         (Some(rt), Some(url)) => rt.runtime.open_url(&url),
         _ => false,
@@ -872,7 +872,7 @@ unsafe extern "C" fn napi_window_open_url(
     let [handle_val, url_val] = get_args::<2>(env, info);
     if let (Some(win), Some(url)) = (
         read_i64(env, handle_val).and_then(window_handle),
-        nonempty_url(read_string(env, url_val).as_deref()),
+        validated_inbound_url(read_string(env, url_val).as_deref(), None),
     ) {
         win.window.open_url(&url);
     }

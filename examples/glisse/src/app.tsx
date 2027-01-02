@@ -672,8 +672,8 @@ function GlisseShell(props: {
                             separatesTint
                             borderRadius={22}
                             tint="rgba(255, 255, 255, 0.12)"
-                            onHover={() => props.cardHovered.set(true)}
-                            onLeave={() => props.cardHovered.set(false)}
+                            onPointerEnter={() => props.cardHovered.set(true)}
+                            onPointerLeave={() => props.cardHovered.set(false)}
                             style={{ paddingHorizontal: 18, paddingVertical: 14, minWidth: 224, gap: 6 }}
                           >
                             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>

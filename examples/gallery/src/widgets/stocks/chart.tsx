@@ -270,9 +270,9 @@ export function StockChart(props: { snapshot: StockSnapshot; height: number }) {
     if (canvasNode === null) return;
     const box = canvasNode.rect();
     size.update((previous) =>
-      previous && previous.width === box.w && previous.height === box.h
+      previous && previous.width === box.width && previous.height === box.height
         ? previous
-        : { width: box.w, height: box.h },
+        : { width: box.width, height: box.height },
     );
   }));
 
@@ -334,8 +334,8 @@ export function StockChart(props: { snapshot: StockSnapshot; height: number }) {
           if (key === "Right") stepSelection(1);
           if (key === "Escape") selectedTime.set(null);
         }}
-        onHover={() => { hovered = true; pick(); }}
-        onLeave={() => { hovered = false; if (!dragging && !insideChart()) selectedTime.set(null); }}
+        onPointerEnter={() => { hovered = true; pick(); }}
+        onPointerLeave={() => { hovered = false; if (!dragging && !insideChart()) selectedTime.set(null); }}
         onRelease={() => { if (!hovered && !dragging) selectedTime.set(null); }}
         onDragBegin={() => { dragging = true; pick(); }}
         onDragBy={() => pick()}

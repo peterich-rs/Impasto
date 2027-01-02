@@ -3,16 +3,14 @@ import {
   type Node,
   Text,
   View,
-  bindMotion,
   cleanup,
   effect,
-  multiply,
   signal,
-  subtract,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { bindMotion, mul, sub } from "impasto/motion";
 import {
   SakugaIcon,
   SakugaLocalCanvas,
@@ -59,8 +57,8 @@ export function SakugaCheckbox(props: SakugaCheckboxProps): Child {
   const front = useSakugaFrontLayer();
 
   const s = createSakugaSpring(1, 600, 13);
-  const delta = subtract(1, s.value);
-  const rotRad = multiply(delta, ROT_PER_SCALE_DELTA);
+  const delta = sub(1, s.value);
+  const rotRad = mul(delta, ROT_PER_SCALE_DELTA);
   cleanup(() => {
     rotRad.dispose();
     delta.dispose();

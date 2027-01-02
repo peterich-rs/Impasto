@@ -256,12 +256,16 @@ mount(<Text>hello assemble</Text>);
     #[test]
     fn sync_release_prunes_unused_plugin_and_assemble_detects_drift() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let clipboard_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/clipboard");
         write_app(
             dir.path(),
-            r#"
+            &format!(
+                r#"
 [dependencies]
-"@impasto/clipboard" = "builtin"
+"@impasto/clipboard" = {{ path = {:?} }}
 "#,
+                clipboard_path.display(),
+            ),
             r#"import { Text, mount } from "impasto";
 mount(<Text>no plugin yet</Text>);
 "#,

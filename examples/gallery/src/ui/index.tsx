@@ -4,17 +4,11 @@ import {
   View,
   cleanup,
   context,
-  createMotion,
-  delay,
   effect,
   onBack,
-  parallel,
   platformSettings,
-  play,
   selector,
-  sequence,
   signal,
-  timing,
   windowMetrics,
   type AnimationHandle,
   type Child,
@@ -22,6 +16,7 @@ import {
   type TextProps,
   type ViewProps,
 } from "impasto";
+import { createMotion, delay, parallel, play, sequence, timing } from "impasto/motion";
 import { colors } from "../widgets/stocks/theme.ts";
 
 export const Role = { Button: "button" } as const;

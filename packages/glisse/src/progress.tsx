@@ -1,12 +1,6 @@
 import {
-  bindMotion,
   cleanup,
   effect,
-  keyframes,
-  loop,
-  motionValue,
-  multiply,
-  play,
   signal,
   split,
   View,
@@ -14,6 +8,7 @@ import {
   type Node,
   type ViewProps,
 } from "impasto";
+import { bindMotion, keyframes, loop, motionValue, mul, play } from "impasto/motion";
 import {
   ACCENT_TOKENS,
   DARK_BORDER_TOKENS,
@@ -77,7 +72,7 @@ export function Progress(props: ProgressProps) {
     }
     if (reduced) {
       sweep.set(0.35);
-      const tx = multiply(sweep, w * 0.6);
+      const tx = mul(sweep, w * 0.6);
       const unbind = bindMotion(node, { translateX: tx });
       cleanup(() => {
         unbind();
@@ -85,7 +80,7 @@ export function Progress(props: ProgressProps) {
       });
       return;
     }
-    const tx = multiply(sweep, w * 0.6);
+    const tx = mul(sweep, w * 0.6);
     const unbind = bindMotion(node, { translateX: tx });
     sweepHandle = play(
       loop(

@@ -1,6 +1,6 @@
 # @impasto/webview
 
-Add `"@impasto/webview" = "builtin"` under `[dependencies]` in the application's `app.toml`. The component mounts a WKWebView on iOS and macOS, or a system WebView on Android. Give it a layout size.
+Add `"@impasto/webview" = { path = "<path-to>/packages/webview" }` (or `{ git = "<repo-url>", tag = "<tag>" }`) under `[dependencies]` in the application's `app.toml`. The component mounts a WKWebView on iOS and macOS, or a system WebView on Android. Give it a layout size.
 
 ```tsx
 import { WebView } from "@impasto/webview";

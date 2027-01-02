@@ -6,4 +6,4 @@ min_impasto_version = "0.1.0"
 path = "rust"
 
 [dependencies]
-"@impasto/clipboard" = "builtin"
+"@impasto/clipboard" = { path = "../clipboard" }

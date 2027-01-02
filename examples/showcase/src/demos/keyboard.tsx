@@ -87,7 +87,7 @@ export function KeyboardDemo() {
             ref={stageNode}
             focusable
             onKeyDown={(event) => pushLog(`down ${event.key}`)}
-            onKeyUp={(key) => pushLog(`up ${key}`)}
+            onKeyUp={(event) => pushLog(`up ${event.key}`)}
             focusStyle={{ borderColor: palette().accent, borderWidth: 2 }}
             style={{
               padding: 16,

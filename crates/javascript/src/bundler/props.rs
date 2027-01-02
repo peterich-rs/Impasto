@@ -62,7 +62,9 @@ fn reactive_imports<'a>(program: &Program<'a>) -> HashMap<SymbolId, &'a str> {
         let Statement::ImportDeclaration(import) = statement else {
             continue;
         };
-        if import.import_kind.is_type() || import.source.value.as_str() != "impasto" {
+        if import.import_kind.is_type()
+            || crate::api::exports(import.source.value.as_str()).is_none()
+        {
             continue;
         }
         for item in import.specifiers.iter().flatten() {

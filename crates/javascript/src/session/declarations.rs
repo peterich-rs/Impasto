@@ -2,36 +2,63 @@
 
 use std::{collections::BTreeMap, fmt::Write};
 
-use crate::api::{IMPASTO_EXPORTS, IMPASTO_RT_EXPORTS};
+use crate::api::MODULES;
 
-/// Returns the four declaration files the framework supplies to TypeScript.
+/// Returns the seven declaration files the framework supplies to TypeScript.
 pub fn type_definitions() -> BTreeMap<&'static str, String> {
-    let mut index =
-        String::from("export * from \"./types\";\nimport type * as T from \"./types\";\n");
-    for &name in IMPASTO_EXPORTS {
-        if let Some(doc) = public_doc(name) {
-            let _ = writeln!(index, "/** {doc} */");
+    let mut files = BTreeMap::new();
+    for &(module, exports) in &MODULES {
+        if module == "impasto:rt" {
+            let mut runtime = String::from(GLOBALS);
+            runtime.push_str(
+                "declare module \"impasto:rt\" {\n  import type * as T from \"impasto/types\";\n",
+            );
+            for &name in exports {
+                let _ = writeln!(runtime, "  export const {name}: {};", runtime_type(name));
+            }
+            runtime.push_str("}\n");
+            files.insert("impasto/globals.d.ts", runtime);
+            continue;
         }
-        let _ = writeln!(index, "export declare const {name}: {};", public_type(name));
+        let (path, header) = match module {
+            "impasto" => (
+                "impasto/index.d.ts",
+                "export * from \"./types\";\nimport type * as T from \"./types\";\n",
+            ),
+            "impasto/motion" => (
+                "impasto/motion.d.ts",
+                "import type * as T from \"./types\";\n",
+            ),
+            "impasto/canvas" => (
+                "impasto/canvas.d.ts",
+                "import type * as T from \"./types\";\n",
+            ),
+            "impasto/debug" => (
+                "impasto/debug.d.ts",
+                "import type * as T from \"./types\";\n",
+            ),
+            _ => unreachable!("unhandled module in api::MODULES: {module}"),
+        };
+        let mut content = String::from(header);
+        for &name in exports {
+            if let Some(doc) = public_doc(name) {
+                let _ = writeln!(content, "/** {doc} */");
+            }
+            let _ = writeln!(
+                content,
+                "export declare const {name}: {};",
+                public_type(name)
+            );
+        }
+        files.insert(path, content);
     }
-    let mut runtime = String::from(GLOBALS);
-    runtime.push_str(
-        "declare module \"impasto:rt\" {\n  import type * as T from \"impasto/types\";\n",
-    );
-    for &name in IMPASTO_RT_EXPORTS {
-        let _ = writeln!(runtime, "  export const {name}: {};", runtime_type(name));
-    }
-    runtime.push_str("}\n");
     let types = impasto::style::ts_types::declarations() + TYPES;
-    BTreeMap::from([
-        ("impasto/index.d.ts", index),
-        ("impasto/types.d.ts", types),
-        (
-            "impasto/jsx-runtime.d.ts",
-            "export type { JSX } from \"./types\";\n".to_owned(),
-        ),
-        ("impasto/globals.d.ts", runtime),
-    ])
+    files.insert("impasto/types.d.ts", types);
+    files.insert(
+        "impasto/jsx-runtime.d.ts",
+        "export type { JSX } from \"./types\";\n".to_owned(),
+    );
+    files
 }
 
 fn public_doc(name: &str) -> Option<&'static str> {
@@ -91,8 +118,12 @@ fn public_type(name: &str) -> &'static str {
         }
         "Loading" => "T.Component<{ children?: T.Child; fallback?: T.Child }>",
         "isPending" => "(read: () => unknown) => boolean",
-        "split" => {
-            "<P extends object, K extends keyof P>(props: P, ...keys: K[][]) => Partial<P>[]"
+        "split" => "T.SplitFn",
+        "If" => {
+            "<V>(props: { when: V; else?: T.Child; children?: T.Child | ((value: T.Accessor<NonNullable<V>>) => T.Child) }) => T.Child"
+        }
+        "Each" => {
+            "<V>(props: { of: readonly V[]; key?: (item: V, index: number) => unknown; children: (item: T.Accessor<V>, index: T.Accessor<number>) => T.Child }) => T.Child"
         }
         "mount" => "(app: () => T.Child) => T.Dispose",
         "View" | "Stack" => "(props: T.ViewProps) => T.Node",
@@ -143,12 +174,11 @@ fn public_type(name: &str) -> &'static str {
         "focused" => "() => T.Node | null",
         "registerTopLayer" => "(layer: T.Node | (() => T.Child)) => T.Dispose",
         "animate" => "T.AnimateFn",
-        "stopAnimation" => "(animation: number) => void",
         "motionValue" => "(initial?: number) => T.MotionValue",
-        "add" | "subtract" | "multiply" | "divide" => {
+        "add" | "sub" | "mul" | "div" => {
             "(a: T.MotionReadable | number, b: T.MotionReadable | number) => T.DerivedMotionValue"
         }
-        "modulo" => "(a: T.MotionReadable, divisor: number) => T.DerivedMotionValue",
+        "mod" => "(a: T.MotionReadable, divisor: number) => T.DerivedMotionValue",
         "interpolate" => {
             "(input: T.MotionReadable, config: T.InterpolateConfig) => T.DerivedMotionValue"
         }
@@ -270,10 +300,17 @@ export declare namespace JSX {
   interface IntrinsicElements {}
 }
 export type Component<P> = (props: P) => Child;
+export interface SplitFn {
+  <P extends object, K1 extends readonly (keyof P)[]>(props: P, keys1: K1): [Pick<P, K1[number]>, Omit<P, K1[number]>];
+  <P extends object, K1 extends readonly (keyof P)[], K2 extends readonly (keyof P)[]>(props: P, keys1: K1, keys2: K2): [Pick<P, K1[number]>, Pick<P, K2[number]>, Omit<P, K1[number] | K2[number]>];
+  <P extends object, K1 extends readonly (keyof P)[], K2 extends readonly (keyof P)[], K3 extends readonly (keyof P)[]>(props: P, keys1: K1, keys2: K2, keys3: K3): [Pick<P, K1[number]>, Pick<P, K2[number]>, Pick<P, K3[number]>, Omit<P, K1[number] | K2[number] | K3[number]>];
+  <P extends object, K1 extends readonly (keyof P)[], K2 extends readonly (keyof P)[], K3 extends readonly (keyof P)[], K4 extends readonly (keyof P)[]>(props: P, keys1: K1, keys2: K2, keys3: K3, keys4: K4): [Pick<P, K1[number]>, Pick<P, K2[number]>, Pick<P, K3[number]>, Pick<P, K4[number]>, Omit<P, K1[number] | K2[number] | K3[number] | K4[number]>];
+  <P extends object, K1 extends readonly (keyof P)[], K2 extends readonly (keyof P)[], K3 extends readonly (keyof P)[], K4 extends readonly (keyof P)[], K5 extends readonly (keyof P)[]>(props: P, keys1: K1, keys2: K2, keys3: K3, keys4: K4, keys5: K5): [Pick<P, K1[number]>, Pick<P, K2[number]>, Pick<P, K3[number]>, Pick<P, K4[number]>, Pick<P, K5[number]>, Omit<P, K1[number] | K2[number] | K3[number] | K4[number] | K5[number]>];
+}
 export type Ref = ((node: Node) => void) | Signal<Node | null>;
 export type StyleProp<S = ViewStyle> = S | false | null | undefined | readonly StyleProp<S>[];
 export interface Point { x: number; y: number }
-export interface Rect extends Point { width: number; height: number; w: number; h: number }
+export interface Rect extends Point { width: number; height: number }
 export interface Insets { top: number; right: number; bottom: number; left: number }
 export interface RoutedEvent {
   readonly target: number;
@@ -283,6 +320,9 @@ export interface RoutedEvent {
   readonly defaultPrevented: boolean;
   stopPropagation(): void;
   preventDefault(): void;
+}
+export interface KeyEvent extends RoutedEvent {
+  readonly key: string;
 }
 export interface PointerEvent extends RoutedEvent {
   readonly pointerId: number;
@@ -311,6 +351,74 @@ export interface RotateEvent extends GesturePosition {
   readonly delta: number;
   readonly phase: "begin" | "change" | "end" | "cancel";
 }
+export type SemanticsRole =
+  | "generic"
+  | "text"
+  | "button"
+  | "image"
+  | "scroll"
+  | "switch"
+  | "textbox"
+  | "searchbox"
+  | "textarea"
+  | "tablist"
+  | "tab"
+  | "tabpanel"
+  | "checkbox"
+  | "radio"
+  | "radiogroup"
+  | "slider"
+  | "listbox"
+  | "option"
+  | "tree"
+  | "treeitem"
+  | "table"
+  | "combobox"
+  | "menu"
+  | "menuitem"
+  | "separator"
+  | "dialog"
+  | "alertdialog"
+  | "alert"
+  | "status"
+  | "progressbar"
+  | "list"
+  | "listitem"
+  | "group"
+  | "spinbutton"
+  | "complementary"
+  | "toolbar"
+  | "heading"
+  | "link";
+export interface ViewState {
+  disabled?: boolean;
+  selected?: boolean;
+  checked?: boolean;
+  expanded?: boolean;
+  invalid?: boolean;
+  indeterminate?: boolean;
+  pressed?: boolean;
+  busy?: boolean;
+}
+export type KeyboardType = "text" | "number" | "numeric" | "decimal" | "phone" | "phone-pad" | "email" | "email-address" | "url" | "password";
+export type AutofillHint = "username" | "password" | "newUsername" | "newPassword" | "email" | "emailAddress";
+export type OverlayPlacement =
+  | "top"
+  | "top-start"
+  | "top-center"
+  | "top-end"
+  | "bottom"
+  | "bottom-start"
+  | "bottom-center"
+  | "bottom-end"
+  | "left"
+  | "left-start"
+  | "left-center"
+  | "left-end"
+  | "right"
+  | "right-start"
+  | "right-center"
+  | "right-end";
 export type ImeAction = "none" | "done" | "next" | "search" | "go" | "send" | "previous" | "newline";
 type PointerHandler = (event: PointerEvent) => void;
 type GestureHandler = (event: GestureEvent) => void;
@@ -348,9 +456,9 @@ export interface ViewProps<S = ViewStyle> {
   disabledStyle?: StyleProp<S>;
   selectedStyle?: StyleProp<S>;
   checkedStyle?: StyleProp<S>;
-  state?: Readonly<Record<string, boolean>>;
+  state?: ViewState;
   group?: string | boolean;
-  role?: string;
+  role?: SemanticsRole;
   accessibilityLabel?: string;
   accessibilityHint?: string;
   accessibilityValue?: string;
@@ -376,14 +484,14 @@ export interface ViewProps<S = ViewStyle> {
   hitSlop?: number | Partial<Insets>;
   dragClaim?: "none" | "horizontal" | "free";
   focusGroup?: { orientation?: "horizontal" | "vertical" | "both"; loop?: boolean };
+  focusScope?: boolean;
+  tabOrder?: number;
   onClick?: GestureHandler;
   onClickCapture?: GestureHandler;
   onSecondaryClick?: GestureHandler;
   onSecondaryClickCapture?: GestureHandler;
   onPress?: () => void;
   onRelease?: () => void;
-  onHover?: GestureHandler;
-  onLeave?: GestureHandler;
   onPointerEnter?: GestureHandler;
   onPointerLeave?: GestureHandler;
   onPointerEnterCapture?: GestureHandler;
@@ -409,10 +517,10 @@ export interface ViewProps<S = ViewStyle> {
   onFocus?: () => void;
   onBlur?: () => void;
   onKey?: (key: string) => boolean | void;
-  onKeyUp?: (key: string, event: RoutedEvent) => void;
-  onKeyUpCapture?: (key: string, event: RoutedEvent) => void;
-  onKeyDown?: (event: RoutedEvent & { key: string }) => void;
-  onKeyDownCapture?: (event: RoutedEvent & { key: string }) => void;
+  onKeyUp?: (event: KeyEvent) => void;
+  onKeyUpCapture?: (event: KeyEvent) => void;
+  onKeyDown?: (event: KeyEvent) => void;
+  onKeyDownCapture?: (event: KeyEvent) => void;
   onScroll?: (x: number, y: number) => void;
   observeScrollOffset?: (x: number, y: number) => void;
   onLayout?: (rect: Rect & { node: number; sceneX: number; sceneY: number; contentW: number; contentH: number }) => void;
@@ -437,8 +545,8 @@ export interface ScrollPhysicsConfig {
 }
 export type ScrollMotionPhase = "idle" | "dragging" | "coasting" | "settling";
 export type ScrollPhysics = "bouncing" | "clamping" | ScrollPhysicsConfig;
-export interface ScrollProps extends ViewProps<ScrollStyle> { axis?: "vertical" | "horizontal" | "both"; scrollController?: ScrollController; physics?: ScrollPhysics; onScrollPhaseChange?: (phase: ScrollMotionPhase, info: { vx: number; vy: number }) => void }
-export interface InputProps extends ViewProps<InputStyle> { value?: string; placeholder?: string; multiline?: boolean; secure?: boolean; readOnly?: boolean; keyboardType?: string; returnKeyType?: string; autofill?: string; onChange?: (text: string) => void; onSubmit?: () => void; onImeAction?: (action: ImeAction) => boolean | void; onSelectionChange?: (start: number, end: number) => void }
+export interface ScrollProps extends ViewProps<ScrollStyle> { axis?: "vertical" | "horizontal" | "both"; controller?: ScrollController; physics?: ScrollPhysics; onScrollPhaseChange?: (phase: ScrollMotionPhase, info: { vx: number; vy: number }) => void }
+export interface InputProps extends ViewProps<InputStyle> { value?: string; placeholder?: string; multiline?: boolean; secure?: boolean; readOnly?: boolean; keyboardType?: KeyboardType; returnKeyType?: ImeAction; autofill?: AutofillHint; onChange?: (text: string) => void; onSubmit?: () => void; onImeAction?: (action: ImeAction) => boolean | void; onSelectionChange?: (start: number, end: number) => void }
 export interface ImageAsset { uri: string; width: number; height: number; scales?: readonly number[] }
 export interface ImageLoad { source: string; width: number; height: number }
 export interface ImageLoadError { source: string; code: string; message: string }
@@ -448,8 +556,6 @@ export interface ImageProps extends ViewProps<ImageStyle> {
   tintColor?: string;
   onLoad?: (event: ImageLoad) => void;
   onError?: (error: ImageLoadError) => void;
-  onImageLoad?: (event: ImageLoad) => void;
-  onImageError?: (error: ImageLoadError) => void;
 }
 export interface CanvasError { name: "CanvasError"; api?: string; code: string; message: string }
 export interface CanvasProps extends ViewProps { onError?: (error: CanvasError) => boolean | void; draw?: (ctx: CanvasRenderingContext2D, size: CanvasSize) => void; deferWhenOffscreen?: boolean }
@@ -540,7 +646,7 @@ export interface Path extends PathCommands {
 export interface VectorAsset { width: number; height: number; draw(ctx: CanvasRenderingContext2D, options?: { color?: string | readonly [number, number, number, number]; opacity?: number }): void }
 export interface ShaderProps extends ViewProps { shader?: number | string; uniforms?: Uint8Array; textures?: readonly string[] }
 export interface PlatformViewProps extends ViewProps { kind: string; clipPath?: string }
-export interface OverlayProps extends ViewProps { anchor?: Node | null; placement?: string; onPressOutside?: (event: { sceneX: number; sceneY: number }) => void; onCancel?: () => void }
+export interface OverlayProps extends ViewProps { anchor?: Node | null; placement?: OverlayPlacement; onPressOutside?: (event: { sceneX: number; sceneY: number }) => void; onCancel?: () => void }
 /** Range sources use positional identity. Return the requested window and its total,
  * or supply itemCount and return just the rows. Reads inside queryRange are reactive.
  * followEnd sticks to the measured end until the reader scrolls away. */
@@ -584,11 +690,9 @@ export type ListProps<V, K = unknown> = ScrollProps & (
   separator?: ListSeparator;
   estimatedItemHeight?: number;
   overscan?: number;
-  horizontal?: boolean;
   columns?: number;
   gap?: number;
   stickyIndices?: readonly number[];
-  controller?: ScrollController;
   header?: Child;
   footer?: Child;
   empty?: Child;
@@ -661,7 +765,6 @@ export interface KeyframesBuilder {
   (node: Node, targets: Partial<Record<MotionPropKey, readonly KeyframeStopInput[]>>, options?: KeyframesOptions): AnimationSpec;
 }
 export interface AnimateFn {
-  (node: Node, property: string, from: number, to: number, stiffness: number, damping: number, retarget?: boolean): number;
   (node: Node, targets: MotionTargets, options?: AnimateOptions): AnimationHandle;
 }
 export interface MotionKit {
@@ -685,8 +788,8 @@ export interface MotionKit {
 export type Theme = Record<string, string | number | { light: string; dark: string }>;
 export interface DisplayFeature { x: number; y: number; width: number; height: number; type: "fold" | "hinge" | "cutout"; posture: "flat" | "halfOpened" | null; separating: boolean }
 export interface KeyboardAnimation { durationMs: number; curve: "linear" | "ease-in-out" | "ease-in" | "ease-out" | "ios-keyboard" | "unknown" }
-export interface WindowMetrics { width: number; height: number; readonly pixelWidth: number; readonly pixelHeight: number; scale: number; safeAreaInsets: Insets; viewInsets: Insets; padding: Insets; devicePixelRatio: number; displayId: number; refreshRate: number; displayFeatures: readonly DisplayFeature[]; systemGestureInsets: Insets; titlebarArea: Rect; isFullscreen: boolean; keyboardAnimation?: KeyboardAnimation; keyboardOcclusion?: Rect }
-export interface PlatformSettings { colorScheme: ColorScheme; brightness: ColorScheme; boldText: boolean; highContrast: boolean; textScale: number; reduceMotion: boolean; reduceTransparency: boolean; locale: string; direction: "ltr" | "rtl" }
+export interface WindowMetrics { width: number; height: number; readonly pixelWidth: number; readonly pixelHeight: number; safeAreaInsets: Insets; viewInsets: Insets; devicePixelRatio: number; displayId: number; refreshRate: number; displayFeatures: readonly DisplayFeature[]; systemGestureInsets: Insets; titlebarArea: Rect; isFullscreen: boolean; keyboardAnimation?: KeyboardAnimation; keyboardOcclusion?: Rect }
+export interface PlatformSettings { colorScheme: ColorScheme; boldText: boolean; highContrast: boolean; textScale: number; reduceMotion: boolean; reduceTransparency: boolean; locale: string; direction: "ltr" | "rtl" }
 export type ListAlign = "start" | "center" | "end";
 export interface ScrollController { node(): Node | null; scrollTo(x: number, y: number, animated?: boolean): void; scrollToIndex(index: number, options?: { align?: ListAlign; animated?: boolean }): void; visibleRange(): { start: number; end: number } | null; offset(): { x: number; y: number }; overscroll(): { x: number; y: number }; phase(): ScrollMotionPhase; stopScroll(): void; onThreshold(options: { axis?: "x" | "y" | "overscrollX" | "overscrollY"; value: number; fromEnd?: boolean; hysteresis?: number }, cb: (passed: boolean) => void): Dispose; onPhaseChange(cb: (phase: ScrollMotionPhase, info: { vx: number; vy: number }) => void): Dispose }
 export interface Debug { snapshot(maxNodes?: number): string | null; layoutIssues(): string | null; memory(): string | null; sceneRect(id: number): Rect | null; rect(node: Node): Rect; setPointerTrace(enabled: boolean, consume: boolean): void; lastPointer(): string | null; probe(x: number, y: number): string; setDebugOwned(node: Node, owned: boolean): void; nodeDetail(id: number): string }

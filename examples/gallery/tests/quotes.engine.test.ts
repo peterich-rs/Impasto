@@ -228,8 +228,8 @@ test("reserves cash and lots until cancellation or fill", async () => {
   assert.equal(hashString("00700.HK") > 0, true);
 }
 
-// Solid2 fine-grained store isolation on settings and O(1) watchlist membership.
-test("Solid2 stores isolate unrelated settings fields and watchlist symbols", async () => {
+// Fine-grained store isolation on settings and O(1) watchlist membership.
+test("Reactive stores isolate unrelated settings fields and watchlist symbols", async () => {
   let localeRuns = 0;
   let tencentRuns = 0;
   const prevScale = settings.timeScale;

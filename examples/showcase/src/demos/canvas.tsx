@@ -1,8 +1,6 @@
 import {
   Canvas,
   createAnimationLoop,
-  invalidateCanvas,
-  Path2D,
   signal,
   Text,
   View,
@@ -10,6 +8,7 @@ import {
   type Node,
   type Point,
 } from "impasto";
+import { invalidateCanvas, Path2D } from "impasto/canvas";
 import markVector from "../../assets/mark.svg";
 import { ActionButton, Card, Chip, PageHeader, Section, usePalette } from "../components/chrome";
 

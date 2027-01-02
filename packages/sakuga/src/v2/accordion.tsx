@@ -2,15 +2,14 @@ import {
   Canvas,
   type Child,
   type Node,
-  Path2D,
   Text,
   View,
-  invalidateCanvas,
   signal,
   untracked,
   type StyleProp,
   type ViewStyle,
 } from "impasto";
+import { Path2D, invalidateCanvas } from "impasto/canvas";
 import {
   P,
   SakugaIcon,

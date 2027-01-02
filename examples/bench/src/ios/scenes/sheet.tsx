@@ -1,18 +1,14 @@
 import {
-  bindMotion,
   Canvas,
   cleanup,
   createScrollController,
   effect,
-  interpolate,
-  motionValue,
-  play,
   Scroll,
-  spring,
   Text,
   View,
   type Child,
 } from "impasto";
+import { bindMotion, interpolate, motionValue, play, spring } from "impasto/motion";
 import { Glass, InsetCard } from "@impasto/glisse";
 import { dragVelocityToNormalizedPerSec, registerTarget } from "../gestures";
 import type { BenchStore } from "../store";
@@ -302,7 +298,7 @@ export function SheetScene(props: { store: BenchStore }): Child {
               }
             }}
             testID="sheet-comments-scroll"
-            scrollController={commentsController}
+            controller={commentsController}
             style={{ flex: 1, paddingHorizontal: 14 }}
           >
             <View style={{ gap: 8, paddingBottom: 32 }}>

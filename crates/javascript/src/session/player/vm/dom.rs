@@ -31,7 +31,7 @@ use impasto::ui::tree::topology::{InsertPlan, RangePlan, Topology};
 
 use node::Tag;
 pub(super) use node::{Dom, id, lookup};
-pub(super) use public::populate_public;
+pub(super) use public::{populate_canvas, populate_debug, populate_motion, populate_public};
 
 const MAX_DEPTH: usize = 64;
 const MAX_VALUES: usize = 1 << 20;
@@ -110,7 +110,73 @@ pub(super) fn set_focusable(
     Ok(())
 }
 
-fn finish_gestures(host: &Host, ctx: &Ctx<'_>, gestures: Vec<Gesture>) -> js::Result<()> {
+pub(super) fn set_focus_scope(host: &Host, id: impasto::ui::NodeId, enabled: bool) -> Vec<Gesture> {
+    {
+        let mut scopes = host.dom.focus_scopes.borrow_mut();
+        if enabled {
+            if !scopes.iter().any(|(existing, _)| *existing == id) {
+                scopes.push((id, false));
+            }
+        } else if let Some(index) = scopes.iter().position(|(existing, _)| *existing == id) {
+            let (_, active) = scopes.remove(index);
+            if active {
+                host.inner().tree.borrow_mut().remove_focus_scope(id);
+            }
+        }
+    }
+    sync_focus_scopes(host)
+}
+
+pub(super) fn sync_focus_scopes(host: &Host) -> Vec<Gesture> {
+    if host.dom.focus_scopes.borrow().is_empty() {
+        return Vec::new();
+    }
+    let root_id = host.dom.root_id.get();
+    let mut scopes = host.dom.focus_scopes.borrow_mut();
+    let mut tree = host.inner().tree.borrow_mut();
+    let mut gestures = Vec::new();
+    scopes.retain_mut(|(id, active)| {
+        if !tree.is_live(*id) {
+            if *active {
+                tree.remove_focus_scope(*id);
+            }
+            return false;
+        }
+        let connected = root_id.is_some_and(|root| is_connected_to_root(&tree, *id, root));
+        if connected && !*active {
+            if let Ok(pushed) = tree.push_focus_scope(*id) {
+                *active = true;
+                gestures.extend(pushed);
+            }
+        } else if !connected && *active {
+            tree.remove_focus_scope(*id);
+            *active = false;
+        }
+        true
+    });
+    gestures
+}
+
+fn is_connected_to_root(
+    tree: &impasto::ui::tree::Tree,
+    id: impasto::ui::NodeId,
+    root: impasto::ui::NodeId,
+) -> bool {
+    let mut current = Some(id);
+    while let Some(node) = current {
+        if node == root {
+            return true;
+        }
+        current = tree.parent(node).ok().flatten();
+    }
+    false
+}
+
+pub(super) fn finish_gestures(
+    host: &Host,
+    ctx: &Ctx<'_>,
+    gestures: Vec<Gesture>,
+) -> js::Result<()> {
     if gestures.is_empty() {
         return Ok(());
     }
@@ -134,7 +200,8 @@ pub(super) fn insert_node(
     child: impasto::ui::NodeId,
     before: Option<impasto::ui::NodeId>,
 ) -> js::Result<()> {
-    insert_node_with(host, ctx, parent, child, before, None)
+    let gestures = insert_node_with(host, ctx, parent, child, before, None)?;
+    finish_gestures(host, ctx, gestures)
 }
 
 fn insert_node_with(
@@ -144,7 +211,7 @@ fn insert_node_with(
     child: impasto::ui::NodeId,
     before: Option<impasto::ui::NodeId>,
     pre_read_inline: Option<Option<node::PreparedInlineObject>>,
-) -> js::Result<()> {
+) -> js::Result<Vec<Gesture>> {
     let (plan, old_parent) = {
         let tree = host.inner().tree.borrow();
         let plan = tree
@@ -154,7 +221,7 @@ fn insert_node_with(
         (plan, old)
     };
     let InsertPlan::Place { mut before } = plan else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let epoch = host.dom.structure_epoch.get();
     let prepared = if let Some(ready) = pre_read_inline {
@@ -170,7 +237,7 @@ fn insert_node_with(
             .plan_insert(parent, child, before)
             .map_err(|_| type_error(ctx, "invalid scene mutation"))?;
         match plan {
-            InsertPlan::AlreadyHere => return Ok(()),
+            InsertPlan::AlreadyHere => return Ok(Vec::new()),
             InsertPlan::Place {
                 before: revalidated,
             } => before = revalidated,
@@ -203,7 +270,7 @@ fn insert_node_with(
         inline.commit_flag(host, ctx)?;
     }
     staged.commit(ctx, before)?;
-    Ok(())
+    Ok(sync_focus_scopes(host))
 }
 
 pub(super) fn detach_node(
@@ -250,6 +317,8 @@ fn detach_direct(
     };
     bump_structure_epoch(host);
     staged.commit(ctx)?;
+    let mut gestures = gestures;
+    gestures.extend(sync_focus_scopes(host));
     Ok(gestures)
 }
 
@@ -286,7 +355,14 @@ fn queue_range(
             let mut anchor = before;
             for &child in next.iter().rev() {
                 let inline = prepared.remove(&child);
-                insert_node_with(host, ctx, parent, child, anchor, Some(inline))?;
+                gestures.extend(insert_node_with(
+                    host,
+                    ctx,
+                    parent,
+                    child,
+                    anchor,
+                    Some(inline),
+                )?);
                 anchor = Some(child);
             }
             Ok(gestures)
@@ -324,7 +400,9 @@ fn queue_range(
                             }
                             let mut anchor = before;
                             for &child in next.iter().rev() {
-                                insert_node(host, ctx, parent, child, anchor)?;
+                                gestures.extend(insert_node_with(
+                                    host, ctx, parent, child, anchor, None,
+                                )?);
                                 anchor = Some(child);
                             }
                             return Ok(gestures);
@@ -367,6 +445,8 @@ fn queue_range(
                 inline.commit_flag(host, ctx)?;
             }
             staged.commit(ctx)?;
+            let mut gestures = gestures;
+            gestures.extend(sync_focus_scopes(host));
             Ok(gestures)
         }
     }
@@ -561,6 +641,7 @@ fn mount_value<'js>(host: &Host, ctx: &Ctx<'js>, app: &Value<'js>) -> js::Result
             let root = node::create(host, ctx, Tag::View, String::new())?;
             let id = id(host, ctx, &root)?;
             host.enqueue(Op::SetFill { id });
+            host.dom.root_id.set(Some(id));
             host.dom.root.replace(Some(GcRoot::new(ctx, root.clone())?));
             root
         }

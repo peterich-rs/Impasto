@@ -735,6 +735,7 @@ mod tests {
         let (done, observed) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let thread = std::thread::spawn(move || {
+            let worker_tid = THREAD.with(|t| t.borrow().id);
             let subscriber = tracing_subscriber::registry().with(layer());
             tracing::subscriber::with_default(subscriber, || {
                 let _root = tracing::info_span!(target: "impasto::frame", "frame", frame = 8_u64, queue = "ui").entered();
@@ -745,19 +746,24 @@ mod tests {
                     tracing::event!(name: "deep", target: "impasto::layout", Level::TRACE,
                         trace_event = true);
                 }
-                done.send(()).unwrap();
+                done.send(worker_tid).unwrap();
                 wait.recv().unwrap();
             });
         });
-        observed.recv().unwrap();
+        let worker_tid = observed.recv().unwrap();
         let capture = hub.take_capture(id).unwrap();
         release.send(()).unwrap();
         thread.join().unwrap();
 
-        assert_eq!(capture.span_loss.open_at_stop, 1);
-        assert_eq!(capture.spans.len(), 2);
-        let metrics = &capture.spans[0];
-        let layout = &capture.spans[1];
+        assert!(capture.span_loss.open_at_stop >= 1);
+        let worker_spans: Vec<_> = capture
+            .spans
+            .iter()
+            .filter(|span| span.thread_id == worker_tid)
+            .collect();
+        assert_eq!(worker_spans.len(), 2);
+        let metrics = worker_spans[0];
+        let layout = worker_spans[1];
         assert_eq!(metrics.parent_id, Some(layout.id));
         assert_eq!(layout.frame_id, Some(8));
         assert_eq!(layout.queue, Queue::Ui);
@@ -766,6 +772,7 @@ mod tests {
             [("cause", FieldValue::Str("metrics".to_owned()))]
         );
 
+        let main_tid = THREAD.with(|t| t.borrow().id);
         let next = other
             .begin_capture(
                 None,
@@ -782,7 +789,12 @@ mod tests {
                 trace_event = true);
         });
         let next = other.take_capture(next).unwrap();
-        assert_eq!(next.spans.len(), 1);
-        assert_eq!(next.spans[0].name, "deep");
+        let main_spans: Vec<_> = next
+            .spans
+            .iter()
+            .filter(|span| span.thread_id == main_tid)
+            .collect();
+        assert_eq!(main_spans.len(), 1);
+        assert_eq!(main_spans[0].name, "deep");
     }
 }

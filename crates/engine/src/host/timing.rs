@@ -1,8 +1,12 @@
 //! Per-frame durations. Recording them does not change the frame.
 
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::{BufWriter, Write as _};
+#[cfg(test)]
 use std::path::Path;
+#[cfg(test)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -83,18 +87,15 @@ impl FrameTiming {
     }
 }
 
-/// Receives one finished frame. It does not start clocks.
-pub trait FrameListener {
-    fn on_frame(&mut self, timing: &FrameTiming, phases: &crate::session::FramePhases);
-}
-
 /// Rising and falling edge of a boolean that stays true across frames.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Streak {
     active: bool,
     frames: u32,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreakStep {
     Idle,
@@ -103,6 +104,7 @@ enum StreakStep {
     Leave { frames: u32 },
 }
 
+#[cfg(test)]
 impl Streak {
     fn observe(&mut self, hot: bool) -> StreakStep {
         if hot {
@@ -124,105 +126,9 @@ impl Streak {
     }
 }
 
-/// Logs the edge when a frame crosses the vsync budget, and when it returns.
-#[derive(Default)]
-pub struct BudgetEdge {
-    over: Streak,
-}
-
-impl FrameListener for BudgetEdge {
-    fn on_frame(&mut self, timing: &FrameTiming, phases: &crate::session::FramePhases) {
-        match self.over.observe(timing.over_budget()) {
-            StreakStep::Enter => log_over_budget(timing, phases),
-            StreakStep::Leave { frames } => {
-                tracing::info!(
-                    target: "impasto::render",
-                    frames_over = frames,
-                    "frame back under budget"
-                );
-            }
-            StreakStep::Stay | StreakStep::Idle => {}
-        }
-    }
-}
-
-fn log_over_budget(timing: &FrameTiming, phases: &crate::session::FramePhases) {
-    let cause = phases.trace.layout_cause;
-    let passes = phases.trace.layout_passes;
-    let shaped = phases.trace.text_shaped;
-    let scrolls = phases.trace.scrolls;
-    let rebuilt = timing.picture_rebuilt;
-    if script_dominates(timing) {
-        let script = &phases.script;
-        tracing::warn!(
-            target: "impasto::render",
-            session_ms = timing.session_ms,
-            gesture_ms = timing.gesture_ms,
-            script_ms = timing.script_ms,
-            layout_ms = timing.layout_ms,
-            record_ms = timing.record_ms,
-            submit_ms = timing.submit_ms,
-            present_ms = timing.present_ms,
-            work_ms = timing.work_ms,
-            budget_ms = timing.interval_ms,
-            layout_cause = cause,
-            layout_passes = passes,
-            text_shaped = shaped,
-            picture_rebuilt = rebuilt,
-            scrolls,
-            shapes_built = timing.shapes_built,
-            atlas_hits = timing.atlas_hits,
-            measure_hit = timing.shapes_measure_hit,
-            measure_miss = timing.shapes_measure_miss,
-            paint_hit = timing.shapes_paint_hit,
-            paint_miss = timing.shapes_paint_miss,
-            motion_ms = script.motion_ms,
-            dispatch_ms = script.dispatch_ms,
-            timer_ms = script.timer_ms,
-            raf_ms = script.raf_ms,
-            callback_ms = script.callback_ms,
-            flush_ms = script.flush_ms,
-            "frame over budget"
-        );
-    } else {
-        tracing::warn!(
-            target: "impasto::render",
-            session_ms = timing.session_ms,
-            gesture_ms = timing.gesture_ms,
-            script_ms = timing.script_ms,
-            layout_ms = timing.layout_ms,
-            record_ms = timing.record_ms,
-            submit_ms = timing.submit_ms,
-            present_ms = timing.present_ms,
-            work_ms = timing.work_ms,
-            budget_ms = timing.interval_ms,
-            layout_cause = cause,
-            layout_passes = passes,
-            text_shaped = shaped,
-            picture_rebuilt = rebuilt,
-            scrolls,
-            shapes_built = timing.shapes_built,
-            atlas_hits = timing.atlas_hits,
-            measure_hit = timing.shapes_measure_hit,
-            measure_miss = timing.shapes_measure_miss,
-            paint_hit = timing.shapes_paint_hit,
-            paint_miss = timing.shapes_paint_miss,
-            "frame over budget"
-        );
-    }
-}
-
-fn script_dominates(timing: &FrameTiming) -> bool {
-    let script = timing.script_ms;
-    script > timing.gesture_ms
-        && script > timing.layout_ms
-        && script > timing.record_ms
-        && script > timing.submit_ms
-        && script > timing.present_ms
-}
-
 /// Emits startup first-frame timing, 1-second FPS summaries, and optional per-frame
 /// JSONL series (`IMPASTO_FPS_OUT`) when `IMPASTO_FPS` or `IMPASTO_FPS_OUT` is enabled.
+#[cfg(test)]
 pub struct FpsReporter {
     started: Instant,
     first_frame_logged: bool,
@@ -247,12 +153,14 @@ pub struct FpsReporter {
     unflushed_rows: u8,
 }
 
+#[cfg(test)]
 impl Default for FpsReporter {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl FpsReporter {
     /// Creates a reporter starting its clock at construction time.
     pub fn new() -> Self {
@@ -489,6 +397,7 @@ impl FpsReporter {
     }
 }
 
+#[cfg(test)]
 impl Drop for FpsReporter {
     fn drop(&mut self) {
         if !self.frames_ms.is_empty() {
@@ -504,22 +413,7 @@ impl Drop for FpsReporter {
     }
 }
 
-impl FrameListener for FpsReporter {
-    fn on_frame(&mut self, timing: &FrameTiming, _phases: &crate::session::FramePhases) {
-        let (first_frame_ms, summary) = self.observe_at(timing, Instant::now());
-        if let Some(startup_ms) = first_frame_ms {
-            tracing::info!(target: "impasto::startup", "first_frame {startup_ms}");
-            #[cfg(target_vendor = "apple")]
-            eprintln!("INFO impasto::startup first_frame {startup_ms}");
-        }
-        if let Some(line) = summary {
-            tracing::info!(target: "impasto::fps", "{line}");
-            #[cfg(target_vendor = "apple")]
-            eprintln!("INFO impasto::fps {line}");
-        }
-    }
-}
-
+#[cfg(test)]
 fn frame_work_ms(timing: &FrameTiming) -> f64 {
     if timing.schedule.is_split_pipeline() {
         let split_ms = timing.schedule.ui_ms().max(timing.schedule.raster_ms());
@@ -533,6 +427,7 @@ fn frame_work_ms(timing: &FrameTiming) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -548,6 +443,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[index]
 }
 
+#[cfg(test)]
 fn round_u32(value: f64) -> u32 {
     if !value.is_finite() {
         return 0;
@@ -562,162 +458,9 @@ fn round_u32(value: f64) -> u32 {
     }
 }
 
-/// Edges for work that can stay under the vsync budget and still be wasteful.
-#[derive(Default)]
-pub struct WorkEdge {
-    shaping: Streak,
-    pictures: Streak,
-}
-
-impl FrameListener for WorkEdge {
-    fn on_frame(&mut self, timing: &FrameTiming, phases: &crate::session::FramePhases) {
-        match self.shaping.observe(phases.trace.text_shaped > 0) {
-            StreakStep::Enter => {
-                tracing::info!(
-                    target: "impasto::render::text",
-                    text_shaped = phases.trace.text_shaped,
-                    text_reused = phases.trace.text_reused,
-                    layout_cause = phases.trace.layout_cause,
-                    layout_passes = phases.trace.layout_passes,
-                    "text shaping"
-                );
-            }
-            StreakStep::Leave { frames } => {
-                tracing::info!(target: "impasto::render::text", frames, "text shaping stopped");
-            }
-            StreakStep::Stay | StreakStep::Idle => {}
-        }
-        match self.pictures.observe(timing.picture_rebuilt > 0) {
-            StreakStep::Enter => {
-                tracing::info!(
-                    target: "impasto::render::picture",
-                    picture_rebuilt = timing.picture_rebuilt,
-                    picture_reused = timing.picture_reused,
-                    layer_count = timing.layer_count,
-                    "picture rebuild"
-                );
-            }
-            StreakStep::Leave { frames } => {
-                tracing::info!(
-                    target: "impasto::render::picture",
-                    frames,
-                    "picture rebuild stopped"
-                );
-            }
-            StreakStep::Stay | StreakStep::Idle => {}
-        }
-    }
-}
-
-/// Copies a frame into the telemetry hub on the owning raster queue.
-pub(crate) fn record_frame(
-    hub: &crate::host::diagnostics::DiagnosticsStore,
-    timing: &FrameTiming,
-    phases: &crate::session::FramePhases,
-) {
-    hub.push_frame(crate::host::diagnostics::FrameSample {
-        seq: 0,
-        changed_at: 0,
-        repainted_view_count: timing.schedule.repainted_view_count,
-        schedule: timing.schedule,
-        raster: timing.raster,
-        gpu: timing.gpu,
-        gpu_timing: None,
-        updates: phases.trace.updates,
-        sets: phases.trace.sets,
-        runtime: timing.runtime,
-        number: timing.number,
-        at_ms: if timing.schedule.present_done_ns > 0 {
-            timing.schedule.present_done_ns as f64 / 1_000_000.0
-        } else {
-            mono_ms()
-        },
-        work_ms: timing.work_ms,
-        budget_ms: timing.interval_ms,
-        session_ms: timing.session_ms,
-        gesture_ms: timing.gesture_ms,
-        script_ms: timing.script_ms,
-        layout_ms: timing.layout_ms,
-        record_ms: timing.record_ms,
-        submit_ms: timing.submit_ms,
-        present_ms: timing.present_ms,
-        presented: timing.presented,
-        present_error: timing.present_error,
-        layers: timing.layer_count,
-        atlas_entries: timing.atlas_entries,
-        pictures: timing.pictures,
-        textures: timing.textures,
-        shapes_built: timing.shapes_built,
-        shapes_measure_hit: timing.shapes_measure_hit,
-        shapes_measure_miss: timing.shapes_measure_miss,
-        shapes_paint_hit: timing.shapes_paint_hit,
-        shapes_paint_miss: timing.shapes_paint_miss,
-        shapes_ascii_fast_hits: timing.shapes_ascii_fast_hits,
-        atlas_hits: timing.atlas_hits,
-        picture_rebuilt: timing.picture_rebuilt,
-        picture_reused: timing.picture_reused,
-        layout_cause: phases.trace.layout_cause,
-        gestures: phases.trace.gestures,
-        over_budget: timing.over_budget(),
-        ui_over_budget: timing.ui_over_budget(),
-        raster_over_budget: timing.raster_over_budget(),
-        gpu_over_budget: false,
-        phases: crate::host::diagnostics::PhaseSample {
-            motion_ms: phases.script.motion_ms,
-            dispatch_ms: phases.script.dispatch_ms,
-            timer_ms: phases.script.timer_ms,
-            raf_ms: phases.script.raf_ms,
-            callback_ms: phases.script.callback_ms,
-            flush_ms: phases.script.flush_ms,
-            flush_before_callbacks_ms: phases.script.flush_before_callbacks_ms,
-            io_ms: phases.script.io_ms,
-            microtask_ms: phases.script.microtask_ms,
-            job_checkpoints_ms: phases.script.job_checkpoints_ms,
-            cleanup_ms: phases.script.cleanup_ms,
-            input_sync_layout_ms: phases.script.input_sync_layout_ms,
-            script_sync_layout_ms: phases.script.script_sync_layout_ms,
-            layout_cb_sync_ms: phases.layout_cb_sync_ms,
-            style_flush_ms: phases.style_flush_ms,
-            driver_ms: phases.driver_ms,
-            mutation_ms: phases.trace.mutation_ms,
-            sync_layout_ms: phases.trace.sync_layout_ms,
-            sync_layout_work_ms: phases.trace.sync_layout_work_ms,
-            sync_layout_count: phases.trace.sync_layout_count,
-            layout_cb_ms: phases.layout_cb_ms,
-            sync_ms: phases.sync_ms,
-            semantics_ms: phases.semantics_ms,
-            platform_views_ms: phases.platform_views_ms,
-            accessibility_ms: phases.accessibility_ms,
-            semantics_mode: phases.semantics_mode,
-            semantics_nodes: phases.semantics_nodes,
-            laywork_ms: phases.trace.laywork_ms,
-            layout_passes: phases.trace.layout_passes,
-            nodes_created: phases.trace.nodes_created,
-            ffi_batches: phases.trace.ffi_batches,
-            ffi_calls: phases.trace.ffi_calls,
-            style_resolves: phases.trace.style_resolves,
-            repaint_boundaries_dirtied: phases.trace.repaint_boundaries_dirtied,
-            text_reused: phases.trace.text_reused,
-            text_shaped: phases.trace.text_shaped,
-            pointers: phases.trace.pointers,
-            keys: phases.trace.keys,
-            edits: phases.trace.edits,
-            ime: phases.trace.ime,
-            scrolls: phases.trace.scrolls,
-            focus: phases.trace.focus,
-            blur: phases.trace.blur,
-            canvas_record_ms: phases.trace.canvas_record_ms,
-            canvas_prepare_ms: phases.trace.canvas_prepare_ms,
-            canvas_ops: phases.trace.canvas_ops,
-            canvas_segments: phases.trace.canvas_segments,
-            canvas_redraws: phases.trace.canvas_redraws,
-            canvas_reused: phases.trace.canvas_reused,
-        },
-    });
-}
-
 /// Writes `frame.json` for `IMPASTO_INSPECT`. Uses the timing already recorded
 /// for the frame. Does not start another clock.
+#[cfg(test)]
 pub fn write_inspect(
     dir: &Path,
     timing: &FrameTiming,
@@ -815,6 +558,7 @@ pub fn write_inspect(
     std::fs::write(dir.join("frame.json"), body)
 }
 
+#[cfg(test)]
 fn field(body: &mut String, name: &str, value: &str, comma: bool) {
     body.push_str("  \"");
     body.push_str(name);
@@ -826,6 +570,7 @@ fn field(body: &mut String, name: &str, value: &str, comma: bool) {
     body.push('\n');
 }
 
+#[cfg(test)]
 fn num(value: f64) -> String {
     if value.is_finite() {
         format!("{value:.3}")
@@ -834,6 +579,7 @@ fn num(value: f64) -> String {
     }
 }
 
+#[cfg(test)]
 fn layer_kind(kind: &crate::scene::LayerKind) -> &'static str {
     match kind {
         crate::scene::LayerKind::Offset { .. } => "offset",
@@ -872,9 +618,12 @@ pub(crate) fn mono_ms() -> f64 {
     crate::host::diagnostics::telemetry::mono_ns() as f64 / 1_000_000.0
 }
 
+#[cfg(test)]
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+#[cfg(test)]
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+#[cfg(test)]
 #[inline]
 fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -884,49 +633,11 @@ fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+#[cfg(test)]
 #[inline]
 fn fnv_f32(hash: u64, value: f32) -> u64 {
     let bits = if value == 0.0 { 0u32 } else { value.to_bits() };
     fnv_bytes(hash, &bits.to_le_bytes())
-}
-
-#[inline]
-fn hash_layer_motion(mut hash: u64, layer: &crate::scene::Layer) -> u64 {
-    match &layer.kind {
-        crate::scene::LayerKind::Offset { x, y } => {
-            hash = fnv_f32(hash, *x);
-            hash = fnv_f32(hash, *y);
-        }
-        crate::scene::LayerKind::Transform {
-            translate_x,
-            translate_y,
-            rotate_rad,
-            scale_x,
-            scale_y,
-        } => {
-            for v in [*translate_x, *translate_y, *rotate_rad, *scale_x, *scale_y] {
-                hash = fnv_f32(hash, v);
-            }
-        }
-        crate::scene::LayerKind::Opacity { alpha, .. } => {
-            hash = fnv_bytes(hash, &[*alpha]);
-        }
-        crate::scene::LayerKind::Paint(slot) => {
-            hash = fnv_bytes(hash, &slot.color);
-            hash = fnv_bytes(hash, &slot.stroke_color);
-            hash = fnv_f32(hash, slot.radius);
-        }
-        crate::scene::LayerKind::Clip { corner_radius, .. } => {
-            hash = fnv_f32(hash, *corner_radius);
-        }
-        crate::scene::LayerKind::CornerClip { corners, .. } => {
-            for r in corners.radii {
-                hash = fnv_f32(hash, r);
-            }
-        }
-        _ => {}
-    }
-    hash
 }
 
 /// Computes a lightweight 64-bit FNV-1a digest over compositor snapshot samples
@@ -957,41 +668,6 @@ pub(crate) fn snapshot_motion_digest(snapshot: &crate::scene::CompositorSnapshot
         hash = fnv_bytes(hash, &sps.id.to_le_bytes());
         for &value in &sps.binding_values {
             hash = fnv_f32(hash, value);
-        }
-    }
-    if hash == 0 { 1 } else { hash }
-}
-
-/// Computes a lightweight 64-bit FNV-1a digest over active motion layers in a UI `LayerTree`.
-/// Returns `0` when the tree has no active tracks, programs, or scroll programs.
-pub(crate) fn tree_motion_digest(tree: &crate::scene::LayerTree) -> u64 {
-    if tree.tracks.is_empty() && tree.programs.is_empty() && tree.scroll_programs.is_empty() {
-        return 0;
-    }
-    let mut hash = FNV_OFFSET;
-    hash = fnv_bytes(hash, &[1]);
-    for track in tree.tracks.iter() {
-        hash = fnv_bytes(hash, &track.id.0.to_le_bytes());
-        if let Some(layer) = tree.layers.get(track.layer.0 as usize) {
-            hash = hash_layer_motion(hash, layer);
-        }
-    }
-    hash = fnv_bytes(hash, &[2]);
-    for program in tree.programs.iter() {
-        hash = fnv_bytes(hash, &program.id.0.to_le_bytes());
-        for binding in program.bindings.iter() {
-            if let Some(layer) = tree.layers.get(binding.layer.0 as usize) {
-                hash = hash_layer_motion(hash, layer);
-            }
-        }
-    }
-    hash = fnv_bytes(hash, &[3]);
-    for program in tree.scroll_programs.iter() {
-        hash = fnv_bytes(hash, &program.id.to_le_bytes());
-        for binding in program.bindings.iter() {
-            if let Some(layer) = tree.layers.get(binding.layer.0 as usize) {
-                hash = hash_layer_motion(hash, layer);
-            }
         }
     }
     if hash == 0 { 1 } else { hash }

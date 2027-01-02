@@ -48,7 +48,7 @@ pub struct BundleOptions {
     pub split: bool,
     /// Emit reloadable module factories for a debug watch session.
     pub hot: bool,
-    /// Installed or prepared plugin contract. Omit for framework fixtures.
+    /// Installed or prepared plugin contract. Required for any `@impasto/*` import.
     pub plugins: Option<PluginManifest>,
     /// Extra host modules explicitly supplied by the caller.
     pub externals: BTreeSet<String>,
@@ -394,7 +394,6 @@ impl Linker {
             .canonicalize()
             .with_context(|| format!("entry: {}", options.entry.display()))?;
         let root = options.root.canonicalize()?;
-        let packages = options.framework.join("packages").canonicalize()?;
         if let Some(manifest) = &options.plugins
             && manifest.schema_version != 1
         {
@@ -471,7 +470,6 @@ impl Linker {
         let graph = Bundler::with_plugins(
             config,
             vec![Pluginable::new_shared(ImpastoPlugin {
-                packages,
                 assets,
                 root: root.clone(),
                 manifest: options.plugins.clone(),
@@ -771,7 +769,6 @@ impl ModuleCache {
 
 #[derive(Debug)]
 struct ImpastoPlugin {
-    packages: PathBuf,
     assets: PathBuf,
     root: PathBuf,
     manifest: Option<PluginManifest>,
@@ -899,39 +896,21 @@ impl Plugin for ImpastoPlugin {
         let Some(path) = specifier.strip_prefix("@impasto/") else {
             return Ok(None);
         };
-        let (name, subpath) = path.split_once('/').unwrap_or((path, ""));
+        let name = path.split_once('/').map_or(path, |(name, _)| name);
         if name.is_empty() || name.starts_with('.') || name.contains('\\') {
             return Ok(None);
         }
-        let package = self.packages.join(name);
-        let package_json = package.join("package.json");
-        if !package_json.is_file() {
-            return Ok(None);
+        if let Some(manifest) = &self.manifest {
+            bail!(
+                "{}Package \"{specifier}\" is not in the resolved dependency manifest for {}; declare \"@impasto/{name}\" explicitly in [dependencies] in app.toml",
+                location(args),
+                manifest.platform
+            );
         }
-        if package.join("plugin.toml").is_file() {
-            if let Some(manifest) = &self.manifest {
-                bail!(
-                    "{}Plugin \"@impasto/{name}\" is not enabled for {}",
-                    location(args),
-                    manifest.platform
-                );
-            }
-            if subpath == "native" {
-                return self.external(specifier);
-            }
-        }
-        let exports: serde_json::Value = serde_json::from_slice(&fs::read(&package_json)?)?;
-        let key = if subpath.is_empty() {
-            ".".to_owned()
-        } else {
-            format!("./{subpath}")
-        };
-        let entry = exports["exports"][key]
-            .as_str()
-            .with_context(|| format!("{}Unknown package export \"{specifier}\"", location(args)))?;
-        Ok(Some(HookResolveIdOutput::from_id(
-            package.join(entry).to_string_lossy().into_owned(),
-        )))
+        bail!(
+            "{}Package \"{specifier}\" requires an explicit PluginManifest; declare \"@impasto/{name}\" in [dependencies] in app.toml or pass it via BundleOptions.plugins",
+            location(args)
+        );
     }
 
     async fn load(&self, _: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {

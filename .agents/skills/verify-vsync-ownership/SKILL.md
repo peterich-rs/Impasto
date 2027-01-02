@@ -22,18 +22,11 @@ Each invariant states one promise and the user harm prevented when it breaks:
 
 Drift detection compares the SHA-256 content hash of each covered file against [covered.sha256](../../../tools/vsync-ownership/covered.sha256), rather than tracking a git commit SHA. This stays valid across squash merges, rebases, cherry-picks, and shallow clones, and flags the exact file(s) that changed.
 
-Covered files and symbols:
+Covered files and symbols (matching [covered.sha256](../../../tools/vsync-ownership/covered.sha256)):
 
 - `crates/engine/src/host/scheduler.rs`: `FrameScheduler` (`request`, `accept`, `finish`, `cancel`, `armed`, `token_armed`, `busy`)
-- `crates/engine/src/host/runtime/compositor_animation.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
-- `crates/engine/src/host/runtime.rs`: `FramePipeline` (`is_busy`, `admit`, `submit`, `complete`), `Link::begin_destroy`, `on_command`, `dispatch_command`, `end_frame`, `refresh_wake`, `arm`, `UiEngine::cancel_vsync`
-- `crates/engine/src/host/runtime/boot.rs`: `bind_vsync_routing`, `Shell::retire_surface_on_raster`, `Inbox::bind` call site
-- `crates/engine/src/host/runtime/raster_engine.rs`: `RasterEngine` (`can_present_compositor`, `retire_surface`, `open_surface_target`, `flush_gpu`, `resume_gpu_after_submit`, `mark_gpu_dead`, `resume_and_rearm_surface`, `clear_installed_scene`), `RasterPort`, `raster_frame`
-- `crates/engine/src/host/runtime/frame_cmds.rs`: `handle`, `deadline`, `prefetch_compositor_window`, `commit_compositor_state`, `wake`, `frame`
-- `crates/engine/src/host/runtime/ui_frame.rs`: `on_frame`, `submit_frame`, `finish_raster_frame`
-- `crates/engine/src/host/runtime/session_cmds.rs`: `handle` (`Command::Development` / `development` / `update_source`), `lifecycle` (pause/resume)
-- `crates/engine/src/host/runtime/surface_cmds.rs`: `retire`, `did_retire`, `ready`, `retry`, `open`, `apply`
-- `crates/engine/src/host/queue.rs`: `Inbox` (`take_work`, `has_pending`, `discard_surface`, `admits_surface`)
+- `crates/engine/src/host/multi_window/compositor.rs`: `CompositorMode` (`begin`, `cancel`, `cancel_callback`, `continue_callback`, `route`, `frame`, `handoff`, `activate`, `stop`)
+- `crates/engine/src/host/multi_window/shared_raster.rs`: shared raster surface retirement, compositor presentation, and GPU flush/recovery
 - `crates/engine/src/host/multi_window/surface_core.rs`: `SurfaceCore` (`on_vsync_tick`, `on_script_frame`, `abort_script_frame`, `FrameTicket`, `attach_script`, `detach_script`, `evict_script`, `on_present_complete`, `on_script_disposed`, `cancel_armed_vsync`, `arm_vsync`)
 - `crates/engine/src/host/multi_window/script_core.rs`: `ScriptCore` (`tick_frame`, `deliver_command_batch`, `reserve_attach`, `finish_attach`, `detach_from_surface`, `try_handoff_to_platform_ui`, `finish_pending_handoff`, `close_inner`)
 - `crates/embedder/src/display_clock.rs`: `WindowDisplayClock`, `SurfaceVsync` (`request_frame_with_rate`, `cancel_if_token`, fan-out dispatch)
@@ -62,7 +55,7 @@ just vsync-check
 
 [check.sh](../../../tools/vsync-ownership/check.sh) resolves a working Java 11+ binary (without failing on broken shims), caches and SHA-256-verifies `tla2tools.jar` `v1.7.4` (`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), and runs TLC in a temporary `metadir` so no `states/` directory stays in the tree.
 
-Read every TLC result with the pstack `/statechart` skill so any invariant violation is surfaced as its shortest path in plain words (and passing runs can be summarized or inspected cleanly).
+Inspect every TLC counterexample trace step by step so any invariant violation is surfaced as its shortest path in plain words.
 
 ## Interpreting failures & updating the model
 

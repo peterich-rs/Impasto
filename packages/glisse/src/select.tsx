@@ -204,8 +204,8 @@ export function Select(props: SelectProps) {
         updateSizeSignal(layoutSize, size);
         own.onSizeChange?.(size);
       }}
-      onHover={() => press.onHover()}
-      onLeave={() => press.onLeave()}
+      onPointerEnter={() => press.onHover()}
+      onPointerLeave={() => press.onLeave()}
       onPointerDown={(e: PointerEvent) => press.onPointerDown(e)}
       onPointerMove={(e: PointerEvent) => press.onPointerMove(e)}
       onPointerUp={(e: PointerEvent) => press.onPointerUp(e)}

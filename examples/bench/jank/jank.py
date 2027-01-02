@@ -103,7 +103,7 @@ def resolve_binary(explicit: str | None, name: str, allow_debug: bool) -> tuple[
         if profile == "debug" and not allow_debug:
             raise SystemExit(
                 f"refusing debug binary {path} without --allow-debug; build release with "
-                f"`cargo build --release -p impasto-cli -p impasto-embedder-macos`"
+                f"`cargo build --release -p impasto-cli -p impasto-dev-host`"
             )
         return path, profile
     release = REPO / "target" / "release" / name
@@ -115,7 +115,7 @@ def resolve_binary(explicit: str | None, name: str, allow_debug: bool) -> tuple[
             return debug, "debug"
     raise SystemExit(
         f"release binary not found at {release}. Build release first "
-        f"(`cargo build --release -p impasto-cli -p impasto-embedder-macos`) "
+        f"(`cargo build --release -p impasto-cli -p impasto-dev-host`) "
         f"or pass --allow-debug for local non-baseline runs."
     )
 

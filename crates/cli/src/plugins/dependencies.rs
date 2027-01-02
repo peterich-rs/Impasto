@@ -63,7 +63,6 @@ enum LockFile {
 
 pub(crate) struct Resolver<'a> {
     root: &'a Path,
-    framework: &'a Path,
     refresh: Option<Option<&'a str>>,
     policy: ResolutionPolicy,
     lock_exists: bool,
@@ -77,7 +76,6 @@ pub(crate) struct Resolver<'a> {
 impl<'a> Resolver<'a> {
     pub(crate) fn new(
         root: &'a Path,
-        framework: &'a Path,
         refresh: Option<Option<&'a str>>,
         policy: ResolutionPolicy,
     ) -> Result<Self> {
@@ -111,7 +109,6 @@ impl<'a> Resolver<'a> {
         }
         Ok(Self {
             root,
-            framework,
             refresh,
             policy,
             lock_exists,
@@ -161,7 +158,9 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             let location = match &source {
-                Source::Builtin(kind) if kind == "builtin" => builtin(self.framework, &name)?,
+                Source::Builtin(kind) if kind == "builtin" => bail!(
+                    "Builtin dependency source is no longer supported for {name}; official packages are distributed separately from the SDK. Declare {name} with an explicit {{ path = \"...\" }} or {{ git = \"...\", tag = \"...\" }} source."
+                ),
                 Source::Builtin(kind) => bail!("Invalid source {kind:?} for dependency {name}"),
                 Source::Local(location) => location.path.clone(),
                 Source::Git(git) => {
@@ -450,17 +449,6 @@ fn locked_chain(root_label: &str, lock: &Lock, target: &str) -> String {
     format!("{root_label} -> {target}")
 }
 
-pub(crate) fn builtin(framework: &Path, name: &str) -> Result<PathBuf> {
-    let folder = name
-        .strip_prefix("@impasto/")
-        .context("Builtin package names must start with @impasto/")?;
-    let root = framework.join("packages").join(folder);
-    if !root.join("package.json").is_file() {
-        bail!("Unknown builtin package {name}");
-    }
-    Ok(root)
-}
-
 fn checkout(
     git: &Git,
     locked: Option<&LockedGit>,
@@ -576,10 +564,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_builtin_dependency_source_with_migration_guidance() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = dir.path().join("app");
+        fs::create_dir_all(&app)?;
+        fs::write(
+            app.join("app.toml"),
+            "[dependencies]\n\"@impasto/http\" = \"builtin\"\n",
+        )?;
+        let app_root = app.canonicalize()?;
+        let policy = ResolutionPolicy {
+            lockfile: LockfilePolicy::Update,
+            network: NetworkPolicy::Offline,
+        };
+        let mut resolver = Resolver::new(&app_root, None, policy)?;
+        let err = resolver
+            .dependencies(&app_root)
+            .expect_err("builtin source must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("no longer supported"), "got: {msg}");
+        assert!(msg.contains("@impasto/http"), "got: {msg}");
+        assert!(msg.contains("path"), "got: {msg}");
+        Ok(())
+    }
+
+    #[test]
     fn frozen_policy_never_writes_lock_and_reports_exact_drift_chain() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let framework = dir.path().join("framework");
-        fs::create_dir_all(&framework)?;
         let app = dir.path().join("app");
         let pkg_a = dir.path().join("pkg-a");
         let pkg_b = dir.path().join("pkg-b");
@@ -600,7 +611,7 @@ mod tests {
             lockfile: LockfilePolicy::Frozen,
             network: NetworkPolicy::Offline,
         };
-        let mut resolver = Resolver::new(&app_root, &framework, None, frozen)?;
+        let mut resolver = Resolver::new(&app_root, None, frozen)?;
         resolver.dependencies(&app_root)?;
         let err = resolver.finish().expect_err("missing lock must fail");
         let msg = err.to_string();
@@ -616,7 +627,7 @@ mod tests {
             lockfile: LockfilePolicy::Update,
             network: NetworkPolicy::Offline,
         };
-        let mut resolver = Resolver::new(&app_root, &framework, None, update)?;
+        let mut resolver = Resolver::new(&app_root, None, update)?;
         let deps = resolver.dependencies(&app_root)?;
         for dep_path in deps.values() {
             resolver.dependencies(dep_path)?;
@@ -625,7 +636,7 @@ mod tests {
         let original_lock = fs::read_to_string(app_root.join("impasto.lock"))?;
 
         // Clean graph passes under --frozen without modifying impasto.lock.
-        let mut resolver = Resolver::new(&app_root, &framework, None, frozen)?;
+        let mut resolver = Resolver::new(&app_root, None, frozen)?;
         let deps = resolver.dependencies(&app_root)?;
         for dep_path in deps.values() {
             resolver.dependencies(dep_path)?;
@@ -642,7 +653,7 @@ mod tests {
             "@foo/a",
             &format!("\"@bar/b\" = {{ path = {:?} }}\n", pkg_b.display()),
         )?;
-        let mut resolver = Resolver::new(&app_root, &framework, None, frozen)?;
+        let mut resolver = Resolver::new(&app_root, None, frozen)?;
         let deps = resolver.dependencies(&app_root)?;
         for dep_path in deps.values() {
             let sub = resolver.dependencies(dep_path)?;
